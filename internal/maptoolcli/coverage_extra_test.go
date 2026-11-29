@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/OCAP2/web/internal/maptool"
@@ -16,19 +17,30 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func writeToolScript(t *testing.T, dir, name, posix, batch string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		name += ".bat"
+		posix = "@echo off\r\n" + batch
+	} else {
+		posix = "#!/bin/sh\n" + posix
+	}
+	path := filepath.Join(dir, name)
+	require.NoError(t, os.WriteFile(path, []byte(posix), 0755))
+	return path
+}
+
 func TestDoctor_ExtraBranches(t *testing.T) {
 	// probeVersion: stderr output and multi-line stdout
 	binDir := t.TempDir()
-	batMulti := filepath.Join(binDir, "multi.bat")
-	require.NoError(t, os.WriteFile(batMulti, []byte("@echo off\r\necho v1.0\r\necho v2.0\r\n"), 0755))
-	assert.Contains(t, probeVersion("pmtiles", batMulti), "v1.0")
+	multi := writeToolScript(t, binDir, "multi", "echo v1.0\necho v2.0\n", "echo v1.0\r\necho v2.0\r\n")
+	assert.Regexp(t, `^v1\.0\r?$`, probeVersion("pmtiles", multi))
 
-	batErr := filepath.Join(binDir, "err.bat")
-	require.NoError(t, os.WriteFile(batErr, []byte("@echo off\r\necho errline 1>&2\r\n"), 0755))
-	assert.Equal(t, "errline", probeVersion("pmtiles", batErr))
+	stderr := writeToolScript(t, binDir, "err", "echo errline >&2\n", "echo errline 1>&2\r\n")
+	assert.Equal(t, "errline", probeVersion("pmtiles", stderr))
 
 	// diagnoseGotchas: go-pmtiles on PATH
-	require.NoError(t, os.WriteFile(filepath.Join(binDir, "go-pmtiles.bat"), []byte("@echo off\n"), 0755))
+	writeToolScript(t, binDir, "go-pmtiles", "exit 0\n", "exit /b 0\r\n")
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	warns := diagnoseGotchas(maptool.Tool{Name: "pmtiles", Found: false}, nil)
 	require.Len(t, warns, 1)
@@ -37,8 +49,9 @@ func TestDoctor_ExtraBranches(t *testing.T) {
 	// fixHint default branch
 	assert.Equal(t, "", fixHint("unknown-tool", false))
 
-	// detectOSFor darwin / linux / freebsd + detectLinuxDistroFrom
+	// Platform names and Linux distribution detection.
 	assert.Equal(t, "macOS", detectOSFor("darwin", "").Pretty)
+	assert.Equal(t, "Windows", detectOSFor("windows", "").Pretty)
 	assert.Equal(t, "freebsd", detectOSFor("freebsd", "").Pretty)
 
 	missingLinux := detectOSFor("linux", filepath.Join(t.TempDir(), "missing"))
@@ -142,14 +155,16 @@ func TestRender_RealRenderAndPublishPartial(t *testing.T) {
 	_, err = fn(context.Background(), zipValid, t.TempDir(), fm)
 	assert.ErrorContains(t, err, "pipeline")
 
-	// publishPartial errors: locked file in finalDir, and missing partialDir
-	finalDir := filepath.Join(t.TempDir(), "final")
-	require.NoError(t, os.MkdirAll(finalDir, 0755))
-	lf, err := os.Create(filepath.Join(finalDir, "lock.tmp"))
-	require.NoError(t, err)
+	finalDir := t.TempDir()
+	originalRemove := removeRenderDir
+	t.Cleanup(func() { removeRenderDir = originalRemove })
+	removeRenderDir = func(path string) error {
+		assert.Equal(t, finalDir, path)
+		return os.ErrPermission
+	}
 	err = publishPartial(filepath.Join(t.TempDir(), "partial"), finalDir)
-	lf.Close()
 	assert.ErrorContains(t, err, "remove existing final dir")
+	assert.ErrorIs(t, err, os.ErrPermission)
 
 	err = publishPartial(filepath.Join(t.TempDir(), "missing_partial"), filepath.Join(t.TempDir(), "missing_final"))
 	assert.ErrorContains(t, err, "rename partial -> final")
@@ -182,13 +197,19 @@ func TestMaptool_ExtraBranches(t *testing.T) {
 	}
 	assert.Equal(t, 2, dispatch([]string{"render", "--out", outFile, inZip}, d))
 
-	// Locked partial dir -> os.RemoveAll(partial) fails
 	outDir := filepath.Join(dir, "out_dir")
-	partialDir := filepath.Join(outDir, ".altis.partial-0")
-	require.NoError(t, os.MkdirAll(partialDir, 0755))
-	lf, err := os.Create(filepath.Join(partialDir, "lock.tmp"))
-	require.NoError(t, err)
-	defer lf.Close()
+	originalRemove := removeRenderDir
+	t.Cleanup(func() { removeRenderDir = originalRemove })
+	removeRenderDir = func(path string) error {
+		assert.Equal(t, filepath.Join(outDir, ".altis.partial-0"), path)
+		return os.ErrPermission
+	}
+	d.render = func(maptool.ToolSet) renderFunc {
+		return func(context.Context, string, string, formatter) (string, error) {
+			t.Error("render called after the partial directory could not be removed")
+			return "", errors.New("unexpected render call")
+		}
+	}
 	assert.Equal(t, 1, dispatch([]string{"render", "--out", outDir, inZip}, d))
 }
 
@@ -260,14 +281,13 @@ func TestMaptoolCLI_100PercentCoverage(t *testing.T) {
 	assert.ErrorContains(t, err, "create temp dir")
 	mkTempDir = origMk
 
-	// Full realRender success with stub .bat binaries
-	stubBat := filepath.Join(t.TempDir(), "ok.bat")
-	require.NoError(t, os.WriteFile(stubBat, []byte("@echo off\r\nexit /b 0\r\n"), 0755))
+	// Full realRender success with stub binaries.
+	stub := writeToolScript(t, t.TempDir(), "ok", "exit 0\n", "exit /b 0\r\n")
 	tools := maptool.ToolSet{
-		{Name: "gdal_translate", Found: true, Path: stubBat, Required: true},
-		{Name: "pmtiles", Found: true, Path: stubBat, Required: true},
-		{Name: "tippecanoe", Found: true, Path: stubBat, Required: true},
-		{Name: "tile-join", Found: true, Path: stubBat, Required: true},
+		{Name: "gdal_translate", Found: true, Path: stub, Required: true},
+		{Name: "pmtiles", Found: true, Path: stub, Required: true},
+		{Name: "tippecanoe", Found: true, Path: stub, Required: true},
+		{Name: "tile-join", Found: true, Path: stub, Required: true},
 	}
 	world, err := realRender(tools)(context.Background(), zipPath, t.TempDir(), chooseFormatter("json", &bytes.Buffer{}))
 	require.NoError(t, err)

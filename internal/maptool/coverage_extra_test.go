@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -44,17 +45,28 @@ func allFakeTools() ToolSet {
 	return ts
 }
 
+func writeTestTool(t *testing.T, dir, name, posix, batch string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		name += ".bat"
+		posix = "@echo off\r\n" + batch
+	} else {
+		posix = "#!/bin/sh\n" + posix
+	}
+	path := filepath.Join(dir, name)
+	require.NoError(t, os.WriteFile(path, []byte(posix), 0755))
+	return path
+}
+
 func TestRunCmd_DirectExecution(t *testing.T) {
 	dir := t.TempDir()
-	okBat := filepath.Join(dir, "ok.bat")
-	require.NoError(t, os.WriteFile(okBat, []byte("@echo off\r\necho ok\r\n"), 0755))
-	assert.NoError(t, runCmd(context.Background(), okBat))
-	assert.NoError(t, runCmdDir(context.Background(), dir, okBat))
+	ok := writeTestTool(t, dir, "ok", "echo ok\n", "echo ok\r\n")
+	assert.NoError(t, runCmd(context.Background(), ok))
+	assert.NoError(t, runCmdDir(context.Background(), dir, ok))
 
-	failBat := filepath.Join(dir, "fail.bat")
-	require.NoError(t, os.WriteFile(failBat, []byte("@echo off\r\necho failmsg\r\nexit /b 1\r\n"), 0755))
-	assert.ErrorContains(t, runCmd(context.Background(), failBat), "failmsg")
-	assert.ErrorContains(t, runCmdDir(context.Background(), dir, failBat), "failmsg")
+	fail := writeTestTool(t, dir, "fail", "echo failmsg\nexit 1\n", "echo failmsg\r\nexit /b 1\r\n")
+	assert.ErrorContains(t, runCmd(context.Background(), fail), "failmsg")
+	assert.ErrorContains(t, runCmdDir(context.Background(), dir, fail), "failmsg")
 }
 
 func TestStages_WithMockRunCmd(t *testing.T) {
@@ -435,12 +447,13 @@ func TestMaptool_RemainingBranches(t *testing.T) {
 
 	// DetectTools with a fake tool on PATH
 	binDir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(binDir, "pmtiles.bat"), []byte("@echo off\n"), 0755))
+	stub := writeTestTool(t, binDir, "pmtiles", "exit 0\n", "exit /b 0\r\n")
 	t.Setenv("PATH", binDir)
 	detected := DetectTools()
 	pm, ok := detected.FindTool("pmtiles")
-	assert.True(t, ok)
+	require.True(t, ok)
 	assert.True(t, pm.Found)
+	assert.Equal(t, stub, pm.Path)
 
 	// NewGenerateStylesStage & NewGenerateGradMehMetadataStage write errors
 	stylesBlocked := t.TempDir()

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/OCAP2/web/internal/testfs"
 	pbv1 "github.com/OCAP2/web/pkg/schemas/protobuf/v1"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
@@ -131,19 +132,14 @@ func TestChunkBucket_ErrorBranches(t *testing.T) {
 	b2.files[0] = closedF
 	assert.ErrorContains(t, b2.Flush(), "close chunk")
 
-	// Cleanup close error and RemoveAll error (open file inside dir on Windows)
+	// Cleanup propagates both close and directory removal failures.
 	dir := t.TempDir()
 	b3, err := NewChunkBucket(dir)
 	require.NoError(t, err)
 	b3.files[0] = closedF
 	assert.Error(t, b3.Cleanup())
 
-	dir4 := t.TempDir()
-	b4, err := NewChunkBucket(dir4)
-	require.NoError(t, err)
-	lockF, err := os.Create(filepath.Join(dir4, "lock.tmp"))
-	require.NoError(t, err)
-	defer lockF.Close()
+	b4 := &ChunkBucket{dir: testfs.InvalidPath(t)}
 	assert.Error(t, b4.Cleanup())
 }
 
@@ -249,15 +245,9 @@ func TestStreamingConverter_ExtraBranches(t *testing.T) {
 		return p
 	}
 
-	// 1. RemoveAll error on Windows (locked file in outputPath)
 	validJSON := `{"worldName":"altis","missionName":"M","endFrame":1,"captureDelay":1,"entities":[],"events":[]}`
 	jp := writeGz("m.json.gz", validJSON)
-	lockedOut := filepath.Join(t.TempDir(), "out")
-	require.NoError(t, os.MkdirAll(lockedOut, 0755))
-	lf, err := os.Create(filepath.Join(lockedOut, "lock.tmp"))
-	require.NoError(t, err)
-	err = sc.Convert(ctx, jp, lockedOut)
-	lf.Close()
+	err := sc.Convert(ctx, jp, testfs.InvalidPath(t))
 	assert.ErrorContains(t, err, "clean output directory")
 
 	// 2. Invalid UTF-8 in entity state -> bucket.Write or assembleChunk marshal error?

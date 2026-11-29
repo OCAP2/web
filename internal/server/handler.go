@@ -510,7 +510,7 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 	// Drop the stale protobuf directory from any previous conversion of this
 	// filename; conversion, if enabled, rebuilds it.
 	pbDir := filepath.Join(h.setting.Data, filename)
-	if err := os.RemoveAll(pbDir); err != nil {
+	if err := removeStaleUploadDir(pbDir); err != nil {
 		slog.Warn("failed to remove stale protobuf directory", "path", pbDir, "error", err)
 	}
 
@@ -785,8 +785,9 @@ type uploadTempFile interface {
 }
 
 var (
-	createUploadFile = func(p string) (uploadTempFile, error) { return os.Create(p) }
-	renameUploadFile = os.Rename
+	createUploadFile     = func(p string) (uploadTempFile, error) { return os.Create(p) }
+	renameUploadFile     = os.Rename
+	removeStaleUploadDir = os.RemoveAll
 )
 
 func (h *Handler) GetAmmo(w http.ResponseWriter, r *http.Request) {

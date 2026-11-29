@@ -13,8 +13,9 @@ import (
 type renderFunc func(ctx context.Context, inputZip, outDir string, fm formatter) (worldName string, err error)
 
 var (
-	mkTempDir = os.MkdirTemp
-	statPath  = os.Stat
+	mkTempDir       = os.MkdirTemp
+	statPath        = os.Stat
+	removeRenderDir = os.RemoveAll
 )
 
 // realRender is the production renderFunc that drives the real pipeline.
@@ -77,7 +78,7 @@ func realRender(tools maptool.ToolSet) renderFunc {
 // If the final dir exists (force re-render path), it is removed first.
 func publishPartial(partialDir, finalDir string) error {
 	if _, err := statPath(finalDir); err == nil {
-		if err := os.RemoveAll(finalDir); err != nil {
+		if err := removeRenderDir(finalDir); err != nil {
 			return fmt.Errorf("remove existing final dir: %w", err)
 		}
 	} else if !os.IsNotExist(err) {

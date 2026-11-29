@@ -28,6 +28,7 @@ import (
 	"github.com/OCAP2/extension/v5/pkg/streaming"
 	"github.com/OCAP2/web/internal/ingestion"
 	"github.com/OCAP2/web/internal/maptool"
+	"github.com/OCAP2/web/internal/testfs"
 	"github.com/go-fuego/fuego"
 	"github.com/gorilla/websocket"
 	"github.com/spf13/viper"
@@ -168,7 +169,6 @@ func TestHandlerAdmin_RetryV2AndDeleteLocked(t *testing.T) {
 	setting := Setting{Secret: "test-secret", Data: dataDir, Auth: Auth{Mode: "public", SessionTTL: time.Hour}}
 	s := fuego.NewServer(fuego.WithSecurity(OpenAPISecuritySchemes))
 	NewHandler(s, repoOp, repoMarker, repoAmmo, setting)
-	h := &Handler{setting: setting, repoOperation: repoOp}
 
 	// Store failed v2 operation
 	op := &Operation{
@@ -192,14 +192,9 @@ func TestHandlerAdmin_RetryV2AndDeleteLocked(t *testing.T) {
 	s.Mux.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusConflict, rec.Code)
 
-	// deleteOperationFiles with locked file on Windows logs warning without panicking
-	lockedDir := filepath.Join(dataDir, "locked_op")
-	require.NoError(t, os.MkdirAll(lockedDir, 0755))
-	lf, err := os.Create(filepath.Join(lockedDir, "lock.tmp"))
-	require.NoError(t, err)
-	_ = h
-	removeRecordingArtifacts(dataDir, "locked_op")
-	lf.Close()
+	assert.NotPanics(t, func() {
+		removeRecordingArtifacts(testfs.InvalidPath(t), "recording")
+	})
 }
 
 func TestHandlerMapTool_ExtraBranches(t *testing.T) {
@@ -342,11 +337,16 @@ func TestHandler_ExtraBranches(t *testing.T) {
 	s.Mux.ServeHTTP(recM, reqM)
 	assert.Equal(t, http.StatusInternalServerError, recM.Code)
 
-	// StoreOperation with StatsComputer (stats error logged async) & locked stale pbDir
-	lockedPB := filepath.Join(dataDir, "upload_test")
-	require.NoError(t, os.MkdirAll(lockedPB, 0755))
-	lf, err := os.Create(filepath.Join(lockedPB, "lock.tmp"))
-	require.NoError(t, err)
+	// A stale directory removal error must not fail the upload.
+	staleDir := filepath.Join(dataDir, "upload_test")
+	originalRemove := removeStaleUploadDir
+	t.Cleanup(func() { removeStaleUploadDir = originalRemove })
+	removeCalled := false
+	removeStaleUploadDir = func(path string) error {
+		assert.Equal(t, staleDir, path)
+		removeCalled = true
+		return os.ErrPermission
+	}
 
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
@@ -365,7 +365,7 @@ func TestHandler_ExtraBranches(t *testing.T) {
 	reqU.Header.Set("Content-Type", mw.FormDataContentType())
 	recU := httptest.NewRecorder()
 	s.Mux.ServeHTTP(recU, reqU)
-	lf.Close()
+	assert.True(t, removeCalled)
 	assert.Equal(t, http.StatusOK, recU.Code)
 }
 
@@ -451,10 +451,10 @@ type failMTTemp struct {
 	closeErr error
 }
 
-func (f failMTTemp) Read([]byte) (int, error)  { return 0, io.EOF }
+func (f failMTTemp) Read([]byte) (int, error)    { return 0, io.EOF }
 func (f failMTTemp) Write(p []byte) (int, error) { return len(p), nil }
-func (f failMTTemp) Close() error              { return f.closeErr }
-func (f failMTTemp) Name() string              { return f.name }
+func (f failMTTemp) Close() error                { return f.closeErr }
+func (f failMTTemp) Name() string                { return f.name }
 
 type errResult struct{}
 
@@ -716,7 +716,9 @@ func TestHandlerAndAuthAndMaptool_100(t *testing.T) {
 	mtCreateTemp = func(string, string) (mtTempFile, error) { return nil, errors.New("ct fail") }
 	assert.Equal(t, http.StatusInternalServerError, callImport(makeZipUploadReq(validZipBuf.Bytes())).Code)
 
-	mtCreateTemp = func(dir, pat string) (mtTempFile, error) { return failMTTemp{name: filepath.Join(t.TempDir(), "t.zip")}, nil }
+	mtCreateTemp = func(dir, pat string) (mtTempFile, error) {
+		return failMTTemp{name: filepath.Join(t.TempDir(), "t.zip")}, nil
+	}
 	mtCopy = func(io.Writer, io.Reader) (int64, error) { return 0, errors.New("copy fail") }
 	assert.Equal(t, http.StatusInternalServerError, callImport(makeZipUploadReq(validZipBuf.Bytes())).Code)
 	mtCopy = origMTCopy
@@ -1168,4 +1170,3 @@ func TestRepoOperation_100PercentCoverage(t *testing.T) {
 		assert.Error(t, err)
 	}
 }
-

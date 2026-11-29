@@ -11,6 +11,7 @@ import (
 
 	"github.com/OCAP2/web/internal/server"
 	"github.com/OCAP2/web/internal/storage"
+	"github.com/OCAP2/web/internal/testfs"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -693,7 +694,6 @@ func TestConvertOperation_UpdateDurationError(t *testing.T) {
 	assert.Equal(t, "completed", repo.status[1])
 }
 
-
 func TestConvertOperation_JSONFileNotFound(t *testing.T) {
 	dir := t.TempDir()
 	// Don't create the JSON file - test the "file not found" error path
@@ -1315,28 +1315,17 @@ func (s *stubEngine) GetManifest(ctx context.Context, filename string) (*storage
 
 func TestWorker_CleanupInterrupted_SkipsV2AndHandlesRemoveError(t *testing.T) {
 	dir := t.TempDir()
+	v2Dir := filepath.Join(dir, "v2_mission")
+	if err := os.Mkdir(v2Dir, 0755); err != nil {
+		t.Fatal(err)
+	}
 	repo := newMockRepo()
 	repo.byStatus[server.ConversionStatusConverting] = []server.Operation{
 		{ID: 1, Filename: "v2_mission"},
-		{ID: 2, Filename: "locked_mission"},
+		{ID: 2, Filename: filepath.Base(testfs.InvalidPath(t))},
 	}
-
-	lockedDir := filepath.Join(dir, "locked_mission")
-	assert.NoError(t, os.MkdirAll(lockedDir, 0755))
-	lockedFile, err := os.Create(filepath.Join(lockedDir, "lock.tmp"))
-	assert.NoError(t, err)
-	defer lockedFile.Close()
 
 	worker := NewWorker(repo, Config{DataDir: dir})
-	worker.engine = &stubEngine{
-		Engine: storage.NewProtobufEngine(dir),
-		manifest: &storage.Manifest{
-			Version: 2,
-		},
-	}
-
-	// Only v2_mission matches manifest; to exercise locked_mission RemoveAll error,
-	// use a per-filename engine stub.
 	worker.engine = &perOpManifestEngine{
 		Engine: storage.NewProtobufEngine(dir),
 		manifests: map[string]*storage.Manifest{
@@ -1345,6 +1334,7 @@ func TestWorker_CleanupInterrupted_SkipsV2AndHandlesRemoveError(t *testing.T) {
 	}
 
 	worker.cleanupInterrupted(context.Background())
+	assert.DirExists(t, v2Dir)
 	assert.Equal(t, server.ConversionStatusPending, repo.status[1])
 	assert.Equal(t, server.ConversionStatusPending, repo.status[2])
 }
