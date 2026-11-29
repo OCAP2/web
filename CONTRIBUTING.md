@@ -1,10 +1,14 @@
 # Contributing
 
+- [Maintainer context](docs/maintainer-context.md) maps contracts, failure recovery, and review evidence.
+- [Comment hygiene](docs/comment-hygiene.md) covers keeping rationale and directives where maintainers need them.
+- [Agent workflows](docs/agent-workflows.md) and the [local testkit](testkit/README.md) document scoped handoffs and reproducible checks.
+
 ## Prerequisites
 
 | Tool | Version | Notes |
 |------|---------|-------|
-| [Go](https://golang.org/dl/) | 1.26+ | Backend |
+| [Go](https://golang.org/dl/) | See [go.mod](go.mod) | Backend, with a C compiler for SQLite |
 | [Node.js](https://nodejs.org/) | 24+ | Frontend build |
 | [protoc](https://grpc.io/docs/protoc-installation/) | 3+ | Only if editing `.proto` files |
 
@@ -90,18 +94,13 @@ npm test
 
 ## Protobuf Schema Changes
 
-If you modify `pkg/schemas/protobuf/v1/ocap.proto`:
+The schemas in [pkg/schemas](pkg/schemas) are the source. Regenerate Go with `protoc` and `protoc-gen-go` on PATH:
 
 ```bash
 go generate ./pkg/schemas/...
 ```
 
-This regenerates the Go code. The frontend uses `ts-proto` — regenerate TypeScript types with:
-
-```bash
-cd ui
-npx protoc --ts_proto_out=./src/generated --ts_proto_opt=esModuleInterop=true ../pkg/schemas/protobuf/v1/ocap.proto
-```
+Regenerate the affected TypeScript binding with the `ts-proto` version in its header. The decoders import [v1](ui/src/data/decoders/generated/ocap.pb.ts) or [v2](ui/src/data/decoders/generated/v2/ocap_v2.ts). Preserve the decoder-facing shapes and verify the generated diff and `playback-delivery` case. See the [open generation evidence](docs/context-evidence.md#open-evidence) for recovering the exact TypeScript options.
 
 ## Docker Build
 

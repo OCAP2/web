@@ -29,6 +29,7 @@ cover.out
 coverage.out
 coverage.html
 ui/coverage/
+/testkit/runs/
 
 # Frontend
 node_modules/

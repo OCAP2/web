@@ -1,0 +1,51 @@
+package main
+
+// Bump this when case inputs or expected behavior change.
+const fixtureVersion = "ocap-local-v1"
+
+type testStep struct {
+	target string
+	tests  []string
+}
+
+type testCase struct {
+	name, description string
+	steps             []testStep
+}
+
+// Keep the list explicit. Each Go selector is a top-level test and each UI
+// selector is one test file with synthetic or stubbed inputs.
+var cases = []testCase{
+	{"filename-migration", "Legacy filename repair, rerun, and a failed candidate scan", []testStep{
+		{"./internal/server", []string{"TestMigrationRerun", "TestMigrationV11DecodeFilenames", "TestMigrationV11_DBCollisionSkipped", "TestMigrationV11_FilesystemCollisionSkipped", "TestMigrateDecodeFilenames_IterationErrorLeavesVersionUnchanged"}},
+	}},
+	{"legacy-upload", "Recording replacement, failure without a row, and legacy playback", []testStep{
+		{"./internal/server", []string{"TestIntegration_UploadSameFilenameReplaces", "TestIntegration_FailedReuploadPreservesExisting", "TestIntegration_UploadWriteFailureLeavesNoRow", "TestIntegration_ServeLegacyRawJSONAsGz"}},
+	}},
+	{"route-access", "Registered recording routes grant viewer reads and deny admin writes", []testStep{
+		{"./internal/server", []string{"TestRecordingRouteAccess", "TestStoreOperation_WrongSecret", "TestHandleStream_WrongSecret"}},
+	}},
+	{"steam-boundary", "Verified identity, denied allowlist access, and optional profile failures", []testStep{
+		{"./internal/server", []string{"TestSteamCallback_MissingNonce", "TestSteamCallback_VerifyError", "TestSteamCallback_AllowlistMode_DeniedUser", "TestSteamCallback_AllowlistMode_DBErrorRedirectsToSteamError", "TestSteamCallback_AllowlistMode_AdminBypass", "TestSteamCallback_SteamAPIError", "TestSteamCallback_WithSteamAPIKey"}},
+	}},
+	{"stream-recovery", "Reconnect, repeated starts, partial replay, durable end, and discard retry", []testStep{
+		{"./internal/server", []string{"TestStreamResume_ReconnectContinuesSameRecording", "TestStreamResume_ConcurrentRepeatedStartsShareOneSession", "TestStreamResume_FullReplayReplacesPartialSegment", "TestStreamResume_IncompleteReplayKeepsEarlierSegments", "TestStreamResume_WebRestartMidMission", "TestStreamResume_EndNotAcknowledgedBeforeSaveSucceeds", "TestStreamDiscard_FailedRemovalIsRepeated", "TestStreamDiscard_LostAckResolvedByResume"}},
+	}},
+	{"conversion-recovery", "Clean interrupted conversions without resetting stream-owned recordings", []testStep{
+		{"./internal/conversion", []string{"TestWorker_CleanupInterrupted", "TestWorker_CleanupInterrupted_RetryFailed", "TestWorker_CleanupInterrupted_LeavesStreaming", "TestConvertOperation_UpdateStorageFormatError", "TestNativeV2SurvivesLegacyConversionAndStatsBackfill"}},
+		{"./internal/server", []string{"TestRetryConversion", "TestRetryConversion_NotFailed", "TestHandlerAdmin_RetryV2AndDeleteLocked"}},
+	}},
+	{"playback-delivery", "Negotiated recording artifacts and UI compatibility with stored formats", []testStep{
+		{"./internal/server", []string{"TestIntegration_ConversionAndStaticServing", "TestIntegration_PrecompressedArtifactServing"}},
+		{"./internal/storage", []string{"TestWriteArtifact_RemovesStaleSidecarsWhenPayloadShrinks"}},
+		{"ui", []string{"src/data/decoders/__tests__/streamingV2Compatibility.test.ts", "src/data/decoders/__tests__/protobufDecoder.test.ts", "src/data/__tests__/chunkManager.test.ts"}},
+	}},
+	{"map-boundary", "Map import cleanup and failure state, event reconnect, and CDN fallback", []testStep{
+		{"./internal/server", []string{"TestImportMapToolZip_NotZip", "TestMapToolEventStream_Unauthorized", "TestMapToolEventStream_QueryToken"}},
+		{"./internal/maptool", []string{"TestExtractZip_ZipSlipRejected", "TestJobManager_SubmitWithCleanup", "TestJobManager_PipelineError_WritesErrorJSON"}},
+		{"ui", []string{"src/data/__tests__/apiClient.test.ts", "src/pages/map-manager/__tests__/useMapToolEvents.test.ts"}},
+	}},
+	{"startup", "Config and dependency failures, plus startup and shutdown wiring with fakes", []testStep{
+		{"./cmd/ocap-webserver", []string{"TestRunApp_EarlyErrors", "TestRunApp_FullPaths"}},
+	}},
+}
