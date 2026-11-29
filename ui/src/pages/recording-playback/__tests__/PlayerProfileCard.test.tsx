@@ -67,6 +67,8 @@ function renderCard(
 }
 
 describe("PlayerProfileCard", () => {
+  const emptyGear = { weapons: [], magazines: [], assignedItems: [] };
+
   it("offers a Traits tab listing every recorded trait", () => {
     renderCard([
       snapshotEvent(5, "inventorySnapshot", {
@@ -97,10 +99,100 @@ describe("PlayerProfileCard", () => {
     expect(text).toContain("pilotYes");
   });
 
+  it("shows an ACE level left on the Eden attribute's Default as Default, not None", () => {
+    renderCard([
+      snapshotEvent(5, "inventorySnapshot", {
+        weapons: [],
+        magazines: [],
+        assignedItems: [],
+        traits: { medic: false, engineer: true, ace: { medic: 0, engineer: 1, eod: false } },
+      }),
+    ]);
+    fireEvent.click(screen.getByRole("tab", { name: "Traits" }));
+    const text = screen.getByTestId("profile-traits").textContent ?? "";
+    expect(text).toContain("Medical levelDefault");
+    expect(text).not.toContain("Medical levelNone");
+    expect(text).toContain("Engineer levelDefault (Engineer)");
+  });
+
+  it("shows an ACE level set to None over the unit's class as None", () => {
+    renderCard([
+      snapshotEvent(5, "inventorySnapshot", {
+        weapons: [],
+        magazines: [],
+        assignedItems: [],
+        traits: { medic: true, engineer: true, ace: { medic: 0, engineer: 0 } },
+      }),
+    ]);
+    fireEvent.click(screen.getByRole("tab", { name: "Traits" }));
+    const text = screen.getByTestId("profile-traits").textContent ?? "";
+    expect(text).toContain("Medical levelNone");
+    expect(text).toContain("Engineer levelNone");
+    expect(text).not.toContain("Default");
+  });
+
+  it("labels engineer classes from the recorder's Default flag once ACE cleared their trait", () => {
+    renderCard([
+      snapshotEvent(5, "inventorySnapshot", {
+        weapons: [],
+        magazines: [],
+        assignedItems: [],
+        traits: { medic: false, engineer: false, ace: { medic: 0, medicDefault: false, engineer: 1, engineerDefault: true } },
+      }),
+    ]);
+    fireEvent.click(screen.getByRole("tab", { name: "Traits" }));
+    const text = screen.getByTestId("profile-traits").textContent ?? "";
+    expect(text).toContain("Medical levelNone");
+    expect(text).toContain("Engineer levelDefault (Engineer)");
+  });
+
   it("does not offer a Traits tab when the recording carries no traits", () => {
     renderCard([snapshotEvent(5, "inventorySnapshot", { weapons: [], magazines: [], assignedItems: [] })]);
     expect(screen.queryByRole("tab", { name: "Traits" })).toBeNull();
     expect(screen.queryByTestId("profile-traits")).toBeNull();
+  });
+
+  it("shows recorded vanilla coefficients and compares them without rounding", () => {
+    const { engine } = renderCard([
+      snapshotEvent(5, "inventorySnapshot", {
+        ...emptyGear,
+        traits: { medic: false, camouflageCoef: 0, loadCoef: 1.09, custom: { StaminaDrainCoef: 1, pilot: true } },
+      }),
+      snapshotEvent(15, "inventorySnapshot", {
+        ...emptyGear,
+        traits: { medic: true, loadCoef: 1.092, staminaDrainCoef: 1, custom: { pilot: true } },
+      }),
+      snapshotEvent(20, "inventorySnapshot", emptyGear),
+    ]);
+    fireEvent.click(screen.getByRole("tab", { name: "Traits" }));
+    const card = screen.getByTestId("profile-traits");
+    expect(card.textContent).toContain("MedicNo");
+    expect(card.textContent).toContain("Camouflage×0");
+    expect(card.textContent).toContain("Stamina drain×1");
+    expect(card.textContent).toContain("pilotYes");
+    expect(card.textContent).not.toMatch(/ACE training|StaminaDrainCoef/);
+
+    fireEvent.click(screen.getByRole("button", { name: "Diff" }));
+    engine.seekTo(15);
+    const comparison = screen.getByTestId("profile-traits-diff");
+    expect(comparison.textContent).toContain("MedicNo → Yes");
+    expect(comparison.textContent).toContain("Load×1.09 → ×1.092");
+    expect(comparison.textContent).toContain("Camouflage×0 → —");
+    expect(comparison.textContent).not.toContain("Stamina drain");
+
+    engine.seekTo(20);
+    expect(screen.getByTestId("profile-traits-diff").textContent).toContain("MedicNo → —");
+  });
+
+  it("compares each ACE level with the Default flag from its own snapshot", () => {
+    const { engine } = renderCard([
+      snapshotEvent(5, "inventorySnapshot", { ...emptyGear, traits: { ace: { medic: 0, medicDefault: false } } }),
+      snapshotEvent(15, "inventorySnapshot", { ...emptyGear, traits: { ace: { medic: 0, medicDefault: true } } }),
+    ]);
+    fireEvent.click(screen.getByRole("tab", { name: "Traits" }));
+    fireEvent.click(screen.getByRole("button", { name: "Diff" }));
+    engine.seekTo(15);
+    expect(screen.getByTestId("profile-traits-diff").textContent).toContain("Medical levelNone → Default");
   });
 
 

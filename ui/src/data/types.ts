@@ -192,13 +192,18 @@ export interface UnitTraits {
   camouflageCoef?: number;
   audibleCoef?: number;
   loadCoef?: number;
+  staminaDrainCoef?: number;
   /** Traits a mission or mod added with `setUnitTrait`, by name. */
   custom?: Record<string, string | number | boolean>;
   ace?: {
     /** 0 none, 1 medic, 2 doctor. */
     medic?: number;
+    /** `medic` is the unit's class level: the Eden attribute was left on "Default". */
+    medicDefault?: boolean;
     /** 0 none, 1 engineer, 2 advanced engineer. */
     engineer?: number;
+    /** `engineer` is the unit's class level: the Eden attribute was left on "Default". */
+    engineerDefault?: boolean;
     eod?: boolean;
   };
 }
