@@ -16,7 +16,7 @@ import styles from "./SidePanel.module.css";
  * Set on the root so everything laid out against the panel (map controls, the
  * profile card) moves with it.
  */
-const FPS_PANEL_WIDTH = "clamp(420px, 62vw, 1120px)";
+const FPS_PANEL_WIDTH = "min(var(--pb-panel-available-width), clamp(var(--pb-panel-default-width), 62vw, 1120px))";
 
 export interface SidePanelProps {
   activeTab: Accessor<string>;
@@ -55,8 +55,6 @@ export function SidePanel(props: SidePanelProps): JSX.Element {
               class={styles.tab}
               classList={{ [styles.tabActive]: props.activeTab() === tab.id }}
               onClick={() => props.onTabChange(tab.id)}
-              // Six tabs share a fixed-width panel, so an inactive label can be
-              // truncated. The tooltip is where the full name stays reachable.
               title={t(tab.labelKey)}
             >
               <tab.Icon size={14} />

@@ -4,7 +4,7 @@ import { Portal } from "solid-js/web";
 import type { Side } from "../../../data/types";
 import { Unit } from "../../../playback/entities/unit";
 import { SIDE_COLORS_UI, SIDE_BG_COLORS, SIDES, SIDE_LABELS } from "../../../config/sideColors";
-import { useEngine } from "../../../hooks/useEngine";
+import { useEngine, useFactionPopulation } from "../../../hooks/useEngine";
 import { useCustomize } from "../../../hooks/useCustomize";
 import { useI18n } from "../../../hooks/useLocale";
 import { activeSide, setActiveSide } from "../shortcuts";
@@ -26,6 +26,7 @@ export interface UnitsTabProps {
 
 export function UnitsTab(props: UnitsTabProps): JSX.Element {
   const engine = useEngine();
+  const { counts, sideOverrides } = useFactionPopulation();
   const customize = useCustomize();
   const { t } = useI18n();
   const showKillCount = (): boolean => !customize().disableKillCount;
@@ -41,15 +42,16 @@ export function UnitsTab(props: UnitsTabProps): JSX.Element {
   });
 
   const unitsForSide = (side: Side): Unit[] => {
-    // Access endFrame to create reactive dependency on operation load
-    engine.endFrame();
-    return engine.entityManager.getBySide(side);
+    engine.recordingVersion();
+    const overrides = sideOverrides();
+    return engine.entityManager.getBySide(side, (unit) => overrides.get(unit.id) ?? unit.side);
   };
 
   const populatedSides = createMemo(() => {
-    // Depend on endFrame so this recomputes when operation loads
-    engine.endFrame();
-    return SIDES.filter((s) => engine.entityManager.getBySide(s).length > 0);
+    engine.recordingVersion();
+    const sides = new Set(engine.entityManager.getUnits().map((unit) => unit.side));
+    for (const side of sideOverrides().values()) sides.add(side);
+    return SIDES.filter((side) => sides.has(side));
   });
 
   // Auto-select first populated side
@@ -77,7 +79,7 @@ export function UnitsTab(props: UnitsTabProps): JSX.Element {
 
   const getUnitStatus = (unitId: number): "alive" | "dead" | "inactive" => {
     const snap = engine.entitySnapshots().get(unitId);
-    if (snap && snap.alive) return "alive";
+    if (snap) return snap.alive === 0 ? "dead" : "alive";
     if ((killDeathCounts().deaths.get(unitId) ?? 0) > 0) return "dead";
     return "inactive";
   };
@@ -134,12 +136,10 @@ export function UnitsTab(props: UnitsTabProps): JSX.Element {
   };
 
   const aliveCount = (units: Unit[]): number => {
-    // Access both reactive sources so this recomputes on snapshot or kill-event changes
-    engine.entitySnapshots();
-    killDeathCounts();
+    const snapshots = engine.entitySnapshots();
     let count = 0;
     for (const u of units) {
-      if (getUnitStatus(u.id) === "alive") count++;
+      if (snapshots.get(u.id)?.alive) count++;
     }
     return count;
   };
@@ -158,7 +158,7 @@ export function UnitsTab(props: UnitsTabProps): JSX.Element {
       <div class={styles.sideTabs}>
         <For each={populatedSides()}>
           {(side) => {
-            const units = () => unitsForSide(side);
+            const alive = () => counts().get(side)?.alive ?? 0;
             const isActive = () => activeSide() === side;
             return (
               <button
@@ -175,7 +175,7 @@ export function UnitsTab(props: UnitsTabProps): JSX.Element {
                   style={{ background: SIDE_COLORS_UI[side] }}
                 />
                 {SIDE_LABELS[side]}
-                <span class={styles.sideCount}>{units().length}</span>
+                <span class={styles.sideCount} title={`${t("alive")}: ${alive()}`}>{alive()}</span>
               </button>
             );
           }}

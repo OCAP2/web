@@ -91,8 +91,8 @@ export class EntityManager {
    * Respawns and JIPs create multiple entities for the same player;
    * only the longest-lived entity per name+group is returned.
    */
-  getBySide(side: Side): Unit[] {
-    const units = this.getUnits().filter((u) => u.side === side);
+  getBySide(side: Side, sideOf: (unit: Unit) => Side = (unit) => unit.side): Unit[] {
+    const units = this.getUnits().filter((u) => sideOf(u) === side);
     // Deduplicate: key by "group\0name", keep the entity with the most frames.
     // Skip dedup for units with empty names — they are distinct AI/unnamed entities.
     const best = new Map<string, Unit>();

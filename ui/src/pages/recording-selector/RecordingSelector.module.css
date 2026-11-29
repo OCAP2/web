@@ -1,7 +1,7 @@
 /* ── Twemoji Country Flags — polyfill for Windows which lacks flag emoji ── */
 @font-face {
   font-family: 'Twemoji Country Flags';
-  src: url('https://cdn.jsdelivr.net/npm/country-flag-emoji-polyfill@0.1/dist/TwemojiCountryFlags.woff2') format('woff2');
+  src: url('../../assets/fonts/TwemojiCountryFlags.woff2') format('woff2');
   font-display: swap;
 }
 

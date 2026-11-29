@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { render, screen, cleanup, fireEvent } from "@solidjs/testing-library";
+import { render, screen, cleanup, fireEvent, within } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
 import { TopBar } from "../components/TopBar";
 import type { WorldConfig } from "../../../data/types";
@@ -8,6 +8,7 @@ import {
   createTestEngine,
   TestProviders,
   unitDef,
+  vehicleDef,
   makeManifest,
 } from "./testHelpers";
 
@@ -73,16 +74,20 @@ describe("TopBar", () => {
     expect(screen.getByText(/Altis/)).toBeTruthy();
   });
 
-  it("shows force indicators for sides with entities", () => {
+  it("shows current alive, dead and total counts with tooltips for each recorded faction", () => {
     const { engine, renderer, props } = renderTopBar();
+    const alive = { position: [100, 200] as [number, number], direction: 0, alive: 1 } as const;
+    const dead = { ...alive, alive: 0 } as const;
     engine.loadRecording(
       makeManifest([
-        unitDef({ id: 1, name: "NATO 1", side: "WEST", positions: [{ position: [100, 200], direction: 0, alive: 1 }] }),
-        unitDef({ id: 2, name: "NATO 2", side: "WEST", positions: [{ position: [100, 200], direction: 0, alive: 0 }] }),
-        unitDef({ id: 3, name: "CSAT 1", side: "EAST", positions: [{ position: [100, 200], direction: 0, alive: 1 }] }),
+        unitDef({ id: 1, name: "NATO 1", positions: [alive, dead] }),
+        unitDef({ id: 2, name: "NATO 2", positions: [dead, dead] }),
+        unitDef({ id: 3, name: "NATO 3", positions: [{ ...alive, alive: 2 }, { ...alive, side: "EAST" }] }),
+        unitDef({ id: 4, name: "NATO 4", startFrame: 1, positions: [alive] }),
+        unitDef({ id: 5, name: "CSAT 1", side: "EAST", startFrame: 1, positions: [alive] }),
+        vehicleDef({ positions: [{ ...alive, crewIds: [1] }, { ...alive, crewIds: [2] }] }),
       ]),
     );
-    engine.seekTo(0);
 
     render(() => (
       <TestProviders engine={engine} renderer={renderer}>
@@ -90,17 +95,46 @@ describe("TopBar", () => {
       </TestProviders>
     ));
 
-    // BLUFOR indicator should show alive/total
-    const bluforIndicator = screen.getByTitle("BLUFOR");
-    expect(bluforIndicator).toBeTruthy();
+    const assertCounts = (side: string, living: number, deceased: number) => {
+      const group = within(screen.getByRole("group", { name: side }));
+      for (const [label, count] of [["Alive", living], ["Dead", deceased], ["Total", living + deceased]]) {
+        const metric = group.getByTitle(`${label}: ${count}`);
+        expect(metric.textContent).toBe(String(count));
+        expect(metric.querySelector("svg")).not.toBeNull();
+      }
+    };
 
-    // OPFOR indicator should exist
-    const opforIndicator = screen.getByTitle("OPFOR");
-    expect(opforIndicator).toBeTruthy();
+    assertCounts("BLUFOR", 2, 1);
+    assertCounts("OPFOR", 0, 0);
+    expect(screen.queryByRole("group", { name: "CIV" })).toBeNull();
 
-    // IND/CIV should NOT exist since there are no GUER/CIV units
-    expect(screen.queryByTitle("IND")).toBeNull();
-    expect(screen.queryByTitle("CIV")).toBeNull();
+    engine.seekTo(1);
+    assertCounts("BLUFOR", 1, 2);
+    assertCounts("OPFOR", 2, 0);
+
+    engine.seekTo(0);
+    assertCounts("BLUFOR", 2, 1);
+    assertCounts("OPFOR", 0, 0);
+  });
+
+  it("counts a Zeus camera separately from the unit it controls", () => {
+    const { engine, renderer, props } = renderTopBar();
+    engine.loadRecording(makeManifest(
+      [unitDef({ id: 7, side: "EAST" })],
+      [
+        { frameNum: 0, type: "zeusEntity", payload: { curatorId: 90, name: "Zeus", playerUid: "7656", bodyUnitId: -1 } },
+        { frameNum: 0, type: "zeusRemoteControl", payload: { curatorId: 90, unitId: 7, active: true } },
+      ],
+    ));
+
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <TopBar {...props} />
+      </TestProviders>
+    ));
+
+    expect(within(screen.getByRole("group", { name: "OPFOR" })).getByTitle("Alive: 1")).toBeTruthy();
+    expect(within(screen.getByRole("group", { name: "VIRTUAL" })).getByTitle("Alive: 1")).toBeTruthy();
   });
 
   it("info button calls onInfoClick", () => {

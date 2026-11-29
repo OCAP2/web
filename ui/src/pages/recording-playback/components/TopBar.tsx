@@ -1,12 +1,12 @@
-import { createSignal, createMemo, onCleanup, Show, For } from "solid-js";
+import { createSignal, onCleanup, Show, For } from "solid-js";
 import type { JSX, Accessor } from "solid-js";
-import { ArrowLeftIcon, DownloadIcon, ShareIcon, InfoIcon } from "../../../components/Icons";
+import { ActivityIcon, ArrowLeftIcon, DownloadIcon, InfoIcon, ShareIcon, SkullIcon, UsersIcon } from "../../../components/Icons";
 import { AuthBadge } from "../../../components/AuthBadge";
-import { useEngine } from "../../../hooks/useEngine";
+import { useFactionPopulation } from "../../../hooks/useEngine";
 import { useCustomize } from "../../../hooks/useCustomize";
 import { useI18n } from "../../../hooks/useLocale";
-import { SIDE_COLORS_UI } from "../../../config/sideColors";
-import type { Side, WorldConfig } from "../../../data/types";
+import { SIDE_COLORS_UI, SIDE_LABELS, SIDES } from "../../../config/sideColors";
+import type { WorldConfig } from "../../../data/types";
 import { basePath } from "../../../data/basePath";
 import { ViewSettings } from "./ViewSettings";
 import type { TimeMode } from "../../../playback/time";
@@ -25,47 +25,18 @@ export interface TopBarProps {
   onBack?: () => void;
 }
 
-const SIDES: Side[] = ["WEST", "EAST", "GUER", "CIV", "VIRTUAL"];
-
-const SIDE_LABEL: Record<Side, string> = {
-  WEST: "BLUFOR",
-  EAST: "OPFOR",
-  GUER: "IND",
-  CIV: "CIV",
-  VIRTUAL: "VIRTUAL",
-};
-
 /**
  * TopBar for the redesigned playback page.
  *
  * Three-column layout:
  *   Left   - logo mark + mission info
- *   Center - per-side force indicators (alive / total)
+ *   Center - per-side force indicators (alive / dead / total)
  *   Right  - layer toggle, download, share, info buttons
  */
 export function TopBar(props: TopBarProps): JSX.Element {
-  const engine = useEngine();
+  const { counts: population } = useFactionPopulation();
   const customize = useCustomize();
   const { t } = useI18n();
-
-  // ── Force stats (center) ──
-
-  const forceStats = createMemo(() => {
-    const snaps = engine.entitySnapshots();
-    const stats: Array<{ side: Side; alive: number; total: number }> = [];
-    for (const side of SIDES) {
-      let alive = 0;
-      let total = 0;
-      for (const [, snap] of snaps) {
-        if (snap.side === side) {
-          total++;
-          if (snap.alive) alive++;
-        }
-      }
-      if (total > 0) stats.push({ side, alive, total });
-    }
-    return stats;
-  });
 
   // ── Share ──
 
@@ -142,21 +113,29 @@ export function TopBar(props: TopBarProps): JSX.Element {
 
       {/* ── Center: force indicators ── */}
       <div class={styles.center}>
-        <For each={forceStats()}>
-          {(stat) => (
-            <div class={styles.forceIndicator} title={SIDE_LABEL[stat.side]}>
-              <div
-                class={styles.forceDot}
-                style={{ background: SIDE_COLORS_UI[stat.side] }}
-              />
-              <span
-                class={styles.forceAlive}
-                style={{ color: SIDE_COLORS_UI[stat.side] }}
-              >
-                {stat.alive}
-              </span>
-              <span class={styles.forceTotal}>/{stat.total}</span>
-            </div>
+        <For each={SIDES}>
+          {(side) => (
+            <Show when={population().get(side)}>
+              {(counts) => (
+                <div class={styles.forceIndicator} title={SIDE_LABELS[side]} role="group" aria-label={SIDE_LABELS[side]}>
+                  <span class={styles.forceFaction}>
+                    <span class={styles.forceDot} style={{ background: SIDE_COLORS_UI[side] }} />
+                    {SIDE_LABELS[side]}
+                  </span>
+                  <span class={styles.forceCounts}>
+                    <span class={`${styles.forceMetric} ${styles.forceAlive}`} title={`${t("alive")}: ${counts().alive}`}>
+                      <span aria-hidden="true"><ActivityIcon size={12} /></span>{counts().alive}
+                    </span>
+                    <span class={`${styles.forceMetric} ${styles.forceDead}`} title={`${t("dead")}: ${counts().dead}`}>
+                      <span aria-hidden="true"><SkullIcon size={12} /></span>{counts().dead}
+                    </span>
+                    <span class={styles.forceMetric} title={`${t("total")}: ${counts().alive + counts().dead}`}>
+                      <span aria-hidden="true"><UsersIcon size={12} /></span>{counts().alive + counts().dead}
+                    </span>
+                  </span>
+                </div>
+              )}
+            </Show>
           )}
         </For>
       </div>

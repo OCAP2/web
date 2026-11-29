@@ -1,6 +1,6 @@
 .badge {
   position: absolute;
-  top: 64px;
+  top: calc(var(--pb-top-height) + 16px);
   right: 12px;
   z-index: 20;
   display: flex;
