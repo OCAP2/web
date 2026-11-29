@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { diffTraits, formatMultiplier, traitGroups, traitLevelKey } from "../traits";
+import { diffTraits, formatMultiplier, isClassDefaultLevel, traitGroups, traitLevelKey } from "../traits";
 
 describe("traitGroups", () => {
   it("groups engine flags, ACE levels, coefficients and custom traits", () => {
@@ -52,11 +52,43 @@ describe("traitGroups", () => {
     expect(traitLevelKey(ace.fields[1], 9)).toBe("profile_trait_engineer_advanced");
   });
 
+  it("tells an ACE level the unit's class grants apart from an explicit override", () => {
+    const [, ace] = traitGroups({ medic: false, engineer: true, ace: { medic: 0, engineer: 1 } });
+    expect(ace.fields.map((f) => [f.id, f.classLevel, isClassDefaultLevel(f, f.value)])).toEqual([
+      ["ace.medic", 0, true],
+      ["ace.engineer", 1, true],
+    ]);
+    expect(isClassDefaultLevel(ace.fields[0], 2)).toBe(false);
+
+    const [overridden] = traitGroups({ ace: { medic: 0 } });
+    expect(overridden.fields[0].classLevel).toBeUndefined();
+    expect(isClassDefaultLevel(overridden.fields[0], 0)).toBe(false);
+
+    const [, forcedNone] = traitGroups({ medic: true, ace: { medic: 0 } });
+    expect(isClassDefaultLevel(forcedNone.fields[0], forcedNone.fields[0].value)).toBe(false);
+  });
+
+  it("prefers the recorder's Default flags over the engine traits", () => {
+    // ace_repair clears the engine trait of an engineer class, so only the flag knows it.
+    const [, ace] = traitGroups({
+      medic: true,
+      engineer: false,
+      ace: { medic: 1, medicDefault: false, engineer: 1, engineerDefault: true },
+    });
+    expect(ace.fields.map((f) => [f.id, f.classLevel, isClassDefaultLevel(f, f.value)])).toEqual([
+      ["ace.medic", undefined, false],
+      ["ace.engineer", 1, true],
+    ]);
+
+    const [, forcedNone] = traitGroups({ engineer: false, ace: { engineer: 0, engineerDefault: false } });
+    expect(isClassDefaultLevel(forcedNone.fields[0], 0)).toBe(false);
+  });
+
   it("formats multipliers", () => {
     expect(formatMultiplier(1)).toBe("×1");
     expect(formatMultiplier(0.8)).toBe("×0.8");
     expect(formatMultiplier(1.25)).toBe("×1.25");
-    expect(formatMultiplier(1 / 3)).toBe("×0.33");
+    expect(formatMultiplier(1.092)).toBe("×1.092");
   });
 });
 
@@ -72,6 +104,21 @@ describe("diffTraits", () => {
       ["loadCoef", 1, 0.9],
       ["custom:pilot", true, undefined],
     ]);
+  });
+
+  it("keeps the earlier snapshot's class level so a demotion to None reads as None", () => {
+    const [delta] = diffTraits({ medic: true, ace: { medic: 1 } }, { medic: true, ace: { medic: 0 } });
+    expect([delta.id, delta.from, delta.fromClassLevel, delta.to, delta.classLevel]).toEqual(["ace.medic", 1, 1, 0, 1]);
+    expect(isClassDefaultLevel(delta, delta.from, delta.fromClassLevel)).toBe(true);
+    expect(isClassDefaultLevel(delta, delta.to)).toBe(false);
+  });
+
+  it("lists a level whose Default flag flipped even when the level stayed", () => {
+    const result = diffTraits(
+      { medic: true, ace: { medic: 1, medicDefault: true } },
+      { medic: true, ace: { medic: 1, medicDefault: false } },
+    );
+    expect(result.map((d) => [d.id, d.from, d.fromClassLevel, d.to, d.classLevel])).toEqual([["ace.medic", 1, 1, 1, undefined]]);
   });
 
   it("is empty when nothing changed", () => {

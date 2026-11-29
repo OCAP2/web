@@ -61,7 +61,7 @@ import {
 } from "../profileDiff";
 import styles from "./PlayerProfileCard.module.css";
 import { exportAceArsenal, exportVanillaArsenal } from "../arsenalExport";
-import { diffTraits, formatMultiplier, traitGroups, traitLevelKey, type TraitField } from "../traits";
+import { diffTraits, formatMultiplier, isClassDefaultLevel, traitGroups, traitLevelKey, type TraitField } from "../traits";
 
 type RangeMode = "simple" | "approx";
 
@@ -413,6 +413,7 @@ export function PlayerProfileCard(props: Props): JSX.Element {
   // is keyed on the snapshot in view, falling back to the last one of the
   // recording so it does not flicker while scrubbing before the first sample.
   const traitsTracked = () =>
+    (diffing() && (fromInventory()?.traits !== undefined || toInventory()?.traits !== undefined)) ||
     (inventory() ?? payloadAt<InventorySnapshot>(engine.endFrame(), "inventorySnapshot"))?.traits !== undefined;
   const availableTabs = createMemo(() =>
     TAB_DEFS.filter((entry) => trackedKinds().has(entry.type) && (entry.id !== "traits" || traitsTracked())),
@@ -651,13 +652,16 @@ export function PlayerProfileCard(props: Props): JSX.Element {
   const traitSections = createMemo(() => traitGroups((diffing() ? toInventory() : inventory())?.traits));
   const traitChanges = createMemo(() => diffTraits(fromInventory()?.traits, toInventory()?.traits));
   const traitValue = (field: TraitField, value: unknown): string => {
-    if (value === undefined || value === null || value === "") return t("profile_none");
+    if (value === undefined || value === null) return "—";
+    if (value === "") return t("profile_none");
     switch (field.kind) {
       case "bool":
         return value === true ? t("profile_yes") : value === false ? t("profile_no") : String(value);
       case "level": {
         const key = traitLevelKey(field, value);
-        return key ? t(key) : String(value);
+        if (!key) return String(value);
+        if (!isClassDefaultLevel(field, value)) return t(key);
+        return Number(value) > 0 ? t("profile_trait_level_default_named", { level: t(key) }) : t("profile_trait_level_default");
       }
       case "number":
         return field.multiplier ? formatMultiplier(value) : String(value);
@@ -1389,7 +1393,7 @@ export function PlayerProfileCard(props: Props): JSX.Element {
                     <span>
                       {t(entry.labelKey)}
                       <b class={styles.fieldDelta}>
-                        {traitValue(entry, entry.from)} → {traitValue(entry, entry.to)}
+                        {traitValue({ ...entry, classLevel: entry.fromClassLevel }, entry.from)} → {traitValue(entry, entry.to)}
                       </b>
                     </span>
                   )}
