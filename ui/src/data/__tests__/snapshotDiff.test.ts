@@ -212,4 +212,37 @@ describe("applySnapshotDiff", () => {
 
     expect(result.ace).toEqual({ bloodVolume: 6, heartRate: 80, pain: 0 });
   });
+
+  it("handles non-array base, primitive entries, invalid put keys, ord with non-string/unlisted ids, unset into primitive, and missing diff.set", () => {
+    const weirdBase = {
+      items: "not-an-array",
+      mixed: [42, { class: "a", v: 1 }, { class: "b", v: 2 }],
+      prim: 123,
+    } as unknown as import("../types").PlayerSnapshotPayload;
+
+    const result = applySnapshotDiff(weirdBase, {
+      unitId: 1,
+      diffOf: 10,
+      set: {
+        items: { $key: "class", put: [{ nope: 1 } as never, { class: "x" }] },
+        mixed: { $key: "class", put: [{ nope: 2 } as never], ord: ["b", "other"] },
+      },
+      unset: ["prim.nested"],
+    }) as unknown as { items: unknown[]; mixed: unknown[]; prim: number };
+
+    expect(result.items).toEqual([{ class: "x" }]);
+    expect(result.mixed[0]).toEqual({ class: "b", v: 2 });
+    expect(result.prim).toBe(123);
+
+    // Omitting set and omitting put falls back safely
+    const noSet = applySnapshotDiff(base(), { unitId: 1, diffOf: 10 } as unknown as PlayerSnapshotDiff);
+    expect(noSet.unitId).toBe(3);
+
+    const noPut = applySnapshotDiff(weirdBase, {
+      unitId: 1,
+      diffOf: 10,
+      set: { mixed: { $key: "class", del: ["a"] } },
+    }) as unknown as { mixed: unknown[] };
+    expect(noPut.mixed).toHaveLength(2);
+  });
 });

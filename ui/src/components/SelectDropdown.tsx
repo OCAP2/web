@@ -21,7 +21,7 @@ export function SelectDropdown<T extends string>(
   useClickOutside(() => wrapperRef, setOpen);
 
   return (
-    <div ref={wrapperRef} style={{ position: "relative" }}>
+    <div ref={(element) => { wrapperRef = element; }} style={{ position: "relative" }}>
       <button
         class={styles.trigger}
         classList={{ [styles.triggerWide]: !!props.wide }}

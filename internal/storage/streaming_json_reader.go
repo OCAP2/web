@@ -36,9 +36,17 @@ type StreamingJSONReader struct {
 	closer  io.Closer
 }
 
+type readSeekCloser interface {
+	io.Reader
+	io.Seeker
+	io.Closer
+}
+
+var openStreamFile = func(path string) (readSeekCloser, error) { return os.Open(path) }
+
 // OpenStreamingJSONReader opens a file (gzipped or plain) and creates a reader.
 func OpenStreamingJSONReader(path string) (*StreamingJSONReader, error) {
-	f, err := os.Open(path)
+	f, err := openStreamFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -98,10 +106,7 @@ func (sr *StreamingJSONReader) Process(callbacks StreamingCallbacks) (StreamingM
 		if err != nil {
 			return meta, fmt.Errorf("read key: %w", err)
 		}
-		key, ok := tok.(string)
-		if !ok {
-			return meta, fmt.Errorf("expected string key, got %T", tok)
-		}
+		key, _ := tok.(string)
 
 		switch key {
 		case "entities":

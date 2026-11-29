@@ -7,6 +7,7 @@ import {
   filledGearCategories,
   isGrenadeItem,
   isMedicalItem,
+  magazinesNotInContainers,
   shouldLabelGearCategory,
   sortGearItems,
   weaponsInSlotOrder,
@@ -97,7 +98,28 @@ describe("gearCategories", () => {
         { class: "b", slot: "binocular" },
         { class: "c", slot: "primary" },
         { class: "d", slot: "launcher" },
+        { class: "e", slot: "unknown_slot" },
       ]).map((weapon) => weapon.slot),
-    ).toEqual(["primary", "handgun", "launcher", "binocular"]);
+    ).toEqual(["primary", "handgun", "launcher", "binocular", "unknown_slot"]);
+    expect(weaponsInSlotOrder(undefined)).toEqual([]);
+    expect(
+      sortGearItems([
+        { class: "B_Item", name: "Same" },
+        { class: "", name: "Same" },
+        { class: "A_Item", name: "Same" },
+      ]).map((i) => i.class),
+    ).toEqual(["", "A_Item", "B_Item"]);
+
+    expect(
+      magazinesNotInContainers({
+        uniform: { items: [{ class: "M1" }, { class: "", name: "NoClass" }] },
+        magazines: [{ class: "M1" }, { class: "M2" }, { class: "", name: "NoClass" }],
+      }).map((i) => i.class),
+    ).toEqual(["M2"]);
+    expect(magazinesNotInContainers({ magazines: undefined })).toEqual([]);
+    expect(categorizeGearItems(undefined)).toEqual({ magazines: [], grenades: [], medical: [], items: [] });
+    expect(shouldLabelGearCategory("items", ["items"], true)).toBe(true);
+    expect(carriedMagazineRounds(undefined)).toBeUndefined();
+    expect(carriedMagazineRounds([{ class: "30Rnd_556x45_Stanag", cat: "magazines" }])).toBeUndefined();
   });
 });

@@ -29,10 +29,12 @@ type formatter interface {
 	Summary(s summary)
 }
 
+var isTerminal = term.IsTerminal
+
 // chooseFormatter resolves --log-format auto/text/json against the actual stdout.
 func chooseFormatter(mode string, w io.Writer) formatter {
 	if mode == "auto" {
-		if f, ok := w.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		if f, ok := w.(*os.File); ok && isTerminal(int(f.Fd())) {
 			mode = "text"
 		} else {
 			mode = "json"
@@ -43,7 +45,7 @@ func chooseFormatter(mode string, w io.Writer) formatter {
 	}
 	color := false
 	if f, ok := w.(*os.File); ok {
-		color = term.IsTerminal(int(f.Fd()))
+		color = isTerminal(int(f.Fd()))
 	}
 	return newTextFormatter(w, color)
 }

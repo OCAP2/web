@@ -191,4 +191,19 @@ describe("MapDetail", () => {
     ));
     expect(container.textContent).not.toContain("Pipeline failed");
   });
+
+  it("handles zero elevation range and missing files map", () => {
+    const map: MapInfo = {
+      ...baseMap,
+      elevation: { min: 100, max: 100, avg: 100, stddev: 0 },
+      files: undefined,
+    };
+    const { container } = render(() => (
+      <I18nProvider locale="en">
+        <MapDetail map={map} baseUrl="" onClose={() => {}} onDelete={() => {}} />
+      </I18nProvider>
+    ));
+    const barAvg = container.querySelector("[class*='elevBarAvg']") as HTMLElement;
+    expect(barAvg.style.left).toBe("50%");
+  });
 });

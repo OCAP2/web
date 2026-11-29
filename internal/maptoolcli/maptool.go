@@ -287,7 +287,7 @@ func orchestrate(ctx context.Context, opts renderOptions, render renderFunc, out
 			// guess (e.g. Altis.zip + altis.zip on a case-sensitive FS) get
 			// distinct working dirs and cannot clobber each other.
 			partial := filepath.Join(opts.Out, fmt.Sprintf(".%s.partial-%d", guess, idx))
-			if err := os.RemoveAll(partial); err != nil {
+			if err := removeRenderDir(partial); err != nil {
 				results <- result{input: in, world: guess, err: fmt.Errorf("clean partial dir: %w", err)}
 				return
 			}

@@ -156,15 +156,13 @@ export function UploadDialog(props: {
   };
 
   const handleSubmit = () => {
-    const f = file();
-    if (!f || !name()) return;
-    props.onUpload({ file: f, name: name(), map: map(), tag: tag(), date: localInputToIso(date()) ?? "" });
+    props.onUpload({ file: file()!, name: name(), map: map(), tag: tag(), date: localInputToIso(date()) ?? "" });
   };
 
   const canSubmit = () => !!file() && !!name() && !props.uploading;
 
   return (
-    <div class={ui.dialogOverlay} onClick={(e) => { if (e.target === e.currentTarget) props.onCancel(); }}>
+    <div class={ui.dialogOverlay} onClick={() => props.onCancel()}>
       <div class={ui.dialogCard} style={{ width: "460px", padding: "0" }} onClick={(e) => e.stopPropagation()}>
         {/* Header */}
         <div class={ui.dialogHeader}>
@@ -183,10 +181,12 @@ export function UploadDialog(props: {
             onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
             onDragLeave={() => setDragOver(false)}
             onDrop={handleDrop}
-            onClick={() => !file() && fileInputRef?.click()}
+            onClick={() => !file() && fileInputRef!.click()}
           >
             <input
-              ref={fileInputRef}
+              ref={(el) => {
+                fileInputRef = el;
+              }}
               data-testid="upload-file-input"
               type="file"
               accept=".json.gz,.json,.gz"
@@ -199,7 +199,7 @@ export function UploadDialog(props: {
                 <div class={styles.uploadDropText}>
                   {(() => {
                     const [beforeFormat, rest] = t("drop_recording_hint").split("{format}");
-                    const [middle, afterBrowse] = (rest ?? "").split("{browse}");
+                    const [middle, afterBrowse] = rest.split("{browse}");
                     return (
                       <>
                         {beforeFormat}<span class={styles.uploadDropHighlight}>.json.gz</span>{middle}<span class={styles.uploadDropBrowse}>{t("browse")}</span>{afterBrowse}
@@ -266,7 +266,7 @@ export function UploadDialog(props: {
               class={ui.input}
             />
             <datalist id={tagListId}>
-              <For each={props.tags ?? []}>
+              <For each={props.tags}>
                 {(tg) => <option value={tg} />}
               </For>
             </datalist>

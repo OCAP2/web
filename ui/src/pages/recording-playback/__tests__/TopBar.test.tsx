@@ -432,4 +432,32 @@ describe("TopBar", () => {
 
     globalThis.fetch = originalFetch;
   });
+
+  it("clears copied toast after timeout, falls back to id when recordingFilename is omitted, and forwards timeMode", async () => {
+    vi.useFakeTimers();
+    try {
+      const writeTextMock = vi.fn().mockResolvedValue(undefined);
+      Object.assign(navigator, { clipboard: { writeText: writeTextMock } });
+      const { engine, renderer, props } = renderTopBar({ recordingFilename: undefined });
+      Reflect.deleteProperty(props, "recordingFilename");
+      engine.loadRecording(makeManifest([]));
+
+      render(() => (
+        <TestProviders engine={engine} renderer={renderer}>
+          <TopBar {...props} />
+        </TestProviders>
+      ));
+
+      fireEvent.click(screen.getByTitle("Share"));
+      await Promise.resolve();
+      expect(screen.getByText("Link copied!")).toBeTruthy();
+      vi.advanceTimersByTime(2100);
+
+      fireEvent.click(screen.getByTitle("View Settings"));
+      fireEvent.click(screen.getByText("Recording Time Elapsed"));
+      expect(props.onTimeMode).toHaveBeenCalledWith("elapsed");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

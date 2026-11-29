@@ -471,7 +471,7 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 
 	finalPath := filepath.Join(h.setting.Data, filename+".json.gz")
 	tmpPath := finalPath + ".tmp"
-	tmpFile, err := os.Create(tmpPath)
+	tmpFile, err := createUploadFile(tmpPath)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -496,7 +496,7 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := os.Rename(tmpPath, finalPath); err != nil {
+	if err := renameUploadFile(tmpPath, finalPath); err != nil {
 		os.Remove(tmpPath)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -510,7 +510,7 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 	// Drop the stale protobuf directory from any previous conversion of this
 	// filename; conversion, if enabled, rebuilds it.
 	pbDir := filepath.Join(h.setting.Data, filename)
-	if err := os.RemoveAll(pbDir); err != nil {
+	if err := removeStaleUploadDir(pbDir); err != nil {
 		slog.Warn("failed to remove stale protobuf directory", "path", pbDir, "error", err)
 	}
 
@@ -779,6 +779,17 @@ func spaFileServer(fsys fs.FS, prefix string) http.Handler {
 	})
 }
 
+type uploadTempFile interface {
+	io.WriteCloser
+	Name() string
+}
+
+var (
+	createUploadFile     = func(p string) (uploadTempFile, error) { return os.Create(p) }
+	renameUploadFile     = os.Rename
+	removeStaleUploadDir = os.RemoveAll
+)
+
 func (h *Handler) GetAmmo(w http.ResponseWriter, r *http.Request) {
 	var (
 		ctx  = r.Context()
@@ -803,11 +814,7 @@ func (h *Handler) GetAmmo(w http.ResponseWriter, r *http.Request) {
 
 	upath, err := h.repoAmmo.GetPath(ctx, filepath.Base(name))
 	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			http.NotFound(w, r)
-		} else {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-		}
+		http.NotFound(w, r)
 		return
 	}
 

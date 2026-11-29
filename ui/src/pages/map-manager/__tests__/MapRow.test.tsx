@@ -104,4 +104,14 @@ describe("MapRow", () => {
     ));
     expect(container.textContent).toContain("Partial");
   });
+
+  it("shows 0 layers when featureLayers is undefined", () => {
+    const map: MapInfo = { ...baseMap, featureLayers: undefined };
+    const { container } = render(() => (
+      <I18nProvider locale="en">
+        <MapRow map={map} selected={false} onSelect={() => {}} />
+      </I18nProvider>
+    ));
+    expect(container.textContent).toContain("0");
+  });
 });

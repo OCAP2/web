@@ -204,4 +204,136 @@ describe("Arsenal exports", () => {
     // assignedItems reports map, compass, watch, radio, gps, NVG in that order.
     expect(exported).toContain('["ItemMap","","","mod_thing_a","mod_thing_b",""]');
   });
+
+  it("handles empty/malformed weapons, unknown slots, bipods, optics, and wrap-around assigned slots", () => {
+    const edge: InventorySnapshot = {
+      ...inventory,
+      unitId: 9,
+      weapons: [
+        { slot: "primary", class: "arifle_MX_F", attachments: [] },
+        { slot: "handgun", class: "hgun_P07_F", attachments: [] },
+        {
+          slot: "custom_slot",
+          class: "custom_gun",
+          attachments: [
+            { class: "" },
+            { class: "optic_aco" },
+            { class: "bipod_01" },
+            { class: "acc_flashlight" },
+            { class: "muzzle_snds_H" },
+          ],
+        },
+        {
+          slot: "secondary",
+          class: "launch_RPG32_F",
+          attachments: [{ class: "optic_rpg" }],
+        },
+        {
+          slot: "binocular",
+          class: "Rangefinder",
+          attachments: [],
+        },
+      ],
+      magazines: [
+        { class: "Laserbatteries" },
+        { class: "RPG32_F" },
+        { class: "modded_unknown_mag" },
+      ],
+      assignedItems: [
+        { class: "" },
+        { class: "ItemCompass" },
+        { class: "ItemWatch" },
+        { class: "ItemGPS" },
+        { class: "NVGoggles" },
+        { class: "mod_wrap_a" },
+        { class: "mod_wrap_b" },
+        { class: "mod_overflow" },
+      ],
+    };
+    const vanilla = exportVanillaArsenal(edge);
+    expect(vanilla).toContain('this addWeapon "custom_gun";');
+    expect(vanilla).toContain('this addWeapon "launch_RPG32_F";');
+    expect(vanilla).toContain('this addSecondaryWeaponItem "optic_rpg";');
+
+    const ace = exportAceArsenal(edge);
+    expect(ace).toContain("Laserbatteries");
+    expect(ace).toContain("RPG32_F");
+    expect(ace).toContain("modded_unknown_mag");
+    expect(ace).toContain("mod_wrap_a");
+    expect(ace).toContain("mod_wrap_b");
+    expect(ace).not.toContain("mod_overflow");
+
+    // Empty inventory & empty weapon class
+    const emptyInv: InventorySnapshot = {
+      unitId: 1,
+      load: 0,
+      uniform: { class: "", items: [] },
+      vest: { class: "", items: [] },
+      backpack: { class: "", items: [] },
+      headgear: { class: "" },
+      goggles: { class: "" },
+      weapons: [{ slot: "primary", class: "", attachments: [] }],
+      magazines: [],
+      assignedItems: [],
+    };
+    expect(exportVanillaArsenal(emptyInv)).toContain("Remove existing items");
+    expect(exportAceArsenal({ ...emptyInv, weapons: [] })).toContain("[[],[],[],");
+  });
+
+  it("handles undefined optional arrays, duplicate attachments, secondary overflow, and bino in assignedItems", () => {
+    // All optional arrays undefined -> covers `?? []` fallbacks
+    const minimal = { unitId: 1 } as unknown as InventorySnapshot;
+    expect(exportVanillaArsenal(minimal)).toContain("Remove existing items");
+    expect(exportAceArsenal(minimal)).toContain("[[],[],[],[]");
+
+    // Undefined items inside container + empty item class in containerLines
+    const sparse: InventorySnapshot = {
+      unitId: 2,
+      load: 0,
+      uniform: { class: "", items: [] },
+      headgear: { class: "" },
+      goggles: { class: "" },
+      vest: { class: "V_Test" } as unknown as InventorySnapshot["vest"],
+      backpack: { class: "B_Test", items: [{ class: "" }] },
+      weapons: [
+        {
+          slot: "primary",
+          class: "arifle_MX_GL_F",
+          attachments: [
+            { class: "" },
+            { class: "muzzle_snds_1" },
+            { class: "suppress_2" }, // duplicate muzzle slot -> !slots[0] false
+            { class: "optic_1" },
+            { class: "scope_2" }, // duplicate optic slot -> !slots[2] false
+            { class: "sight_3" },
+            { class: "bipod_1" },
+            { class: "acc_pointer_1" },
+            { class: "acc_pointer_2" }, // duplicate pointer
+          ],
+        },
+        { slot: "launcher", class: "launch_RPG32_F", attachments: [] },
+        // handgun has no loaded mag initially -> primary fills its primary mag
+        { slot: "handgun", class: "hgun_P07_F" } as unknown as InventorySnapshot["weapons"][number],
+      ],
+      magazines: [
+        // 30Rnd + RPG32 fill primary.primary & launcher.primary (leaving primary.secondary empty),
+        // so mod_unknown_1 hits `else if (weapon === primary && !current.secondary)` (line 271)
+        // and mod_unknown_2 fills handgun.primary!
+        { class: "30Rnd_65x39_caseless_mag", count: 1, totalRounds: 30 },
+        { class: "RPG32_F", count: 1, totalRounds: 1 },
+        { class: "mod_unknown_1", count: 1 },
+        { class: "mod_unknown_2", count: 1 },
+      ],
+      assignedItems: [
+        // Bino only in assignedItems (weapons doesn't list Rangefinder -> skipped by BINOCULAR_PATTERN at 332!)
+        { class: "Rangefinder" },
+      ],
+    };
+    const v = exportVanillaArsenal(sparse);
+    expect(v).toContain('this addVest "V_Test";');
+    expect(v).toContain('this addBackpack "B_Test";');
+    const ace = exportAceArsenal(sparse);
+    expect(ace).toContain("mod_unknown_1");
+    expect(ace).not.toContain('"Rangefinder"');
+  });
 });

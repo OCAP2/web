@@ -20,6 +20,8 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+var streamMkdirTemp = os.MkdirTemp
+
 var upgrader = websocket.Upgrader{
 	// Allow non-browser clients (no Origin header, e.g. Arma extension).
 	// Reject browser requests that include an Origin header.
@@ -330,7 +332,7 @@ func (h *Handler) startStream(envelope streaming.Envelope, conn *streamConn) (*s
 		return refuse("streaming storage unavailable")
 	}
 	// Allocate one unique key for the row, v2 directory and legacy backup.
-	output, err := os.MkdirTemp(h.setting.Data, ingestion.MakeFilename(payload.Mission.MissionName)+"_*")
+	output, err := streamMkdirTemp(h.setting.Data, ingestion.MakeFilename(payload.Mission.MissionName)+"_*")
 	if err != nil {
 		return refuse("streaming storage unavailable")
 	}

@@ -187,9 +187,7 @@ export function AdminPage(): JSX.Element {
     return t("admin_toast_action_failed");
   }
 
-  async function confirmRemoveSingle(): Promise<void> {
-    const entry = confirmSingle();
-    if (!entry) return;
+  async function confirmRemoveSingle(entry: AllowlistEntry): Promise<void> {
     setConfirmSingle(null);
     await performRemove(entry);
   }
@@ -467,20 +465,22 @@ export function AdminPage(): JSX.Element {
       </Show>
 
       {/* Confirm single */}
-      <Show when={confirmSingle()}>
-        <ConfirmDialog
-          title={t("admin_confirm_remove_title")}
-          body={
-            <>
-              <span class={styles.dialogBodyEmphasis}>{confirmSingle()!.steamId}</span>{" "}
-              {t("admin_confirm_remove_body")}
-            </>
-          }
-          confirmLabel={t("admin_confirm_remove")}
-          cancelLabel={t("admin_confirm_cancel")}
-          onCancel={() => setConfirmSingle(null)}
-          onConfirm={confirmRemoveSingle}
-        />
+      <Show when={confirmSingle()} keyed>
+        {(entry) => (
+          <ConfirmDialog
+            title={t("admin_confirm_remove_title")}
+            body={
+              <>
+                <span class={styles.dialogBodyEmphasis}>{entry.steamId}</span>{" "}
+                {t("admin_confirm_remove_body")}
+              </>
+            }
+            confirmLabel={t("admin_confirm_remove")}
+            cancelLabel={t("admin_confirm_cancel")}
+            onCancel={() => setConfirmSingle(null)}
+            onConfirm={() => confirmRemoveSingle(entry)}
+          />
+        )}
       </Show>
 
       {/* Confirm bulk */}

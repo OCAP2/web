@@ -194,8 +194,7 @@ function containerArray(
 function sqfValue(value: unknown): string {
   if (typeof value === "string") return sqfString(value);
   if (typeof value === "number") return String(value);
-  if (Array.isArray(value)) return `[${value.map(sqfValue).join(",")}]`;
-  return "nil";
+  return `[${(value as unknown[]).map(sqfValue).join(",")}]`;
 }
 
 interface WeaponMagazines {

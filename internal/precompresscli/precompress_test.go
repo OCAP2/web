@@ -16,9 +16,12 @@ import (
 
 func testDeps(stdout, stderr *bytes.Buffer) deps {
 	return deps{
-		loadSettings: func() (server.Setting, error) { return server.Setting{}, nil },
-		stdout:       stdout,
-		stderr:       stderr,
+		loadSettings:  func() (server.Setting, error) { return server.Setting{}, nil },
+		statFile:      os.Stat,
+		readFile:      os.ReadFile,
+		writeSidecars: storage.WriteSidecars,
+		stdout:        stdout,
+		stderr:        stderr,
 	}
 }
 
@@ -217,4 +220,53 @@ func TestHumanBytes(t *testing.T) {
 	assert.Equal(t, "512 B", humanBytes(512))
 	assert.Equal(t, "1.0 KB", humanBytes(1024))
 	assert.Equal(t, "2.5 MB", humanBytes(2621440))
+}
+
+func TestRun_SettingsError(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	d := testDeps(&stdout, &stderr)
+	d.loadSettings = func() (server.Setting, error) {
+		return server.Setting{}, os.ErrInvalid
+	}
+	code := run(nil, d)
+	assert.Equal(t, 1, code)
+	assert.Contains(t, stderr.String(), "load settings")
+}
+
+func TestRun_StatReadWriteErrors(t *testing.T) {
+	root := t.TempDir()
+	legacyRecording(t, root, "m")
+
+	// statFile error
+	var stdout1, stderr1 bytes.Buffer
+	d1 := testDeps(&stdout1, &stderr1)
+	d1.statFile = func(string) (os.FileInfo, error) { return nil, os.ErrPermission }
+	assert.Equal(t, 1, run([]string{"--data", root}, d1))
+	assert.Contains(t, stdout1.String(), "failed            : 3")
+
+	// readFile error
+	var stdout2, stderr2 bytes.Buffer
+	d2 := testDeps(&stdout2, &stderr2)
+	d2.readFile = func(string) ([]byte, error) { return nil, os.ErrPermission }
+	assert.Equal(t, 1, run([]string{"--data", root}, d2))
+	assert.Contains(t, stderr2.String(), "read ")
+
+	// writeSidecars error
+	var stdout3, stderr3 bytes.Buffer
+	d3 := testDeps(&stdout3, &stderr3)
+	d3.writeSidecars = func(string, []byte) error { return os.ErrPermission }
+	assert.Equal(t, 1, run([]string{"--data", root}, d3))
+	assert.Contains(t, stdout3.String(), "failed            : 3")
+}
+
+func TestWalk_NonexistentRootLogsSkip(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	d := testDeps(&stdout, &stderr)
+	stats := walk(filepath.Join(t.TempDir(), "missing"), false, false, false, d)
+	assert.Equal(t, 0, stats.Scanned)
+	assert.Contains(t, stderr.String(), "skip ")
+}
+
+func TestRun_EntryPoint(t *testing.T) {
+	assert.Equal(t, 2, Run([]string{"--unknown-flag-for-test"}))
 }

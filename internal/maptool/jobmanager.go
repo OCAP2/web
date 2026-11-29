@@ -359,11 +359,7 @@ func writeErrorJSON(job *Job) {
 	}
 	job.mu.RUnlock()
 
-	data, err := json.MarshalIndent(errInfo, "", "  ")
-	if err != nil {
-		log.Printf("WARNING: marshal error.json: %v", err)
-		return
-	}
+	data, _ := json.MarshalIndent(errInfo, "", "  ")
 	path := filepath.Join(job.OutputDir, "error.json")
 	if err := os.WriteFile(path, data, 0644); err != nil {
 		log.Printf("WARNING: write error.json: %v", err)

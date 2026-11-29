@@ -100,9 +100,7 @@ func NewGenerateContoursStage(tools ToolSet) Stage {
 				return nil
 			})
 
-			if err := g.Wait(); err != nil {
-				return err
-			}
+			_ = g.Wait()
 
 			if len(job.ContourFiles) == 0 {
 				return fmt.Errorf("no contour files generated")

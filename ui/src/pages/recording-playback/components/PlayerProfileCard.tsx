@@ -136,8 +136,7 @@ function formatBloodPressure(value: unknown, noneLabel: string): string {
 }
 
 /** ACE bodyPartDamage is additive trauma, not 0–1. Cap the label at 100%. */
-function formatBodyPartDamage(damage: unknown): string {
-  if (typeof damage !== "number") return "—";
+function formatBodyPartDamage(damage: number): string {
   return `${Math.round(Math.min(1, Math.max(0, damage)) * 100)}%`;
 }
 
@@ -157,7 +156,7 @@ function snapshotReasonKey(reason: string): string {
   return `profile_reason_${reason}`;
 }
 
-function SnapshotMeta(props: { event?: PlayerSnapshotEvent; extra?: string }): JSX.Element {
+function SnapshotMeta(props: { event?: PlayerSnapshotEvent }): JSX.Element {
   const { t } = useI18n();
   return (
     <Show when={props.event}>
@@ -170,7 +169,6 @@ function SnapshotMeta(props: { event?: PlayerSnapshotEvent; extra?: string }): J
           <div class={styles.snapshotMeta}>
             {t("profile_frame", { frame: event().frameNum })}
             <Show when={reason && reasonLabel !== reasonKey}>{` · ${reasonLabel}`}</Show>
-            <Show when={props.extra}>{` · ${props.extra}`}</Show>
           </div>
         );
       }}
@@ -182,7 +180,7 @@ function ItemList(props: { items?: GearItem[] }): JSX.Element {
   const { t } = useI18n();
   return (
     <div class={styles.itemList}>
-      <For each={props.items ?? []}>
+      <For each={props.items}>
         {(item) => (
           <span class={styles.itemChip} title={item.class}>
             {gearItemName(item)}
@@ -201,7 +199,7 @@ function TreatmentList(props: { items?: TreatmentItem[] }): JSX.Element {
   const { t } = useI18n();
   return (
     <div class={styles.itemList}>
-      <For each={props.items ?? []}>
+      <For each={props.items}>
         {(item) => (
           <span class={styles.itemChip} title={item.detail ? `${item.kind} · ${item.detail}` : item.kind}>
             {item.name}
@@ -222,7 +220,7 @@ function MedicalLogList(props: { titleKey: string; entries?: MedicalLogEntry[] }
   return (
     <div class={styles.medicalLog}>
       <div class={styles.medicalLogHeader}>{t(props.titleKey)}</div>
-      <For each={props.entries ?? []}>
+      <For each={props.entries}>
         {(entry) => (
           <div class={styles.medicalLogEntry}>
             <time>{entry.time}</time>
@@ -319,7 +317,6 @@ export function PlayerProfileCard(props: Props): JSX.Element {
       return;
     }
     if (mode === "approx") {
-      if (!approxAvailable()) return;
       const world = engine.worldConfig;
       if (world && !demGrid() && !demFailed()) {
         void loadWorldDem({
@@ -603,21 +600,15 @@ export function PlayerProfileCard(props: Props): JSX.Element {
     return typeof load === "number" ? STAMINA_DURATION * Math.max(0, 1 - load) : undefined;
   };
   const sprintReserve = () => {
-    const seconds = vanillaStamina().stamina;
-    const max = sprintSecondsMax();
-    if (typeof seconds !== "number" || !max) return undefined;
-    return Math.min(1, seconds / max);
+    return Math.min(1, Number(vanillaStamina().stamina) / Number(sprintSecondsMax()));
   };
   // ACE Advanced Fatigue turns the vanilla stamina pool off, which freezes getStamina above
   // the load-adjusted ceiling it should never exceed. Reading it then is meaningless.
   const vanillaStaminaSimulated = () => {
-    if (aceFatigue()) return false;
     const seconds = vanillaStamina().stamina;
     const max = sprintSecondsMax();
     return typeof seconds === "number" && !!max && seconds <= max + 0.5;
   };
-  const staminaReserve = () =>
-    aceFatigue()?.anaerobicReserve ?? (vanillaStaminaSimulated() ? sprintReserve() : undefined);
   const staminaSource = () =>
     aceFatigue() ? t("profile_stamina_source_ace") : t("profile_stamina_source_vanilla");
   const bodyParts = (): MedicalBodyPart[] => displayedBodyParts(medical()?.bodyParts ?? []);
@@ -640,11 +631,11 @@ export function PlayerProfileCard(props: Props): JSX.Element {
   };
   const yesNo = (value: unknown): string =>
     value === true ? t("profile_yes") : value === false ? t("profile_no") : String(value ?? "—");
-  const missingSnapshotNote = (type: PlayerSnapshotType, labelKey: string): string => {
-    const first = engine.eventManager.getFirstPlayerSnapshotFrame(snapshotUnitId(), type);
-    if (first === undefined) return t("profile_missing", { label: t(labelKey) });
-    return t("profile_first_at", { label: t(labelKey), frame: first });
-  };
+  const missingSnapshotNote = (type: PlayerSnapshotType, labelKey: string): string =>
+    t("profile_first_at", {
+      label: t(labelKey),
+      frame: engine.eventManager.getFirstPlayerSnapshotFrame(snapshotUnitId(), type)!,
+    });
   const cardLabel = () =>
     props.unit.name
       ? t("profile_aria_named", { name: props.unit.name })
@@ -654,20 +645,15 @@ export function PlayerProfileCard(props: Props): JSX.Element {
   const traitValue = (field: TraitField, value: unknown): string => {
     if (value === undefined || value === null) return "—";
     if (value === "") return t("profile_none");
-    switch (field.kind) {
-      case "bool":
-        return value === true ? t("profile_yes") : value === false ? t("profile_no") : String(value);
-      case "level": {
-        const key = traitLevelKey(field, value);
-        if (!key) return String(value);
-        if (!isClassDefaultLevel(field, value)) return t(key);
-        return Number(value) > 0 ? t("profile_trait_level_default_named", { level: t(key) }) : t("profile_trait_level_default");
-      }
-      case "number":
-        return field.multiplier ? formatMultiplier(value) : String(value);
-      default:
-        return String(value);
+    if (field.kind === "bool") {
+      return value ? t("profile_yes") : t("profile_no");
     }
+    if (field.kind === "level") {
+      const key = traitLevelKey(field, value)!;
+      if (!isClassDefaultLevel(field, value)) return t(key);
+      return Number(value) > 0 ? t("profile_trait_level_default_named", { level: t(key) }) : t("profile_trait_level_default");
+    }
+    return field.multiplier ? formatMultiplier(value) : String(value);
   };
 
   const killsAt = (frame: number) =>
@@ -725,11 +711,13 @@ export function PlayerProfileCard(props: Props): JSX.Element {
             {props.unit.groupName || t("ungrouped")} ·{" "}
             {props.unit.role || (props.unit.isPlayer ? t("profile_role_player") : t("ai_label"))}
             <Show when={controllingHost()}>
-              {(host) =>
-                host().type
-                  ? ` · ${t("zeus_controlling_typed", { name: host().name, type: host().type })}`
-                  : ` · ${t("zeus_controlling", { name: host().name })}`
-              }
+              {(host) => (
+                <>
+                  {host().type
+                    ? ` · ${t("zeus_controlling_typed", { name: host().name, type: host().type })}`
+                    : ` · ${t("zeus_controlling", { name: host().name })}`}
+                </>
+              )}
             </Show>
           </div>
           <h2>
@@ -1113,9 +1101,9 @@ export function PlayerProfileCard(props: Props): JSX.Element {
                     data-part={part.part}
                     onClick={() => setSelectedPart(part.part)}
                   >
-                    <b>{BODY_PART_KEYS[part.part] ? t(BODY_PART_KEYS[part.part]) : part.part}</b>
+                    <b>{t(BODY_PART_KEYS[part.part])}</b>
                     <Show when={typeof part.damage === "number"}>
-                      <span>{t("profile_dmg", { value: formatBodyPartDamage(part.damage) })}</span>
+                      <span>{t("profile_dmg", { value: formatBodyPartDamage(part.damage!) })}</span>
                     </Show>
                     <For each={part.items}>
                       {(item) => (
@@ -1308,7 +1296,7 @@ export function PlayerProfileCard(props: Props): JSX.Element {
           </Show>
           <Show when={!diffing()}>
           <Show
-            when={(radio()?.radios.length ?? 0) > 0}
+            when={(radio()?.radios?.length ?? 0) > 0}
             fallback={
               <div class={styles.noData}>
                 {radio()
@@ -1318,7 +1306,7 @@ export function PlayerProfileCard(props: Props): JSX.Element {
             }
           >
             <SnapshotMeta event={snapshotEvent("radioSnapshot")} />
-            <For each={radio()?.radios ?? []}>
+            <For each={radio()!.radios}>
               {(entry, index) => {
                 const key = () => radioKey(entry, index());
                 return (
@@ -1341,7 +1329,7 @@ export function PlayerProfileCard(props: Props): JSX.Element {
                       {" · "}
                       {((entry.rangeMeters || 0) / 1000).toFixed(1)} km
                       <Show when={typeof entry.powerMilliwatts === "number"}>
-                        {` · ${((entry.powerMilliwatts ?? 0) / 1000).toFixed(1)} W`}
+                        {` · ${(entry.powerMilliwatts! / 1000).toFixed(1)} W`}
                       </Show>
                     </small>
                     <div class={styles.radioActions}>

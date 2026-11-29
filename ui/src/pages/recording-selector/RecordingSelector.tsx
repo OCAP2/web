@@ -91,14 +91,14 @@ export function RecordingSelector(): JSX.Element {
   const handleKeydown = (e: KeyboardEvent) => {
     if (e.key === "/" && document.activeElement !== searchRef) {
       e.preventDefault();
-      searchRef?.focus();
+      searchRef!.focus();
     }
     if (e.key === "Escape") {
       setSelectedId(null);
       setLangOpen(false);
       setEditingRec(null);
       setDeletingRec(null);
-      searchRef?.blur();
+      searchRef!.blur();
     }
     if (e.key === "Enter" && selectedId()) {
       const rec = recordings().find((o) => o.id === selectedId());
@@ -174,12 +174,9 @@ export function RecordingSelector(): JSX.Element {
     const sd = sortDir();
     result.sort((a, b) => {
       let cmp: number;
-      switch (sb) {
-        case "date": cmp = new Date(a.date).getTime() - new Date(b.date).getTime(); break;
-        case "name": cmp = a.missionName.localeCompare(b.missionName); break;
-        case "duration": cmp = a.missionDuration - b.missionDuration; break;
-        default: cmp = 0;
-      }
+      if (sb === "date") cmp = new Date(a.date).getTime() - new Date(b.date).getTime();
+      else if (sb === "name") cmp = a.missionName.localeCompare(b.missionName);
+      else cmp = a.missionDuration - b.missionDuration;
       return sd === "desc" ? -cmp : cmp;
     });
     return result;
@@ -415,7 +412,9 @@ export function RecordingSelector(): JSX.Element {
             <div class={styles.searchWrap}>
               <span class={styles.searchIcon}><SearchIcon /></span>
               <input
-                ref={searchRef}
+                ref={(el) => {
+                  searchRef = el;
+                }}
                 data-testid="search-input"
                 type="text"
                 placeholder={t("search_placeholder")}
@@ -445,7 +444,6 @@ export function RecordingSelector(): JSX.Element {
             {/* Map filter dropdown */}
             <Show when={showMapFilters() && uniqueMaps().length > 1}>
               <MapFilterDropdown
-                uniqueMaps={uniqueMaps()}
                 mapFilter={mapFilter()}
                 mapSearch={mapSearch()}
                 filteredMapOptions={filteredMapOptions()}
@@ -499,7 +497,13 @@ export function RecordingSelector(): JSX.Element {
             </div>
 
             {/* Rows */}
-            <div ref={scrollRef} class={styles.tableBody} data-testid="recordings-list">
+            <div
+              ref={(el) => {
+                scrollRef = el;
+              }}
+              class={styles.tableBody}
+              data-testid="recordings-list"
+            >
               <Show when={loading()}>
                 <div data-testid="loading-indicator" style={{
                   display: "flex", "align-items": "center", "justify-content": "center",
@@ -529,7 +533,6 @@ export function RecordingSelector(): JSX.Element {
                               selected={selectedId() === o().id}
                               onSelect={setSelectedId}
                               onLaunch={handleLaunch}
-                              index={vItem.index}
                               showPlayers={hasPlayerData()}
                               showKills={hasKillData()}
                               gridColumns={gridColumns()}
@@ -643,7 +646,6 @@ export function RecordingSelector(): JSX.Element {
 // ─── Map Filter Dropdown ───
 
 interface MapFilterDropdownProps {
-  uniqueMaps: string[];
   mapFilter: Set<string>;
   mapSearch: string;
   filteredMapOptions: string[];
@@ -674,7 +676,12 @@ function MapFilterDropdown(props: MapFilterDropdownProps): JSX.Element {
   });
 
   return (
-    <div ref={wrapperRef} class={styles.mapFilters}>
+    <div
+      ref={(el) => {
+        wrapperRef = el;
+      }}
+      class={styles.mapFilters}
+    >
       <span class={styles.mapIcon}><MapIcon /></span>
       {/* Trigger button */}
       <button
@@ -729,7 +736,9 @@ function MapFilterDropdown(props: MapFilterDropdownProps): JSX.Element {
           <div class={styles.mapFilterSearch}>
             <span class={styles.mapFilterSearchIcon}><SearchIcon /></span>
             <input
-              ref={searchInputRef}
+              ref={(el) => {
+                searchInputRef = el;
+              }}
               class={styles.mapFilterSearchInput}
               type="text"
               placeholder={props.t("map_filter_search")}

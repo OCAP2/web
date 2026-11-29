@@ -24,6 +24,11 @@ type SatTile struct {
 // Must match METERS_PER_DEGREE in static/scripts/ocap.js.
 const metersPerDegree = 111320
 
+var (
+	satReadDir = os.ReadDir
+	satAbsPath = filepath.Abs
+)
+
 // ScanGradMehSatTiles scans a grad_meh sat/ directory for PNG tiles.
 // The directory structure is sat/{X}/{Y}.png.
 // Returns the tiles, the detected tile pixel size, and any error.
@@ -46,7 +51,7 @@ func ScanGradMehSatTiles(satDir string) ([]SatTile, int, error) {
 		}
 
 		yDir := filepath.Join(satDir, xEntry.Name())
-		yEntries, err := os.ReadDir(yDir)
+		yEntries, err := satReadDir(yDir)
 		if err != nil {
 			continue
 		}
@@ -123,7 +128,7 @@ func BuildGradMehVRT(vrtPath string, tiles []SatTile, tileSize, worldSize int) e
 
 	absTiles := make([]SatTile, len(tiles))
 	for i, t := range tiles {
-		abs, err := filepath.Abs(t.PNGPath)
+		abs, err := satAbsPath(t.PNGPath)
 		if err != nil {
 			log.Printf("WARNING: failed to get absolute path for %q: %v. Using original path.", t.PNGPath, err)
 			abs = t.PNGPath

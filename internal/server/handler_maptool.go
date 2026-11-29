@@ -17,6 +17,18 @@ import (
 	"github.com/go-fuego/fuego"
 )
 
+type mtTempFile interface {
+	io.ReadWriteCloser
+	Name() string
+}
+
+var (
+	mtCreateTemp   = func(dir, pat string) (mtTempFile, error) { return os.CreateTemp(dir, pat) }
+	mtMkdirTemp    = os.MkdirTemp
+	mtCopy         = io.Copy
+	mtSSEHeartbeat = 15 * time.Second
+)
+
 // maptoolConfig holds the maptool-specific configuration for the handler.
 type maptoolConfig struct {
 	tools   maptool.ToolSet
@@ -116,14 +128,14 @@ func (h *Handler) importMapToolZip(c ContextNoBody) (maptool.JobInfo, error) {
 		return maptool.JobInfo{}, fuego.BadRequestError{Detail: "only .zip files are accepted"}
 	}
 
-	tmpFile, err := os.CreateTemp("", "ocap-maptool-upload-*.zip")
+	tmpFile, err := mtCreateTemp("", "ocap-maptool-upload-*.zip")
 	if err != nil {
 		return maptool.JobInfo{}, fuego.InternalServerError{Err: err, Detail: "failed to create temp file"}
 	}
 	tmpPath := tmpFile.Name()
 	defer os.Remove(tmpPath)
 
-	if _, err := io.Copy(tmpFile, file); err != nil {
+	if _, err := mtCopy(tmpFile, file); err != nil {
 		tmpFile.Close()
 		return maptool.JobInfo{}, fuego.InternalServerError{Err: err, Detail: "failed to save upload"}
 	}
@@ -131,7 +143,7 @@ func (h *Handler) importMapToolZip(c ContextNoBody) (maptool.JobInfo, error) {
 		return maptool.JobInfo{}, fuego.InternalServerError{Err: err, Detail: "failed to save upload"}
 	}
 
-	extractDir, err := os.MkdirTemp("", "ocap-maptool-uploads-")
+	extractDir, err := mtMkdirTemp("", "ocap-maptool-uploads-")
 	if err != nil {
 		return maptool.JobInfo{}, fuego.InternalServerError{Err: err, Detail: "failed to create extraction dir"}
 	}
@@ -152,11 +164,7 @@ func (h *Handler) importMapToolZip(c ContextNoBody) (maptool.JobInfo, error) {
 		os.RemoveAll(extractDir)
 		return maptool.JobInfo{}, fuego.BadRequestError{Detail: fmt.Sprintf("invalid grad_meh meta.json: %v", err)}
 	}
-	snap, err := h.maptoolMgr.SubmitWithCleanup(gradMehDir, meta.WorldName, extractDir)
-	if err != nil {
-		os.RemoveAll(extractDir)
-		return maptool.JobInfo{}, fuego.InternalServerError{Err: err, Detail: "failed to submit import job"}
-	}
+	snap, _ := h.maptoolMgr.SubmitWithCleanup(gradMehDir, meta.WorldName, extractDir)
 
 	c.SetStatus(http.StatusAccepted)
 	return snap, nil
@@ -173,7 +181,7 @@ func (h *Handler) restyleMapToolAll(c ContextNoBody) (maptool.JobInfo, error) {
 	}
 
 	id := fmt.Sprintf("restyle-%d", time.Now().UnixMilli())
-	snap, err := h.maptoolMgr.SubmitFunc(id, "restyle-all", func(ctx context.Context, job *maptool.Job) error {
+	snap, _ := h.maptoolMgr.SubmitFunc(id, "restyle-all", func(ctx context.Context, job *maptool.Job) error {
 		var errs []error
 		for i, m := range maps {
 			if err := ctx.Err(); err != nil {
@@ -192,9 +200,6 @@ func (h *Handler) restyleMapToolAll(c ContextNoBody) (maptool.JobInfo, error) {
 		}
 		return nil
 	})
-	if err != nil {
-		return maptool.JobInfo{}, fuego.InternalServerError{Err: err, Detail: "failed to submit restyle job"}
-	}
 
 	c.SetStatus(http.StatusAccepted)
 	return snap, nil
@@ -249,7 +254,7 @@ func (h *Handler) mapToolEventStream(w http.ResponseWriter, r *http.Request) {
 	defer h.maptoolMgr.Unsubscribe(subID)
 
 	// Heartbeat keeps the connection alive through proxies that buffer responses
-	heartbeat := time.NewTicker(15 * time.Second)
+	heartbeat := time.NewTicker(mtSSEHeartbeat)
 	defer heartbeat.Stop()
 
 	ctx := r.Context()

@@ -34,7 +34,7 @@ function mergedArray(base: unknown, patch: KeyedArrayPatch): unknown[] {
   }
 
   for (const entry of patch.put ?? []) {
-    const id = entry?.[key];
+    const id = entry[key];
     if (typeof id !== "string") continue;
     const at = positions.get(id);
     if (at === undefined) {

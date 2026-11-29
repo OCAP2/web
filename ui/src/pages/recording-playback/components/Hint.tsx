@@ -57,7 +57,7 @@ export function Hint(props?: HintProps): JSX.Element {
     <Show when={vis()}>
       <div
         data-testid="hint"
-        class={`${styles.hint} ${vis() ? styles.hintVisible : styles.hintHidden}`}
+        class={`${styles.hint} ${styles.hintVisible}`}
       >
         {msg()}
       </div>

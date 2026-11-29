@@ -125,4 +125,12 @@ describe("diffTraits", () => {
     const traits = { medic: true, ace: { medic: 1 } };
     expect(diffTraits(traits, { ...traits })).toEqual([]);
   });
+
+  it("handles missing levelKeys, non-numeric level, and non-numeric multiplier", () => {
+    expect(traitLevelKey({ id: "b", labelKey: "b", kind: "bool", value: true }, 0)).toBeUndefined();
+    expect(
+      traitLevelKey({ id: "l", labelKey: "l", kind: "level", value: 0, levelKeys: ["k0", "k1"] }, "not-num"),
+    ).toBe("k0");
+    expect(formatMultiplier("non-numeric")).toBe("non-numeric");
+  });
 });

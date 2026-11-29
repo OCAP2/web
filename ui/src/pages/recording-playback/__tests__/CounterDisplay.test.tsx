@@ -113,4 +113,22 @@ describe("CounterDisplay", () => {
     expect(screen.getByTestId("counter-side-0")).toBeTruthy();
     expect(screen.getByTestId("counter-side-1")).toBeTruthy();
   });
+
+  it("defaults missing side count to 0", () => {
+    const { engine, renderer } = createTestEngine();
+    const events = [
+      { type: "counterInit", frameNum: 0, data: [100, 80] } as any,
+      { type: "counterSet", frameNum: 5, data: [42] } as any,
+    ];
+    engine.loadRecording(makeManifest([], events, 100));
+    engine.seekTo(5);
+
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <CounterDisplay />
+      </TestProviders>
+    ));
+
+    expect(screen.getByTestId("counter-side-1").textContent).toContain("0");
+  });
 });

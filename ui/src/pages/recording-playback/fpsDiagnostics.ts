@@ -193,7 +193,7 @@ export function niceScale(maxValue: number, targetTicks = 5): { max: number; tic
   const top = Math.max(1, maxValue * 1.08);
   const rough = top / Math.max(1, targetTicks);
   const magnitude = 10 ** Math.floor(Math.log10(rough));
-  const step = [1, 2, 5, 10].map((m) => m * magnitude).find((s) => s >= rough) ?? 10 * magnitude;
+  const step = [1, 2, 5, 10].map((m) => m * magnitude).find((s) => s >= rough)!;
   const max = Math.ceil(top / step) * step;
   const ticks: number[] = [];
   for (let value = 0; value <= max + step / 2; value += step) ticks.push(value);

@@ -1,6 +1,7 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { render, screen, cleanup, fireEvent } from "@solidjs/testing-library";
 import { EventsTab, eventInvolvedSides } from "../components/EventsTab";
+import { GameEvent } from "../../../playback/events/gameEvent";
 import type { EventDef } from "../../../data/types";
 import {
   createTestEngine,
@@ -1292,5 +1293,160 @@ describe("EventsTab event-type rendering", () => {
 
     fireEvent.input(input, { target: { value: "zzz" } });
     expect(screen.queryByTestId("event-row-0")).toBeNull();
+  });
+
+  it("covers eventInvolvedSides, search, click, and rendering for service, static, explosion, ping, and hack events", () => {
+    const { engine, renderer } = engineWithEvents([
+      {
+        frameNum: 1,
+        type: "endMission",
+        side: "WEST",
+        message: "Victory",
+      } as unknown as EventDef,
+      {
+        frameNum: 2,
+        type: "capturedFlag",
+        unitName: "FlagUnit",
+        side: "EAST",
+        objectType: "flag",
+        position: [10, 20],
+      } as unknown as EventDef,
+      {
+        frameNum: 3,
+        type: "zeusPing",
+        payload: { curatorId: 1, name: "PingUnit", side: "WEST", x: 30, y: 40 },
+      } as unknown as EventDef,
+      {
+        frameNum: 4,
+        type: "explosion",
+        payload: { name: "SatchelCharge", side: "WEST", radius: 25, x: 50, y: 60 },
+      } as unknown as EventDef,
+      {
+        frameNum: 5,
+        type: "serviceEvent",
+        payload: { kind: "rearm", vehicleId: 10, vehicleName: "Hunter", unitName: "Gunner1", side: "WEST", count: 3, magazine: "30Rnd", x: 70, y: 80 },
+      } as unknown as EventDef,
+      {
+        frameNum: 6,
+        type: "serviceEvent",
+        payload: { kind: "repair", vehicleId: -1, vehicleName: "Marshall", unitName: "", side: "", progress: 0.75, x: 71, y: 81 },
+      } as unknown as EventDef,
+      {
+        frameNum: 7,
+        type: "staticWeapon",
+        payload: { action: "assembled", name: "Mortar", unitName: "MortarGuy", side: "WEST", x: 90, y: 100 },
+      } as unknown as EventDef,
+      {
+        frameNum: 8,
+        type: "staticWeapon",
+        payload: { action: "disassembled", name: "HMG", unitName: "", side: "", x: 91, y: 101 },
+      } as unknown as EventDef,
+      {
+        frameNum: 9,
+        type: "terminalHackCanceled",
+        unitName: "Hacker1",
+      } as unknown as EventDef,
+    ]);
+
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <EventsTab />
+      </TestProviders>
+    ));
+
+    // Toggle all filter pills on
+    fireEvent.click(screen.getByLabelText("Event filters"));
+    for (const label of ["Explosions", "Service", "Static weapons", "Zeus"]) {
+      const btn = screen.queryByText(label);
+      if (btn) fireEvent.click(btn);
+    }
+
+    const input = screen.getByPlaceholderText("Search events...") as HTMLInputElement;
+    for (const q of ["PingUnit", "SatchelCharge", "Hunter", "Mortar", "zzz"]) {
+      fireEvent.input(input, { target: { value: q } });
+    }
+    fireEvent.input(input, { target: { value: "" } });
+
+    const panEntity = vi.spyOn(engine, "panToEntity");
+    const panPos = vi.spyOn(engine, "panToPosition");
+    const rows = screen.getAllByRole("button").filter((b) => b.getAttribute("data-testid")?.startsWith("event-row-"));
+    for (const row of rows) {
+      fireEvent.click(row);
+    }
+    expect(panEntity.mock.calls.length + panPos.mock.calls.length).toBeGreaterThan(0);
+    panEntity.mockRestore();
+    panPos.mockRestore();
+  });
+
+  it("covers disconnected, VIRTUAL side, PlayerSnapshotEvent, hideFriendlyFire, faction filter variants, TerminalHack, and fallback GameEvent", () => {
+    const { engine, renderer } = createTestEngine();
+    engine.loadRecording(makeManifest(
+      [
+        unitDef({ id: 1, name: "Blue1", side: "WEST", endFrame: 20 }),
+        unitDef({ id: 2, name: "Blue2", side: "WEST", endFrame: 20 }),
+      ],
+      [
+        // Friendly fire & non-FF hits, missing victim/causer/weapon names
+        hitEvent(1, 1, 2, "M4", 10),
+        { type: "killed", frameNum: 2, victimId: 999, causedById: 998 } as unknown as EventDef,
+        connectEvent(3, "disconnected", "Blue1"),
+        capturedEvent(4, "VirtualCap", "flag", "VIRTUAL", [1, 2]),
+        capturedEvent(5, "NoSideCap", "flag", ""),
+        endMissionEvent(6, "WEST", "West Wins"),
+        endMissionEvent(6, "", "Draw"),
+        generalEvent(7, "Mission Note"),
+        terminalHackEvent(8, "terminalHackStarted", "Hack1"),
+        terminalHackEvent(9, "terminalHackCanceled", "Hack2"),
+        { frameNum: 10, type: "zeusPing", payload: { curatorId: 1, name: "ZPWest", side: "WEST", x: 1, y: 2 } } as unknown as EventDef,
+        { frameNum: 10, type: "zeusPing", payload: { curatorId: 1, name: "ZPNoSide", side: "", x: 1, y: 2 } } as unknown as EventDef,
+        { frameNum: 11, type: "zeusModule", payload: { curatorId: 7, className: "ModC" } } as unknown as EventDef,
+        { frameNum: 11, type: "zeusModule", payload: { curatorId: 8, displayName: "ModD" } } as unknown as EventDef,
+        { frameNum: 12, type: "explosion", payload: { name: "BlastNoSide", side: "", radius: 5, x: 1, y: 2 } } as unknown as EventDef,
+        { frameNum: 13, type: "serviceEvent", payload: { kind: "refuel", vehicleId: 1, vehicleName: "Truck", unitName: "Blue1", side: "WEST", from: 0.25, to: 1, x: 1, y: 2 } } as unknown as EventDef,
+        { frameNum: 13, type: "serviceEvent", payload: { kind: "refuel", vehicleId: 1, vehicleName: "Truck2", unitName: "Blue1", side: "", from: 0, to: 0.5, x: 1, y: 2 } } as unknown as EventDef,
+        { frameNum: 14, type: "staticWeapon", payload: { action: "assembled", name: "TOW", unitName: "Blue1", side: "WEST", x: 1, y: 2 } } as unknown as EventDef,
+        { frameNum: 14, type: "staticWeapon", payload: { action: "assembled", name: "TOW2", unitName: "Blue1", side: "", x: 1, y: 2 } } as unknown as EventDef,
+        {
+          frameNum: 15,
+          type: "radioTransmission",
+          payload: { unitId: 999, radio: "PRC152", mod: "ACRE", type: "SW", channel: 1, additional: false, frequency: 100, code: "", action: "Start" },
+        } as unknown as EventDef,
+      ],
+      20,
+    ));
+
+    // Unhandled custom GameEvent (hits fallback type/search/JSX)
+    class UnknownGameEvent extends GameEvent {
+      constructor(frameNum: number) { super(frameNum, "customUnknown", 9002); }
+    }
+    engine.eventManager.addEvent(new UnknownGameEvent(17));
+    engine.seekTo(20);
+
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <EventsTab />
+      </TestProviders>
+    ));
+
+    // Open filter popover, enable Hits/Connections/Explosions/Transmissions/Chat, toggle faction BLUFOR off & on, enable Hide friendly fire
+    fireEvent.click(screen.getByLabelText("Event filters"));
+    for (const label of ["Hits", "Connections", "Explosions", "Transmissions", "Chat", "BLUFOR"]) {
+      fireEvent.click(screen.getByText(label));
+    }
+    fireEvent.click(screen.getByText("Hide friendly fire"));
+    fireEvent.click(screen.getByText("BLUFOR"));
+
+    const input = screen.getByPlaceholderText("Search events...") as HTMLInputElement;
+    fireEvent.input(input, { target: { value: "ModC" } });
+    fireEvent.input(input, { target: { value: "Unit999Search" } });
+    fireEvent.input(input, { target: { value: "" } });
+
+    expect(screen.getByText(/started hacking/)).toBeTruthy();
+    expect(screen.getByText(/canceled hack/)).toBeTruthy();
+    expect(screen.getByText("Zeus 7")).toBeTruthy();
+    expect(screen.getByText("Unit 999")).toBeTruthy();
+    expect(screen.getByText("Event")).toBeTruthy();
+    // Click unknown event row (falls through handleEventClick)
+    fireEvent.click(screen.getByTestId("event-row-17"));
   });
 });

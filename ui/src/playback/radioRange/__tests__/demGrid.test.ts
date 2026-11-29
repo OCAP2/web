@@ -1,10 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { gzipSync } from "node:zlib";
 import {
   decodeDemBinary,
   encodeDemBinary,
+  loadWorldDem,
   makeFlatDem,
   nearestOnDem,
   projectCoverageOrigin,
+  resetDemCache,
   sampleDem,
   worldHasElevation,
 } from "../demGrid";
@@ -87,5 +90,101 @@ describe("nearestOnDem", () => {
     expect(projected.y).toBe(0);
     expect(projected.shiftY).toBeCloseTo(-904);
     expect(projected.offDem).toBe(true);
+  });
+});
+
+describe("decodeDemBinary validation & loadWorldDem", () => {
+  it("rejects invalid magic, dimensions, and truncated payload", () => {
+    const badMagic = new Uint8Array(32);
+    expect(() => decodeDemBinary(badMagic)).toThrow("magic mismatch");
+
+    const grid = makeFlatDem(100, 0, 50);
+    const valid = encodeDemBinary(grid);
+
+    const badDim = new Uint8Array(valid);
+    new DataView(badDim.buffer).setUint32(24, 0, true);
+    expect(() => decodeDemBinary(badDim)).toThrow("invalid dimensions");
+
+    const truncated = valid.slice(0, valid.length - 1);
+    expect(() => decodeDemBinary(truncated)).toThrow("truncated");
+  });
+
+  it("loadWorldDem handles invalid worldSize, missing bases, gzipped/plain dem.bin, and errors", async () => {
+    resetDemCache();
+    expect(await loadWorldDem({ worldSize: 0 })).toBeUndefined();
+    expect(await loadWorldDem({ worldSize: 100 })).toBeUndefined();
+
+    const grid = makeFlatDem(100, 12, 50);
+    const raw = encodeDemBinary(grid);
+
+    const origFetch = globalThis.fetch;
+    try {
+      // Plain dem.bin on 4th URL after 404 / non-dem / thrown error
+      let calls = 0;
+      globalThis.fetch = vi.fn(async (url: RequestInfo | URL) => {
+        calls++;
+        const s = String(url);
+        if (s.endsWith("/tiles/dem.bin.gz")) return new Response(null, { status: 404 });
+        if (s.endsWith("/dem.bin.gz")) return new Response(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]), { status: 200 });
+        if (s.endsWith("/tiles/dem.bin")) throw new Error("network");
+        return new Response(raw as BodyInit, { status: 200 });
+      }) as typeof fetch;
+
+      const loaded = await loadWorldDem({ worldName: "altis", worldSize: 100, hasDem: false, hasHeightmap: false });
+      expect(loaded?.worldSize).toBe(100);
+      expect(calls).toBeGreaterThanOrEqual(4);
+
+      // Short (< 8 byte) response fails looksDemBinary; opts.remote === opts.local skipped (line 291)
+      resetDemCache();
+      globalThis.fetch = vi.fn(async () => new Response(new Uint8Array([1, 2, 3]), { status: 200 })) as typeof fetch;
+      expect(await loadWorldDem({ worldName: "altis", tileBaseUrl: "/images/maps/altis", worldSize: 100, hasDem: true, hasHeightmap: false })).toBeUndefined();
+
+      resetDemCache();
+      const gzBuf = gzipSync(raw);
+      vi.stubGlobal("DecompressionStream", undefined);
+      globalThis.fetch = vi.fn(async () => new Response(new Uint8Array(gzBuf), { status: 200 })) as typeof fetch;
+      expect(await loadWorldDem({ tileBaseUrl: "https://cdn.example/map/", worldSize: 100, hasHeightmap: false })).toBeUndefined();
+
+      // Working inflateGzip via stream + DecompressionStream -> decodes raw grid successfully
+      resetDemCache();
+      const { Readable } = await import("node:stream");
+      vi.stubGlobal("DecompressionStream", class {
+        readable: ReadableStream<Uint8Array>;
+        writable: WritableStream<Uint8Array>;
+        constructor() {
+          const ts = new TransformStream<Uint8Array, Uint8Array>({
+            transform(chunk, controller) {
+              controller.enqueue(raw);
+              void chunk;
+            },
+          });
+          this.readable = ts.readable;
+          this.writable = ts.writable;
+        }
+      });
+      const origStream = Blob.prototype.stream;
+      Blob.prototype.stream = function () {
+        return Readable.toWeb(Readable.from([new Uint8Array(gzBuf)])) as unknown as ReadableStream<Uint8Array<ArrayBuffer>>;
+      };
+      try {
+        const okGz = await loadWorldDem({ tileBaseUrl: "https://cdn.example/map/", worldSize: 100, hasHeightmap: false });
+        expect(okGz?.worldSize).toBe(100);
+      } finally {
+        Blob.prototype.stream = origStream;
+        vi.unstubAllGlobals();
+      }
+
+      // Remote DEM fetched when local unavailable and remote != local; remote heightmap tried when local heightmap fails
+      resetDemCache();
+      globalThis.fetch = vi.fn(async (url: RequestInfo | URL) => {
+        if (String(url).includes("cdn.example")) return new Response(raw as BodyInit, { status: 200 });
+        return new Response(null, { status: 404 });
+      }) as typeof fetch;
+      const fromRemote = await loadWorldDem({ tileBaseUrl: "https://cdn.example/map/", worldName: "altis", worldSize: 100, hasDem: true, hasHeightmap: false });
+      expect(fromRemote?.worldSize).toBe(100);
+    } finally {
+      globalThis.fetch = origFetch;
+      resetDemCache();
+    }
   });
 });

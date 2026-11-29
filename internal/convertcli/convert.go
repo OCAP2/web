@@ -19,10 +19,18 @@ func Run(args []string) int {
 	return run(args, defaultDeps())
 }
 
+// convertRepo defines the repository methods used by convertcli.
+type convertRepo interface {
+	conversion.OperationRepo
+	Select(ctx context.Context, filter server.Filter) ([]server.Operation, error)
+	SelectAll(ctx context.Context) ([]server.Operation, error)
+	GetByFilename(ctx context.Context, filename string) (*server.Operation, error)
+}
+
 // deps bundles injectable dependencies for the convert CLI.
 type deps struct {
 	loadSettings func() (server.Setting, error)
-	newRepo      func(dbPath string) (*server.RepoOperation, error)
+	newRepo      func(dbPath string) (convertRepo, error)
 	stdout       io.Writer
 	stderr       io.Writer
 }
@@ -30,7 +38,7 @@ type deps struct {
 func defaultDeps() deps {
 	return deps{
 		loadSettings: server.NewSetting,
-		newRepo:      server.NewRepoOperation,
+		newRepo:      func(dbPath string) (convertRepo, error) { return server.NewRepoOperation(dbPath) },
 		stdout:       os.Stdout,
 		stderr:       os.Stderr,
 	}
@@ -126,7 +134,7 @@ func run(args []string, d deps) int {
 	}
 }
 
-func showConversionStatus(ctx context.Context, repo *server.RepoOperation, w io.Writer) error {
+func showConversionStatus(ctx context.Context, repo convertRepo, w io.Writer) error {
 	ops, err := repo.Select(ctx, server.Filter{})
 	if err != nil {
 		return fmt.Errorf("select operations: %w", err)
@@ -147,7 +155,7 @@ func showConversionStatus(ctx context.Context, repo *server.RepoOperation, w io.
 	return nil
 }
 
-func convertSingleFile(ctx context.Context, repo *server.RepoOperation, inputFile, dataDir string, chunkSize uint32) error {
+func convertSingleFile(ctx context.Context, repo convertRepo, inputFile, dataDir string, chunkSize uint32) error {
 	// Determine filename - strip .gz and .json to get base name
 	baseName := filepath.Base(inputFile)
 	if ext := filepath.Ext(baseName); ext == ".gz" {
@@ -189,7 +197,7 @@ func convertSingleFile(ctx context.Context, repo *server.RepoOperation, inputFil
 	return nil
 }
 
-func convertAll(ctx context.Context, repo *server.RepoOperation, setting server.Setting, chunkSize uint32) error {
+func convertAll(ctx context.Context, repo convertRepo, setting server.Setting, chunkSize uint32) error {
 	operations, err := repo.SelectAll(ctx)
 	if err != nil {
 		return fmt.Errorf("select operations: %w", err)

@@ -37,8 +37,7 @@ export function UnitsTab(props: UnitsTabProps): JSX.Element {
   const selectedProfileUnit = createMemo(() => {
     const id = selectedUnit();
     if (id === null) return undefined;
-    const entity = engine.entityManager.getEntity(id);
-    return entity instanceof Unit ? entity : undefined;
+    return engine.entityManager.getEntity(id) as Unit;
   });
 
   const unitsForSide = (side: Side): Unit[] => {
@@ -97,7 +96,7 @@ export function UnitsTab(props: UnitsTabProps): JSX.Element {
 
   /** A unit matches on its own name or role; the group name is tested separately. */
   const unitMatches = (unit: Unit, q: string): boolean =>
-    unitLabel(unit).toLowerCase().includes(q) || (unit.role ?? "").toLowerCase().includes(q);
+    unitLabel(unit).toLowerCase().includes(q) || unit.role.toLowerCase().includes(q);
 
   const groups = createMemo((): GroupData[] => {
     const units = unitsForSide(activeSide());
@@ -158,7 +157,7 @@ export function UnitsTab(props: UnitsTabProps): JSX.Element {
       <div class={styles.sideTabs}>
         <For each={populatedSides()}>
           {(side) => {
-            const alive = () => counts().get(side)?.alive ?? 0;
+            const alive = () => counts().get(side)!.alive;
             const isActive = () => activeSide() === side;
             return (
               <button

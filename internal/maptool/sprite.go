@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -77,9 +78,16 @@ type spriteEntry struct {
 	PixelRatio int `json:"pixelRatio"`
 }
 
+var (
+	readIconFile        = func(name string) ([]byte, error) { return iconFS.ReadFile(name) }
+	spriteMarshalIndent = json.MarshalIndent
+	spritePNGEncode     = png.Encode
+	spriteCreate        = func(path string) (io.WriteCloser, error) { return os.Create(path) }
+)
+
 // loadIcon loads and decodes an embedded PNG icon.
 func loadIcon(filename string) (image.Image, error) {
-	data, err := iconFS.ReadFile("icons/" + filename)
+	data, err := readIconFile("icons/" + filename)
 	if err != nil {
 		return nil, fmt.Errorf("read embedded icon %s: %w", filename, err)
 	}
@@ -156,14 +164,14 @@ func GenerateSpriteBytes() (map[string][]byte, error) {
 	} {
 		img, manifest := GenerateSprite(v.blacken)
 
-		data, err := json.MarshalIndent(manifest, "", "  ")
+		data, err := spriteMarshalIndent(manifest, "", "  ")
 		if err != nil {
 			return nil, fmt.Errorf("marshal %s.json: %w", v.prefix, err)
 		}
 		result[v.prefix+".json"] = data
 
 		var buf bytes.Buffer
-		if err := png.Encode(&buf, img); err != nil {
+		if err := spritePNGEncode(&buf, img); err != nil {
 			return nil, fmt.Errorf("encode %s.png: %w", v.prefix, err)
 		}
 		result[v.prefix+".png"] = buf.Bytes()
@@ -185,7 +193,7 @@ func WriteSpriteFiles(dir string) error {
 		img, manifest := GenerateSprite(v.blacken)
 
 		jsonPath := filepath.Join(dir, v.prefix+".json")
-		data, err := json.MarshalIndent(manifest, "", "  ")
+		data, err := spriteMarshalIndent(manifest, "", "  ")
 		if err != nil {
 			return fmt.Errorf("marshal %s.json: %w", v.prefix, err)
 		}
@@ -194,11 +202,11 @@ func WriteSpriteFiles(dir string) error {
 		}
 
 		pngPath := filepath.Join(dir, v.prefix+".png")
-		f, err := os.Create(pngPath)
+		f, err := spriteCreate(pngPath)
 		if err != nil {
 			return fmt.Errorf("create %s.png: %w", v.prefix, err)
 		}
-		if err := png.Encode(f, img); err != nil {
+		if err := spritePNGEncode(f, img); err != nil {
 			f.Close()
 			return fmt.Errorf("encode %s.png: %w", v.prefix, err)
 		}

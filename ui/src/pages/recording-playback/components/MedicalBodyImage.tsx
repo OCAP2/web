@@ -59,16 +59,13 @@ export function MedicalBodyImage(props: Props): JSX.Element {
         }}
       </For>
       <For each={overlays()}>
-        {(overlay) => {
-          const src = BODY_OVERLAY_ASSETS[overlay.asset];
-          return src ? (
-            <div
-              class={styles.layer}
-              data-overlay={overlay.id}
-              style={maskStyle(src, overlay.tint)}
-            />
-          ) : null;
-        }}
+        {(overlay) => (
+          <div
+            class={styles.layer}
+            data-overlay={overlay.id}
+            style={maskStyle(BODY_OVERLAY_ASSETS[overlay.asset], overlay.tint)}
+          />
+        )}
       </For>
       <For each={BODY_PART_IDS}>
         {(partId) => {

@@ -357,4 +357,29 @@ describe("StatusStrip", () => {
     expect(container.textContent).not.toContain("optional missing");
     expect(container.textContent).toContain("Environment issue");
   });
+
+  it("ticks active timer, keeps dropdown open on inside mousedown, and toggles jobs panel off", () => {
+    vi.useFakeTimers();
+    try {
+      const jobs: JobInfo[] = [makeJob({ id: "a1", status: "running", startedAt: new Date().toISOString() })];
+      const { container } = render(() => (
+        <I18nProvider locale="en">
+          <StatusStrip tools={makeTools()} jobs={jobs} health={[]} onCancel={() => {}} />
+        </I18nProvider>
+      ));
+      vi.advanceTimersByTime(1100);
+      const buttons = container.querySelectorAll("button");
+      const jobsBtn = buttons[buttons.length - 1];
+      fireEvent.click(jobsBtn);
+      expect(container.textContent).toContain("No job history");
+      // Mousedown inside stripRef leaves dropdown open
+      fireEvent.mouseDown(container.firstElementChild!);
+      expect(container.textContent).toContain("No job history");
+      // Clicking jobs button again toggles openPanel -> null
+      fireEvent.click(jobsBtn);
+      expect(container.textContent).not.toContain("No job history");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

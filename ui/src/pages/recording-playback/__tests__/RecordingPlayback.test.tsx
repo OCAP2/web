@@ -1389,4 +1389,36 @@ describe("RecordingPlayback", () => {
       expect(loadingScreen.style.opacity).toBe("0");
     });
   });
+
+  it("restores ?side=EAST deep link and falls back to null bookmark key when filename and route name are absent", async () => {
+    window.history.pushState(null, "", "/recording/42?side=EAST");
+    mockLoadRecording.mockResolvedValueOnce({
+      worldConfig: { worldName: "Altis", worldSize: 30720, maxZoom: 6, minZoom: 0 },
+      missionName: "Op Alpha",
+      recordingId: "42",
+      recordingFilename: undefined as any,
+      extensionVersion: "1.0.0",
+      addonVersion: "2.0.0",
+    });
+
+    render(() => (
+      <Router
+        root={(p) => (
+          <I18nProvider locale="en">
+            <CustomizeProvider>
+              <AuthProvider>{p.children}</AuthProvider>
+            </CustomizeProvider>
+          </I18nProvider>
+        )}
+      >
+        <Route path="/recording/:id" component={RecordingPlayback} />
+      </Router>
+    ));
+
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("loading-screen").style.opacity).toBe("0");
+    });
+    const { activeSide } = await import("../shortcuts");
+    expect(activeSide()).toBe("EAST");
+  });
 });

@@ -1341,4 +1341,99 @@ describe("DecoderStrategy interface", () => {
     expect(typeof decoder.decodeManifest).toBe("function");
     expect(typeof decoder.decodeChunk).toBe("function");
   });
+
+  it("handles malformed event payloads and all per-frame side strings", () => {
+    const decoder = new ProtobufDecoder();
+    const manifestBuf = encodePb(PbManifest, {
+      version: 1,
+      worldName: "Altis",
+      missionName: "Edge",
+      endFrame: 10,
+      chunkSize: 10,
+      captureDelayMs: 1000,
+      chunkCount: 1,
+      events: [
+        { frameNum: 1, type: "inventorySnapshot", message: "{bad" },
+        { frameNum: 1, type: "inventorySnapshot", message: "[]" },
+        { frameNum: 1, type: "tfarSettings", message: "{bad" },
+        { frameNum: 1, type: "tfarSettings", message: "{}" },
+        { frameNum: 1, type: "acreSettings", message: "{bad" },
+        { frameNum: 1, type: "acreSettings", message: "{}" },
+        { frameNum: 1, type: "serverFps", message: "{bad" },
+        { frameNum: 1, type: "serverFps", message: '{"fps":-1}' },
+        { frameNum: 1, type: "weather", message: "{bad" },
+        { frameNum: 1, type: "weather", message: "{}" },
+        { frameNum: 1, type: "explosion", message: "{bad" },
+        { frameNum: 1, type: "explosion", message: "[]" },
+        { frameNum: 1, type: "radioTransmission", message: "{bad" },
+        { frameNum: 1, type: "radioTransmission", message: "[]" },
+        { frameNum: 1, type: "serviceEvent", message: "{bad" },
+        { frameNum: 1, type: "serviceEvent", message: "[]" },
+        { frameNum: 1, type: "zeusEntity", message: "{bad" },
+        { frameNum: 1, type: "zeusEntity", message: "[]" },
+        { frameNum: 1, type: "zeusModule", message: "{bad" },
+        { frameNum: 1, type: "zeusModule", message: "[]" },
+        { frameNum: 1, type: "zeusModule", message: '{"curatorId":"x"}' },
+        { frameNum: 1, type: "zeusModule", message: '{"curatorId":1,"displayName":""}' },
+        { frameNum: 1, type: "zeusModule", message: '{"curatorId":1,"displayName":"Mod","x":"bad"}' },
+      ],
+    });
+    expect(decoder.decodeManifest(manifestBuf).events).toHaveLength(0);
+
+    const chunkBuf = encodePb(PbChunk, {
+      index: 0,
+      startFrame: 0,
+      frameCount: 1,
+      frames: [{
+        frameNum: 0,
+        entities: [
+          { entityId: 1, posX: 0, posY: 0, side: "GUER" },
+          { entityId: 2, posX: 0, posY: 0, side: "CIV" },
+          { entityId: 3, posX: 0, posY: 0, side: "VIRTUAL" },
+          { entityId: 4, posX: 0, posY: 0, side: "LOGIC" },
+        ],
+      }],
+    });
+    const chunk = decoder.decodeChunk(chunkBuf);
+    expect(chunk.entities.get(1)![0].side).toBe("GUER");
+    expect(chunk.entities.get(2)![0].side).toBe("CIV");
+    expect(chunk.entities.get(3)![0].side).toBe("VIRTUAL");
+    expect(chunk.entities.get(4)![0].side).toBe("VIRTUAL");
+  });
+});
+
+it("handles sparse fields, malformed extensions, and unknown wire enum values", () => {
+  const decoder = new ProtobufDecoder();
+  const manifest = decoder.decodeManifest(encodePb(PbManifest, {
+    entities: [
+      { type: PbEntityType.ENTITY_TYPE_UNKNOWN },
+      { type: PbEntityType.ENTITY_TYPE_UNIT, side: 100 },
+    ],
+    events: [
+      { frameNum: 1, type: "counterInit" },
+      { frameNum: 2, type: "endMission" },
+      { frameNum: 3, type: "generalEvent" },
+      { frameNum: 4, type: "capturedFlag", posY: 20 },
+      { frameNum: 5, type: "captured" },
+      { frameNum: 6, type: "terminalHackStarted" },
+      { frameNum: 7, type: "tfarSettings", message: "null" },
+      { frameNum: 8, type: "acreSettings", message: "null" },
+      { frameNum: 9, type: "radioTransmission", message: '{"unitId":2,"frequency":"?"}' },
+      { frameNum: 10, type: "serviceEvent", message: '{"unitId":"?"}' },
+      { frameNum: 11, type: "zeusEntity", message: '{"curatorId":"?"}' },
+    ],
+    markers: [{}, { positions: [{ text: "Renamed", size: [1] }] }],
+  }));
+  expect(manifest.entities).toHaveLength(1);
+  expect(manifest.entities[0].side).toBe("CIV");
+  expect(manifest.events).toEqual([
+    { frameNum: 1, type: "counterInit", data: [] },
+    { frameNum: 2, type: "endMission", side: "", message: "" },
+    { frameNum: 3, type: "generalEvent", message: "" },
+    { frameNum: 4, type: "capturedFlag", objectType: "flag", unitName: "", position: [0, 20] },
+    { frameNum: 5, type: "captured", objectType: "", unitName: "", side: undefined, position: undefined },
+    { frameNum: 6, type: "terminalHackStarted", unitName: "" },
+  ]);
+  expect(manifest.markers[0]).toMatchObject({ shape: "ICON", alpha: 1, positions: [] });
+  expect(manifest.markers[1].positions[0][6]).toBeUndefined();
 });

@@ -844,4 +844,52 @@ describe("UnitsTab", () => {
     expect(screen.getByText("Follow")).toBeTruthy();
     expect(screen.queryByText(/admin actions/i)).toBeNull();
   });
+
+  it("covers unnamed/zeus labels, role/empty search, AI badge, missing side count fallback, and closing PlayerProfileCard", () => {
+    const { engine, renderer } = createTestEngine();
+    engine.loadRecording(
+      makeManifest([
+        unitDef({ id: 1, name: "", groupName: "Alpha", role: "Medic", isPlayer: true }),
+        unitDef({ id: 2, name: "", groupName: "", role: "", isPlayer: false }),
+        unitDef({ id: 3, name: "", type: "zeus", side: "WEST", groupName: "Alpha", role: "", isPlayer: true, positions: [{ position: [0, 0], direction: 0, alive: 1, name: "" }] }),
+        unitDef({ id: 4, name: "LateEast", side: "EAST", groupName: "Bravo", startFrame: 50, endFrame: 80 }),
+      ]),
+    );
+    engine.seekTo(0);
+
+    const { container } = render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <UnitsTab />
+      </TestProviders>
+    ));
+
+    // Unnamed unit + zeus fallback labels + AI badge
+    expect(screen.getByText("Unit 1")).toBeTruthy();
+    expect(screen.getByText("Unit 3")).toBeTruthy();
+    expect(screen.getByText("AI")).toBeTruthy();
+
+    // Open and close PlayerProfileCard via onClose callback
+    fireEvent.click(screen.getByText("Unit 1"));
+    const closeBtn = screen.getByLabelText(/close/i);
+    fireEvent.click(closeBtn);
+    expect(screen.queryByLabelText(/close/i)).toBeNull();
+
+    // Search by role ("med") hits role fallback; unmatched search hits no_units_match fallback
+    const searchInput = container.querySelector("input[type='text']") as HTMLInputElement;
+    fireEvent.input(searchInput, { target: { value: "med" } });
+    expect(screen.getByText("Unit 1")).toBeTruthy();
+    expect(screen.queryByText("Unit 2")).toBeNull();
+
+    fireEvent.input(searchInput, { target: { value: "zzzz-no-match" } });
+    expect(container.textContent).toContain("No units match");
+
+    // Empty recording handles populatedSides().length === 0 effects safely
+    const emptyEngine = createTestEngine();
+    emptyEngine.engine.loadRecording(makeManifest([]));
+    render(() => (
+      <TestProviders engine={emptyEngine.engine} renderer={emptyEngine.renderer}>
+        <UnitsTab />
+      </TestProviders>
+    ));
+  });
 });

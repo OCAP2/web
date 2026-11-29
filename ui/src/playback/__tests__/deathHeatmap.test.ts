@@ -2,11 +2,14 @@ import { describe, it, expect } from "vitest";
 
 import {
   binDeathSites,
+  buildDeathSites,
   busiestCell,
   deathBlobAlpha,
   deathBlobRadius,
   type DeathSite,
 } from "../deathHeatmap";
+import { PlaybackEngine } from "../engine";
+import { MockRenderer } from "../../renderers/mockRenderer";
 
 const CELL = 60;
 
@@ -118,10 +121,54 @@ describe("deathBlobAlpha", () => {
   });
 
   it("stays within a sane opacity range", () => {
-    for (const [count, busiest] of [[0, 1], [1, 1], [1, 500], [500, 500]]) {
+    for (const [count, busiest] of [[0, 1], [1, 1], [1, 500], [500, 500], [1, 0]]) {
       const alpha = deathBlobAlpha(count, busiest);
       expect(alpha).toBeGreaterThanOrEqual(0.12);
       expect(alpha).toBeLessThanOrEqual(0.4);
     }
+    expect(deathBlobRadius(1, 0, CELL)).toBeCloseTo(CELL * 0.45, 6);
+  });
+
+  it("buildDeathSites handles empty deaths, missing victim state, and deaths before visited frames", async () => {
+    const engine = new PlaybackEngine(new MockRenderer());
+    engine.loadRecording({
+      version: 1,
+      worldName: "Altis",
+      missionName: "m",
+      endFrame: 20,
+      chunkSize: 10,
+      chunkCount: 2,
+      captureDelayMs: 1000,
+      entities: [],
+      events: [],
+      markers: [],
+      times: [],
+    });
+    expect(await buildDeathSites(engine)).toEqual([]);
+
+    engine.loadRecording({
+      version: 1,
+      worldName: "Altis",
+      missionName: "m",
+      endFrame: 20,
+      chunkSize: 10,
+      chunkCount: 2,
+      captureDelayMs: 1000,
+      entities: [],
+      events: [
+        { frameNum: 2, type: "killed", victimId: 1, causedById: 1, weapon: "AK", distance: 1 } as never,
+        { frameNum: 12, type: "killed", victimId: 2, causedById: 1, weapon: "AK", distance: 1 } as never,
+        { frameNum: 15, type: "killed", victimId: 3, causedById: 1, weapon: "AK", distance: 1 } as never,
+      ],
+      markers: [],
+      times: [],
+    });
+    // Simulate chunk 0 skipped so frame 2 < firstFrame=10, victim 2 missing, victim 3 present
+    const origVisit = engine.visitAllFrames.bind(engine);
+    engine.visitAllFrames = async (visitor) => {
+      visitor(10, 20, (id) => (id === 3 ? { id: 3, position: [10, 20], direction: 0, alive: 0, side: "WEST", name: "u", iconType: "man", isPlayer: false, isInVehicle: false } : null));
+    };
+    expect(await buildDeathSites(engine)).toEqual([{ frameNum: 15, x: 10, y: 20 }]);
+    engine.visitAllFrames = origVisit;
   });
 });

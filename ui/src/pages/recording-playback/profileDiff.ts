@@ -1,5 +1,4 @@
 import type {
-  GearContainer,
   GearItem,
   InventorySnapshot,
   MedicalBodyPart,
@@ -328,12 +327,7 @@ export function diffGear(from?: InventorySnapshot, to?: InventorySnapshot): Gear
   for (const cls of classes) {
     const fromCount = fromMags.get(cls)?.count ?? fromTotals.get(cls)?.count ?? 0;
     const toCount = toMags.get(cls)?.count ?? toTotals.get(cls)?.count ?? 0;
-    const name =
-      toTotals.get(cls)?.name ||
-      fromTotals.get(cls)?.name ||
-      toMags.get(cls)?.name ||
-      fromMags.get(cls)?.name ||
-      cls;
+    const name = (toTotals.get(cls) ?? fromTotals.get(cls)!).name;
     const delta = makeItemDelta(
       cls,
       name,
@@ -399,10 +393,10 @@ export function diffGear(from?: InventorySnapshot, to?: InventorySnapshot): Gear
         (id) => countAt(fromStock, id, cls) !== countAt(toStock, id, cls),
       );
       if (net.some((entry) => entry.class === cls) && changedLocations.length <= 1) continue;
-      const name =
-        toStock.find((entry) => entry.class === cls)?.name ||
-        fromStock.find((entry) => entry.class === cls)?.name ||
-        cls;
+      const name = (
+        toStock.find((entry) => entry.class === cls) ??
+        fromStock.find((entry) => entry.class === cls)!
+      ).name;
       const delta = makeItemDelta(cls, name, fromCount, toCount);
       if (delta) items.push(delta);
     }

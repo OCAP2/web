@@ -59,7 +59,7 @@ export function TimelineScrubber(props: TimelineScrubberProps): JSX.Element {
   const [dragging, setDragging] = createSignal(false);
   const [hoverFrame, setHoverFrame] = createSignal<number | null>(null);
   const [draggingHandle, setDraggingHandle] = createSignal<"in" | "out" | null>(null);
-  let trackRef: HTMLDivElement | undefined;
+  let trackRef!: HTMLDivElement;
   let wasPlaying = false;
 
   // Effective frame range: constrained = focus range, otherwise = full recording
@@ -88,14 +88,8 @@ export function TimelineScrubber(props: TimelineScrubberProps): JSX.Element {
     Math.round(rangeStart() + pct * rangeSpan());
 
   const activeFocus = () => props.editingFocus() ? props.focusDraft() : props.focusRange();
-  const focusInPct = () => {
-    const f = activeFocus();
-    return f ? frameToPct(f.inFrame) : 0;
-  };
-  const focusOutPct = () => {
-    const f = activeFocus();
-    return f ? frameToPct(f.outFrame) : 100;
-  };
+  const focusInPct = (f: FocusRange) => frameToPct(f.inFrame);
+  const focusOutPct = (f: FocusRange) => frameToPct(f.outFrame);
 
   const killEvents = createMemo(() => {
     engine.endFrame(); // reactive dependency
@@ -204,14 +198,11 @@ export function TimelineScrubber(props: TimelineScrubberProps): JSX.Element {
   });
 
   const progress = createMemo(() => {
-    const span = rangeSpan();
-    return span > 0
-      ? Math.max(0, Math.min(100, frameToPct(engine.currentFrame())))
-      : 0;
+    rangeSpan();
+    return Math.max(0, Math.min(100, frameToPct(engine.currentFrame())));
   });
 
   const frameFromEvent = (e: PointerEvent): number => {
-    if (!trackRef) return rangeStart();
     const rect = trackRef.getBoundingClientRect();
     const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     return pctToFrame(pct);
@@ -268,7 +259,7 @@ export function TimelineScrubber(props: TimelineScrubberProps): JSX.Element {
   return (
     <div class={styles.scrubberWrap}>
       <div
-        ref={trackRef}
+        ref={(el) => { trackRef = el; }}
         data-testid="scrubber-track"
         class={styles.scrubberTrack}
         onPointerDown={onPointerDown}
@@ -424,17 +415,17 @@ export function TimelineScrubber(props: TimelineScrubberProps): JSX.Element {
 
         {/* Focus dim overlays (only in unconstrained mode) */}
         <Show when={!constrained() && activeFocus()}>
-          {(_focus) => (<>
-            <Show when={focusInPct() > 0}>
+          {(focus) => (<>
+            <Show when={focusInPct(focus()) > 0}>
               <div
                 class={styles.focusDimOverlay}
-                style={{ left: "0", width: `${focusInPct()}%` }}
+                style={{ left: "0", width: `${focusInPct(focus())}%` }}
               />
             </Show>
-            <Show when={focusOutPct() < 100}>
+            <Show when={focusOutPct(focus()) < 100}>
               <div
                 class={styles.focusDimOverlay}
-                style={{ right: "0", width: `${100 - focusOutPct()}%` }}
+                style={{ right: "0", width: `${100 - focusOutPct(focus())}%` }}
               />
             </Show>
 
@@ -442,53 +433,55 @@ export function TimelineScrubber(props: TimelineScrubberProps): JSX.Element {
             <Show when={props.editingFocus()} fallback={
               <div
                 class={styles.focusAccentLine}
-                style={{ left: `${focusInPct()}%`, width: `${focusOutPct() - focusInPct()}%` }}
+                style={{ left: `${focusInPct(focus())}%`, width: `${focusOutPct(focus()) - focusInPct(focus())}%` }}
               />
             }>
               <div
                 class={styles.focusBorderEditing}
-                style={{ left: `${focusInPct()}%`, width: `${focusOutPct() - focusInPct()}%` }}
+                style={{ left: `${focusInPct(focus())}%`, width: `${focusOutPct(focus()) - focusInPct(focus())}%` }}
               />
             </Show>
 
             {/* Focus tick marks (view mode) */}
             <Show when={!props.editingFocus()}>
-              <div class={styles.focusTick} style={{ left: `${focusInPct()}%` }} />
-              <div class={styles.focusTick} style={{ left: `${focusOutPct()}%` }} />
+              <div class={styles.focusTick} style={{ left: `${focusInPct(focus())}%` }} />
+              <div class={styles.focusTick} style={{ left: `${focusOutPct(focus())}%` }} />
             </Show>
           </>)}
         </Show>
 
         {/* Focus handles (edit mode) */}
         <Show when={props.editingFocus() && props.focusDraft()}>
-          <div
-            class={`${styles.focusHandle} ${styles.focusHandleIn}`}
-            style={{ left: `${focusInPct()}%` }}
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              setDraggingHandle("in");
-              (e.currentTarget.parentElement as HTMLElement)?.setPointerCapture(e.pointerId);
-            }}
-          >
-            <div class={styles.focusHandleGrip} />
-          </div>
-          <div
-            class={`${styles.focusHandle} ${styles.focusHandleOut}`}
-            style={{ left: `${focusOutPct()}%` }}
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              setDraggingHandle("out");
-              (e.currentTarget.parentElement as HTMLElement)?.setPointerCapture(e.pointerId);
-            }}
-          >
-            <div class={styles.focusHandleGrip} />
-          </div>
-          <div class={styles.focusHandleLabel} style={{ left: `${focusInPct()}%` }}>
-            {formatElapsedTime(props.focusDraft()!.inFrame, engine.captureDelayMs())}
-          </div>
-          <div class={styles.focusHandleLabel} style={{ left: `${focusOutPct()}%` }}>
-            {formatElapsedTime(props.focusDraft()!.outFrame, engine.captureDelayMs())}
-          </div>
+          {(draft) => (<>
+            <div
+              class={`${styles.focusHandle} ${styles.focusHandleIn}`}
+              style={{ left: `${focusInPct(draft())}%` }}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                setDraggingHandle("in");
+                (e.currentTarget.parentElement as HTMLElement)?.setPointerCapture(e.pointerId);
+              }}
+            >
+              <div class={styles.focusHandleGrip} />
+            </div>
+            <div
+              class={`${styles.focusHandle} ${styles.focusHandleOut}`}
+              style={{ left: `${focusOutPct(draft())}%` }}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                setDraggingHandle("out");
+                (e.currentTarget.parentElement as HTMLElement)?.setPointerCapture(e.pointerId);
+              }}
+            >
+              <div class={styles.focusHandleGrip} />
+            </div>
+            <div class={styles.focusHandleLabel} style={{ left: `${focusInPct(draft())}%` }}>
+              {formatElapsedTime(draft().inFrame, engine.captureDelayMs())}
+            </div>
+            <div class={styles.focusHandleLabel} style={{ left: `${focusOutPct(draft())}%` }}>
+              {formatElapsedTime(draft().outFrame, engine.captureDelayMs())}
+            </div>
+          </>)}
         </Show>
       </div>
     </div>

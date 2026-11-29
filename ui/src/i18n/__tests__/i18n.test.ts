@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { createRoot } from "solid-js";
 import { detectLocale, createI18n } from "../i18n";
 import type { Locale } from "../i18n";
@@ -199,4 +199,35 @@ describe("translations completeness", () => {
     const keyCount = Object.keys(translations).length;
     expect(keyCount).toBeGreaterThanOrEqual(50);
   });
+});
+
+it("uses the stored locale before browser detection", () => {
+  localStorage.setItem("current_lang", "de");
+  expect(detectLocale()).toBe("de");
+});
+
+it("falls back to English without storage or navigator and still changes locale", () => {
+  vi.stubGlobal("localStorage", undefined);
+  vi.stubGlobal("navigator", undefined);
+  try {
+    const i18n = createI18n();
+    expect(i18n.locale()).toBe("en");
+    i18n.setLocale("de");
+    expect(i18n.locale()).toBe("de");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("falls back through partial translations and preserves missing placeholders", () => {
+  translations.test_fallback = { en: "{name} is on {side}" } as typeof translations[string];
+  translations.test_no_english = {} as typeof translations[string];
+  try {
+    const i18n = createI18n("de");
+    expect(i18n.t("test_fallback", { name: "Alex" })).toBe("Alex is on {side}");
+    expect(i18n.t("test_no_english")).toBe("test_no_english");
+  } finally {
+    delete translations.test_fallback;
+    delete translations.test_no_english;
+  }
 });

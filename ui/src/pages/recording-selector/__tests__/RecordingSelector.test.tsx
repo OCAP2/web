@@ -1455,4 +1455,230 @@ describe("RecordingSelector (Admin)", () => {
     });
   });
 
+  it("handles getVersion/getWorlds failures, custom logos, empty list ArrowDown, sort asc->desc, map filter search/pills/outside-click, modal cancel, and map-manager nav", async () => {
+    setAuthToken("valid-token");
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      const u = typeof url === "string" ? url : "";
+      if (u.includes("/api/v1/auth/me")) {
+        return Promise.resolve({
+          ok: true, status: 200, statusText: "OK",
+          json: () => Promise.resolve({ authenticated: true, role: "admin", steamId: "1", steamName: "Admin" }),
+        } as Response);
+      }
+      if (u.includes("/api/version") || u.includes("/api/v1/worlds")) {
+        return Promise.reject(new Error("fail"));
+      }
+      if (u.includes("/api/v1/customize")) {
+        return Promise.resolve({
+          ok: true, status: 200, statusText: "OK",
+          json: () => Promise.resolve({ enabled: true, websiteLogo: "https://example.com/logo.png", websiteURL: "https://example.com" }),
+        } as Response);
+      }
+      if (u.includes("/api/v1/maptool/tools")) {
+        return Promise.resolve({
+          ok: true, status: 200, statusText: "OK",
+          json: () => Promise.resolve([{ name: "pmtiles", found: true, required: true }]),
+        } as Response);
+      }
+      return Promise.resolve({
+        ok: true, status: 200, statusText: "OK",
+        json: () => Promise.resolve(mockRecordings.map((op) => ({
+          id: Number(op.id),
+          world_name: op.worldName,
+          mission_name: op.missionName,
+          mission_duration: op.missionDuration,
+          filename: `${op.id}.json`,
+          date: op.date,
+          tag: op.tag,
+        }))),
+      } as Response);
+    });
+
+    const { findByTestId } = renderPage();
+    await findByTestId("recording-1");
+
+    // Custom websiteLogo with link wraps image
+    await vi.waitFor(() => {
+      const link = document.querySelector("a[href='https://example.com']") as HTMLAnchorElement | null;
+      expect(link).not.toBeNull();
+    });
+
+    // Sort asc -> desc by clicking Name header three times (desc -> asc -> desc)
+    const nameSort = screen.getByRole("button", { name: "Name" });
+    fireEvent.click(nameSort);
+    fireEvent.click(nameSort);
+    fireEvent.click(nameSort);
+
+    // Open and close language selector via overlay
+    fireEvent.click(document.querySelector("button[class*='langButton']") as HTMLElement);
+    fireEvent.click(document.querySelector("div[class*='langOverlay']") as HTMLElement);
+
+    // MapFilterDropdown: open, search matching world, clear search, search non-matching, select map, click pill to remove, outside click closes
+    const trigger = screen.getByTestId("map-filter-dropdown-trigger");
+    fireEvent.click(trigger);
+    const dropdown = await screen.findByTestId("map-filter-dropdown");
+    const mapSearchInput = dropdown.querySelector("input") as HTMLInputElement;
+    fireEvent.input(mapSearchInput, { target: { value: "alt" } });
+    fireEvent.click(dropdown.querySelector("button[class*='mapFilterSearchClear']") as HTMLElement);
+    fireEvent.input(mapSearchInput, { target: { value: "zzzzzz" } });
+    expect(dropdown.querySelector("[class*='mapFilterEmpty']")).not.toBeNull();
+    fireEvent.input(mapSearchInput, { target: { value: "" } });
+    fireEvent.click(screen.getByTestId("map-filter-Altis"));
+    // Selected map pill -> click to remove
+    const pill = document.querySelector("button[class*='mapFilterPill']") as HTMLElement;
+    fireEvent.click(pill);
+    // Outside pointerdown closes dropdown (already open)
+    fireEvent.pointerDown(document.body);
+    expect(screen.queryByTestId("map-filter-dropdown")).toBeNull();
+
+    // ArrowDown when filtered list is empty
+    const searchInput = screen.getByTestId("search-input") as HTMLInputElement;
+    fireEvent.input(searchInput, { target: { value: "no-match-xyz" } });
+    fireEvent.keyDown(window, { key: "ArrowDown" });
+    fireEvent.input(searchInput, { target: { value: "" } });
+
+    // Edit modal Cancel & Delete confirm Cancel
+    fireEvent.click(await findByTestId("recording-1"));
+    await findByTestId("launch-button");
+    fireEvent.click(screen.getByRole("button", { name: /Edit/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    expect(screen.queryByText("Edit Recording")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /Delete/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    expect(screen.queryByText("Delete Recording")).toBeNull();
+
+    // Navigate to map-manager
+    const mapMgrBtn = await screen.findByTitle(/Map Manager/i);
+    fireEvent.click(mapMgrBtn);
+  });
+
+  it("renders websiteLogo without link when websiteURL is absent", async () => {
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      const u = typeof url === "string" ? url : "";
+      if (u.includes("/api/v1/customize")) {
+        return Promise.resolve({
+          ok: true, status: 200, statusText: "OK",
+          json: () => Promise.resolve({ enabled: true, websiteLogo: "https://example.com/only-logo.png" }),
+        } as Response);
+      }
+      if (u.includes("/api/v1/auth/me")) {
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ authenticated: false }) } as Response);
+      }
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve([]) } as Response);
+    });
+    const { findByTestId } = renderPage();
+    await findByTestId("recording-selector");
+    await vi.waitFor(() => {
+      expect(document.querySelector("img[src='https://example.com/only-logo.png']")).not.toBeNull();
+    });
+  });
+
+  it("matches map dropdown filter by raw worldName fallback and handles stale selectedId after reload", async () => {
+    let returnEmptyOps = false;
+    setAuthToken("valid-token");
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      const u = typeof url === "string" ? url : "";
+      if (u.includes("/api/v1/auth/me")) {
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: () => Promise.resolve({ authenticated: !returnEmptyOps, role: "admin", steamId: "1", steamName: "Admin" }),
+        } as Response);
+      }
+      if (u.includes("/api/v1/auth/logout")) {
+        returnEmptyOps = true;
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) } as Response);
+      }
+      if (u.includes("/api/v1/worlds")) {
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: () => Promise.resolve([{ name: "Altis", displayName: "Isle Display" }]),
+        } as Response);
+      }
+      return Promise.resolve({
+        ok: true, status: 200,
+        json: () => Promise.resolve(
+          returnEmptyOps
+            ? []
+            : mockRecordings.map((op) => ({
+                id: Number(op.id),
+                world_name: op.worldName,
+                mission_name: op.missionName,
+                mission_duration: op.missionDuration,
+                filename: `${op.id}.json`,
+                date: op.date,
+                tag: op.tag,
+              })),
+        ),
+      } as Response);
+    });
+
+    const { findByTestId } = renderPage();
+    const row1 = await findByTestId("recording-1");
+    fireEvent.click(row1);
+    await findByTestId("detail-sidebar");
+
+    // Open map filter and search by raw "altis" (displayName is "Isle Display")
+    fireEvent.click(screen.getByTestId("map-filter-dropdown-trigger"));
+    const dropdown = await screen.findByTestId("map-filter-dropdown");
+    const input = dropdown.querySelector("input") as HTMLInputElement;
+    fireEvent.input(input, { target: { value: "altis" } });
+    expect(screen.getByTestId("map-filter-Altis")).toBeDefined();
+
+    // Sign out triggers auth reload returning [] while selectedId is still "1" -> selectedRec ?? null
+    const logoutBtn = await screen.findByTitle("Sign out");
+    fireEvent.click(logoutBtn);
+    await vi.waitFor(() => {
+      expect(screen.queryByTestId("detail-sidebar")).toBeNull();
+    });
+  });
+
+  it("ignores Enter on unready recording, launches recording without filename (rec.id fallback), and uploads without date", async () => {
+    setAuthToken("valid-token");
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      const u = typeof url === "string" ? url : "";
+      if (u.includes("/api/v1/auth/me")) {
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: () => Promise.resolve({ authenticated: true, role: "admin", steamId: "1", steamName: "Admin" }),
+        } as Response);
+      }
+      if (u.includes("/api/v1/operations/add") || u.includes("/api/v1/operations/upload")) {
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ id: 99 }) } as Response);
+      }
+      return Promise.resolve({
+        ok: true, status: 200,
+        json: () => Promise.resolve([
+          { id: 10, world_name: "Altis", mission_name: "Op NoFile", mission_duration: 600, date: "2024-01-01" },
+          { id: 11, world_name: "Stratis", mission_name: "Op Pending", mission_duration: 600, date: "2024-02-01", conversionStatus: "pending" },
+        ]),
+      } as Response);
+    });
+
+    const { findByTestId } = renderPage();
+    // 1) Press Enter on pending recording 11 -> ignored (stays on selector)
+    fireEvent.click(await findByTestId("recording-11"));
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(screen.queryByTestId("loading-screen")).toBeNull();
+
+    // 2) Upload without date -> if (data.date) false branch
+    const uploadBtn = await screen.findByTitle("Upload Recording");
+    fireEvent.click(uploadBtn);
+    const fileInput = screen.getByTestId("upload-file-input") as HTMLInputElement;
+    const file = new File(["data"], "nodate.json.gz", { type: "application/gzip" });
+    Object.defineProperty(fileInput, "files", { value: [file], writable: false });
+    fireEvent.change(fileInput);
+    const dtInput = document.querySelector("input[type='datetime-local']") as HTMLInputElement;
+    fireEvent.input(dtInput, { target: { value: "" } });
+    fireEvent.click(screen.getByTestId("upload-submit"));
+    await vi.waitFor(() => {
+      expect(screen.queryByTestId("upload-submit")).toBeNull();
+    });
+
+    // 3) Launch recording 10 without filename -> rec.filename ?? rec.id
+    fireEvent.click(await findByTestId("recording-10"));
+    fireEvent.keyDown(window, { key: "Enter" });
+    await findByTestId("loading-screen");
+  });
+
 });

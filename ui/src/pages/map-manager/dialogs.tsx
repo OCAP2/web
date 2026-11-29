@@ -77,7 +77,9 @@ export function ImportDialog(props: {
           </p>
 
           <input
-            ref={fileInput}
+            ref={(el) => {
+              fileInput = el;
+            }}
             type="file"
             accept=".zip"
             onChange={handleFileInput}

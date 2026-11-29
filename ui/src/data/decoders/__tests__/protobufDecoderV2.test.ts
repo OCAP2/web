@@ -568,4 +568,117 @@ describe("DecoderStrategy interface", () => {
     expect(typeof decoder.decodeManifest).toBe("function");
     expect(typeof decoder.decodeChunk).toBe("function");
   });
+
+  it("handles v2 hit/endMission/telemetry/chat events, marker size/brush, and empty snapshot buffer", () => {
+    const decoder = new ProtobufDecoderV2();
+    const manifestBuf = encodePb(PbManifest, {
+      version: 2,
+      world: { worldName: "Altis" },
+      mission: { missionName: "Op" },
+      frameCount: 5,
+      chunkSize: 5,
+      captureDelayMs: 1000,
+      chunkCount: 1,
+      soldiers: [{
+        id: 1,
+        name: "S1",
+        role: "Rifleman",
+        framesFired: [{ frameNum: 1, endPos: { x: 10, y: 20, z: 0 } }],
+      }],
+      vehicles: [{
+        id: 2,
+        name: "V1",
+        vehicleClass: "car",
+        startFrame: 0,
+        endFrame: 5,
+      }],
+      events: [
+        { frameNum: 1, hit: { victimIsVehicle: false, victimSoldierId: 1, shooterIsVehicle: false, shooterSoldierId: 1, distance: 5, weaponName: "Rifle" } },
+        { frameNum: 2, endMission: { side: "WEST", message: "Win" } },
+        { frameNum: 3, telemetry: { fps: 60 } },
+        { frameNum: 4, chat: { channel: "Global", fromName: "S1", message: "Hi" } },
+        { frameNum: 5 }, // empty oneof -> returns null
+      ],
+      markers: [{
+        shape: "RECTANGLE",
+        type: "hd_dot",
+        side: 0,
+        color: "ColorRed",
+        text: "Zone",
+        size: [50, 50],
+        brush: "Solid",
+        positions: [{ frameNum: 0, position: { x: 10, y: 20, z: 0 }, alpha: 1 }],
+      }],
+    });
+    const manifest = decoder.decodeManifest(manifestBuf);
+    expect(manifest.events.some((e) => e.type === "hit")).toBe(true);
+    expect(manifest.events.some((e) => e.type === "endMission")).toBe(true);
+    expect(manifest.events.some((e) => e.type === "chat")).toBe(true);
+    expect(manifest.markers[0].text).toBe("Zone");
+    expect(manifest.markers[0].size).toEqual([50, 50]);
+    expect(manifest.markers[0].brush).toBe("Solid");
+
+    // All side strings in chunk
+    const chunkBuf = encodePb(PbChunk, {
+      index: 0,
+      startFrame: 0,
+      frameCount: 1,
+      frames: [{
+        frameNum: 0,
+        soldiers: [
+          { id: 1, side: "EAST" },
+          { id: 2, side: "GUER" },
+          { id: 3, side: "INDEPENDENT" },
+          { id: 4, side: "CIV" },
+          { id: 5, side: "CIVILIAN" },
+          { id: 6, side: "UNKNOWN" },
+        ],
+      }],
+    });
+    const chunk = decoder.decodeChunk(chunkBuf);
+    expect(chunk.entities.get(1)![0].side).toBe("EAST");
+    expect(chunk.entities.get(2)![0].side).toBe("GUER");
+    expect(chunk.entities.get(3)![0].side).toBe("GUER");
+    expect(chunk.entities.get(4)![0].side).toBe("CIV");
+    expect(chunk.entities.get(5)![0].side).toBe("CIV");
+    expect(chunk.entities.get(6)![0].side).toBe("CIV");
+  });
+});
+
+it("decodes vehicle combat events, mission author and telemetry with sparse markers", () => {
+  const decoder = new ProtobufDecoderV2();
+  const manifest = decoder.decodeManifest(encodePb(PbManifest, {
+    mission: { missionName: "Op", author: "Maker" },
+    soldiers: [{ id: 1, name: "Unit" }],
+    events: [
+      { frameNum: 1, kill: { victimIsVehicle: true, victimVehicleId: 2, killerIsVehicle: true, killerVehicleId: 3, weaponName: "Cannon" } },
+      { frameNum: 2, hit: { victimIsVehicle: true, victimVehicleId: 2, shooterIsVehicle: true, shooterVehicleId: 3 } },
+      { frameNum: 3, telemetry: { globalCounts: { unitsAlive: 3 }, weather: { overcast: NaN } } },
+    ],
+    markers: [{ side: 99 }, { positions: [{ hasStyle: true, size: [1] }] }],
+  }));
+  expect(manifest.missionAuthor).toBe("Maker");
+  expect(manifest.entities[0].role).toBeUndefined();
+  expect(manifest.events).toMatchObject([
+    { frameNum: 1, type: "killed", victimId: 2, causedById: 3, weapon: "Cannon" },
+    { frameNum: 2, type: "hit", victimId: 2, causedById: 3 },
+    { frameNum: 3, type: "serverFps" },
+  ]);
+  expect(manifest.telemetry?.[0].globalCounts?.unitsAlive).toBe(3);
+  expect(manifest.markers[0]).toMatchObject({ side: "99", shape: "ICON", alpha: 1, positions: [] });
+  expect(manifest.markers[1].positions[0][1]).toEqual([0, 0, 0]);
+  expect(manifest.markers[1].positions[0][6]).toBeUndefined();
+});
+
+it("expands sparse states and advances vehicles that update in the same chunk", () => {
+  const chunk = new ProtobufDecoderV2().decodeChunk(encodePb(PbChunk, {
+    startFrame: 0,
+    frameCount: 3,
+    frames: [
+      { frameNum: 0, soldiers: [{ id: 1, vehicleId: 2, isDraggedCarried: true }], vehicles: [{ id: 2, alive: true }] },
+      { frameNum: 2, vehicles: [{ id: 2, alive: false }] },
+    ],
+  }));
+  expect(chunk.entities.get(1)?.[2]).toMatchObject({ vehicleId: 2, isDraggedCarried: true });
+  expect(chunk.entities.get(2)?.map((state) => state.alive)).toEqual([1, 1, 0]);
 });

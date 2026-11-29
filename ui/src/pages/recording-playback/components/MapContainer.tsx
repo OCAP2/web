@@ -39,7 +39,9 @@ export function MapContainer(props: MapContainerProps): JSX.Element {
 
   return (
     <div
-      ref={containerRef}
+      ref={(el) => {
+        containerRef = el;
+      }}
       class="map-container"
       data-testid="map-container"
     />

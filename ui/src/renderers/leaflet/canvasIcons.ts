@@ -20,8 +20,6 @@ const ICON_SIZES: Record<string, [number, number]> = {
   unknown: [28, 28],
 };
 
-const ICON_TYPES = Object.keys(ICON_SIZES);
-
 const ICON_PATHS: Record<string, string> = {
   man: `${basePath}images/markers/man/`,
   ship: `${basePath}images/markers/ship/`,
@@ -83,9 +81,7 @@ export class CanvasIconCache {
   /** Fire-and-forget preload of all type × variant combos. */
   async preloadAll(): Promise<void> {
     const promises: Promise<void>[] = [];
-    for (const type of ICON_TYPES) {
-      const path = ICON_PATHS[type];
-      if (!path) continue;
+    for (const [type, path] of Object.entries(ICON_PATHS)) {
       for (const variant of ICON_VARIANTS) {
         const url = `${path}${variant}.svg`;
         const key = cacheKey(type, variant);

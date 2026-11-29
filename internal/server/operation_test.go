@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/OCAP2/web/internal/testfs"
+	"github.com/mattn/go-sqlite3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -757,6 +759,64 @@ func TestMigrateDecodeFilenames_QueryError(t *testing.T) {
 	// Calling the migration on a closed DB exercises the Query error branch.
 	err = repo.migrateDecodeFilenames(11)
 	assert.Error(t, err)
+}
+
+func TestMigrateDecodeFilenames_IterationErrorLeavesVersionUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	db, err := sql.Open("sqlite3", ":memory:")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, db.Close()) })
+	db.SetMaxOpenConns(1)
+
+	conn, err := db.Conn(context.Background())
+	require.NoError(t, err)
+	failed := false
+	err = conn.Raw(func(driverConn any) error {
+		// Fail once, so a migration that ignores rows.Err can still write.
+		return driverConn.(*sqlite3.SQLiteConn).RegisterFunc("read_filename", func(filename string) (string, error) {
+			if !failed {
+				failed = true
+				return "", errors.New("filename read failed")
+			}
+			return filename, nil
+		}, false)
+	})
+	require.NoError(t, conn.Close())
+	require.NoError(t, err)
+
+	_, err = db.Exec(`
+		CREATE TABLE version (db INTEGER);
+		INSERT INTO version VALUES (10);
+		CREATE TABLE recordings (id INTEGER PRIMARY KEY, filename TEXT NOT NULL);
+		INSERT INTO recordings VALUES (1, 'first%20recording'), (2, 'second%20recording');
+		CREATE VIEW operations AS
+			SELECT id, filename FROM recordings WHERE id = 1
+			UNION ALL
+			SELECT id, read_filename(filename) FROM recordings WHERE id = 2;
+		CREATE TRIGGER update_filename INSTEAD OF UPDATE OF filename ON operations BEGIN
+			UPDATE recordings SET filename = NEW.filename WHERE id = OLD.id;
+		END;
+	`)
+	require.NoError(t, err)
+
+	encodedPath := filepath.Join(dir, "first%20recording.json.gz")
+	require.NoError(t, os.WriteFile(encodedPath, []byte("recording"), 0o644))
+	repo := &RepoOperation{db: db, dataDir: dir}
+
+	err = repo.migrateDecodeFilenames(11)
+	assert.ErrorContains(t, err, "v11 rows: filename read failed")
+
+	var version int
+	require.NoError(t, db.QueryRow("SELECT MAX(db) FROM version").Scan(&version))
+	assert.Equal(t, 10, version)
+
+	var first, second string
+	require.NoError(t, db.QueryRow("SELECT filename FROM recordings WHERE id = 1").Scan(&first))
+	require.NoError(t, db.QueryRow("SELECT filename FROM recordings WHERE id = 2").Scan(&second))
+	assert.Equal(t, "first%20recording", first)
+	assert.Equal(t, "second%20recording", second)
+	assert.FileExists(t, encodedPath)
+	assert.NoFileExists(t, filepath.Join(dir, "first recording.json.gz"))
 }
 
 func TestMigrateDecodeFilenames_UpdateError(t *testing.T) {

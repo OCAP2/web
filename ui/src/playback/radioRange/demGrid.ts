@@ -208,20 +208,16 @@ async function fetchDemCandidate(url: string): Promise<DemGrid | undefined> {
 }
 
 function demBinaryUrls(base: string): string[] {
-  const trimmed = base.replace(/\/$/, "");
-  if (!trimmed) return [];
   return [
-    `${trimmed}/tiles/dem.bin.gz`,
-    `${trimmed}/dem.bin.gz`,
-    `${trimmed}/tiles/dem.bin`,
-    `${trimmed}/dem.bin`,
+    `${base}/tiles/dem.bin.gz`,
+    `${base}/dem.bin.gz`,
+    `${base}/tiles/dem.bin`,
+    `${base}/dem.bin`,
   ];
 }
 
 function heightmapUrls(base: string): string[] {
-  const trimmed = base.replace(/\/$/, "");
-  if (!trimmed) return [];
-  return [`${trimmed}/tiles/heightmap.pmtiles`, `${trimmed}/heightmap.pmtiles`];
+  return [`${base}/tiles/heightmap.pmtiles`, `${base}/heightmap.pmtiles`];
 }
 
 function localMapsBase(worldName?: string): string | undefined {

@@ -80,13 +80,11 @@ function formatField(
       case "bp":
         return formatBp(value, t("profile_no_blood_pressure"));
       case "hemorrhage": {
-        const index = Number(value ?? 0);
+        const index = Number(value);
         return HEMORRHAGE_KEYS[index] ? t(HEMORRHAGE_KEYS[index]) : formatNumber(value);
       }
-      case "stance": {
-        const key = stanceLabelKey(Number(value));
-        return key ? t(key) : formatNumber(value);
-      }
+      case "stance":
+        return t(stanceLabelKey(Number(value))!);
       default:
         return String(value);
     }

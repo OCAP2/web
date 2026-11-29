@@ -140,4 +140,28 @@ describe("AboutModal", () => {
     // The addon version label should NOT appear
     expect(screen.queryByText(/Addon version/)).toBeNull();
   });
+
+  it("shows unknown when both BuildVersion and BuildCommit are empty, closes on overlay click only, and switches locale", async () => {
+    const { ApiClient } = await import("../../../data/apiClient");
+    vi.spyOn(ApiClient.prototype, "getVersion").mockResolvedValue({
+      BuildVersion: "",
+      BuildCommit: "",
+      BuildDate: "",
+    });
+    const { onClose } = renderAboutModal();
+
+    await vi.waitFor(() => {
+      expect(screen.getByText("unknown")).toBeTruthy();
+    });
+
+    const select = screen.getByTestId("language-select") as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: "de" } });
+
+    const overlay = screen.getByTestId("about-modal");
+    fireEvent.click(overlay.firstElementChild!);
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.click(overlay);
+    expect(onClose).toHaveBeenCalledOnce();
+  });
 });

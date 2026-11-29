@@ -140,8 +140,7 @@ let lastWriteMs = Number.NEGATIVE_INFINITY;
 
 function flushPending(): void {
   pendingTimer = null;
-  if (pendingState === null) return;
-  const state = pendingState;
+  const state = pendingState!;
   pendingState = null;
   lastWriteMs = Date.now();
   writeDeepLink(state);

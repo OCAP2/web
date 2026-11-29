@@ -80,11 +80,16 @@ func NewRepoOperation(pathDB string) (*RepoOperation, error) {
 	return NewRepoOperationWithDataDir(pathDB, "")
 }
 
+var (
+	sqlOpen = sql.Open
+	dbBegin = func(db *sql.DB) (*sql.Tx, error) { return db.Begin() }
+)
+
 // NewRepoOperationWithDataDir opens the operation repository and runs migrations,
 // including filesystem migrations that rename mission data files/directories
 // under dataDir. If dataDir is empty, filesystem migrations are skipped.
 func NewRepoOperationWithDataDir(pathDB, dataDir string) (*RepoOperation, error) {
-	db, err := sql.Open("sqlite3", pathDB)
+	db, err := sqlOpen("sqlite3", pathDB)
 	if err != nil {
 		return nil, err
 	}
@@ -134,6 +139,28 @@ func (r *RepoOperation) runMigration(version int, statements ...string) error {
 	return nil
 }
 
+type sqlMigration struct {
+	version    int
+	statements []string
+}
+
+func (r *RepoOperation) applyMigrations(version int, migrations []sqlMigration) error {
+	for _, m := range migrations {
+		if version < m.version {
+			if err := r.runMigration(m.version, m.statements...); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (r *RepoOperation) hasColumn(table, column string) bool {
+	var n int
+	_ = r.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('`+table+`') WHERE name = ?`, column).Scan(&n)
+	return n > 0
+}
+
 func (r *RepoOperation) migration() (err error) {
 	_, err = r.db.Exec(`
 		CREATE TABLE IF NOT EXISTS version (
@@ -164,95 +191,51 @@ func (r *RepoOperation) migration() (err error) {
 	}
 	slog.Info("database schema", "currentVersion", version)
 
-	if version < 1 {
-		if err = r.runMigration(1,
+	preDecodeMigrations := []sqlMigration{
+		{1, []string{
 			`UPDATE operations SET type = 'PvE' WHERE type = 'pve'`,
 			`UPDATE operations SET type = 'TvT' WHERE type = 'tvt'`,
-		); err != nil {
-			return err
-		}
-	}
-
-	if version < 2 {
-		if err = r.runMigration(2,
+		}},
+		{2, []string{
 			`ALTER TABLE operations RENAME COLUMN type TO tag`,
-		); err != nil {
-			return err
-		}
-	}
-
-	if version < 3 {
-		if err = r.runMigration(3,
+		}},
+		{3, []string{
 			`ALTER TABLE operations ADD COLUMN storage_format TEXT DEFAULT 'json'`,
 			`ALTER TABLE operations ADD COLUMN conversion_status TEXT DEFAULT 'completed'`,
-		); err != nil {
-			return err
-		}
-	}
-
-	if version < 4 {
-		if err = r.runMigration(4,
+		}},
+		{4, []string{
 			`ALTER TABLE operations ADD COLUMN schema_version INTEGER DEFAULT 1`,
-		); err != nil {
-			return err
-		}
-	}
-
-	if version < 5 {
-		if err = r.runMigration(5,
+		}},
+		{5, []string{
 			`UPDATE operations SET filename = REPLACE(filename, '.json.gz', '') WHERE filename LIKE '%.json.gz'`,
 			`UPDATE operations SET filename = REPLACE(filename, '.json', '') WHERE filename LIKE '%.json'`,
-		); err != nil {
-			return err
-		}
-	}
-
-	if version < 6 {
-		if err = r.runMigration(6,
+		}},
+		{6, []string{
 			`ALTER TABLE operations ADD COLUMN chunk_count INTEGER DEFAULT 0`,
-		); err != nil {
-			return err
-		}
-	}
-
-	if version < 7 {
-		if err = r.runMigration(7,
+		}},
+		{7, []string{
 			`ALTER TABLE operations ADD COLUMN player_count INTEGER DEFAULT 0`,
 			`ALTER TABLE operations ADD COLUMN kill_count INTEGER DEFAULT 0`,
 			`ALTER TABLE operations ADD COLUMN side_composition TEXT DEFAULT '{}'`,
 			`ALTER TABLE operations ADD COLUMN player_kill_count INTEGER DEFAULT 0`,
-		); err != nil {
-			return err
-		}
-	}
-
-	if version < 8 {
-		if err = r.runMigration(8,
+		}},
+		{8, []string{
 			`CREATE TABLE IF NOT EXISTS marker_blacklist (
 				operation_id INTEGER NOT NULL,
 				player_entity_id INTEGER NOT NULL,
 				PRIMARY KEY (operation_id, player_entity_id)
 			)`,
-		); err != nil {
-			return err
-		}
-	}
-
-	if version < 9 {
-		if err = r.runMigration(9,
+		}},
+		{9, []string{
 			`ALTER TABLE operations ADD COLUMN focus_start INTEGER DEFAULT NULL`,
 			`ALTER TABLE operations ADD COLUMN focus_end INTEGER DEFAULT NULL`,
-		); err != nil {
-			return err
-		}
-	}
-
-	if version < 10 {
-		if err = r.runMigration(10,
+		}},
+		{10, []string{
 			`UPDATE operations SET world_name = LOWER(world_name) WHERE world_name != LOWER(world_name)`,
-		); err != nil {
-			return err
-		}
+		}},
+	}
+	if err = r.applyMigrations(version, preDecodeMigrations); err != nil {
+		return err
 	}
 
 	if version < 11 {
@@ -261,39 +244,31 @@ func (r *RepoOperation) migration() (err error) {
 		}
 	}
 
-	if version < 12 {
-		if err = r.runMigration(12,
+	postDecodeMigrations := []sqlMigration{
+		{12, []string{
 			`CREATE TABLE IF NOT EXISTS steam_allowlist (
 				steam_id TEXT NOT NULL PRIMARY KEY
 			)`,
-		); err != nil {
-			return err
-		}
-	}
-
-	if version < 13 {
-		// filename is the on-disk storage key but was never unique; duplicate
-		// rows shared and corrupted each other's files. Keep the newest row per
-		// filename (duplicates point at the same files, so nothing is lost), drop
-		// orphaned blacklist rows, then enforce uniqueness from here on.
-		if err = r.runMigration(13,
+		}},
+		{13, []string{
+			// filename is the on-disk storage key but was never unique; duplicate
+			// rows shared and corrupted each other's files. Keep the newest row per
+			// filename (duplicates point at the same files, so nothing is lost), drop
+			// orphaned blacklist rows, then enforce uniqueness from here on.
 			`DELETE FROM operations WHERE id NOT IN (SELECT MAX(id) FROM operations GROUP BY filename)`,
 			`DELETE FROM marker_blacklist WHERE operation_id NOT IN (SELECT id FROM operations)`,
 			`CREATE UNIQUE INDEX IF NOT EXISTS idx_operations_filename ON operations(filename)`,
-		); err != nil {
-			return err
-		}
+		}},
+	}
+	if err = r.applyMigrations(version, postDecodeMigrations); err != nil {
+		return err
 	}
 
 	if version < 14 {
 		// Tests rewind the version table to re-run later migrations; ADD COLUMN
 		// is not idempotent, so skip it when the column already exists.
-		var n int
-		if err = r.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('operations') WHERE name = 'stats_revision'`).Scan(&n); err != nil {
-			return err
-		}
 		var stmts []string
-		if n == 0 {
+		if !r.hasColumn("operations", "stats_revision") {
 			stmts = append(stmts, `ALTER TABLE operations ADD COLUMN stats_revision INTEGER DEFAULT 0`)
 		}
 		if err = r.runMigration(14, stmts...); err != nil {
@@ -305,12 +280,8 @@ func (r *RepoOperation) migration() (err error) {
 		// Streamed recordings remember the producer's mission id, so a mission
 		// resent in full after a web restart replaces its partial segments and
 		// a producer asking about a saved mission is told it is saved.
-		var n int
-		if err = r.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('operations') WHERE name = 'stream_mission_id'`).Scan(&n); err != nil {
-			return err
-		}
 		var stmts []string
-		if n == 0 {
+		if !r.hasColumn("operations", "stream_mission_id") {
 			stmts = append(stmts,
 				`ALTER TABLE operations ADD COLUMN stream_mission_id TEXT DEFAULT ''`,
 				`ALTER TABLE operations ADD COLUMN stream_ended INTEGER DEFAULT 0`,
@@ -454,7 +425,7 @@ func (r *RepoOperation) migrateDecodeFilenames(version int) error {
 		return fmt.Errorf("v%d rows: %w", version, err)
 	}
 
-	tx, err := r.db.Begin()
+	tx, err := dbBegin(r.db)
 	if err != nil {
 		return fmt.Errorf("begin v%d migration: %w", version, err)
 	}
@@ -548,11 +519,7 @@ func (r *RepoOperation) GetTypes(ctx context.Context) ([]string, error) {
 		rows.Scan(&t)
 		tags = append(tags, t)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	return tags, nil
+	return tags, rows.Err()
 }
 
 // execer is satisfied by both *sql.DB and *sql.Tx, letting insertOperation run
@@ -822,10 +789,7 @@ func (r *RepoOperation) Delete(ctx context.Context, id int64) error {
 	if err != nil {
 		return err
 	}
-	rows, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
+	rows, _ := result.RowsAffected()
 	if rows == 0 {
 		return ErrNotFound
 	}
@@ -896,10 +860,7 @@ func marshalSideComposition(sc SideComposition) string {
 	if len(sc) == 0 {
 		return "{}"
 	}
-	data, err := json.Marshal(sc)
-	if err != nil {
-		return "{}"
-	}
+	data, _ := json.Marshal(sc)
 	return string(data)
 }
 

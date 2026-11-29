@@ -70,4 +70,18 @@ describe("bookmarks", () => {
     loadBookmarks("mission-d");
     expect(bookmarks()).toHaveLength(1);
   });
+
+  it("no-ops persist when no recording is loaded and sorts stored bookmarks by frame", () => {
+    loadBookmarks(null);
+    addBookmark(5, "unpersisted");
+    window.localStorage.setItem(
+      "ocap.bookmarks.mission-e",
+      JSON.stringify([
+        { id: "b", frame: 30, label: "second" },
+        { id: "a", frame: 10, label: "first" },
+      ]),
+    );
+    loadBookmarks("mission-e");
+    expect(bookmarks().map((b) => b.frame)).toEqual([10, 30]);
+  });
 });

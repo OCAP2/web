@@ -177,6 +177,11 @@ describe("Entity", () => {
       const snap = e.getStateAtFrame(0);
       expect(snap!.name).toBe("State Name");
     });
+
+    it("returns null when a frame slot is empty/undefined", () => {
+      const e = new Entity(1, "Hole", "man", 0, 10, [undefined as never]);
+      expect(e.getStateAtFrame(0)).toBeNull();
+    });
   });
 });
 
@@ -188,6 +193,8 @@ describe("Unit", () => {
     it("WEST -> blufor", () => {
       const u = new Unit(1, "Test", "man", 0, 10, "WEST", true, "G1");
       expect(u.sideClass).toBe("blufor");
+      expect((new Unit(2, "X", "man", 0, 10, "OTHER" as never, true, "G1")).sideClass).toBe("unknown");
+      expect((new Unit(3, "Y", "man", 0, 10, "OTHER" as never, true, "G1")).sideColour).toBe("#000000");
     });
 
     it("EAST -> opfor", () => {

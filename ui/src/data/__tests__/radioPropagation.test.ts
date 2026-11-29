@@ -124,4 +124,24 @@ describe("parseAcreSettingsPayload", () => {
     const fromString = parseAcreSettingsPayload('{"terrainLoss":0.25,"signalModel":0}');
     expect(fromObject).toEqual(fromString);
   });
+
+  it("returns undefined on malformed JSON or non-object payloads for both TFAR and ACRE", async () => {
+    const { parseTfarSettingsPayload, extractRadioPropagation } = await import("../radioPropagation");
+    expect(parseTfarSettingsPayload("{bad")).toBeUndefined();
+    expect(parseTfarSettingsPayload([1, 2])).toBeUndefined();
+    expect(parseTfarSettingsPayload(null)).toBeUndefined();
+    expect(parseAcreSettingsPayload("{bad")).toBeUndefined();
+    expect(parseAcreSettingsPayload([1, 2])).toBeUndefined();
+    expect(parseAcreSettingsPayload(null)).toBeUndefined();
+
+    // extractRadioPropagation skips invalid settings payloads without overwriting valid ones
+    const res = extractRadioPropagation([
+      { type: "tfarSettings", payload: "{bad" },
+      { type: "acreSettings", payload: "[]" },
+      { type: "hit" },
+    ]);
+    expect(res.radioPropagation).toBeUndefined();
+    expect(res.acrePropagation).toBeUndefined();
+    expect(res.events).toHaveLength(1);
+  });
 });

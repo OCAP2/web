@@ -98,5 +98,14 @@ describe("ACE/KAT body overlays", () => {
   it("uses a Guedel tube for a non-King airway and a selection outline", () => {
     const overlays = overlaysForMedical([part("head", [{ kind: "airway", name: "Guedeltubus" }])], undefined, "head");
     expect(overlays.map((overlay) => overlay.id)).toEqual(expect.arrayContaining(["guedel", "selected:head"]));
+    expect(overlaysForMedical([], undefined, "body").map((o) => o.id)).toContain("selected:body");
+    const armOverlays = overlaysForMedical([], undefined, "leftarm");
+    expect(armOverlays.map((o) => o.id)).toContain("selected:leftarm");
+    expect(bodyPartFillColor(undefined, 0.5)).toContain("rgba(");
+    expect(bodyPartFillColor(undefined)).toContain("rgba(");
+    expect(bodyPartFillColor({ part: "body", items: [] })).toContain("rgba(");
+    expect(bodyPartFillColor({ part: "body", items: [{ kind: "bandage", name: "Bandage" }] })).toContain("rgba(");
+    expect(bodyPartFillColor({ part: "body", items: [{ kind: "wound", name: "Cut" }] })).toContain("rgba(");
+    expect(bodyPartFillColor({ part: "body", items: [{ kind: "wound", name: "Cut", detail: "bleeding 0.2" }] })).toContain("rgba(");
   });
 });

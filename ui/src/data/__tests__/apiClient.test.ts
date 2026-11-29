@@ -1077,6 +1077,20 @@ describe("ApiClient", () => {
       await expect(promise).rejects.toThrow(ApiError);
     });
 
+    it.each([
+      [{ detail: "corrupt archive", error: "other" }, "corrupt archive"],
+      [{ error: "missing assets" }, "missing assets"],
+      [{}, "400 Bad Request"],
+    ])("reports JSON upload failures for %j", async (body, message) => {
+      const promise = new ApiClient().importMapToolZip(new File(["data"], "test.zip"));
+      expect(lastXhr.setRequestHeader).not.toHaveBeenCalled();
+      lastXhr.status = 400;
+      lastXhr.statusText = "Bad Request";
+      lastXhr.responseText = JSON.stringify(body);
+      lastXhr.onload!();
+      await expect(promise).rejects.toThrow(message);
+    });
+
     it("rejects on network error", async () => {
       setAuthToken("tok");
 
@@ -1097,6 +1111,9 @@ describe("ApiClient", () => {
       const file = new File(["data"], "test.zip");
 
       const promise = client.importMapToolZip(file, onProgress);
+
+      lastXhr.upload.onprogress!({ lengthComputable: false, loaded: 500, total: 0 });
+      expect(onProgress).not.toHaveBeenCalled();
 
       // Simulate progress
       lastXhr.upload.onprogress!({ lengthComputable: true, loaded: 500, total: 1000 });
@@ -1486,5 +1503,30 @@ describe("ApiClient", () => {
         detail: "invalid steamId",
       });
     });
+  });
+});
+
+describe("additional API responses", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("loads recording snapshot sidecars as binary data", async () => {
+    const data = new Uint8Array([1, 2, 3]).buffer;
+    const fetchMock = vi.fn().mockResolvedValue(new Response(data));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ApiClient("/aar/");
+    expect(await client.getPlayerSnapshots("rec one", 17)).toEqual(data);
+    expect(fetchMock).toHaveBeenCalledWith("/aar/data/rec%20one/snapshots/17.pb", expect.anything());
+  });
+
+  it("fetches map tool dependency health", async () => {
+    const health = [{ name: "gdal", status: "ok" }];
+    mockFetchJson(health);
+    expect(await new ApiClient().getMapToolHealth()).toEqual(health);
+  });
+
+  it("passes through password-login transport failures", async () => {
+    const failure = new TypeError("offline");
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(failure));
+    await expect(new ApiClient().passwordLogin("example")).rejects.toBe(failure);
   });
 });

@@ -179,4 +179,12 @@ describe("localInputToIso", () => {
     const result = localInputToIso("2024-06-15T12:00:00");
     expect(result).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}.\d{3}Z$/);
   });
+
+  it("falls back to raw locale code when not in BCP47 map", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2024-06-15T12:00:00Z"));
+    expect(formatDate("2024-06-15T12:00:00Z", "pl")).toBeTruthy();
+    expect(relativeDate("2024-06-15T10:00:00Z", "pl")).toBeTruthy();
+    vi.useRealTimers();
+  });
 });

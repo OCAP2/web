@@ -277,23 +277,27 @@ func gdalPythonPackage(os OSInfo) string {
 
 // detectOS detects the current platform and Linux distribution.
 func detectOS() OSInfo {
-	info := OSInfo{Platform: runtime.GOOS}
-	switch runtime.GOOS {
+	return detectOSFor(runtime.GOOS, "/etc/os-release")
+}
+
+func detectOSFor(goos, osReleasePath string) OSInfo {
+	info := OSInfo{Platform: goos}
+	switch goos {
 	case "darwin":
 		info.Pretty = "macOS"
 	case "windows":
 		info.Pretty = "Windows"
 	case "linux":
-		info.Distro, info.Pretty = detectLinuxDistro()
+		info.Distro, info.Pretty = detectLinuxDistroFrom(osReleasePath)
 	default:
-		info.Pretty = runtime.GOOS
+		info.Pretty = goos
 	}
 	return info
 }
 
-// detectLinuxDistro reads /etc/os-release to determine the distribution.
-func detectLinuxDistro() (string, string) {
-	data, err := os.ReadFile("/etc/os-release")
+// detectLinuxDistroFrom reads an os-release file to determine the distribution.
+func detectLinuxDistroFrom(path string) (string, string) {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", "Linux"
 	}

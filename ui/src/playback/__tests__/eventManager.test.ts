@@ -979,4 +979,152 @@ describe("EventManager", () => {
       expect(mgr.getExplosions().map((e) => e.frameNum)).toEqual([3, 7]);
     });
   });
+
+  describe("EventSideIndex edge cases", () => {
+    it("falls back to chunkSize 300 and ignores out-of-range event frame indices", async () => {
+      const { EventSideIndex } = await import("../eventSides");
+      const index = new EventSideIndex({
+        version: 1,
+        worldName: "Altis",
+        missionName: "m",
+        endFrame: 100,
+        chunkSize: 0,
+        chunkCount: 1,
+        captureDelayMs: 1000,
+        entities: [],
+        events: [
+          { frameNum: -1, type: "hit", victimId: 1, causedById: 2, weapon: "AK", distance: 1 } as never,
+          { frameNum: 500, type: "killed", victimId: 1, causedById: 2, weapon: "AK", distance: 1 } as never,
+        ],
+        markers: [],
+        times: [],
+      });
+      expect([...index.chunkIndices]).toEqual([]);
+
+      const index2 = new EventSideIndex({
+        version: 1,
+        worldName: "Altis",
+        missionName: "m",
+        endFrame: 20,
+        chunkSize: 10,
+        chunkCount: 2,
+        captureDelayMs: 1000,
+        entities: [
+          { id: 1, type: "unit", name: "U1", side: "WEST", startFrame: 0, endFrame: 10, positions: [] } as never,
+          { id: 2, type: "unit", name: "U2", side: "EAST", startFrame: 0, endFrame: 2, positions: [] } as never,
+        ],
+        events: [
+          { frameNum: 5, type: "hit", victimId: 1, causedById: 2, weapon: "AK", distance: 1 } as never,
+          { frameNum: 6, type: "radioTransmission", payload: { unitId: 1, radio: "R", type: "SW", action: "Start", channel: 1, additional: false, frequency: 50, code: "" } } as never,
+          { frameNum: 5, type: "generalEvent", message: "ok" } as never,
+        ],
+        markers: [],
+        times: [],
+      });
+      const chunkEntities = new Map<number, { position: [number, number]; direction: number; alive: 0 | 1 | 2; side?: "WEST" | "EAST" | "GUER" | "CIV" | "VIRTUAL" }[]>();
+      const states: { position: [number, number]; direction: number; alive: 0 | 1 | 2; side?: "WEST" | "EAST" | "GUER" | "CIV" | "VIRTUAL" }[] = [];
+      states[5] = { position: [0, 0], direction: 0, alive: 1, side: "GUER" };
+      chunkEntities.set(1, states);
+      expect(index2.sample(0, { entities: chunkEntities })).toBe(true);
+      expect(index2.sample(0, { entities: chunkEntities })).toBe(false);
+      expect(index2.sideAt(1, 5)).toBe("GUER");
+      expect(index2.sideAt(1, 6)).toBe("WEST");
+      expect(index2.sideAt(2, 5)).toBeUndefined();
+    });
+  });
+
+  describe("Zeus and resolution edge cases", () => {
+    it("covers ZeusCamera/Module sorting, getters, getZeusState filters, getZeusAttributedKiller, and resolveReferences/getKillDeathCounts branches", async () => {
+      const {
+        ZeusEntityEvent,
+        ZeusRemoteControlEvent,
+        ZeusCameraEvent,
+        ZeusPingEvent,
+        ZeusModuleEvent,
+      } = await import("../events/zeusEvents");
+
+      const mgr = new EventManager();
+      mgr.addEvent(new ZeusEntityEvent(10, 1, { curatorId: 5, name: "Zeus5", playerUid: "u5", bodyUnitId: 10 }));
+      mgr.addEvent(new ZeusEntityEvent(10, 2, { curatorId: 6, name: "Zeus6", playerUid: "u6", bodyUnitId: -1 }));
+      mgr.addEvent(new ZeusPingEvent(5, 3, { curatorId: 5, unitId: 10, name: "B", side: "WEST", x: 1, y: 2 }));
+      // Out-of-order ZeusCameraEvent & ZeusModuleEvent cover sorting comparators (97, 126)
+      mgr.addEvent(new ZeusCameraEvent(20, 4, { curatorId: 5, x: 50, y: 60, dir: 0, fov: 0.7 }));
+      mgr.addEvent(new ZeusCameraEvent(15, 5, { curatorId: 5, x: 10, y: 20, dir: 0, fov: 0.7 }));
+      mgr.addEvent(new ZeusModuleEvent(25, 6, { curatorId: 5, displayName: "M2", className: "c2", x: 1, y: 2 }));
+      mgr.addEvent(new ZeusModuleEvent(12, 7, { curatorId: 5, displayName: "M1", className: "c1", x: 1, y: 2 }));
+
+      expect(mgr.getZeusPings()).toHaveLength(1);
+      expect(mgr.getZeusEntities().map((z) => z.curatorId)).toEqual([5, 6]);
+
+      // Remote control events for different curators, missing playerName, wrong unitId leave, and future frame break
+      mgr.addEvent(new ZeusRemoteControlEvent(12, 8, { curatorId: 6, unitId: 20, active: true }));
+      mgr.addEvent(new ZeusRemoteControlEvent(13, 9, { curatorId: 5, unitId: 11, active: true }));
+      mgr.addEvent(new ZeusRemoteControlEvent(14, 10, { curatorId: 5, unitId: 99, active: false }));
+      mgr.addEvent(new ZeusRemoteControlEvent(16, 11, { curatorId: 5, unitId: 11, active: false }));
+
+      // No remote control or camera at frame 10 -> getZeusState returns null (348)
+      expect(mgr.getZeusState(5, 10)).toBeNull();
+      // Camera series missing for curator 6 at frame 11 (before remote control at 12) -> null (332 false)
+      expect(mgr.getZeusState(6, 11)).toBeNull();
+      // Frame 13: curator 5 controls unit 11 (playerName fallback = "Zeus5") while camera 15 > 13 (335 false)
+      expect(mgr.getZeusState(5, 13)?.controllingName).toBe("Zeus5");
+      // Frame 20: skips active=false for unitId 99 (line 324 false), releases unitId 11 at frame 16 (line 324 true)
+      expect(mgr.getZeusState(5, 20)?.controllingUnitId).toBeNull();
+      // getZeusAttributedKiller skips curatorId 5 before startFrame 10 (line 387), skips frame > 5 (line 400)
+      expect(mgr.getZeusAttributedKiller(10, 5)).toBeNull();
+
+      // resolveReferences + getKillDeathCounts with missing causer, vehicle causer, missing zeus entity, self vehicle kill, and Zeus team kill + vehicle kill
+      const entities = new EntityManager();
+      entities.addEntity(unitDef({ id: 5, side: "VIRTUAL", name: "Zeus5", type: "zeus" }));
+      entities.addEntity(unitDef({ id: 10, side: "WEST", name: "Body" }));
+      entities.addEntity(unitDef({ id: 11, side: "WEST", name: "Possessed" }));
+      entities.addEntity(unitDef({ id: 12, side: "WEST", name: "Friendly" }));
+      entities.addEntity({
+        id: 200,
+        groupName: "",
+        isPlayer: false,
+        type: "car",
+        name: "Car",
+        side: "WEST",
+        startFrame: 0,
+        endFrame: 30,
+        positions: [{ position: [0, 0], direction: 0, alive: 1 }],
+      });
+      entities.addEntity({
+        id: 201,
+        groupName: "",
+        isPlayer: false,
+        type: "car",
+        name: "TargetCar",
+        side: "EAST",
+        startFrame: 0,
+        endFrame: 30,
+        positions: [{ position: [0, 0], direction: 0, alive: 1 }],
+      });
+
+      // Missing causer 999 & vehicle causer 200
+      mgr.addEvent(new HitKilledEvent(18, "hit", 1, 12, 999, 5, "AK"));
+      mgr.addEvent(new HitKilledEvent(18, "hit", 2, 12, 200, 5, "MG"));
+      // Curator 6 (not in entities!) team-kills / kills via unit 20 (missing causer in entities? no, unit 20 absent from EntityManager -> wait, unit 11 controlled by 99? Let's bind curator 99 to unit 10 after remove? Actually test curator 6 not in entities!):
+      entities.addEntity(unitDef({ id: 20, side: "EAST", name: "Unit20" }));
+      // Curator 6 (absent from EntityManager!) kills unit 12 via unit 20 (covers line 479 false)
+      mgr.addEvent(new HitKilledEvent(18, "killed", 3, 12, 20, 5, "AK"));
+      // Friendly fire by Zeus 5 via possessed unit 11 killing unit 12 (WEST == WEST -> zeus.teamKillCount++ & teamKills map 481/541)
+      mgr.addEvent(new HitKilledEvent(13, "killed", 4, 12, 11, 5, "M4"));
+      // Self-kill on a vehicle (victimId === causedById === 200) -> line 518 false
+      const selfVehKill = new HitKilledEvent(19, "killed", 5, 200, 200, 0, "Crash");
+      selfVehKill.victimIsVehicle = true;
+      mgr.addEvent(selfVehKill);
+      // Vehicle kill by Zeus 5 via unit 11 -> line 521/522
+      const zeusVehKill = new HitKilledEvent(13, "killed", 6, 201, 11, 5, "AT");
+      zeusVehKill.victimIsVehicle = true;
+      mgr.addEvent(zeusVehKill);
+
+      mgr.resolveReferences(entities);
+      const counts = mgr.getKillDeathCounts(25);
+      expect(counts.teamKills.get(5)).toBe(1);
+      expect(counts.vehicleKills.get(5)).toBe(1);
+      expect((entities.getEntity(5) as Unit).teamKillCount).toBe(1);
+    });
+  });
 });

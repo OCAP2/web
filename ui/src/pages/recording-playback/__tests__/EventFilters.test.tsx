@@ -259,5 +259,9 @@ describe("EventFilters - active indicator", () => {
     fireEvent.click(screen.getByText("Hits"));
     // Panel still open, both conditions true.
     expect(btn?.className).toMatch(/_filterBtnActive_/);
+
+    // Pointer down outside closes panel via useClickOutside
+    fireEvent.pointerDown(document.body);
+    expect(screen.queryByText("Hits")).toBeNull();
   });
 });

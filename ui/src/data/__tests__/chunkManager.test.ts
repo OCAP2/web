@@ -361,5 +361,19 @@ describe("ChunkManager", () => {
       // After clear, accessing getChunkForFrame without manifest throws
       expect(() => cm.getChunkForFrame(0)).toThrow(/manifest not loaded/);
     });
+
+    it("falls back to chunkSize 300 when manifest.chunkSize is 0 and clears prefetchingChunk on prefetch failure", async () => {
+      decoder = makeDecoder(makeManifest({ chunkSize: 0, endFrame: 500, chunkCount: 2 }));
+      api.getChunk
+        .mockResolvedValueOnce(new ArrayBuffer(8))
+        .mockRejectedValueOnce(new Error("prefetch fail"));
+      cm = new ChunkManager(decoder, api);
+      await cm.loadManifest("op_mission");
+
+      // Frame 250 >= 80% of fallback chunkSize 300 -> prefetches chunk 1 which rejects & resets prefetchingChunk
+      await cm.ensureLoaded(250);
+      await vi.waitFor(() => expect(api.getChunk).toHaveBeenCalledTimes(2));
+      expect(cm.getChunkForFrame(0)).not.toBeNull();
+    });
   });
 });

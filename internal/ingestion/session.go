@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -1065,16 +1066,18 @@ func (s *Session) WriteJSONGz(dataDir string) (string, error) {
 	return filename, s.WriteJSONGzNamed(dataDir, filename)
 }
 
+var newGzipWriter = func(w io.Writer) io.WriteCloser { return gzip.NewWriter(w) }
+
 // WriteJSONGzNamed uses the same storage key as the v2 recording and DB row.
 func (s *Session) WriteJSONGzNamed(dataDir, filename string) error {
 	outPath := filepath.Join(dataDir, filename+".json.gz")
-	f, err := os.CreateTemp(dataDir, ".stream-json-*")
+	f, err := createTempFile(dataDir, ".stream-json-*")
 	if err != nil {
 		return fmt.Errorf("create file: %w", err)
 	}
 	defer os.Remove(f.Name())
 
-	gw := gzip.NewWriter(f)
+	gw := newGzipWriter(f)
 	encodeErr := json.NewEncoder(gw).Encode(s.ToV1JSON())
 	gzipErr := gw.Close()
 	fileErr := f.Close()
@@ -1089,7 +1092,7 @@ func (s *Session) WriteJSONGzNamed(dataDir, filename string) error {
 		return fmt.Errorf("close file: %w", fileErr)
 	}
 	// os.CreateTemp creates files as 0600; match the permissions of uploaded recordings.
-	if err := os.Chmod(f.Name(), 0644); err != nil {
+	if err := chmodFile(f.Name(), 0644); err != nil {
 		return fmt.Errorf("chmod file: %w", err)
 	}
 

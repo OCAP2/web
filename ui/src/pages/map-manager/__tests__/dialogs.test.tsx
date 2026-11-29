@@ -239,6 +239,28 @@ describe("ImportDialog", () => {
     fireEvent.dragOver(dropZone!);
     fireEvent.dragLeave(dropZone!);
   });
+
+  it("closes via header X button, stops propagation on grad_meh link, and triggers file input on dropzone click", () => {
+    const onClose = vi.fn();
+    const { container } = render(() => (
+      <I18nProvider locale="en">
+        <ImportDialog onImport={() => {}} onClose={onClose} uploading={false} uploadProgress={0} uploadError={null} />
+      </I18nProvider>
+    ));
+    const input = container.querySelector("input[type='file']") as HTMLInputElement;
+    const clickSpy = vi.spyOn(input, "click");
+    const dropZone = container.querySelector('[class*="dropZone"]')!;
+    fireEvent.click(dropZone);
+    expect(clickSpy).toHaveBeenCalled();
+
+    const link = container.querySelector("a[href*='grad_meh']") as HTMLAnchorElement;
+    fireEvent.click(link);
+    expect(onClose).not.toHaveBeenCalled();
+
+    const closeBtn = container.querySelector('[class*="closeBtn"]') as HTMLElement;
+    fireEvent.click(closeBtn);
+    expect(onClose).toHaveBeenCalled();
+  });
 });
 
 // ─── DeleteConfirm ───

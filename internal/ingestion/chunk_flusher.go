@@ -2,6 +2,7 @@ package ingestion
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -177,8 +178,19 @@ func (cf *ChunkFlusher) writeChunk(chunk *pbv2.Chunk) error {
 	return writeAtomic(cf.chunkPath(chunk.Index), data)
 }
 
+type tempWriteCloser interface {
+	io.Writer
+	io.Closer
+	Name() string
+}
+
+var (
+	createTempFile = func(dir, pattern string) (tempWriteCloser, error) { return os.CreateTemp(dir, pattern) }
+	chmodFile      = os.Chmod
+)
+
 func writeAtomic(path string, data []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".stream-*")
+	f, err := createTempFile(filepath.Dir(path), ".stream-*")
 	if err != nil {
 		return err
 	}
@@ -192,7 +204,7 @@ func writeAtomic(path string, data []byte) error {
 		return closeErr
 	}
 	// os.CreateTemp creates files as 0600; match the permissions of uploaded recordings.
-	if err := os.Chmod(f.Name(), 0644); err != nil {
+	if err := chmodFile(f.Name(), 0644); err != nil {
 		return err
 	}
 	return os.Rename(f.Name(), path)

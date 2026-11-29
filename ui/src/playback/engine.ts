@@ -1,6 +1,6 @@
 import { createSignal, type Accessor } from "solid-js";
 
-import type { EntityState, Manifest, EventDef, Side, WorldConfig } from "../data/types";
+import type { EntityState, Manifest, EventDef, CounterEventDef, Side, WorldConfig } from "../data/types";
 import type { ArmaCoord } from "../utils/coordinates";
 import {
   resolveAcrePropagation,
@@ -852,38 +852,36 @@ export class PlaybackEngine {
       const zeus = this.eventManager.getZeusState(entity.id, frame);
       if (!zeus) continue;
 
-      let position = snapshots.get(entity.id)?.position;
-      let direction = snapshots.get(entity.id)?.direction ?? 0;
+      const controllingUnitId = zeus.controllingUnitId ?? undefined;
+      const host = controllingUnitId === undefined ? undefined : snapshots.get(controllingUnitId);
+      let position: ArmaCoord;
+      let direction: number;
       let side = zeus.side;
       let name = entity.name;
       let fov: number | undefined;
       let pitch: number | undefined;
-      let controllingUnitId: number | undefined;
 
-      if (zeus.controllingUnitId !== null) {
-        const host = snapshots.get(zeus.controllingUnitId);
-        const hostEntity = this.entityManager.getEntity(zeus.controllingUnitId);
-        if (!host && !zeus.camera) continue;
-        if (host) {
-          position = host.position;
-          direction = host.direction;
-          if (host.side) side = host.side;
-        } else if (zeus.camera) {
-          position = [zeus.camera.x, zeus.camera.y];
-          direction = zeus.camera.dir;
-        }
-        const hostName = host?.name ?? (hostEntity instanceof Unit ? hostEntity.name : null);
-        const hostType = hostEntity instanceof Unit ? hostEntity.roleAtFrame(frame) : "";
-        name = hostName ? formatZeusOccupancyName(entity.name, hostName, hostType) : entity.name;
-        controllingUnitId = zeus.controllingUnitId;
+      if (host) {
+        position = host.position;
+        direction = host.direction;
+        side = host.side || zeus.side;
       } else if (zeus.camera) {
         position = [zeus.camera.x, zeus.camera.y];
         direction = zeus.camera.dir;
-        fov = zeus.camera.fov;
-        pitch = zeus.camera.pitch;
+        if (controllingUnitId === undefined) {
+          fov = zeus.camera.fov;
+          pitch = zeus.camera.pitch;
+        }
+      } else {
+        continue;
       }
 
-      if (!position) continue;
+      if (controllingUnitId !== undefined) {
+        const hostEntity = this.entityManager.getEntity(controllingUnitId);
+        const hostName = host?.name ?? (hostEntity instanceof Unit ? hostEntity.name : null);
+        const hostType = hostEntity instanceof Unit ? hostEntity.roleAtFrame(frame) : "";
+        if (hostName) name = formatZeusOccupancyName(entity.name, hostName, hostType);
+      }
 
       snapshots.set(entity.id, {
         id: entity.id,
@@ -908,7 +906,7 @@ export class PlaybackEngine {
 
   private buildCounterState(eventDefs: EventDef[]): void {
     const counterEvents = eventDefs.filter(
-      (e) =>
+      (e): e is EventDef & CounterEventDef =>
         e.type === "respawnTickets" ||
         e.type === "counterInit" ||
         e.type === "counterSet",
@@ -925,24 +923,18 @@ export class PlaybackEngine {
       [];
 
     for (const def of counterEvents) {
-      if (
-        def.type === "respawnTickets" ||
-        def.type === "counterInit" ||
-        def.type === "counterSet"
-      ) {
-        // data is an array of alternating side values
-        // Build values from the data array
-        const values: Record<string, number> = {};
-        const data = def.data;
-        // Assume data is pairs of [sideIndex, value] or just an array of values per side
-        // For simplicity, store as indexed values
-        for (let i = 0; i < data.length; i++) {
-          const key = String(i);
-          values[key] = data[i];
-          sides.add(key);
-        }
-        events.push({ frameNum: def.frameNum, values });
+      // data is an array of alternating side values
+      // Build values from the data array
+      const values: Record<string, number> = {};
+      const data = def.data;
+      // Assume data is pairs of [sideIndex, value] or just an array of values per side
+      // For simplicity, store as indexed values
+      for (let i = 0; i < data.length; i++) {
+        const key = String(i);
+        values[key] = data[i];
+        sides.add(key);
       }
+      events.push({ frameNum: def.frameNum, values });
     }
 
     // Sort events by frame
