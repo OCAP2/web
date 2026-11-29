@@ -1,4 +1,29 @@
-@import url('https://fonts.googleapis.com/css?family=Roboto:400,500,700');
+@font-face {
+  font-family: 'Inter';
+  src: url('../assets/fonts/Inter.woff2') format('woff2');
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  size-adjust: 94%;
+}
+
+@font-face {
+  font-family: 'Urbanist';
+  src: url('../assets/fonts/Urbanist.woff2') format('woff2');
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Fira Code';
+  src: url('../assets/fonts/FiraCode-VF.woff2') format('woff2');
+  font-style: normal;
+  font-weight: 300 700;
+  font-display: swap;
+  font-feature-settings: 'calt' off;
+  size-adjust: 97.5%;
+}
 
 /* ==========================================================================
    Reset & Base Styles
@@ -16,7 +41,7 @@ body {
   height: 100%;
   margin: 0;
   padding: 0;
-  font-family: Roboto, Arial, sans-serif;
+  font-family: var(--font-body);
   color: var(--text-primary);
   overflow: hidden;
   cursor: default;

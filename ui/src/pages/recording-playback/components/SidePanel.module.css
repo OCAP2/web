@@ -13,12 +13,12 @@
 
 .panel {
   position: absolute;
-  top: 56px;
+  top: calc(var(--pb-top-height) + 8px);
   left: 8px;
   bottom: calc(var(--pb-bottom-height, 90px) + 8px);
   /* Width moves when the FPS tab widens the panel. */
   transition: bottom 0.15s ease, width 0.2s ease;
-  width: var(--pb-panel-width, 420px);
+  width: var(--pb-panel-width);
   display: flex;
   flex-direction: column;
   background: var(--bg-panel);
@@ -36,15 +36,10 @@
 
 .tabs {
   display: flex;
+  flex-wrap: wrap;
   border-bottom: var(--border-subtle);
   padding: 0 4px;
   flex-shrink: 0;
-  /* The panel is 420px (wider only on the FPS tab) and the row has to hold
-     every tab inside it. 420px fits every English label in full; a longer
-     translation can still run out of room, and without this the row would
-     overflow and clip the last tab at the panel's rounded edge rather than
-     adapting to fit. */
-  overflow: hidden;
 }
 
 .tab {
@@ -52,12 +47,8 @@
   align-items: center;
   justify-content: center;
   gap: 5px;
-  /* Each tab starts at its own label's width and the spare room is shared
-     out, so a short label such as FPS does not hold space a longer one needs.
-     When a translation does not fit, `min-width: 0` lets the label ellipsis
-     instead of forcing the row wider than its container. */
-  flex: 1 1 auto;
-  min-width: 0;
+  flex: 1 0 auto;
+  max-width: 100%;
   padding: 8px 6px;
   border: none;
   border-bottom: 2px solid transparent;
@@ -71,8 +62,6 @@
   position: relative;
 }
 
-/* The icon is the tab's only always-legible identifier, so it never gets
-   squeezed -- the label gives up room first. */
 .tab > svg {
   flex-shrink: 0;
 }
@@ -84,19 +73,12 @@
 .tabActive {
   border-bottom-color: var(--accent-primary);
   color: var(--text-primary);
-  /* The tab you are on always reads in full; the others give up their share
-     first. This is what keeps a long label in German or Russian legible where
-     equal shares alone would truncate every tab including the current one. */
-  flex-shrink: 0;
 }
 
 .tabLabel {
   font-size: var(--font-size-md);
-  /* Truncate rather than push the row wider. The full text stays reachable
-     through the button's title tooltip. */
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .tabBadge {

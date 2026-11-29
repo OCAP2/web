@@ -27,8 +27,9 @@
   --bg-surface-hover: #1a2332;
 
   /* ── Fonts ── */
-  --font-mono: 'JetBrains Mono', monospace;
-  --font-heading: 'Outfit', sans-serif;
+  --font-body: 'Inter', Arial, sans-serif;
+  --font-mono: 'Fira Code', monospace;
+  --font-heading: 'Urbanist', var(--font-body);
 
   /* ── Font sizes (rem-based, 1rem = 16px root) ── */
   --font-size-body: 0.875rem;   /* 14px — default body text size */
@@ -82,5 +83,11 @@
   /* ── Playback layout ── */
   --pb-top-height: 48px;
   --pb-bottom-height: 94px;
-  --pb-panel-width: 420px;
+  --pb-panel-default-width: 32.5rem;
+  --pb-panel-available-width: calc(100vw - 3rem);
+  --pb-panel-width: min(var(--pb-panel-default-width), var(--pb-panel-available-width));
+}
+
+@media (max-width: 64rem) {
+  :root { --pb-top-height: 92px; }
 }

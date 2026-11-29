@@ -1,7 +1,7 @@
 /* ─── ViewSettings ─── */
 
 .settingsBtn {
-  width: 36px;
+  width: var(--pb-action-size, 36px);
   height: 36px;
   border-radius: var(--radius-md);
   background: var(--bg-interactive);

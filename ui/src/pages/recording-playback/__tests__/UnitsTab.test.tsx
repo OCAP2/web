@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { render, screen, cleanup, fireEvent } from "@solidjs/testing-library";
+import { render, screen, cleanup, fireEvent, within } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
 import { UnitsTab } from "../components/UnitsTab";
 import {
@@ -40,6 +40,63 @@ describe("UnitsTab", () => {
     // CIV tab should NOT exist since there are no CIV units
     expect(screen.queryByText("CIV")).toBeNull();
     expect(screen.queryByText("VIRTUAL")).toBeNull();
+  });
+
+  it("shows live faction counts as units die, spawn late, or the playhead rewinds", () => {
+    const { engine, renderer } = createTestEngine();
+    const alive = { position: [100, 200] as [number, number], direction: 0, alive: 1 } as const;
+    engine.loadRecording(makeManifest([
+      unitDef({ id: 1, name: "NATO 1", positions: [alive, { ...alive, alive: 0 }] }),
+      unitDef({ id: 2, name: "CSAT 1", side: "EAST", startFrame: 1, positions: [alive] }),
+    ]));
+
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <UnitsTab />
+      </TestProviders>
+    ));
+
+    const blufor = within(screen.getByText("BLUFOR").closest("button")!);
+    const opfor = within(screen.getByText("OPFOR").closest("button")!);
+    expect(blufor.getByTitle("Alive: 1").textContent).toBe("1");
+    expect(opfor.getByTitle("Alive: 0").textContent).toBe("0");
+
+    engine.seekTo(1);
+    expect(blufor.getByTitle("Alive: 0").textContent).toBe("0");
+    expect(opfor.getByTitle("Alive: 1").textContent).toBe("1");
+
+    engine.seekTo(0);
+    expect(blufor.getByTitle("Alive: 1").textContent).toBe("1");
+    expect(opfor.getByTitle("Alive: 0").textContent).toBe("0");
+  });
+
+  it("moves a unit and its count to a faction that only appears after a side change", () => {
+    const { engine, renderer } = createTestEngine();
+    engine.loadRecording(makeManifest([unitDef({
+      name: "Switching unit",
+      positions: [
+        { position: [100, 200], direction: 0, alive: 1 },
+        { position: [100, 200], direction: 0, alive: 1, side: "GUER" },
+      ],
+    })]));
+
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <UnitsTab />
+      </TestProviders>
+    ));
+
+    expect(screen.queryByText("IND")).toBeNull();
+    engine.seekTo(1);
+    const ind = screen.getByText("IND").closest("button")!;
+    expect(within(ind).getByTitle("Alive: 1").textContent).toBe("1");
+    expect(screen.queryByText("Switching unit")).toBeNull();
+    fireEvent.click(ind);
+    expect(screen.getByText("Switching unit")).toBeTruthy();
+
+    engine.seekTo(0);
+    expect(screen.queryByText("IND")).toBeNull();
+    expect(screen.getByText("Switching unit")).toBeTruthy();
   });
 
   it("lists Zeus entities under VIRTUAL", () => {
