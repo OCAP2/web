@@ -421,6 +421,9 @@ func (r *RepoOperation) migrateDecodeFilenames(version int) error {
 		renames = append(renames, rename{id: id, oldName: oldName, newName: newName})
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("v%d rows: %w", version, err)
+	}
 
 	tx, err := dbBegin(r.db)
 	if err != nil {
