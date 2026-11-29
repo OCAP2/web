@@ -63,11 +63,10 @@ interface Size {
   height: number;
 }
 
-function createElementSize(element: Accessor<HTMLElement | undefined>): Accessor<Size> {
+function createElementSize(element: Accessor<HTMLElement>): Accessor<Size> {
   const [size, setSize] = createSignal<Size>(DEFAULT_SIZE);
   onMount(() => {
     const el = element();
-    if (!el) return;
     const measure = () => {
       const rect = el.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) setSize({ width: rect.width, height: rect.height });
@@ -114,7 +113,7 @@ interface ChartPaneProps {
 }
 
 function ChartPane(props: ChartPaneProps): JSX.Element {
-  let container: HTMLDivElement | undefined;
+  let container!: HTMLDivElement;
   const size = createElementSize(() => container);
   const gradientId = createUniqueId();
 
@@ -202,7 +201,7 @@ function ChartPane(props: ChartPaneProps): JSX.Element {
   });
 
   return (
-    <div ref={container} class={styles.pane}>
+    <div ref={(el) => { container = el; }} class={styles.pane}>
       <svg
         class={styles.paneSvg}
         width={size().width}
@@ -357,8 +356,8 @@ function ChartPane(props: ChartPaneProps): JSX.Element {
         <Show when={props.hoverFrame !== null}>
           <line
             class={styles.crosshair}
-            x1={x(props.hoverFrame ?? 0)}
-            x2={x(props.hoverFrame ?? 0)}
+            x1={x(props.hoverFrame!)}
+            x2={x(props.hoverFrame!)}
             y1={plotTop}
             y2={plotBottom()}
           />
@@ -447,8 +446,7 @@ export function FpsTab(): JSX.Element {
   const populationAt = (frame: number): PopulationSample | undefined => {
     const samples = population();
     if (!samples) return undefined;
-    const index = nearestIndex(populationFramesList(), frame);
-    return index < 0 ? undefined : samples[index];
+    return samples[nearestIndex(populationFramesList(), frame)];
   };
   const populationByFrame = createMemo(
     () => new Map((population() ?? []).map((sample) => [sample.frame, sample])),
@@ -466,7 +464,7 @@ export function FpsTab(): JSX.Element {
 
   const [hoverFrame, setHoverFrame] = createSignal<number | null>(null);
   const [hoverX, setHoverX] = createSignal(0);
-  let chartBody: HTMLDivElement | undefined;
+  let chartBody!: HTMLDivElement;
   const bodySize = createElementSize(() => chartBody);
 
   const snap = (frame: number): number => {
@@ -633,7 +631,7 @@ export function FpsTab(): JSX.Element {
         </Show>
 
         <div class={styles.chartCard}>
-          <div ref={chartBody} class={styles.chartBody} onPointerLeave={() => onHover(null, 0)}>
+          <div ref={(el) => { chartBody = el; }} class={styles.chartBody} onPointerLeave={() => onHover(null, 0)}>
             <Show when={hasFps()}>
               <div class={styles.paneHeader}>
                 <span class={styles.paneTitle}>{t("server_fps")}</span>
@@ -662,15 +660,11 @@ export function FpsTab(): JSX.Element {
                     { from: 0, to: FPS_CRITICAL, color: CRITICAL_COLOR },
                     { from: FPS_CRITICAL, to: FPS_LOW, color: LOW_COLOR },
                   ]}
-                  marker={
-                    minimum()
-                      ? {
-                        frame: minimum()!.frame,
-                        value: minimum()!.fps,
-                        label: `${t("minimum")} ${formatFps(minimum()!.fps)}`,
-                      }
-                      : null
-                  }
+                  marker={{
+                    frame: minimum()!.frame,
+                    value: minimum()!.fps,
+                    label: `${t("minimum")} ${formatFps(minimum()!.fps)}`,
+                  }}
                   hoverFrame={hoverFrame()}
                   playheadFrame={engine.currentFrame()}
                   snap={snap}

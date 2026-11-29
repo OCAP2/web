@@ -26,7 +26,7 @@ func testDeps(t *testing.T, repo *server.RepoOperation, dataDir string) (deps, *
 		loadSettings: func() (server.Setting, error) {
 			return server.Setting{DB: "ignored", Data: dataDir}, nil
 		},
-		newRepo: func(_ string) (*server.RepoOperation, error) {
+		newRepo: func(_ string) (convertRepo, error) {
 			return repo, nil
 		},
 		stdout: &stdout,
@@ -396,7 +396,7 @@ func TestRun_SettingsLoadError(t *testing.T) {
 		loadSettings: func() (server.Setting, error) {
 			return server.Setting{}, errors.New("settings file not found")
 		},
-		newRepo: func(_ string) (*server.RepoOperation, error) {
+		newRepo: func(_ string) (convertRepo, error) {
 			return nil, nil
 		},
 		stdout: &stdout,
@@ -415,7 +415,7 @@ func TestRun_RepoCreationError(t *testing.T) {
 		loadSettings: func() (server.Setting, error) {
 			return server.Setting{DB: "test.db", Data: "data"}, nil
 		},
-		newRepo: func(_ string) (*server.RepoOperation, error) {
+		newRepo: func(_ string) (convertRepo, error) {
 			return nil, errors.New("cannot open database")
 		},
 		stdout: &stdout,
@@ -480,3 +480,106 @@ func TestRun_All_WithError(t *testing.T) {
 
 // Verify *server.RepoOperation satisfies conversion.OperationRepo
 var _ conversion.OperationRepo = (*server.RepoOperation)(nil)
+
+type errConvertRepo struct {
+	convertRepo
+	selectErr       error
+	selectAllErr    error
+	updateFormatErr error
+}
+
+func (e *errConvertRepo) Select(ctx context.Context, filter server.Filter) ([]server.Operation, error) {
+	if e.selectErr != nil {
+		return nil, e.selectErr
+	}
+	return e.convertRepo.Select(ctx, filter)
+}
+
+func (e *errConvertRepo) SelectAll(ctx context.Context) ([]server.Operation, error) {
+	if e.selectAllErr != nil {
+		return nil, e.selectAllErr
+	}
+	return e.convertRepo.SelectAll(ctx)
+}
+
+func (e *errConvertRepo) UpdateStorageFormat(ctx context.Context, id int64, format string) error {
+	if e.updateFormatErr != nil {
+		return e.updateFormatErr
+	}
+	return e.convertRepo.UpdateStorageFormat(ctx, id, format)
+}
+
+func TestRun_Status_Error(t *testing.T) {
+	repo, _ := newTempRepo(t)
+	d, _, stderr := testDeps(t, repo, t.TempDir())
+	d.newRepo = func(_ string) (convertRepo, error) {
+		return &errConvertRepo{convertRepo: repo, selectErr: errors.New("select failed")}, nil
+	}
+
+	code := run([]string{"--status"}, d)
+	assert.Equal(t, 1, code)
+	assert.Contains(t, stderr.String(), "select failed")
+}
+
+func TestRun_SetFormat_UpdateErrorAndStatusError(t *testing.T) {
+	repo, _ := newTempRepo(t)
+	d1, _, stderr1 := testDeps(t, repo, t.TempDir())
+	d1.newRepo = func(_ string) (convertRepo, error) {
+		return &errConvertRepo{convertRepo: repo, updateFormatErr: errors.New("update failed")}, nil
+	}
+	assert.Equal(t, 1, run([]string{"--set-format", "protobuf", "--id", "1"}, d1))
+	assert.Contains(t, stderr1.String(), "update failed")
+
+	d2, _, stderr2 := testDeps(t, repo, t.TempDir())
+	d2.newRepo = func(_ string) (convertRepo, error) {
+		return &errConvertRepo{convertRepo: repo, selectErr: errors.New("status after update failed")}, nil
+	}
+	assert.Equal(t, 1, run([]string{"--set-format", "protobuf", "--id", "1"}, d2))
+	assert.Contains(t, stderr2.String(), "status after update failed")
+}
+
+func TestRun_All_SelectErrorAndStatusError(t *testing.T) {
+	repo, _ := newTempRepo(t)
+	d1, _, stderr1 := testDeps(t, repo, t.TempDir())
+	d1.newRepo = func(_ string) (convertRepo, error) {
+		return &errConvertRepo{convertRepo: repo, selectAllErr: errors.New("select all failed")}, nil
+	}
+	assert.Equal(t, 1, run([]string{"--all"}, d1))
+	assert.Contains(t, stderr1.String(), "select all failed")
+
+	d2, _, stderr2 := testDeps(t, repo, t.TempDir())
+	d2.newRepo = func(_ string) (convertRepo, error) {
+		return &errConvertRepo{convertRepo: repo, selectErr: errors.New("status after all failed")}, nil
+	}
+	assert.Equal(t, 1, run([]string{"--all"}, d2))
+	assert.Contains(t, stderr2.String(), "status after all failed")
+}
+
+func TestConvertSingleFile_ExistingOpError(t *testing.T) {
+	repo, dir := newTempRepo(t)
+	ctx := context.Background()
+	require.NoError(t, repo.Store(ctx, &server.Operation{
+		WorldName:   "altis",
+		MissionName: "Missing",
+		Filename:    "missing_file",
+		Date:        "2026-01-01",
+	}))
+
+	err := convertSingleFile(ctx, repo, filepath.Join(dir, "missing_file.json.gz"), dir, 300)
+	assert.Error(t, err)
+}
+
+func TestDefaultDeps_NewRepo(t *testing.T) {
+	d := defaultDeps()
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	r, err := d.newRepo(dbPath)
+	require.NoError(t, err)
+	require.NotNil(t, r)
+	if closer, ok := r.(interface{ Close() error }); ok {
+		assert.NoError(t, closer.Close())
+	}
+}
+
+func TestRun_EntryPoint(t *testing.T) {
+	assert.Equal(t, 2, Run([]string{"--unknown-flag-for-test"}))
+}

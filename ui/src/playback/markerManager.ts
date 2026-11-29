@@ -54,7 +54,7 @@ export function parseMarkerPosition(
       );
       return {
         frameNum,
-        position: linePoints[0] ?? [0, 0],
+        position: linePoints[0],
         direction,
         alpha,
         linePoints,
@@ -417,27 +417,8 @@ export class MarkerManager {
       );
 
       if (posIndex >= 0) {
-        // Skip blacklisted player markers
-        if (this.isBlacklisted(tracked.def.player)) {
-          if (tracked.handle) {
-            this.renderer.removeBriefingMarker(tracked.handle);
-            tracked.handle = null;
-            tracked.lastPosIndex = -1;
-            tracked.lastInterpFrame = -1;
-          }
-          continue;
-        }
-
-        // Skip markers that don't match the active side filter
-        if (!this.matchesSideFilter(tracked.def.side)) {
-          if (tracked.handle) {
-            this.renderer.removeBriefingMarker(tracked.handle);
-            tracked.handle = null;
-            tracked.lastPosIndex = -1;
-            tracked.lastInterpFrame = -1;
-          }
-          continue;
-        }
+        if (this.isBlacklisted(tracked.def.player)) continue;
+        if (!this.matchesSideFilter(tracked.def.side)) continue;
 
         // For projectile markers with a next keyframe, interpolate every frame.
         // Other markers skip update when the keyframe index hasn't changed.
@@ -456,8 +437,7 @@ export class MarkerManager {
         ) {
           const a = parseMarkerPosition(tracked.def.positions[posIndex]);
           const b = parseMarkerPosition(tracked.def.positions[posIndex + 1]);
-          const span = b.frameNum - a.frameNum;
-          const t = span > 0 ? (frame - a.frameNum) / span : 1;
+          const t = (frame - a.frameNum) / (b.frameNum - a.frameNum);
           parsed = lerpMarkerPosition(a, b, Math.min(1, Math.max(0, t)));
         } else {
           parsed = parseMarkerPosition(tracked.def.positions[posIndex]);

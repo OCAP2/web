@@ -6,7 +6,7 @@ import {
 } from "../../../data/radioPropagation";
 import { makeFlatDem, type DemGrid } from "../demGrid";
 import { inTfarRange, marchCoverage } from "../tfarCoverage";
-import { inAcreRange, marchAcreCoverage, acreDiffractionLoss } from "../acreCoverage";
+import { inAcreRange, marchAcreCoverage, acreDiffractionLoss, ituKnifeEdge } from "../acreCoverage";
 
 function makeRidgeDem(
   worldSize: number,
@@ -206,5 +206,32 @@ describe("marchAcreCoverage", () => {
     const south = verts.reduce((best, v) => (v[1] < best[1] ? v : best));
     expect(north[1] - origin[1]).toBeLessThan(origin[1] - south[1]);
     expect(origin[1] - south[1]).toBeGreaterThan(4500);
+  });
+
+  it("covers knife-edge, diffraction, and acreCanReach edge cases", () => {
+    const dem = makeFlatDem(1000, 10, 50);
+    // ituKnifeEdge invalid/zero args & below 6 dB
+    expect(ituKnifeEdge(0, 0, 1, 1)).toBe(0);
+    expect(ituKnifeEdge(0, 1, 0, 1)).toBe(0);
+    expect(ituKnifeEdge(0, 1, 1, 0)).toBe(0);
+    expect(ituKnifeEdge(-5, 1, 1, Number.POSITIVE_INFINITY)).toBe(0);
+    expect(ituKnifeEdge(100, 1, 1, 1)).toBe(0); // a < 6
+
+    // acreDiffractionLoss zero distance & short distance (< 4 samples)
+    expect(acreDiffractionLoss(dem, 10, 10, 10, 10, 10, 10, 60)).toBe(0);
+    expect(acreDiffractionLoss(dem, 10, 10, 10, 20, 10, 10, 60)).toBe(0);
+
+    // inAcreRange beyond range, terrainLoss=0, and invalid freq fallback
+    expect(inAcreRange(dem, 0, 0, 10, 500, 0, 10, 100, ACRE_DEFAULT_PROPAGATION)).toBe(false);
+    expect(inAcreRange(dem, 0, 0, 10, 50, 0, 10, 100, { ...ACRE_DEFAULT_PROPAGATION, terrainLoss: 0 })).toBe(true);
+    expect(inAcreRange(dem, 0, 0, 10, 50, 0, 10, 100, ACRE_DEFAULT_PROPAGATION, 0)).toBe(true);
+
+    // marchAcreCoverage with invalid frequencyMHz and no bearings
+    const verts = marchAcreCoverage(dem, [500, 500], {
+      rangeMeters: 100,
+      propagation: ACRE_DEFAULT_PROPAGATION,
+      frequencyMHz: 0,
+    });
+    expect(verts.length).toBeGreaterThanOrEqual(8);
   });
 });

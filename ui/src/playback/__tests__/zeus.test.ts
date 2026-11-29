@@ -566,5 +566,33 @@ describe("Zeus modules", () => {
       expect(zeusModuleAlpha(130, 100, 30, 5)).toBe(0);
       expect(zeusModuleAlpha(99, 100, 30, 5)).toBe(0);
     });
+
+    it("covers invalid lifetimes, multi-group module branches, earlier ping frames, isZeusSide, and leading-@ roles", async () => {
+      const { zeusModuleLifetimeFrames, zeusModuleFadeFrames, groupZeusPings, isZeusSide, formatUnitTypeLabel } = await import("../zeus");
+      expect(zeusModuleLifetimeFrames(0)).toBe(30);
+      expect(zeusModuleLifetimeFrames(Number.NaN)).toBe(30);
+      expect(zeusModuleFadeFrames(0)).toBe(5);
+      expect(isZeusSide("VIRTUAL")).toBe(true);
+      expect(isZeusSide("WEST")).toBe(false);
+      expect(formatUnitTypeLabel("@Alpha")).toBe("");
+
+      // Out-of-order ping where second has earlier frameNum (line 81 false branch)
+      const pingGroups = groupZeusPings([
+        { frameNum: 20, payload: { curatorId: 1, unitId: 1, name: "Z", side: "VIRTUAL", x: 100, y: 100 } },
+        { frameNum: 10, payload: { curatorId: 1, unitId: 1, name: "Z", side: "VIRTUAL", x: 100, y: 100 } },
+      ]);
+      expect(pingGroups[0].latestFrame).toBe(20);
+
+      // Module groups covering different curatorId, attachedName, distance > radius, out-of-order frameNum, and missing curatorName
+      const modGroups = groupZeusModules([
+        placed(20, { curatorId: 1, curatorName: undefined as never, attachedName: "TargetA", x: 0, y: 0 }),
+        placed(10, { curatorId: 1, attachedName: "TargetA", x: 0, y: 0 }),
+        placed(25, { curatorId: 2, attachedName: "TargetA", x: 0, y: 0 }),
+        placed(30, { curatorId: 1, attachedName: "TargetB", x: 0, y: 0 }),
+        placed(35, { curatorId: 1, attachedName: "TargetA", x: 10000, y: 10000 }),
+      ]);
+      expect(modGroups.length).toBe(4);
+      expect(modGroups.some((g) => g.curatorName === "")).toBe(true);
+    });
   });
 });

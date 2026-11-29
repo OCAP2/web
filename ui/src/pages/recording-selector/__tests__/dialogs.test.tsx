@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, screen, cleanup, fireEvent } from "@solidjs/testing-library";
 import { I18nProvider } from "../../../hooks/useLocale";
-import { EditModal, DeleteConfirm } from "../dialogs";
+import { EditModal, DeleteConfirm, UploadDialog } from "../dialogs";
 import type { Recording } from "../../../data/types";
 
 const mockRec: Recording = {
@@ -185,5 +185,111 @@ describe("DeleteConfirm", () => {
 
     fireEvent.click(screen.getByText("Cancel"));
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes on overlay click and ignores inner card click", () => {
+    const onClose = vi.fn();
+    const { container } = render(() => (
+      <I18nProvider locale="en">
+        <DeleteConfirm rec={mockRec} onClose={onClose} onConfirm={vi.fn()} />
+      </I18nProvider>
+    ));
+    const overlay = container.firstElementChild as HTMLElement;
+    fireEvent.click(overlay.firstElementChild!);
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.click(overlay);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("EditModal additional branches", () => {
+  it("handles missing tag, non-completed conversionStatus, date input, X close, and overlay click", () => {
+    const onClose = vi.fn();
+    const onSave = vi.fn();
+    const recNoTag: Recording = { ...mockRec, tag: undefined, conversionStatus: "converting" };
+
+    const { container } = render(() => (
+      <I18nProvider locale="en">
+        <EditModal rec={recNoTag} tags={[]} onClose={onClose} onSave={onSave} />
+      </I18nProvider>
+    ));
+    expect(container.textContent).toContain("converting");
+
+    const dtInput = container.querySelector("input[type='datetime-local']") as HTMLInputElement;
+    fireEvent.input(dtInput, { target: { value: "2024-01-01T12:00:00" } });
+    fireEvent.submit(container.querySelector("form")!);
+    expect(onSave).toHaveBeenCalledWith("42", expect.objectContaining({ tag: undefined }));
+
+    // Inner card click does not close; overlay and close X button do
+    const overlay = container.firstElementChild as HTMLElement;
+    fireEvent.click(overlay.firstElementChild!);
+    expect(onClose).not.toHaveBeenCalled();
+
+    const closeBtn = container.querySelector("[class*='dialogCloseBtn']") as HTMLElement;
+    fireEvent.click(closeBtn);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(overlay);
+    expect(onClose).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("UploadDialog branches", () => {
+  it("handles drop, empty drop, pre-filled name, map/date inputs, overlay/close, and submit", () => {
+    const onUpload = vi.fn();
+    const onCancel = vi.fn();
+    const { container } = render(() => (
+      <I18nProvider locale="en">
+        <UploadDialog maps={["Altis"]} onUpload={onUpload} onCancel={onCancel} uploading={false} />
+      </I18nProvider>
+    ));
+
+    // Drop empty ignores, dragOver/dragLeave update state
+    const dropZone = screen.getByTestId("upload-drop-zone");
+    fireEvent.dragOver(dropZone);
+    fireEvent.dragLeave(dropZone);
+    fireEvent.drop(dropZone, { dataTransfer: { files: [] } });
+
+    // Click empty dropzone triggers fileInput click (note input.click bubbles to dropZone)
+    const input = screen.getByTestId("upload-file-input") as HTMLInputElement;
+    const clickSpy = vi.spyOn(input, "click");
+    fireEvent.click(dropZone);
+    const clicksBeforeFile = clickSpy.mock.calls.length;
+    expect(clicksBeforeFile).toBeGreaterThanOrEqual(1);
+
+    // Fill name first so handleFile preserves existing name
+    const nameInput = screen.getByPlaceholderText("e.g. MP_COOP_m05") as HTMLInputElement;
+    fireEvent.input(nameInput, { target: { value: "Custom Name" } });
+    const file = new File(["abc"], "mission.json.gz", { type: "application/gzip" });
+    fireEvent.drop(dropZone, { dataTransfer: { files: [file] } });
+    expect(nameInput.value).toBe("Custom Name");
+
+    // Clicking dropzone when file is set does NOT click fileInput again
+    fireEvent.click(dropZone);
+    expect(clickSpy.mock.calls.length).toBe(clicksBeforeFile);
+
+    // Map + cleared date -> localInputToIso returns undefined -> ?? ""
+    const mapInput = screen.getByPlaceholderText("e.g. altis, tanoa, livonia") as HTMLInputElement;
+    fireEvent.input(mapInput, { target: { value: "Altis" } });
+    const dtInput = container.querySelector("input[type='datetime-local']") as HTMLInputElement;
+    fireEvent.input(dtInput, { target: { value: "" } });
+
+    fireEvent.click(screen.getByTestId("upload-submit"));
+    expect(onUpload).toHaveBeenCalledWith({
+      file,
+      name: "Custom Name",
+      map: "Altis",
+      tag: "",
+      date: "",
+    });
+
+    // Inner click stops propagation, overlay click & Cancel call onCancel
+    const overlay = container.firstElementChild as HTMLElement;
+    fireEvent.click(overlay.firstElementChild!);
+    expect(onCancel).not.toHaveBeenCalled();
+    fireEvent.click(overlay);
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByText("Cancel"));
+    expect(onCancel).toHaveBeenCalledTimes(2);
   });
 });

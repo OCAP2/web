@@ -270,3 +270,21 @@ describe("scale bar on EPSG:3857 (MapLibre mode conversion)", () => {
     expect(labels).toEqual(["2 km", "500 m", "200 m", "50 m", "10 m", "2 m"]);
   });
 });
+
+it("can update before attachment and defaults the optional scale width", () => {
+  const control = createScaleControl((ll) => [ll.lng, ll.lat]) as L.Control & {
+    _update: () => void;
+    options: { maxWidth?: number };
+  };
+  expect(() => control._update()).not.toThrow();
+  const map = {
+    on: () => {},
+    whenReady: () => {},
+    getSize: () => L.point(100, 100),
+    containerPointToLatLng: ([x, y]: number[]) => L.latLng(y, x),
+  } as unknown as L.Map;
+  control.options.maxWidth = undefined;
+  const container = control.onAdd!(map);
+  control._update();
+  expect(container.querySelector(".leaflet-control-scale-line")?.textContent).toBe("100 m");
+});

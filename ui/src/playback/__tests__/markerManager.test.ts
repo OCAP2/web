@@ -1318,4 +1318,55 @@ describe("MarkerManager.setConstructionLabelsVisible", () => {
       expect.objectContaining({ type: "trench_big", text: undefined }),
     );
   });
+
+  it("covers null extended style fields, missing protobuf coords, zero-span projectile keyframes, and size-only overrides", () => {
+    expect(parseMarkerPosition([0, [10, 20], 0, 1, "", null, null, "", null] as unknown as MarkerDef["positions"][number])).toEqual({
+      frameNum: 0,
+      position: [10, 20],
+      direction: 0,
+      alpha: 1,
+    });
+    expect(parseMarkerPosition([0, undefined, undefined, 0, 0, 1] as unknown as MarkerDef["positions"][number])).toEqual({
+      frameNum: 0,
+      position: [0, 0],
+      direction: 0,
+      alpha: 1,
+    });
+
+    const renderer = makeStubRenderer();
+    const mgr = new MarkerManager(renderer);
+    mgr.loadMarkers([
+      // Projectile with zero-span duplicate keyframes at frame 0
+      makeDef("mil_triangle", {
+        color: "ff0000",
+        positions: [[0, [0, 0], 0, 1], [0, [10, 10], 45, 0.5]],
+      }),
+      // Marker whose keyframe at frame 5 overrides size only (type/color/brush absent)
+      makeDef("ELLIPSE", {
+        shape: "ELLIPSE",
+        size: [10, 10],
+        positions: [
+          [0, [0, 0], 0, 1],
+          [5, [0, 0], 0, 1, null, null, [30, 40]] as unknown as MarkerDef["positions"][number],
+        ],
+      }),
+      // Marker whose keyframe at frame 5 overrides color only (size absent)
+      makeDef("ELLIPSE", {
+        shape: "ELLIPSE",
+        color: "ff0000",
+        positions: [
+          [0, [0, 0], 0, 1],
+          [5, [0, 0], 0, 1, null, "00ff00"] as unknown as MarkerDef["positions"][number],
+        ],
+      }),
+    ]);
+    mgr.updateFrame(0);
+    mgr.updateFrame(5);
+    expect(renderer.createBriefingMarker).toHaveBeenCalledWith(
+      expect.objectContaining({ size: [30, 40] }),
+    );
+    expect(renderer.createBriefingMarker).toHaveBeenCalledWith(
+      expect.objectContaining({ color: "00ff00" }),
+    );
+  });
 });

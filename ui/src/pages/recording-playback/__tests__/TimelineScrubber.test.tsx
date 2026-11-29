@@ -3,6 +3,7 @@ import { describe, it, expect, afterEach, vi } from "vitest";
 import { render, cleanup, fireEvent, screen } from "@solidjs/testing-library";
 import { TimelineScrubber } from "../components/TimelineScrubber";
 import type { FocusRange } from "../components/FocusToolbar";
+import { addBookmark, loadBookmarks } from "../bookmarks";
 import { setTransmissionsVisible } from "../viewOptions";
 import {
   createTestEngine,
@@ -811,5 +812,116 @@ describe("TimelineScrubber (handle dragging)", () => {
     onDraftChange.mockClear();
     fireEvent.pointerMove(track, { clientX: 50 });
     expect(onDraftChange).not.toHaveBeenCalled();
+  });
+
+  it("covers bookmarks, constrained null focus, explosion/chat/hack/unknown hover, endFrame 0, and double pointerDown", () => {
+    loadBookmarks(null);
+    addBookmark(10, "Early");
+    addBookmark(50, "Mid");
+    addBookmark(90, "Late");
+
+    const { engine, renderer } = createTestEngine();
+    engine.loadRecording(makeManifest(
+      [unitDef({ id: 1, name: "P1", side: "WEST", endFrame: 100 })],
+      [
+        connectEvent(10, "disconnected", "P1"),
+        terminalHackEvent(11, "terminalHackStarted", "P1"),
+        { frameNum: 12, type: "explosion", payload: { name: "Bomb", side: "WEST", radius: 10, x: 0, y: 0 } } as unknown as NonNullable<Parameters<typeof makeManifest>[1]>[number],
+        { frameNum: 13, type: "chat", payload: { channel: "Global", fromId: 1, fromName: "P1", message: "msg" } } as unknown as NonNullable<Parameters<typeof makeManifest>[1]>[number],
+        { frameNum: 14, type: "killed", victimId: 99, causedById: 1, weapon: "AK", distance: 10 } as unknown as NonNullable<Parameters<typeof makeManifest>[1]>[number],
+      ],
+      100,
+    ));
+
+    const [focusRange, setFocusRange] = createSignal<FocusRange | null>({ inFrame: 20, outFrame: 80 });
+    const [constrain] = createSignal(true);
+    const seekSpy = vi.spyOn(engine, "seekTo");
+
+    const { unmount } = render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <TimelineScrubber
+          focusRange={focusRange}
+          editingFocus={() => false}
+          focusDraft={() => null}
+          onDraftChange={vi.fn()}
+          constrainToFocus={constrain}
+        />
+      </TestProviders>
+    ));
+
+    // Only frame 50 bookmark is within [20, 80] when constrained
+    const bmMarks = screen.getAllByTestId("bookmark-marker");
+    expect(bmMarks.length).toBe(1);
+    fireEvent.click(bmMarks[0]);
+    expect(seekSpy).toHaveBeenCalledWith(50);
+
+    // Constrained with null focusRange falls back to [0, endFrame] on fresh mount
+    setFocusRange(null);
+    unmount();
+    const { unmount: unmountNullFocus } = render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <TimelineScrubber
+          focusRange={focusRange}
+          editingFocus={() => false}
+          focusDraft={() => null}
+          onDraftChange={vi.fn()}
+          constrainToFocus={constrain}
+        />
+      </TestProviders>
+    ));
+    expect(screen.getAllByTestId("bookmark-marker").length).toBe(3);
+    unmountNullFocus();
+
+    // Unconstrained fresh mount with bookmarks covers !constrained() inside bookmarks <For>, and hover at frames 10-14
+    const { unmount: unmountUncon } = render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <TimelineScrubber
+          focusRange={() => null}
+          editingFocus={() => false}
+          focusDraft={() => null}
+          onDraftChange={vi.fn()}
+          constrainToFocus={() => false}
+        />
+      </TestProviders>
+    ));
+    const track = screen.getByTestId("scrubber-track");
+    track.setPointerCapture = vi.fn();
+    vi.spyOn(track, "getBoundingClientRect").mockReturnValue({
+      left: 0, right: 100, width: 100, top: 0, bottom: 10, height: 10, x: 0, y: 0, toJSON: () => {},
+    });
+    fireEvent.pointerMove(track, { clientX: 10 });
+    expect(track.textContent).toContain("- P1");
+    fireEvent.pointerMove(track, { clientX: 11 });
+    fireEvent.pointerMove(track, { clientX: 12 });
+    fireEvent.pointerMove(track, { clientX: 14 });
+
+    // Double pointerDown while already dragging covers !dragging() false branch
+    fireEvent.pointerDown(track, { clientX: 20, pointerId: 1 });
+    fireEvent.pointerDown(track, { clientX: 30, pointerId: 1 });
+    fireEvent.pointerUp(track, { pointerId: 1 });
+    unmountUncon();
+
+    // endFrame === 0 -> heatmap span === 0 and hoverEvents empty bucket check
+    const { engine: eng0, renderer: ren0 } = createTestEngine();
+    eng0.loadRecording(makeManifest([unitDef()], [], 0));
+    const { unmount: unmount0 } = render(() => (
+      <TestProviders engine={eng0} renderer={ren0}>
+        <TimelineScrubber
+          focusRange={() => null}
+          editingFocus={() => false}
+          focusDraft={() => null}
+          onDraftChange={vi.fn()}
+          constrainToFocus={() => true}
+        />
+      </TestProviders>
+    ));
+    const track0 = screen.getByTestId("scrubber-track");
+    vi.spyOn(track0, "getBoundingClientRect").mockReturnValue({
+      left: 0, right: 100, width: 100, top: 0, bottom: 10, height: 10, x: 0, y: 0, toJSON: () => {},
+    });
+    fireEvent.pointerMove(track0, { clientX: 50 });
+    expect(screen.queryByTestId("hover-tooltip-event")).toBeNull();
+    unmount0();
+    loadBookmarks(null);
   });
 });

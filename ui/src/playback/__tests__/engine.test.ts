@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { PlaybackEngine } from "../engine";
 import { MockRenderer } from "../../renderers/mockRenderer";
-import type { Manifest, EntityDef, ChunkData } from "../../data/types";
+import type { Manifest, EntityDef, ChunkData, EventDef } from "../../data/types";
 import type { ChunkManager } from "../../data/chunkManager";
 
 // ---------------------------------------------------------------------------
@@ -96,6 +96,194 @@ describe("PlaybackEngine", () => {
   // they guard against is silent: code written against `entity.positions` works
   // on a JSON recording and returns nothing on a chunked one, which reads as
   // "this player never moved" rather than as an error.
+
+  it("reports no snapshots before a recording is loaded", async () => {
+    expect(engine.hasPlayerSnapshots(7)).toBe(false);
+    const visit = vi.fn();
+    await engine.visitAllFrames(visit);
+    expect(visit).toHaveBeenCalledWith(0, 0, expect.any(Function));
+  });
+
+  it("uses the default chunk size and reads embedded positions when the chunk is sparse", async () => {
+    const position = { position: [10, 20] as [number, number], direction: 0, alive: 1 as const };
+    const chunk = makeChunkData(new Map([[2, [position]]]));
+    const chunks = makeMockChunkManager(chunk);
+    vi.mocked(chunks.loadChunk).mockResolvedValue(chunk);
+    engine.loadRecording(makeManifest({
+      chunkSize: 0, chunkCount: 5, endFrame: 300, events: [
+        { frameNum: 0, type: "respawnTickets", data: [7, 4] },
+        { frameNum: 1, type: "killed", victimId: 1, causedById: 2, distance: 3, weapon: "Test" },
+      ],
+      entities: [
+        makeEntityDef({ id: 1, endFrame: 1, positions: [position] }),
+        makeEntityDef({ id: 2, endFrame: 1 }),
+        makeEntityDef({ id: 3, startFrame: 10 }),
+      ],
+    }), chunks);
+    const onChunkLoaded = vi.mocked(chunks.setCallbacks).mock.calls[0][0].onChunkLoaded!;
+    onChunkLoaded(0);
+    expect(engine.counterState()).not.toBeNull();
+    expect(engine.getStateAt(1, 0)).toBe(position);
+    expect(engine.getStateAt(2, 1)).toBeNull();
+    const ranges: number[][] = [];
+    await engine.visitAllFrames((first, last, stateAt) => {
+      ranges.push([first, last]);
+      if (first !== 0) return;
+      expect(stateAt(1, 0)).toBe(position);
+      expect(stateAt(2, 0)).toBe(position);
+      expect(stateAt(2, 1)).toBeNull();
+      expect(stateAt(3, 0)).toBeNull();
+      expect(stateAt(999, 0)).toBeNull();
+      expect(stateAt(1, 2)).toBeNull();
+    });
+    expect(ranges).toEqual([[0, 299], [300, 300]]);
+    expect(chunks.loadChunk).toHaveBeenCalledTimes(2);
+    engine.loadRecording(makeManifest());
+    vi.mocked(chunks.getChunkForFrame).mockClear();
+    onChunkLoaded(0);
+    expect(chunks.getChunkForFrame).not.toHaveBeenCalled();
+  });
+
+  it("abandons frame traversal when its recording is replaced", async () => {
+    const chunks = makeMockChunkManager();
+    let complete!: (chunk: ChunkData) => void;
+    vi.mocked(chunks.loadChunk).mockReturnValue(new Promise((resolve) => { complete = resolve; }));
+    engine.loadRecording(makeManifest(), chunks);
+    const visit = vi.fn();
+    const pending = engine.visitAllFrames(visit);
+    engine.loadRecording(makeManifest());
+    complete(makeChunkData(new Map()));
+    await pending;
+    expect(visit).not.toHaveBeenCalled();
+    expect(chunks.ensureLoaded).not.toHaveBeenCalled();
+  });
+
+  it("does not apply a traversal's playhead restore after the user seeks", async () => {
+    const chunks = makeMockChunkManager();
+    vi.mocked(chunks.loadChunk).mockResolvedValue(makeChunkData(new Map()));
+    let finishRestore!: () => void;
+    vi.mocked(chunks.ensureLoaded).mockReturnValueOnce(new Promise((resolve) => { finishRestore = resolve; }));
+    engine.loadRecording(makeManifest(), chunks);
+    const visit = vi.fn();
+    const pending = engine.visitAllFrames(visit);
+    await Promise.resolve();
+    engine.seekTo(5);
+    await Promise.resolve();
+    const snapshots = engine.entitySnapshots();
+    finishRestore();
+    await pending;
+    expect(engine.currentFrame()).toBe(5);
+    expect(engine.entitySnapshots()).toBe(snapshots);
+  });
+
+  it("ignores malformed sidecar events and failures from a previous recording", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const chunks = makeMockChunkManager();
+    let failSnapshot!: (error: Error) => void;
+    let failSeek!: (error: Error) => void;
+    vi.mocked(chunks.loadPlayerSnapshots)
+      .mockResolvedValueOnce([{ frameNum: 0, type: "futureEvent" } as unknown as EventDef])
+      .mockReturnValueOnce(new Promise((_, reject) => { failSnapshot = reject; }));
+    vi.mocked(chunks.ensureLoaded).mockReturnValueOnce(new Promise((_, reject) => { failSeek = reject; }));
+    engine.loadRecording(makeManifest({ snapshotUnitIds: [7, 8] }), chunks);
+    await engine.ensurePlayerSnapshots(7);
+    expect(engine.eventManager.getPlayerSnapshots(7, 0).size).toBe(0);
+    const pending = engine.ensurePlayerSnapshots(8);
+    engine.seekTo(1);
+    engine.loadRecording(makeManifest());
+    failSnapshot(new Error("old snapshot"));
+    failSeek(new Error("old chunk"));
+    await pending;
+    expect(log).not.toHaveBeenCalled();
+    log.mockRestore();
+  });
+
+  it("ignores duplicate play requests and queued ticks after pause", () => {
+    const raf = vi.fn<(callback: FrameRequestCallback) => number>().mockReturnValue(1);
+    vi.stubGlobal("requestAnimationFrame", raf);
+    engine.loadRecording(makeManifest());
+    engine.play();
+    engine.play();
+    expect(raf).toHaveBeenCalledOnce();
+    engine.pause();
+    raf.mock.calls[0][0](100);
+    expect(engine.currentFrame()).toBe(0);
+    expect(raf).toHaveBeenCalledOnce();
+  });
+
+  it("advances an in-memory recording without loading chunks", () => {
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    engine.loadRecording(makeManifest({
+      endFrame: 2,
+      captureDelayMs: 20,
+      entities: [makeEntityDef({ positions: [
+        { position: [0, 0], direction: 0, alive: 1 },
+        { position: [10, 20], direction: 90, alive: 1 },
+      ] })],
+    }));
+    engine.setSpeed(1);
+    engine.play();
+    clock.mockReturnValue(20);
+    vi.advanceTimersByTime(1);
+    expect(engine.currentFrame()).toBe(1);
+    expect(engine.entitySnapshots().get(1)?.position).toEqual([10, 20]);
+  });
+
+  it("stops at an already reached end frame", () => {
+    engine.loadRecording(makeManifest({ captureDelayMs: 50, endFrame: 4 }));
+    engine.play();
+    engine.seekTo(4);
+    vi.advanceTimersByTime(50);
+    expect(engine.currentFrame()).toBe(4);
+    expect(engine.isPlaying()).toBe(false);
+  });
+
+  it.each([false, true])("reports tick failures only while the recording is current (%s)", async (replace) => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    let fail!: (error: Error) => void;
+    const chunks = makeMockChunkManager();
+    vi.mocked(chunks.ensureLoaded).mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    engine.loadRecording(makeManifest({ captureDelayMs: 20 }), chunks);
+    engine.setSpeed(1);
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    engine.play();
+    clock.mockReturnValue(20);
+    vi.advanceTimersByTime(1);
+    expect(engine.currentFrame()).toBe(1);
+    if (replace) engine.loadRecording(makeManifest());
+    const error = new Error("unavailable chunk");
+    fail(error);
+    await Promise.resolve();
+    if (replace) expect(log).not.toHaveBeenCalled();
+    else expect(log).toHaveBeenCalledExactlyOnceWith("Failed to load playback frame 1", error);
+    log.mockRestore();
+  });
+
+  it("uses the curator camera when a controlled entity is off-frame or missing", () => {
+    engine.loadRecording(makeManifest({
+      entities: [
+        makeEntityDef({ id: 10, type: "zeus", name: "Director", side: "VIRTUAL" }),
+        makeEntityDef({ id: 11, name: "Late Unit", startFrame: 20 }),
+        makeEntityDef({ id: 12, type: "car", name: "Car", startFrame: 4, positions: [{ position: [5, 6], direction: 90, alive: 1 }] }),
+      ],
+      events: [
+        { frameNum: 0, type: "zeusEntity", payload: { curatorId: 10, name: "Director", playerUid: "demo", bodyUnitId: 10 } },
+        { frameNum: 1, type: "zeusRemoteControl", payload: { curatorId: 10, unitId: 11, active: true } },
+        { frameNum: 2, type: "zeusCamera", payload: { curatorId: 10, x: 10, y: 20, dir: 30, fov: 1 } },
+        { frameNum: 3, type: "zeusRemoteControl", payload: { curatorId: 10, unitId: 999, active: true } },
+        { frameNum: 4, type: "zeusRemoteControl", payload: { curatorId: 10, unitId: 12, active: true } },
+      ],
+    }));
+    engine.seekTo(1);
+    expect(engine.entitySnapshots().has(10)).toBe(false);
+    engine.seekTo(2);
+    expect(engine.entitySnapshots().get(10)).toMatchObject({ position: [10, 20], direction: 30, controllingUnitId: 11 });
+    expect(engine.entitySnapshots().get(10)?.name).toContain("Late Unit");
+    engine.seekTo(3);
+    expect(engine.entitySnapshots().get(10)).toMatchObject({ name: "Director", position: [10, 20] });
+    engine.seekTo(4);
+    expect(engine.entitySnapshots().get(10)).toMatchObject({ position: [5, 6], side: "VIRTUAL" });
+  });
 
   describe("getStateAt", () => {
     it("reads per-frame state out of the chunk covering the frame", () => {
@@ -1558,4 +1746,10 @@ describe("PlaybackEngine", () => {
       expect(spy).toHaveBeenCalledWith([5000, 6000]);
     });
   });
+});
+
+it("keeps the mock renderer usable for a bounds-fit request", () => {
+  const renderer = new MockRenderer();
+  renderer.fitBounds([0, 0], [100, 100]);
+  expect(renderer.getCenter()).toEqual([0, 0]);
 });

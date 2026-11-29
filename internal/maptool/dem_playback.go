@@ -78,14 +78,8 @@ func downsampleDEM(src *DEMGrid, maxDim int) *DEMGrid {
 	}
 	for r := 0; r < rows; r++ {
 		srcR := r * scale
-		if srcR >= src.Rows {
-			srcR = src.Rows - 1
-		}
 		for c := 0; c < cols; c++ {
 			srcC := c * scale
-			if srcC >= src.Cols {
-				srcC = src.Cols - 1
-			}
 			out.Data[r*cols+c] = src.Data[srcR*src.Cols+srcC]
 		}
 	}

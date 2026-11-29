@@ -129,12 +129,12 @@ describe("OrbatTab", () => {
   });
 });
 
-function orbatManifest(entities: ReturnType<typeof unitDef>[]) {
+function orbatManifest(entities: ReturnType<typeof unitDef>[], endFrame = 50) {
   return {
     version: 1 as const,
     worldName: "test_world",
     missionName: "test_mission",
-    endFrame: 50,
+    endFrame,
     chunkSize: 300,
     chunkCount: 1,
     captureDelayMs: 1000,
@@ -303,5 +303,111 @@ describe("OrbatTab search and vehicles", () => {
     await vi.waitFor(() =>
       expect(screen.getByText("No vehicle was crewed by players on this side")).toBeTruthy(),
     );
+  });
+
+  it("covers regrouped/mounted/ungrouped badges, unknown crew #id, vehicle clicks, strip cells, and occupancy catch", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const { engine, renderer } = createTestEngine();
+    engine.loadRecording(orbatManifest([
+      unitDef({
+        id: 1,
+        side: "WEST",
+        name: "Driver",
+        groupName: "Alpha",
+        role: "driver",
+        positions: [
+          { position: [0, 0], direction: 0, alive: 1, groupName: "Bravo", isInVehicle: true },
+          { position: [0, 0], direction: 0, alive: 1, groupName: "Bravo", isInVehicle: true },
+        ],
+      }),
+      unitDef({
+        id: 2,
+        side: "WEST",
+        name: "UngroupedGuy",
+        groupName: "",
+        role: "",
+        positions: [{ position: [0, 0], direction: 0, alive: 1 }, { position: [0, 0], direction: 0, alive: 1 }],
+      }),
+      vehicleDef({
+        id: 50,
+        name: "Hunter",
+        side: "WEST",
+        startFrame: 0,
+        endFrame: 2,
+        positions: [
+          { position: [10, 10], direction: 0, alive: 1, crewIds: [1, 999] },
+          { position: [10, 10], direction: 0, alive: 1, crewIds: [] },
+        ],
+      }),
+    ]));
+
+    const visitSpy = vi.spyOn(engine, "visitAllFrames").mockRejectedValueOnce(new Error("occ fail"));
+    const { unmount } = render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <OrbatTab />
+      </TestProviders>
+    ));
+    await vi.waitFor(() => expect(errSpy).toHaveBeenCalled());
+    unmount();
+
+    // Unmount before occupancy promise settles -> covers active === false guards in then/finally
+    let resolveDeferred!: () => void;
+    visitSpy.mockImplementationOnce(() => new Promise<void>((res) => { resolveDeferred = res; }));
+    const { unmount: unmountEarly } = render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <OrbatTab />
+      </TestProviders>
+    ));
+    unmountEarly();
+    resolveDeferred();
+    await Promise.resolve();
+    await Promise.resolve();
+    visitSpy.mockRestore();
+    errSpy.mockRestore();
+
+    const { container, unmount: unmountMain } = render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <OrbatTab />
+      </TestProviders>
+    ));
+    await vi.waitFor(() => expect(screen.getByText("Hunter")).toBeTruthy());
+
+    // Regrouped, Mounted, Ungrouped badges & unknown crew #999 rendered
+    expect(screen.getByTitle("Reassigned to another group during the mission")).toBeTruthy();
+    expect(screen.getByText(/Mounted/i)).toBeTruthy();
+    expect(screen.getByText("Ungrouped")).toBeTruthy();
+    expect(container.textContent).toContain("#999");
+
+    // Search with crew id 999 not in entityManager -> hits getEntity(999)?.name ?? ""
+    const input = screen.getByPlaceholderText("Search ORBAT...") as HTMLInputElement;
+    fireEvent.input(input, { target: { value: "nomatch-999" } });
+    fireEvent.input(input, { target: { value: "" } });
+
+    // Click vehicle header -> followEntity(50)
+    const followSpy = vi.spyOn(engine, "followEntity");
+    fireEvent.click(screen.getByText("Hunter").closest("button")!);
+    expect(followSpy).toHaveBeenCalledWith(50);
+
+    // Click strip cell -> seekTo(1), where Hunter is Empty & state at frame 2 missing
+    const seekSpy = vi.spyOn(engine, "seekTo");
+    const cells = container.querySelectorAll("[class*='stripCell']");
+    fireEvent.click(cells[1]);
+    expect(seekSpy).toHaveBeenCalled();
+    engine.seekTo(2);
+    unmountMain();
+
+    // Frame with no active groups for a side that has a late-spawning player -> "orbat_no_groups"
+    const { engine: eng2, renderer: ren2 } = createTestEngine();
+    eng2.loadRecording(orbatManifest([
+      unitDef({ id: 10, side: "WEST", name: "Late", groupName: "Alpha", startFrame: 10, endFrame: 20, positions: Array.from({ length: 21 }, () => ({ position: [0, 0], direction: 0, alive: 1 as const })) }),
+    ], 20));
+    eng2.seekTo(0);
+    render(() => (
+      <TestProviders engine={eng2} renderer={ren2}>
+        <OrbatTab />
+      </TestProviders>
+    ));
+    expect(screen.getByText("No units on this side at this moment")).toBeTruthy();
   });
 });

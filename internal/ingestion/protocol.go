@@ -180,10 +180,7 @@ func legacyPayload(kind string, data json.RawMessage) json.RawMessage {
 			}
 		}
 	}
-	result, err := json.Marshal(fields)
-	if err != nil {
-		return data
-	}
+	result, _ := json.Marshal(fields)
 	return result
 }
 

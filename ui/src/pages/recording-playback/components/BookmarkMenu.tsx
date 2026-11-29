@@ -56,7 +56,12 @@ export function BookmarkMenu(props: BookmarkMenuProps): JSX.Element {
   };
 
   return (
-    <div ref={panelRef} class={styles.wrapper}>
+    <div
+      ref={(el) => {
+        panelRef = el;
+      }}
+      class={styles.wrapper}
+    >
       <button
         class={styles.button}
         classList={{ [styles.buttonActive]: open() || bookmarks().length > 0 }}

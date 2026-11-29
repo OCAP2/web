@@ -64,8 +64,7 @@ export function netKey(frequency: number, code: string): string {
  */
 export function formatFrequency(frequency: number): string {
   if (!Number.isFinite(frequency)) return "unknown";
-  const fixed = frequency.toFixed(FREQ_DECIMALS);
-  return fixed.includes(".") ? fixed.replace(/0+$/, "").replace(/\.$/, "") : fixed;
+  return frequency.toFixed(FREQ_DECIMALS).replace(/0+$/, "").replace(/\.$/, "");
 }
 
 /** Human-readable net name: "69.9 MHz", with the code when one is set. */

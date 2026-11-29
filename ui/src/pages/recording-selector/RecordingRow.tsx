@@ -11,7 +11,7 @@ export function RecordingRow(props: {
   selected: boolean;
   onSelect: (id: string) => void;
   onLaunch: (rec: Recording) => void;
-  index: number;
+  index?: number;
   showPlayers?: boolean;
   showKills?: boolean;
   gridColumns?: string;

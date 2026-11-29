@@ -5,6 +5,8 @@ import {
   buildPopulationSamples,
   correlationStrength,
   findLowestDips,
+  formatFps,
+  fpsColor,
   nearestIndex,
   niceScale,
   pearson,
@@ -207,5 +209,28 @@ describe("axis helpers", () => {
   it("puts time ticks on round marks", () => {
     // One hour at one frame per second, room for eight labels: every ten minutes.
     expect(timeTicks(3600, 1000, 8)).toEqual([0, 600, 1200, 1800, 2400, 3000, 3600]);
+  });
+
+  it("handles zero endFrame/captureDelay, huge frame span, and frames outside chunks", async () => {
+    expect(populationFrames([], 0, 1000)).toEqual([0]);
+    expect(populationFrames([], 10, 0)).toEqual([0, 10]);
+    expect(timeTicks(0, 1000, 5)).toEqual([0]);
+    expect(timeTicks(100, 0, 5).length).toBeGreaterThan(1);
+    expect(timeTicks(100_000_000, 1000, 2).length).toBeGreaterThan(2);
+
+    const engine = {
+      entityManager: { getAll: () => [] },
+      visitAllFrames: async (cb: (first: number, last: number, stateAt: any) => void) => {
+        cb(10, 20, () => undefined);
+      },
+    } as any;
+    const samples = await buildPopulationSamples(engine, [5, 15, 25]);
+    expect(samples.map((s) => s.frame)).toEqual([5, 15, 25]);
+
+    expect(fpsColor(60)).toContain("success");
+    expect(fpsColor(35)).toContain("warning");
+    expect(fpsColor(25)).toBe("#ff8a3d");
+    expect(fpsColor(10)).toContain("danger");
+    expect(formatFps(59.95)).toBe("60.0");
   });
 });

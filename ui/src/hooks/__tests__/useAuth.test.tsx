@@ -344,6 +344,9 @@ describe("useAuth", () => {
     expect(mockPasswordLogin).toHaveBeenCalledWith("secret123");
     expect(authRef.authenticated()).toBe(true);
     expect(authRef.role()).toBe("viewer");
+    mockGetMe.mockResolvedValue({ authenticated: true });
+    await authRef.loginWithPassword("secret123");
+    expect(authRef.role()).toBeNull();
   });
 
   it("loginWithPassword failure sets authError", async () => {
@@ -359,18 +362,29 @@ describe("useAuth", () => {
     expect(authRef.authenticated()).toBe(false);
   });
 
-  it("maps not_allowed auth error", async () => {
+  it.each([
+    ["not_allowed", "You are not on the allowlist. Contact an admin for access."],
+    ["unknown", "Authentication failed."],
+  ])("displays the error for %s while keeping unrelated query parameters", async (code, message) => {
     Object.defineProperty(window, "location", {
-      value: { ...window.location, search: "?auth_error=not_allowed", href: window.location.origin + "/?auth_error=not_allowed", pathname: "/" },
+      value: { ...window.location, search: `?auth_error=${code}&view=list`, href: window.location.origin + `/?auth_error=${code}&view=list`, pathname: "/" },
       writable: true,
       configurable: true,
     });
 
+    const replace = vi.spyOn(window.history, "replaceState");
     let authRef!: Auth;
     renderAuth((a) => { authRef = a; });
-
-    await vi.waitFor(() => {
-      expect(authRef.authError()).toBe("You are not on the allowlist. Contact an admin for access.");
-    });
+    await vi.waitFor(() => expect(authRef.authError()).toBe(message));
+    expect(replace).toHaveBeenCalledWith({}, "", "/?view=list");
   });
+});
+
+it("uses the generic message for non-Error login failures", async () => {
+  mockPasswordLogin.mockRejectedValue("failed");
+  let auth!: Auth;
+  const { findByTestId } = renderAuth((value) => { auth = value; });
+  await findByTestId("authenticated");
+  await auth.loginWithPassword("wrong");
+  expect(auth.authError()).toBe("Login failed");
 });

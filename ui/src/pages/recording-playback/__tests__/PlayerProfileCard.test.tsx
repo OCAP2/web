@@ -3,7 +3,8 @@ import { render, screen, cleanup, fireEvent } from "@solidjs/testing-library";
 import { PlayerProfileCard } from "../components/PlayerProfileCard";
 import { Unit } from "../../../playback/entities/unit";
 import type { EventDef, WorldConfig } from "../../../data/types";
-import { createTestEngine, TestProviders, unitDef, makeManifest } from "./testHelpers";
+import { createTestEngine, TestProviders, unitDef, vehicleDef, makeManifest } from "./testHelpers";
+import * as demGridMod from "../../../playback/radioRange/demGrid";
 
 afterEach(() => {
   cleanup();
@@ -920,5 +921,490 @@ describe("PlayerProfileCard", () => {
     expect(screen.getByText(/Map Tools/)).toBeTruthy();
     expect(screen.getByText(/Vest → Backpack/)).toBeTruthy();
     expect(screen.queryByText("Net changes")).toBeNull();
+  });
+
+  it("covers medical tab: vanilla hitpoints, ACE spo2, missing snapshot, and medical diffing", () => {
+    const { engine } = renderCard(
+      [
+        snapshotEvent(5, "medicalSnapshot", {
+          vanilla: {
+            damage: 0.25,
+            lifeState: "HEALTHY",
+            incapacitated: false,
+            hitPointNames: ["HitHead", "HitBody"],
+            hitPointDamage: [0.3, 0],
+          },
+        }),
+        snapshotEvent(20, "medicalSnapshot", {
+          ace: {
+            bloodVolume: 5.5,
+            heartRate: 85,
+            bloodPressure: [120, 80],
+            spo2: 98.5,
+            pain: 0.1,
+          },
+        }),
+      ],
+      2,
+    );
+
+    fireEvent.click(screen.getByRole("tab", { name: "Medical" }));
+    // Before first snapshot -> missing note
+    expect(screen.getByText(/First medical snapshot/i)).toBeTruthy();
+
+    // Frame 5 -> vanilla hitpoints
+    engine.seekTo(5);
+    expect(screen.getByText(/HitHead/)).toBeTruthy();
+
+    // Diffing from frame 5 to frame 20
+    fireEvent.click(screen.getByRole("button", { name: "Diff" }));
+    expect(screen.getByText("Scrub the timeline to pick the other time.")).toBeTruthy();
+    engine.seekTo(20);
+    expect(screen.getByRole("button", { name: "Diffing" })).toBeTruthy();
+
+    // Exit diffing -> frame 20 shows ACE with spo2
+    fireEvent.click(screen.getByRole("button", { name: "Diffing" }));
+    expect(screen.getByText("98.5%")).toBeTruthy();
+  });
+
+  it("covers stamina tab: unsimulated pool, stance, missing snapshot, and stamina diffing", () => {
+    const { engine } = renderCard(
+      [
+        snapshotEvent(5, "staminaSnapshot", {
+          vanilla: {
+            stamina: 999,
+            staminaMax: 0,
+            load: 0.5,
+            fatigue: 0.2,
+            stance: "CROUCH",
+          },
+        }),
+        snapshotEvent(20, "staminaSnapshot", {
+          vanilla: {
+            stamina: 10,
+            staminaMax: 20,
+            load: 0.8,
+            fatigue: 0.5,
+            stance: "PRONE",
+          },
+        }),
+      ],
+      2,
+    );
+
+    fireEvent.click(screen.getByRole("tab", { name: "Stamina" }));
+    expect(screen.getByText(/First stamina snapshot/i)).toBeTruthy();
+
+    engine.seekTo(5);
+    expect(screen.getByText("Pool not simulated")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Diff" }));
+    engine.seekTo(20);
+    expect(screen.getByRole("button", { name: "Diffing" })).toBeTruthy();
+  });
+
+  it("covers radio tab: empty radios, missing snapshot, diffing, and approx range mode", async () => {
+    const { engine } = renderCard(
+      [
+        snapshotEvent(5, "radioSnapshot", { radios: [] }),
+        snapshotEvent(10, "radioSnapshot", {
+          radios: [
+            {
+              class: "TFAR_anprc152_1",
+              mod: "TFAR",
+              type: "SW",
+              channel: 1,
+              frequency: 50,
+              rangeMeters: 5000,
+              additional: false,
+            },
+          ],
+        }),
+        snapshotEvent(20, "radioSnapshot", {
+          radios: [
+            {
+              class: "ACRE_PRC343",
+              mod: "ACRE",
+              type: "SW",
+              channel: 2,
+              frequency: 2400,
+              rangeMeters: 1000,
+              additional: false,
+            },
+          ],
+        }),
+      ],
+      2,
+    );
+
+    fireEvent.click(screen.getByRole("tab", { name: "Radios" }));
+    expect(screen.getByText(/First radio snapshot/i)).toBeTruthy();
+
+    engine.seekTo(5);
+    expect(screen.getByText(/No radio/i)).toBeTruthy();
+
+    engine.seekTo(10);
+    fireEvent.click(screen.getByRole("button", { name: "Diff" }));
+    engine.seekTo(20);
+    expect(screen.getByRole("button", { name: "Diffing" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Diffing" }));
+
+    // Toggle Simple and Approx range buttons if present
+    const approxBtn = screen.queryByRole("button", { name: /Approx/i });
+    if (approxBtn) {
+      fireEvent.click(approxBtn);
+    }
+    const simpleBtn = screen.queryByRole("button", { name: /Simple/i });
+    if (simpleBtn) {
+      fireEvent.click(simpleBtn);
+      fireEvent.click(simpleBtn);
+    }
+  });
+
+  it("covers diff pins/swap, export fail/ace, zeus host without role, medical BP/bodypart/treatments, stamina stance/ace, traits empty, and approx radio coverage", async () => {
+    const fakeDem = {
+      worldSize: 1000,
+      originX: 0,
+      originY: 0,
+      cellSize: 100,
+      cols: 11,
+      rows: 11,
+      data: new Float32Array(121).fill(50),
+    };
+    const demSpy = vi.spyOn(demGridMod, "loadWorldDem").mockResolvedValue(fakeDem);
+
+    const { engine, renderer } = createTestEngine();
+    engine.setWorldConfig({ worldName: "altis", worldSize: 1000, minZoom: 0, maxZoom: 6, hasDem: true });
+    const posA = Array.from({ length: 11 }, (_, f) => ({
+      position: [100 + f * 2, 200] as [number, number],
+      direction: 0,
+      alive: 1 as const,
+    }));
+    const pos10 = Array.from({ length: 11 }, (_, f) => ({
+      position: [100 + f * 20, 200, 25] as unknown as [number, number],
+      direction: 0,
+      alive: 1 as const,
+    }));
+
+    const events = [
+      snapshotEvent(0, "inventorySnapshot", {
+        reason: "periodic",
+        load: 0.4,
+        massUnits: 100,
+        traits: {
+          medic: true,
+          ace: { medic: 99 },
+          custom: { emptyStr: "", plainNum: 5, textVal: "alpha" },
+        },
+        uniform: { class: "U_1" },
+        weapons: [],
+        magazines: [],
+        assignedItems: [],
+      }),
+      snapshotEvent(5, "inventorySnapshot", {
+        load: 0.4,
+        traits: {}, // empty trait sections + diff from medic:true -> undefined (line 646)
+        uniform: { class: "U_1", items: [{ class: "MedKit" }] },
+        weapons: [],
+        magazines: [],
+        assignedItems: [],
+      }),
+      snapshotEvent(5, "medicalSnapshot", {
+        vanilla: { damage: 0.2, hitPointNames: ["HitHead"], hitPointDamage: [] },
+        ace: {
+          bloodVolume: 5.5,
+          heartRate: 85,
+          pain: 0.1,
+          bleedingRate: 0,
+          hemorrhage: 99,
+          bloodPressure: ["bad", 120],
+          unconscious: false,
+          cardiacArrest: false,
+        },
+        bodyParts: [{ part: "head", damage: 0.3, items: [] }],
+        treatments: [
+          { kind: "iv", name: "Saline" },
+          { kind: "iv", name: "Morphine", detail: "500ml", count: 2 },
+        ],
+        activity: [{ time: "00:01", text: "Hit" }],
+      }),
+      snapshotEvent(5, "staminaSnapshot", {
+        vanilla: { load: 0.4, stance: 1 }, // numeric stance -> line 1259
+      }),
+      snapshotEvent(10, "staminaSnapshot", {
+        vanilla: { stamina: 10, staminaMax: 20, load: 0.4, stance: 2 },
+        ace: { anaerobicReserve: undefined, aerobicReserve: 0.8, muscleDamage: 0, performanceFactor: "bad" }, // lines 614, 1289
+      }),
+      snapshotEvent(5, "radioSnapshot", {
+        radios: [
+          { class: "TFAR_anprc152_1", mod: "TFAR", type: "SW", channel: 1, frequency: 50, rangeMeters: 500, additional: false },
+          { class: "ACRE_PRC343", mod: "ACRE", type: "SW", channel: 2, frequency: 2400, rangeMeters: 500, additional: true, active: true },
+        ],
+      }),
+      snapshotEvent(10, "radioSnapshot", {
+        radios: [
+          { class: "ACRE_PRC343", mod: "ACRE", type: "SW", channel: 2, frequency: 2400, rangeMeters: 500, additional: false },
+        ],
+      }),
+      // Zeus entity + remote control events for host with role (1, frames 1-6), host without role (3, frame 7), and non-Unit car (50, frame 8)
+      { type: "zeusEntity", frameNum: 0, payload: { curatorId: 2, name: "Zeus", playerUid: "u2", bodyUnitId: 0 } } as unknown as EventDef,
+      { type: "zeusRemoteControl", frameNum: 1, payload: { curatorId: 2, unitId: 1, active: true, playerName: "Rifleman" } } as unknown as EventDef,
+      { type: "zeusRemoteControl", frameNum: 7, payload: { curatorId: 2, unitId: 3, active: true } } as unknown as EventDef,
+      { type: "zeusRemoteControl", frameNum: 8, payload: { curatorId: 2, unitId: 50, active: true } } as unknown as EventDef,
+    ];
+
+    // Also test zeus entity controlling unit 3 (no role) and unit 1 (with role)
+    engine.loadRecording(
+      makeManifest(
+        [
+          unitDef({ id: 1, name: "Rifleman", role: "Rifleman", positions: pos10 }),
+          unitDef({
+            id: 2,
+            name: "Zeus",
+            type: "zeus",
+            positions: posA.map((p, idx) => ({
+              ...p,
+              controllingUnitId: idx < 3 ? 1 : 3,
+            })),
+          }),
+          unitDef({ id: 3, name: "", groupName: "", role: "", isPlayer: true, positions: pos10 }),
+          vehicleDef({ id: 50 }),
+        ],
+        events,
+      ),
+    );
+    const zeusUnit = engine.entityManager.getEntity(2) as Unit;
+    engine.seekTo(0); // Frame 0 shows snapshot with reason: "respawn" (lines 156, 172)!
+
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <PlayerProfileCard
+          unit={engine.entityManager.getEntity(1) as Unit}
+          kills={0}
+          deaths={0}
+          markerCount={2}
+          isAdmin={true}
+          isBlacklisted={true}
+          isFollowed={true}
+          showKillCount={true}
+          onClose={vi.fn()}
+          onToggleFollow={vi.fn()}
+          onToggleBlacklist={vi.fn()}
+        />
+      </TestProviders>
+    ));
+
+    // Wait microtask for ensurePlayerSnapshots
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Frame 0 shows "periodic" in SnapshotMeta, then click Follow & Blacklist (748-768)
+    expect(screen.getByText(/periodic/i)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Following" }));
+    fireEvent.click(screen.getByRole("button", { name: /Restore 2 markers/i }));
+    engine.seekTo(5);
+
+    // Missing clipboard & export ACE error/reject (447, 453, 920), then export vanilla while diffing (442, 449)
+    fireEvent.click(screen.getByRole("button", { name: "Export to ACE Arsenal" }));
+    const writeText = vi.fn().mockRejectedValueOnce(new Error("denied")).mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    fireEvent.click(screen.getByRole("button", { name: "Export to ACE Arsenal" }));
+    await Promise.resolve();
+    fireEvent.click(screen.getByRole("button", { name: "Export to ACE Arsenal" }));
+    await Promise.resolve();
+
+    // Diff controls: Export vanilla while diffing (442, 449), Pin From (780), Pin To -> Follow playhead (794), Swap (468-472)
+    fireEvent.click(screen.getByRole("button", { name: "Diff" }));
+    engine.seekTo(10);
+    fireEvent.click(screen.getByRole("button", { name: "Export to Arsenal" }));
+    fireEvent.click(screen.getByRole("button", { name: "Pin From" }));
+    fireEvent.click(screen.getByRole("button", { name: "Pin To" }));
+    fireEvent.click(screen.getByRole("button", { name: "Follow playhead" }));
+    fireEvent.click(screen.getByRole("button", { name: "Swap" }));
+    fireEvent.click(screen.getByRole("button", { name: "Diffing" }));
+
+    // Medical tab: BP ["bad", 120] (132), hemorrhage 99 (1086), click body part (1114), missing treatments/quickView
+    fireEvent.click(screen.getByRole("tab", { name: "Medical" }));
+    expect(screen.getByText(/Hit/)).toBeTruthy();
+    const headPart = document.querySelector('[data-part="head"]') as HTMLElement;
+    fireEvent.click(headPart);
+
+    // Stamina tab: frame 5 numeric stance (1259) + frame 10 ACE with bad performanceFactor (1289)
+    fireEvent.click(screen.getByRole("tab", { name: "Stamina" }));
+    engine.seekTo(10);
+    await Promise.resolve();
+
+    // Traits tab: view diffing traits (medic -> undefined) + frame 0 (medic 99, custom empty/num/text) + frame 5 (empty traits)
+    fireEvent.click(screen.getByRole("tab", { name: "Traits" }));
+    engine.seekTo(0);
+    await Promise.resolve();
+    fireEvent.click(screen.getByRole("button", { name: "Diff" }));
+    engine.seekTo(5);
+    await Promise.resolve();
+    fireEvent.click(screen.getByRole("button", { name: "Diffing" }));
+    expect(screen.getByText("No traits recorded")).toBeTruthy();
+
+    // Radios tab: Approx range for TFAR and ACRE (311-338, 486, 514-587, 1368)
+    fireEvent.click(screen.getByRole("tab", { name: "Radios" }));
+    const approxButtons = screen.getAllByRole("button", { name: "Approximate range" });
+    fireEvent.click(approxButtons[0]); // TFAR approx
+    await Promise.resolve();
+    await Promise.resolve();
+    // Move playhead >= 5m (100+20*f) -> recalculates approx polygon (line 556)
+    engine.seekTo(8);
+    // Switch to ACRE approx -> recreates simple + updates approx polygon (lines 515, 558-563)
+    engine.seekTo(5);
+    const approxButtons2 = screen.getAllByRole("button", { name: "Approximate range" });
+    fireEvent.click(approxButtons2[1]); // ACRE approx
+    await Promise.resolve();
+    // Move to frame 10 where index 1 ACRE radio is gone -> clearRangeOverlays (506)
+    engine.seekTo(10);
+    // Select simple range then toggle off (line 535 removes approxHandle)
+    fireEvent.click(screen.getAllByRole("button", { name: "Approximate range" })[0]);
+    await Promise.resolve();
+    fireEvent.click(screen.getAllByRole("button", { name: "Simple range" })[0]);
+    cleanup();
+
+    // Second render: Zeus starts at frame 0 (no host -> 351), switches to 1, then delayed ensurePlayerSnapshots + delayed loadWorldDem
+    engine.seekTo(0);
+    let resolveDem!: (v: undefined) => void;
+    demSpy.mockImplementationOnce(() => new Promise((res) => { resolveDem = res; }));
+    let resolveSnap!: () => void;
+    const snapSpy = vi.spyOn(engine, "ensurePlayerSnapshots").mockImplementationOnce(() => new Promise((res) => { resolveSnap = res; }));
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <PlayerProfileCard
+          unit={zeusUnit}
+          kills={0}
+          deaths={0}
+          markerCount={1}
+          isAdmin={true}
+          isBlacklisted={false}
+          isFollowed={false}
+          showKillCount={true}
+          onClose={vi.fn()}
+          onToggleFollow={vi.fn()}
+          onToggleBlacklist={vi.fn()}
+        />
+      </TestProviders>
+    ));
+    engine.seekTo(1);
+    // Change zeus frame before snapshot promise settles -> snapshotUnitId() !== unitId (375), unit 3 host without type (718)
+    engine.seekTo(7);
+    resolveSnap();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(screen.getByText(/controlling/i)).toBeTruthy();
+    // frame 5 zeus controls unit 1 which has Radios tab, switch to Simple BEFORE loadWorldDem resolves null (332)
+    engine.seekTo(5);
+    await Promise.resolve();
+    fireEvent.click(screen.getByRole("tab", { name: "Radios" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Approximate range" })[0]);
+    fireEvent.click(screen.getAllByRole("button", { name: "Simple range" })[0]);
+    resolveDem(undefined);
+    await Promise.resolve();
+    await Promise.resolve();
+    snapSpy.mockRestore();
+    cleanup();
+
+    // Third render: unnamed player (711 true) + stamina without max/load (600) + vanilla hitPoint ?? 0 (629) + bodyPart damage ?? 0 (1117) + 2D approx DEM (543) + rangeMeters:0 (1329)
+    const { engine: engMin, renderer: rendMin } = createTestEngine();
+    engMin.setWorldConfig({ worldName: "altis", worldSize: 1000, minZoom: 0, maxZoom: 6, hasDem: true });
+    engMin.loadRecording(
+      makeManifest(
+        [
+          unitDef({ id: 3, name: "", groupName: "", role: "", isPlayer: true, positions: posA }),
+          unitDef({ id: 4, name: "", groupName: "", role: "", isPlayer: false, positions: posA }),
+        ],
+        [
+          snapshotEvent(5, "staminaSnapshot", {
+            unitId: 3,
+            ace: { muscleDamage: 0.1 }, // vanilla undefined -> line 591
+          }),
+          snapshotEvent(10, "staminaSnapshot", {
+            unitId: 3,
+            vanilla: { stamina: 10 }, // no staminaMax, no load, no ace -> line 600
+          }),
+          snapshotEvent(5, "medicalSnapshot", {
+            unitId: 3,
+            vanilla: { damage: 0.2, hitPointNames: ["HitHead"], hitPointDamage: [] }, // no ace -> line 629
+            bodyParts: [
+              { part: "head", damage: 0.4, items: [] }, // untreated damaged part -> 1117
+              { part: "body", items: [] }, // damage undefined -> 1117 fallback
+            ],
+          }),
+          snapshotEvent(5, "radioSnapshot", {
+            unitId: 3,
+            radios: undefined,
+          }),
+          snapshotEvent(10, "radioSnapshot", {
+            unitId: 3,
+            radios: [
+              { class: "TFAR_anprc152_1", mod: "TFAR", type: "SW", channel: 1, rangeMeters: 500, additional: false },
+              { class: "ACRE_PRC343", mod: "ACRE", type: "SW", channel: 2, rangeMeters: 0, additional: false },
+            ],
+          }),
+          snapshotEvent(5, "radioSnapshot", {
+            unitId: 4,
+            radios: [{ class: "TFAR_anprc152_1", mod: "TFAR", type: "SW", channel: 1, rangeMeters: 500, additional: false }],
+          }),
+        ],
+      ),
+    );
+    engMin.seekTo(5);
+    render(() => (
+      <TestProviders engine={engMin} renderer={rendMin}>
+        <PlayerProfileCard
+          unit={engMin.entityManager.getEntity(3) as Unit}
+          kills={0}
+          deaths={0}
+          markerCount={0}
+          isAdmin={false}
+          isBlacklisted={false}
+          isFollowed={false}
+          showKillCount={true}
+          onClose={vi.fn()}
+          onToggleFollow={vi.fn()}
+        />
+      </TestProviders>
+    ));
+    await Promise.resolve();
+    fireEvent.click(screen.getByRole("tab", { name: "Medical" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Stamina" }));
+    engMin.seekTo(10);
+    await Promise.resolve();
+    fireEvent.click(screen.getByRole("tab", { name: "Radios" }));
+    // 2D positions with fakeDem -> hits pos.length > 2 false branch (543)
+    fireEvent.click(screen.getAllByRole("button", { name: "Approximate range" })[0]);
+    await Promise.resolve();
+    await Promise.resolve();
+    cleanup();
+
+    // Fourth render: AI unnamed unit (711 false) + approx mode falling back to simple when loadWorldDem returns null (332 true)
+    engMin.seekTo(5);
+    demSpy.mockResolvedValueOnce(undefined);
+    render(() => (
+      <TestProviders engine={engMin} renderer={rendMin}>
+        <PlayerProfileCard
+          unit={engMin.entityManager.getEntity(4) as Unit}
+          kills={0}
+          deaths={0}
+          markerCount={0}
+          isAdmin={false}
+          isBlacklisted={false}
+          isFollowed={false}
+          showKillCount={true}
+          onClose={vi.fn()}
+          onToggleFollow={vi.fn()}
+        />
+      </TestProviders>
+    ));
+    await Promise.resolve();
+    fireEvent.click(screen.getByRole("tab", { name: "Radios" }));
+    fireEvent.click(screen.getByRole("button", { name: "Approximate range" }));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    demSpy.mockRestore();
   });
 });

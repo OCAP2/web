@@ -1266,4 +1266,83 @@ describe("JsonDecoder - DecoderStrategy interface", () => {
     expect(typeof decoder.decodeManifest).toBe("function");
     expect(typeof decoder.decodeChunk).toBe("function");
   });
+
+  it("handles VIRTUAL/LOGIC per-frame side, malformed events/markers, and decodePlayerSnapshots", () => {
+    const decoder = new JsonDecoder();
+    const data = {
+      worldName: "Altis",
+      missionName: "Edge",
+      endFrame: 10,
+      captureDelay: 1,
+      entities: [
+        {
+          id: 1,
+          type: "unit",
+          name: "Z",
+          side: "VIRTUAL",
+          startFrameNum: 0,
+          positions: [
+            [[0, 0], 0, 1, 0, "Z", 0, "", "G", "VIRTUAL"],
+            [[0, 0], 0, 1, 0, "Z", 0, "", "G", "LOGIC"],
+          ],
+        },
+      ],
+      events: [
+        [1, "tfarSettings", {}],
+        [1, "acreSettings", {}],
+        [1, "explosion", []],
+        [1, "radioTransmission", []],
+        [1, "serviceEvent", []],
+        [1, "zeusEntity", []],
+        [1, "zeusModule", []],
+        [1, "zeusModule", { curatorId: "bad" }],
+        [1, "zeusModule", { curatorId: 1, displayName: 123 }],
+        [1, "zeusModule", { curatorId: 1, displayName: "" }],
+        [1, "zeusModule", { curatorId: 1, displayName: "M", x: 1, y: "bad" }],
+      ],
+      Markers: [
+        ["short"],
+      ],
+    };
+    const manifest = decoder.decodeManifest(toBuffer(data));
+    expect(manifest.entities[0].positions![0].side).toBe("VIRTUAL");
+    expect(manifest.entities[0].positions![1].side).toBe("VIRTUAL");
+    expect(manifest.events).toHaveLength(0);
+    expect(manifest.markers).toHaveLength(0);
+    expect(decoder.decodePlayerSnapshots(new ArrayBuffer(0))).toEqual([]);
+  });
+});
+
+it("defaults omitted fields in older JSON recordings and skips malformed settings", () => {
+  const decoder = new JsonDecoder();
+  const manifest = decoder.decodeManifest(toBuffer({
+    entities: [
+      { id: 1, type: "unit", name: "Unit", positions: [[[1, 2]], [[3, 4], 0, 1, 0, ""]] },
+      { id: 2, type: "vehicle", name: "Car", positions: [[[5, 6]]] },
+      { id: 3, type: "unit", name: "No frames", positions: [] },
+    ],
+    events: [
+      [1, "hit"], [2, "connected"], [3, "counterSet", null], [4, "generalEvent"],
+      [5, "capturedFlag"], [6, "captured"], [7, "terminalHackStarted"],
+      [8, "tfarSettings", null], [9, "acreSettings", null],
+    ],
+    Markers: [["dot", "", 0, 1, 0, "ColorRed", 999, [], [9], null]],
+  }));
+  expect(manifest).toMatchObject({ worldName: "", missionName: "", endFrame: 0, chunkSize: 0, captureDelayMs: 1000 });
+  expect(manifest.entities[0]).toMatchObject({ startFrame: 0, endFrame: 1, positions: [
+    { direction: 0, alive: 1, isInVehicle: false, name: undefined },
+    { direction: 0, alive: 1, isInVehicle: false, name: undefined },
+  ] });
+  expect(manifest.entities[1].positions?.[0]).toMatchObject({ direction: 0, alive: 1, crewIds: undefined });
+  expect(manifest.entities[2].positions).toBeUndefined();
+  expect(manifest.events).toEqual([
+    { frameNum: 1, type: "hit", victimId: 0, causedById: 0, distance: 0, weapon: "" },
+    { frameNum: 2, type: "connected", unitName: "" },
+    { frameNum: 3, type: "counterSet", data: [] },
+    { frameNum: 4, type: "generalEvent", message: "" },
+    { frameNum: 5, type: "capturedFlag", unitName: "", objectType: "flag", position: undefined },
+    { frameNum: 6, type: "captured", unitName: "", objectType: "", side: undefined, position: undefined },
+    { frameNum: 7, type: "terminalHackStarted", unitName: "" },
+  ]);
+  expect(manifest.markers[0]).toMatchObject({ shape: "ICON", side: "GLOBAL" });
 });

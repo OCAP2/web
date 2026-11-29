@@ -29,6 +29,12 @@ async function flushMany(times = 6): Promise<void> {
   for (let i = 0; i < times; i++) await flush();
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
 function stationary(x: number, y: number, count: number): EntityState[] {
   return Array.from({ length: count }, () => ({ position: [x, y, 0], direction: 0, alive: 1 as const }));
 }
@@ -900,5 +906,136 @@ describe("useRenderBridge — renderer plumbing", () => {
     } finally {
       h.dispose();
     }
+  });
+
+  it("covers remaining overlay edge branches: unnamed crew, empty-side fireline, module label updates, comms DEM catch & skipped peers, trail edges, and death heatmap scrub", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const renderer = new MockRenderer();
+    const engine = new PlaybackEngine(renderer);
+    const markerManager = new MarkerManager(renderer);
+    const [mode, setMode] = createSignal<TimeMode>("elapsed");
+    const world = { worldName: "Altis", worldSize: 1000, tileBaseUrl: "https://tiles.invalid", minZoom: 0, maxZoom: 6 };
+    const addLine = vi.spyOn(renderer, "addLine");
+
+    // Mock loadWorldDem failure & buildDeathSites failure BEFORE loadRecording
+    const demMod = await import("../../../playback/radioRange/demGrid");
+    const demSpy = vi.spyOn(demMod, "loadWorldDem").mockRejectedValueOnce(new Error("dem boom"));
+    const dhMod = await import("../../../playback/deathHeatmap");
+    const buildSpy = vi.spyOn(dhMod, "buildDeathSites").mockRejectedValueOnce(new Error("dh boom"));
+
+    engine.loadRecording({
+      ...makeManifest([
+        unitDef({ id: 1, name: "", isPlayer: true, endFrame: 20, positions: stationary(10, 20, 21) }),
+        unitDef({ id: 3, name: "Speaker", isPlayer: true, endFrame: 20, positions: Array.from({ length: 21 }, () => ({ position: [50, 50], direction: 0, alive: 1 as const })) }),
+        unitDef({ id: 4, name: "PeerOffNet", isPlayer: true, endFrame: 20, positions: Array.from({ length: 21 }, () => ({ position: [60, 60], direction: 0, alive: 1 as const })) }),
+        unitDef({ id: 5, name: "PeerNoPos", isPlayer: true, startFrame: 15, endFrame: 20, positions: Array.from({ length: 6 }, () => ({ position: [70, 70], direction: 0, alive: 1 as const })) }),
+        vehicleDef({ id: 50, endFrame: 20, positions: Array.from({ length: 21 }, () => ({ position: [10, 20], direction: 0, alive: 1 as const, crewIds: [1] })) }),
+        unitDef({ id: 52, side: "" as never, framesFired: [[10, [200, 200]]], endFrame: 20, positions: stationary(100, 100, 21) }),
+        vehicleDef({
+          id: 51,
+          name: "CrewlessVeh",
+          startFrame: 10,
+          endFrame: 20,
+          positions: Array.from({ length: 11 }, (_, i) => ({
+            position: [100 + i * 5, 100],
+            direction: 0,
+            alive: 1 as const,
+            crewIds: [],
+          })),
+        }),
+      ], [
+        { frameNum: 2, type: "zeusModule", payload: { curatorId: 1, displayName: "Mod", className: "c", x: 10, y: 10 } } as unknown as EventDef,
+        { frameNum: 2, type: "radioTransmission", payload: { unitId: 3, radio: "R", type: "SW", action: "Start", channel: 1, additional: false, frequency: 100, code: "" } } as unknown as EventDef,
+        { frameNum: 2, type: "radioTransmission", payload: { unitId: 999, radio: "R", type: "SW", action: "Start", channel: 1, additional: false, frequency: 100, code: "" } } as unknown as EventDef,
+        { frameNum: 5, type: "killed", victimId: 1, causedById: 3, weapon: "AK", distance: 10 } as unknown as EventDef,
+      ], 20),
+      captureDelayMs: 0,
+      times: [{ frameNum: 0, systemTimeUtc: "2026-01-01T12:00:00Z" }],
+    });
+    engine.setWorldConfig(world);
+
+    const { PlayerSnapshotEvent } = await import("../../../playback/events/playerSnapshotEvent");
+    engine.eventManager.addEvent(new PlayerSnapshotEvent(0, "radioSnapshot", 101, { unitId: 1, radios: [] } as never));
+    engine.eventManager.addEvent(new PlayerSnapshotEvent(0, "radioSnapshot", 102, { unitId: 3, radios: [{ class: "R", mod: "TFAR", type: "SW", channel: 1, frequency: 100, rangeMeters: 500, additional: false }] } as never));
+    engine.eventManager.addEvent(new PlayerSnapshotEvent(0, "radioSnapshot", 103, { unitId: 4, radios: [{ class: "R", mod: "TFAR", type: "SW", channel: 1, frequency: 200, rangeMeters: 500, additional: false }] } as never));
+    engine.eventManager.addEvent(new PlayerSnapshotEvent(0, "radioSnapshot", 0, { unitId: 5, radios: [{ class: "R", mod: "TFAR", type: "SW", channel: 1, frequency: 100, rangeMeters: 500, additional: false }] } as never));
+    engine.eventManager.addEvent(new PlayerSnapshotEvent(0, "radioSnapshot", 105, { unitId: 999, radios: [{ class: "R", mod: "TFAR", type: "SW", channel: 1, frequency: 100, rangeMeters: 500, additional: false }] } as never));
+
+    setTransmissionsVisible(true);
+    setTrailMode("followed");
+    engine.followEntity(51);
+    setDeathHeatmapVisible(true);
+
+    const dispose = createRoot((d) => {
+      useRenderBridge(engine, renderer, markerManager, mode);
+      return d;
+    });
+    try {
+      await flushMany();
+      expect(errSpy).toHaveBeenCalledWith("Failed to load transmission terrain", expect.any(Error));
+      demSpy.mockResolvedValueOnce(undefined);
+      engine.setWorldConfig({ ...world, worldName: "Stratis" });
+      await flushMany();
+      engine.seekTo(2);
+      await flushMany();
+
+      // Change time mode while Zeus module is visible (covers 339-350 label recreation)
+      setMode("system");
+      await flushMany();
+
+      engine.seekTo(10);
+      await flushMany();
+      expect(addLine).toHaveBeenCalledWith([100, 100, 0], [200, 200], { color: "#FFFFFF", weight: 2, opacity: 0.4 });
+      engine.seekTo(18);
+      await flushMany();
+      engine.seekTo(11);
+      await flushMany();
+      engine.seekTo(9);
+      await flushMany();
+
+      // Retry death heatmap with real death sites at frame 5, show at frame 6 then scrub backward to frame 1 (removes blob on 725-726)
+      buildSpy.mockResolvedValueOnce([{ frameNum: 5, x: 10, y: 20 }]);
+      setDeathHeatmapVisible(false);
+      await flushMany();
+      setDeathHeatmapVisible(true);
+      engine.seekTo(6);
+      await flushMany();
+      engine.seekTo(1);
+      await flushMany();
+    } finally {
+      dispose();
+      engine.dispose();
+    }
+
+    // Separate short root to cover active===false guards on loadWorldDem (465) & buildDeathSites (705)
+    const dem = deferred<undefined>();
+    const sites = deferred<[]>();
+    demSpy.mockClear().mockReturnValueOnce(dem.promise);
+    buildSpy.mockClear().mockReturnValueOnce(sites.promise);
+    const eng2 = new PlaybackEngine(renderer);
+    eng2.loadRecording(makeManifest([unitDef({ id: 1 })], [], 10));
+    eng2.setWorldConfig(world);
+    setTransmissionsVisible(true);
+    setDeathHeatmapVisible(true);
+    const disp2 = createRoot((d) => {
+      useRenderBridge(eng2, renderer, new MarkerManager(renderer));
+      return d;
+    });
+    try {
+      expect(demSpy).toHaveBeenCalledOnce();
+      expect(buildSpy).toHaveBeenCalledOnce();
+    } finally {
+      disp2();
+      dem.resolve(undefined);
+      sites.resolve([]);
+      await flushMany();
+      eng2.dispose();
+    }
+
+    setTransmissionsVisible(false);
+    setTrailMode("off");
+    setDeathHeatmapVisible(false);
+    errSpy.mockRestore();
+    vi.restoreAllMocks();
   });
 });

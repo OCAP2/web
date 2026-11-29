@@ -293,4 +293,16 @@ describe("ViewSettings - markers", () => {
     fireEvent.click(screen.getByText("Hide markers"));
     expect(spy).toHaveBeenCalledWith("none");
   });
+
+  it("toggles death heatmap and selects trail modes, closing on outside pointerdown", () => {
+    renderViewSettings();
+    openPanel();
+    fireEvent.click(screen.getByText("Death heatmap"));
+    fireEvent.click(screen.getByText("Trail for followed unit"));
+    fireEvent.click(screen.getByText("Trails for all players"));
+    fireEvent.click(screen.getByText("No movement trails"));
+    fireEvent.click(screen.getByText("Death heatmap"));
+    fireEvent.pointerDown(document.body);
+    expect(screen.queryByText("Death heatmap")).toBeNull();
+  });
 });

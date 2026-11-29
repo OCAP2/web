@@ -135,7 +135,7 @@ export function OrbatTab(): JSX.Element {
 
   const timeStr = (frame: number): string => formatElapsedTime(frame, engine.captureDelayMs());
 
-  const sideColor = () => SIDE_COLORS_UI[activeSide()] ?? "#888";
+  const sideColor = () => SIDE_COLORS_UI[activeSide()];
 
   const crewNames = (crewIds: number[]): string =>
     crewIds

@@ -627,6 +627,7 @@ describe("EntityCanvasLayer — render paths", () => {
       drawImage: vi.fn(),
       fill: vi.fn(),
       roundRect: vi.fn(),
+      closePath: vi.fn(),
       measureText: vi.fn(() => ({ width: 50 })),
       globalAlpha: 1,
       strokeStyle: "",
@@ -689,6 +690,74 @@ describe("EntityCanvasLayer — render paths", () => {
     layer.dispose();
     ctxSpy.mockRestore();
     rafSpy.mockRestore();
+  });
+
+  it("clamps elapsed animation time and uses a 1x backing store without a device pixel ratio", () => {
+    const dpr = vi.spyOn(window, "devicePixelRatio", "get").mockReturnValue(0);
+    try {
+      layer.dispose();
+      layer = new EntityCanvasLayer(mockMap, config);
+      const canvas = mockMap.getContainer().querySelector("canvas");
+      expect(canvas?.width).toBe(800);
+      layer.addEntity(1, DEFAULT_OPTS);
+      layer.setSmoothingEnabled(true, 1);
+      layer.updateEntity(1, makeState({ position: [1010, 2010] }));
+      const tick = rafSpy.mock.lastCall![0] as FrameRequestCallback;
+      tick(10);
+      expect(getEntity(1).interpProgress).toBe(0);
+      tick(1010);
+      expect(getEntity(1).interpProgress).toBeCloseTo(0.1);
+    } finally {
+      dpr.mockRestore();
+    }
+  });
+
+  it.each([
+    [100000, 0],
+    [0, 100000],
+    [0, -100000],
+  ])("culls a fire line beyond the visible bounds at %i, %i", (x, y) => {
+    layer.setFireLines([{
+      fromX: x, fromY: y, toX: x + 1, toY: y + 1,
+      color: "#f00", weight: 2, opacity: 0.8,
+      cachedFromPx: 0, cachedFromPy: 0, cachedToPx: 0, cachedToPy: 0,
+    }]);
+    render();
+    expect(mockCtx.stroke).not.toHaveBeenCalled();
+  });
+
+  it("keeps the coarse grid in place during zoom", () => {
+    config.getZoom = () => 0;
+    layer.setGridVisible(true);
+    render();
+    const bounds = vi.spyOn(mockMap, "getBounds");
+    (layer as any).zooming = true;
+    render();
+    expect(bounds).not.toHaveBeenCalled();
+    expect(mockCtx.stroke).toHaveBeenCalled();
+  });
+
+  it("uses MapLibre's label threshold and draws Zeus cones while icons load", () => {
+    config.isMapLibreMode = true;
+    config.getZoom = () => 14;
+    vi.spyOn(config.iconCache, "get").mockReturnValue(null);
+    layer.addEntity(1, { ...DEFAULT_OPTS, iconType: "zeus", fov: 1 });
+    layer.addEntity(2, { ...DEFAULT_OPTS, iconType: "zeus", fov: 1, pitch: 0.3, side: null });
+    layer.addEntity(3, { ...DEFAULT_OPTS, iconType: "zeus", fov: -1 });
+    layer.addEntity(4, { ...DEFAULT_OPTS, iconType: "man", fov: 1 });
+    render();
+    expect(mockCtx.closePath).toHaveBeenCalledTimes(2);
+    expect(mockCtx.drawImage).not.toHaveBeenCalled();
+    expect(mockCtx.fillText).not.toHaveBeenCalled();
+  });
+
+  it("uses white crew labels for a vehicle with no side", () => {
+    layer.addEntity(1, { ...DEFAULT_OPTS, iconType: "car", side: null, crew: { count: 1, names: ["Driver"] } });
+    const fillColors: string[] = [];
+    mockCtx.fillText.mockImplementation(() => fillColors.push(mockCtx.fillStyle));
+    render();
+    expect(mockCtx.fillText).toHaveBeenCalledWith("Driver", expect.any(Number), expect.any(Number));
+    expect(fillColors).toContain("#ffffff");
   });
 
   // --- Early returns ---

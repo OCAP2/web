@@ -50,14 +50,22 @@ vi.mock("../../../data/apiClient", async () => {
 
 // ─── Mock useMapToolEvents ───
 
-const mockJobsRef = vi.hoisted(() => ({ current: [] as any[] }));
+const mockJobsRef = vi.hoisted(() => ({ current: [] as any[], set: (_: any[]) => {} }));
 
-vi.mock("../useMapToolEvents", () => ({
-  useMapToolEvents: () => ({
-    jobs: () => mockJobsRef.current,
-    connected: () => true,
-  }),
-}));
+vi.mock("../useMapToolEvents", async () => {
+  const { createSignal } = await import("solid-js");
+  return {
+    useMapToolEvents: (eventsUrl: () => string) => {
+      eventsUrl();
+      const [jobs, setJobs] = createSignal(mockJobsRef.current);
+      mockJobsRef.set = setJobs;
+      return {
+        jobs,
+        connected: () => true,
+      };
+    },
+  };
+});
 
 // ─── Mock auth ───
 
@@ -660,5 +668,100 @@ describe("MapManager", () => {
     await flush();
 
     expect(mockCancelMapToolJob).toHaveBeenCalledWith("job-1");
+  });
+
+  it("redirects immediately when auth token is absent", async () => {
+    setAuthToken(null);
+    mockGetMapToolTools.mockClear();
+    renderPage();
+    await flush();
+    expect(mockGetMapToolTools).not.toHaveBeenCalled();
+  });
+
+  it("refreshes maps when done job count increases and ignores refresh errors", async () => {
+    const { container } = renderPage();
+    await flush();
+    const initialCalls = mockGetMapToolMaps.mock.calls.length;
+
+    mockGetMapToolMaps.mockResolvedValueOnce(maps);
+    mockJobsRef.set([{ id: "j1", worldName: "Altis", status: "done", startedAt: new Date().toISOString() }]);
+    await flush();
+    expect(mockGetMapToolMaps.mock.calls.length).toBeGreaterThan(initialCalls);
+
+    mockGetMapToolMaps.mockRejectedValueOnce(new Error("refresh failed"));
+    mockJobsRef.set([
+      { id: "j1", worldName: "Altis", status: "done", startedAt: new Date().toISOString() },
+      { id: "j2", worldName: "Stratis", status: "failed", startedAt: new Date().toISOString() },
+    ]);
+    await flush();
+    expect(container).toBeTruthy();
+  });
+
+  it("sorts by size with missing worldSize, toggles row selection in list view, and handles 413/non-Error import & cancel error", async () => {
+    mockGetMapToolMaps.mockResolvedValueOnce([
+      ...maps,
+      { name: "NoSizeA", status: "complete" },
+      { name: "NoSizeB", status: "complete" },
+    ]);
+    const { container } = renderPage();
+    await flush();
+
+    // Sort by size when worldSize is undefined on maps
+    const sizeBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Size",
+    )!;
+    fireEvent.click(sizeBtn);
+
+    // Switch to list view and click a row twice to select then deselect
+    const listBtn = container.querySelectorAll("[class*='viewBtn']")[1] as HTMLElement;
+    fireEvent.click(listBtn);
+    const rows = container.querySelectorAll("[class*='row']");
+    fireEvent.click(rows[0]);
+    expect(container.querySelector("[class*='heroClose']")).not.toBeNull();
+    fireEvent.click(rows[0]);
+    expect(container.querySelector("[class*='heroClose']")).toBeNull();
+
+    // Import 413 error and non-Error throw
+    fireEvent.click(
+      Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.includes("Import Map"))!,
+    );
+    const fileInput = container.querySelector("input[type='file']") as HTMLInputElement;
+    const file = new File(["zip"], "test.zip", { type: "application/zip" });
+    Object.defineProperty(fileInput, "files", { value: [file] });
+    fireEvent.change(fileInput);
+
+    mockImportMapToolZip.mockRejectedValueOnce({ status: 413 });
+    const importBtn = container.querySelector("[class*='btnImport']") as HTMLElement;
+    fireEvent.click(importBtn);
+    await flush();
+    expect(container.textContent).toContain("File too large");
+
+    mockImportMapToolZip.mockRejectedValueOnce("string error");
+    fireEvent.click(container.querySelector("[class*='btnImport']") as HTMLElement);
+    await flush();
+    expect(container.textContent).toContain("string error");
+  });
+
+  it("logs cancel error when cancelMapToolJob rejects", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    mockCancelMapToolJob.mockRejectedValueOnce(new Error("cancel boom"));
+    mockJobsRef.current = [
+      {
+        id: "job-err",
+        worldName: "Altis",
+        status: "running",
+        stage: "satellite",
+        stageNum: 2,
+        totalStages: 7,
+        startedAt: new Date().toISOString(),
+      },
+    ];
+    const { container } = renderPage();
+    await flush();
+    const cancelBtn = container.querySelector("button[title='Cancel import']") as HTMLElement;
+    fireEvent.click(cancelBtn);
+    await flush();
+    expect(errSpy).toHaveBeenCalledWith("Cancel failed:", expect.any(Error));
+    errSpy.mockRestore();
   });
 });

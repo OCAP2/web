@@ -177,5 +177,174 @@ describe("FpsTab", () => {
     expect(ai.getAttribute("aria-pressed")).toBe("false");
     fireEvent.click(ai);
     expect(ai.getAttribute("aria-pressed")).toBe("true");
+
+    // Toggling an already-visible series (Units) removes it from hidden=false -> adds to hidden
+    const units = screen.getAllByRole("button").find((button) => button.textContent?.startsWith("Units"))!;
+    expect(units.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(units);
+    expect(units.getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("handles ResizeObserver, missing ResizeObserver, single/dense samples, marker edges, right-click, errors, and early unmount", async () => {
+    // 1. Single sample at frame 10 with captureDelayMs=0, frame=0 (stats pending fallback) & ResizeObserver callback > 0 / 0
+    const roCallbacks: (() => void)[] = [];
+    const origRO = globalThis.ResizeObserver;
+    class MockRO {
+      constructor(cb: () => void) { roCallbacks.push(cb); }
+      observe() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", MockRO);
+
+    const { engine, renderer } = createTestEngine();
+    const manifest1 = makeManifest([unitDef({ id: 1, endFrame: 10, positions: alive(0, 10) })], [{ frameNum: 10, type: "serverFps", fps: 59 }], 10);
+    manifest1.captureDelayMs = 0;
+    engine.loadRecording(manifest1);
+
+    const { unmount } = render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <FpsTab />
+      </TestProviders>
+    ));
+    expect(document.body.textContent).toContain("Minimum 59");
+
+    // Trigger ResizeObserver with non-zero and zero rects on all observed elements
+    for (const el of document.querySelectorAll("[class*='pane'], [class*='chartBody']")) {
+      vi.spyOn(el as HTMLElement, "getBoundingClientRect").mockReturnValueOnce({ width: 500, height: 180, top: 0, left: 0, right: 500, bottom: 180, x: 0, y: 0, toJSON: () => {} });
+    }
+    roCallbacks.forEach((cb) => cb());
+    for (const el of document.querySelectorAll("[class*='pane'], [class*='chartBody']")) {
+      vi.spyOn(el as HTMLElement, "getBoundingClientRect").mockReturnValueOnce({ width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0, x: 0, y: 0, toJSON: () => {} });
+    }
+    roCallbacks.forEach((cb) => cb());
+
+    const chartBody = document.querySelector("[class*='chartBody']") as HTMLElement;
+    const graph = screen.getByRole("img", { name: "Server FPS over the mission" });
+    // Right-click ignored
+    fireEvent.pointerDown(graph, { clientX: 100, button: 2, pointerId: 1 });
+    // Left pointerDown then pointerLeave while dragging (does NOT clear hover)
+    fireEvent.pointerDown(graph, { clientX: 100, button: 0, pointerId: 1 });
+    fireEvent.pointerLeave(graph);
+    fireEvent.pointerUp(graph, { button: 0, pointerId: 1 });
+    // pointerLeave when idle clears hover (svg + chartBody)
+    fireEvent.pointerLeave(graph);
+    fireEvent.pointerLeave(chartBody);
+    unmount();
+
+    // 1b. Marker near top & right edge (fps=92 -> niceScale max=100 -> cy-14 <= plotTop+4 -> anchor="end" and cy + 18)
+    const { engine: engEdge, renderer: renEdge } = createTestEngine();
+    engEdge.loadRecording(makeManifest(
+      [unitDef({ id: 1, endFrame: 10, positions: alive(0, 10) })],
+      [{ frameNum: 0, type: "serverFps", fps: 92 }, { frameNum: 10, type: "serverFps", fps: 92 }],
+      10,
+    ));
+    const { unmount: unmountEdge } = render(() => (
+      <TestProviders engine={engEdge} renderer={renEdge}>
+        <FpsTab />
+      </TestProviders>
+    ));
+    expect(document.body.textContent).toContain("Minimum 92");
+    unmountEdge();
+
+    // 2. Without ResizeObserver, dense samples (> 480 points -> 1.25px stroke) & positive correlation
+    vi.stubGlobal("ResizeObserver", undefined);
+    const denseEvents: EventDef[] = Array.from({ length: 500 }, (_, i) => ({
+      frameNum: i,
+      type: "serverFps",
+      fps: 20 + (i / 10),
+    }));
+    const denseUnits = [
+      unitDef({ id: 1, endFrame: 499, isPlayer: true, positions: alive(0, 499) }),
+      unitDef({ id: 2, startFrame: 250, endFrame: 499, isPlayer: true, positions: alive(250, 499) }),
+    ];
+    const { engine: engDense, renderer: renDense } = createTestEngine();
+    engDense.loadRecording(makeManifest(denseUnits, denseEvents, 499));
+    const { unmount: unmountDense } = render(() => (
+      <TestProviders engine={engDense} renderer={renDense}>
+        <FpsTab />
+      </TestProviders>
+    ));
+    expect((await screen.findAllByText(/^\+/)).length).toBeGreaterThan(0);
+    unmountDense();
+
+    // 2b. Zero correlation (r === 0)
+    const { engine: engZero, renderer: renZero } = createTestEngine();
+    engZero.loadRecording(makeManifest(
+      [
+        unitDef({ id: 1, endFrame: 120, positions: alive(0, 120) }),
+        unitDef({ id: 2, startFrame: 60, endFrame: 120, positions: alive(60, 120) }),
+        unitDef({ id: 3, startFrame: 120, endFrame: 120, positions: alive(120, 120) }),
+      ],
+      [
+        { frameNum: 0, type: "serverFps", fps: 40 },
+        { frameNum: 60, type: "serverFps", fps: 20 },
+        { frameNum: 120, type: "serverFps", fps: 40 },
+      ],
+      120,
+    ));
+    const { unmount: unmountZero } = render(() => (
+      <TestProviders engine={engZero} renderer={renZero}>
+        <FpsTab />
+      </TestProviders>
+    ));
+    expect((await screen.findAllByText("0.00")).length).toBeGreaterThan(0);
+    unmountZero();
+
+    // 3. With & without FPS samples: failed buildPopulationSamples + cancelled resolve/reject
+    vi.stubGlobal("ResizeObserver", origRO);
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { engine: engErr, renderer: renErr } = createTestEngine();
+    engErr.loadRecording(makeManifest([unitDef({ id: 1 })], [], 100));
+    let rejectOcc!: (e: Error) => void;
+    const visitSpy = vi.spyOn(engErr, "visitAllFrames").mockImplementationOnce(() => new Promise((_, rej) => { rejectOcc = rej; }));
+    const { unmount: unmountErr } = render(() => (
+      <TestProviders engine={engErr} renderer={renErr}>
+        <FpsTab />
+      </TestProviders>
+    ));
+    // Hover population chart while !hasFps and population() is still null (snap index < 0, fpsAt undefined)
+    const popGraph = screen.getByRole("img", { name: "Alive units and vehicles over the mission" });
+    fireEvent.pointerMove(popGraph, { clientX: 200, pointerId: 1 });
+    rejectOcc(new Error("pop fail"));
+    await vi.waitFor(() => expect(errSpy).toHaveBeenCalled());
+    expect(screen.getAllByText(/Unit and vehicle counts could not be loaded/i).length).toBeGreaterThan(0);
+    unmountErr();
+
+    // Failed buildPopulationSamples WITH FPS samples -> covers insights failure branch (line 766)
+    const { engine: engErrFps, renderer: renErrFps } = createTestEngine();
+    engErrFps.loadRecording(makeManifest([unitDef({ id: 1 })], [{ frameNum: 0, type: "serverFps", fps: 30 }], 100));
+    vi.spyOn(engErrFps, "visitAllFrames").mockRejectedValueOnce(new Error("pop fail fps"));
+    const { unmount: unmountErrFps } = render(() => (
+      <TestProviders engine={engErrFps} renderer={renErrFps}>
+        <FpsTab />
+      </TestProviders>
+    ));
+    await vi.waitFor(() => expect(screen.getAllByText(/Unit and vehicle counts could not be loaded/i).length).toBe(2));
+    unmountErrFps();
+
+    // Unmount before resolve and before reject (cancelled === true)
+    let resCancelled!: () => void;
+    visitSpy.mockImplementationOnce(() => new Promise<void>((res) => { resCancelled = res; }));
+    const { unmount: u1 } = render(() => (
+      <TestProviders engine={engErr} renderer={renErr}>
+        <FpsTab />
+      </TestProviders>
+    ));
+    u1();
+    resCancelled();
+    await Promise.resolve();
+
+    let rejCancelled!: (e: Error) => void;
+    visitSpy.mockImplementationOnce(() => new Promise<void>((_, rej) => { rejCancelled = rej; }));
+    const { unmount: u2 } = render(() => (
+      <TestProviders engine={engErr} renderer={renErr}>
+        <FpsTab />
+      </TestProviders>
+    ));
+    u2();
+    rejCancelled(new Error("ignored"));
+    await Promise.resolve();
+    visitSpy.mockRestore();
+    errSpy.mockRestore();
   });
 });

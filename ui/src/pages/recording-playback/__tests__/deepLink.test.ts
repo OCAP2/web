@@ -5,6 +5,7 @@ import {
   asDeepLinkTab,
   buildDeepLinkSearch,
   cancelThrottledDeepLink,
+  deepLinkUrl,
   readDeepLink,
   writeDeepLinkThrottled,
 } from "../deepLink";
@@ -228,5 +229,6 @@ describe("writeDeepLinkThrottled", () => {
     writeDeepLinkThrottled({ frame: 1 });
     expect(pushState).not.toHaveBeenCalled();
     pushState.mockRestore();
+    expect(deepLinkUrl({ frame: 42 })).toContain("?t=42");
   });
 });

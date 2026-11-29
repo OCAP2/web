@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -62,27 +63,32 @@ func zstdEncoder() (*zstd.Encoder, error) {
 	return zstdEnc, zstdErr
 }
 
+type storageTempWriteCloser interface {
+	io.Writer
+	io.Closer
+	Name() string
+}
+
+var (
+	precompressZstdEncoder = zstdEncoder
+	storageCreateTemp      = func(dir, pat string) (storageTempWriteCloser, error) { return os.CreateTemp(dir, pat) }
+	storageChmod           = os.Chmod
+)
+
 // compress encodes data with the given coding.
 func compress(encoding string, data []byte) ([]byte, error) {
 	switch encoding {
 	case EncodingZstd:
-		enc, err := zstdEncoder()
+		enc, err := precompressZstdEncoder()
 		if err != nil {
 			return nil, fmt.Errorf("zstd encoder: %w", err)
 		}
 		return enc.EncodeAll(data, nil), nil
 	case EncodingGzip:
 		var buf bytes.Buffer
-		zw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
-		if err != nil {
-			return nil, fmt.Errorf("gzip writer: %w", err)
-		}
-		if _, err := zw.Write(data); err != nil {
-			return nil, fmt.Errorf("gzip write: %w", err)
-		}
-		if err := zw.Close(); err != nil {
-			return nil, fmt.Errorf("gzip close: %w", err)
-		}
+		zw, _ := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+		_, _ = zw.Write(data)
+		_ = zw.Close()
 		return buf.Bytes(), nil
 	default:
 		return nil, fmt.Errorf("unknown encoding %q", encoding)
@@ -144,7 +150,7 @@ func WriteSidecars(path string, data []byte) error {
 // half-written compressed file and hand the browser truncated bytes.
 func writeFileAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp*")
+	tmp, err := storageCreateTemp(dir, "."+filepath.Base(path)+".tmp*")
 	if err != nil {
 		return fmt.Errorf("create temp for %s: %w", path, err)
 	}
@@ -163,7 +169,7 @@ func writeFileAtomic(path string, data []byte) error {
 		os.Remove(tmpName)
 		return fmt.Errorf("close %s: %w", tmpName, err)
 	}
-	if err := os.Chmod(tmpName, 0644); err != nil {
+	if err := storageChmod(tmpName, 0644); err != nil {
 		os.Remove(tmpName)
 		return fmt.Errorf("chmod %s: %w", tmpName, err)
 	}

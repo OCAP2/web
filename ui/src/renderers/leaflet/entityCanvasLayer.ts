@@ -708,9 +708,7 @@ export class EntityCanvasLayer {
       if (p.opacity === 0) continue;
 
       if (this.smoothing && p.interpProgress < 1) {
-        p.interpProgress = interpDur > 0
-          ? Math.min(1, p.interpProgress + dt / interpDur)
-          : 1;
+        p.interpProgress = Math.min(1, p.interpProgress + dt / interpDur);
       }
 
       let px: number;
@@ -793,9 +791,7 @@ export class EntityCanvasLayer {
 
       // Advance interpolation
       if (this.smoothing && e.interpProgress < 1) {
-        e.interpProgress = interpDur > 0
-          ? Math.min(1, e.interpProgress + dt / interpDur)
-          : 1;
+        e.interpProgress = Math.min(1, e.interpProgress + dt / interpDur);
       }
       let px: number;
       let py: number;

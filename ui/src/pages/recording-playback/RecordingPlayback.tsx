@@ -95,8 +95,7 @@ export function RecordingPlayback(): JSX.Element {
   );
 
   const toggleBlacklist = async (playerEntityId: number) => {
-    const rid = recordingId();
-    if (!rid) return;
+    const rid = recordingId()!;
 
     const current = blacklist();
     const isBlacklisted = current.has(playerEntityId);
@@ -126,11 +125,11 @@ export function RecordingPlayback(): JSX.Element {
   // ─── Focus editing callbacks (defined before onMount so shortcuts can reference them) ───
 
   const setFocusIn = () => {
-    setFocusDraft((d) => d ? { ...d, inFrame: Math.min(engine.currentFrame(), d.outFrame - 1) } : d);
+    setFocusDraft((d) => ({ ...d!, inFrame: Math.min(engine.currentFrame(), d!.outFrame - 1) }));
   };
 
   const setFocusOut = () => {
-    setFocusDraft((d) => d ? { ...d, outFrame: Math.max(engine.currentFrame(), d.inFrame + 1) } : d);
+    setFocusDraft((d) => ({ ...d!, outFrame: Math.max(engine.currentFrame(), d!.inFrame + 1) }));
   };
 
   const cancelFocus = () => {
@@ -263,8 +262,7 @@ export function RecordingPlayback(): JSX.Element {
   createEffect(() => {
     if (!focusConstrained()) return;
     const frame = engine.currentFrame();
-    const range = focusRange();
-    if (!range) return;
+    const range = focusRange()!;
     if (frame >= range.outFrame && engine.isPlaying()) {
       engine.pause();
     }
@@ -283,9 +281,8 @@ export function RecordingPlayback(): JSX.Element {
   };
 
   const saveFocus = async () => {
-    const draft = focusDraft();
-    const rid = recordingId();
-    if (!draft || !rid) return;
+    const draft = focusDraft()!;
+    const rid = recordingId()!;
     try {
       await api.editRecording(rid, { focusStart: draft.inFrame, focusEnd: draft.outFrame });
       setFocusRange({ ...draft });
@@ -298,8 +295,7 @@ export function RecordingPlayback(): JSX.Element {
   };
 
   const clearFocus = async () => {
-    const rid = recordingId();
-    if (!rid) return;
+    const rid = recordingId()!;
     try {
       await api.editRecording(rid, { focusStart: null, focusEnd: null });
       setFocusRange(null);

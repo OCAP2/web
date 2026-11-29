@@ -345,4 +345,105 @@ describe("CommsTab transmissions", () => {
 
     expect(screen.getByText("No radio data in this recording")).toBeTruthy();
   });
+
+  it("covers DEM load/null, ACRE dominant mod, missing radios/positions/peers, monitoring badge, and heard==total", async () => {
+    const demMod = await import("../../../playback/radioRange/demGrid");
+    const demSpy = vi.spyOn(demMod, "loadWorldDem");
+    // First DEM resolve null (line 87 false branch), then valid DEM (lines 80, 87 true, 79 true, 419)
+    demSpy.mockResolvedValueOnce(undefined);
+
+    const { engine, renderer } = createTestEngine();
+    engine.setWorldConfig({ worldName: "altis", worldSize: 1000, minZoom: 0, maxZoom: 6, hasDem: true });
+    engine.loadRecording(
+      makeManifest(
+        [
+          unitDef({ id: 1, name: "Alpha", positions: stillAt(100, 200) }),
+          unitDef({ id: 2, name: "Bravo", positions: stillAt(101, 200) }),
+          unitDef({ id: 3, name: "LateUnit", startFrame: 20, endFrame: 30, positions: [{ position: [100, 200], direction: 0, alive: 1 }] }),
+          unitDef({ id: 4, name: "NoSnapshotName", startFrame: 20, endFrame: 30, positions: [{ position: [100, 200], direction: 0, alive: 1 }] }),
+        ],
+        [
+          {
+            type: "inventorySnapshot",
+            frameNum: 0,
+            payload: { unitId: 1, weapons: [], magazines: [], assignedItems: [] },
+          } as any,
+          {
+            type: "radioSnapshot",
+            frameNum: 0,
+            payload: {
+              unitId: 2,
+              radios: [{ class: "ACRE_PRC343", mod: "ACRE", type: "SW", channel: 1, frequency: 100, rangeMeters: undefined, additional: true }],
+            },
+          } as any,
+          {
+            type: "radioSnapshot",
+            frameNum: 0,
+            payload: {
+              unitId: 3,
+              radios: [{ class: "ACRE_PRC343", mod: "ACRE", type: "SW", channel: 1, frequency: 100, rangeMeters: 500, additional: false }],
+            },
+          } as any,
+          {
+            type: "radioSnapshot",
+            frameNum: 0,
+            payload: {
+              unitId: 4,
+              radios: [{ class: "ACRE_PRC152", mod: "ACRE", type: "SW", channel: 2, frequency: 200, rangeMeters: 500, additional: false }],
+            },
+          } as any,
+          {
+            type: "radioSnapshot",
+            frameNum: 0,
+            payload: {
+              unitId: 99,
+              radios: [{ class: "ACRE_PRC152", mod: "ACRE", type: "SW", channel: 3, frequency: 300, rangeMeters: 500, additional: false }],
+            },
+          } as any,
+          transmission(5, 2, "Start", 100),
+          transmission(15, 2, "Stop", 100),
+          transmission(5, 1, "Start", 999),
+          transmission(15, 1, "Stop", 999),
+        ],
+        30,
+      ),
+    );
+    engine.seekTo(10);
+    const { unmount: unmount1 } = render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <CommsTab />
+      </TestProviders>
+    ));
+    await settle();
+
+    // Expand net 100 MHz and 200 MHz headers -> covers openNet when already expanded (63) & netReachability mismatch continue (266)
+    const net100Header = screen.getAllByText("100 MHz").find((el) => el.closest("button[aria-expanded]"))!;
+    fireEvent.click(net100Header);
+    const net200Header = screen.getAllByText("200 MHz").find((el) => el.closest("button[aria-expanded]"))!;
+    fireEvent.click(net200Header);
+    const txBtn = screen.getAllByText(/Bravo/).find((el) => el.closest("button"))!.closest("button")!;
+    fireEvent.click(txBtn);
+    expect(screen.getByText(/Monitoring/i)).toBeTruthy();
+    unmount1();
+
+    // Second render with non-null DemGrid -> covers line 87 true + 419 terrain + line 79
+    demSpy.mockResolvedValueOnce({
+      worldSize: 1000,
+      originX: 0,
+      originY: 0,
+      cellSize: 100,
+      cols: 11,
+      rows: 11,
+      data: new Float32Array(121).fill(10),
+    });
+    const { unmount } = render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <CommsTab />
+      </TestProviders>
+    ));
+    await settle();
+    expect(screen.getByText(/Terrain/i)).toBeTruthy();
+    unmount();
+    demSpy.mockRestore();
+  });
 });

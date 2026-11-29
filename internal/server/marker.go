@@ -104,12 +104,14 @@ func paintPNG(upath string, c color.Color) (io.Reader, error) {
 	}
 
 	w := &bytes.Buffer{}
-	if err := png.Encode(w, img); err != nil {
+	if err := markerPNGEncode(w, img); err != nil {
 		return nil, err
 	}
 
 	return w, nil
 }
+
+var markerPNGEncode = png.Encode
 
 func paintSVG(upath string, c color.Color) (io.Reader, error) {
 	data, err := os.ReadFile(upath)

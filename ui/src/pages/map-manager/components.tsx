@@ -66,7 +66,7 @@ export function StatusStrip(props: {
   createEffect(() => {
     if (!openPanel()) return;
     const handler = (e: MouseEvent) => {
-      if (stripRef && !stripRef.contains(e.target as Node)) {
+      if (!stripRef?.contains(e.target as Node)) {
         setOpenPanel(null);
       }
     };
@@ -78,7 +78,12 @@ export function StatusStrip(props: {
     setOpenPanel((p) => (p === panel ? null : panel));
 
   return (
-    <div ref={stripRef} class={styles.stripWrap}>
+    <div
+      ref={(el) => {
+        stripRef = el;
+      }}
+      class={styles.stripWrap}
+    >
       {/* Strip bar */}
       <div class={styles.strip}>
         {/* ── Tools section ── */}

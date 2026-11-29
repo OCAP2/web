@@ -29,16 +29,22 @@ func Run(args []string) int {
 
 // deps bundles injectable dependencies for the precompress CLI.
 type deps struct {
-	loadSettings func() (server.Setting, error)
-	stdout       io.Writer
-	stderr       io.Writer
+	loadSettings  func() (server.Setting, error)
+	statFile      func(string) (os.FileInfo, error)
+	readFile      func(string) ([]byte, error)
+	writeSidecars func(string, []byte) error
+	stdout        io.Writer
+	stderr        io.Writer
 }
 
 func defaultDeps() deps {
 	return deps{
-		loadSettings: server.NewSetting,
-		stdout:       os.Stdout,
-		stderr:       os.Stderr,
+		loadSettings:  server.NewSetting,
+		statFile:      os.Stat,
+		readFile:      os.ReadFile,
+		writeSidecars: storage.WriteSidecars,
+		stdout:        os.Stdout,
+		stderr:        os.Stderr,
 	}
 }
 
@@ -97,11 +103,7 @@ func run(args []string, d deps) int {
 		return 1
 	}
 
-	stats, err := walk(root, *dryRun, *force, *quiet, d.stdout, d.stderr)
-	if err != nil {
-		fmt.Fprintf(d.stderr, "precompress: %v\n", err)
-		return 1
-	}
+	stats := walk(root, *dryRun, *force, *quiet, d)
 
 	printSummary(d.stdout, root, stats, *dryRun)
 	if stats.Failed > 0 {
@@ -143,32 +145,29 @@ func sidecarBytes(path string, fallback int64) int64 {
 	return best
 }
 
-func walk(root string, dryRun, force, quiet bool, stdout, stderr io.Writer) (Stats, error) {
+func walk(root string, dryRun, force, quiet bool, d deps) Stats {
 	var stats Stats
 	var artifacts []string
 
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
-			fmt.Fprintf(stderr, "  skip %s: %v\n", path, err)
+			fmt.Fprintf(d.stderr, "  skip %s: %v\n", path, err)
 			return nil
 		}
-		if d.IsDir() || !isArtifact(path) {
+		if entry.IsDir() || !isArtifact(path) {
 			return nil
 		}
 		artifacts = append(artifacts, path)
 		return nil
 	})
-	if err != nil {
-		return stats, fmt.Errorf("walk %s: %w", root, err)
-	}
 
 	// Deterministic order keeps a --dry-run diffable against the real run.
 	sort.Strings(artifacts)
 
 	for _, path := range artifacts {
-		info, err := os.Stat(path)
+		info, err := d.statFile(path)
 		if err != nil {
-			fmt.Fprintf(stderr, "  skip %s: %v\n", path, err)
+			fmt.Fprintf(d.stderr, "  skip %s: %v\n", path, err)
 			stats.Failed++
 			continue
 		}
@@ -181,28 +180,25 @@ func walk(root string, dryRun, force, quiet bool, stdout, stderr io.Writer) (Sta
 			continue
 		}
 
-		rel, relErr := filepath.Rel(root, path)
-		if relErr != nil {
-			rel = path
-		}
+		rel, _ := filepath.Rel(root, path)
 
 		if dryRun {
 			stats.Written++
 			stats.BestBytes += info.Size() // unknown until written; count raw
 			if !quiet {
-				fmt.Fprintf(stdout, "  would write sidecars for %s (%s)\n", rel, humanBytes(info.Size()))
+				fmt.Fprintf(d.stdout, "  would write sidecars for %s (%s)\n", rel, humanBytes(info.Size()))
 			}
 			continue
 		}
 
-		data, err := os.ReadFile(path)
+		data, err := d.readFile(path)
 		if err != nil {
-			fmt.Fprintf(stderr, "  read %s: %v\n", rel, err)
+			fmt.Fprintf(d.stderr, "  read %s: %v\n", rel, err)
 			stats.Failed++
 			continue
 		}
-		if err := storage.WriteSidecars(path, data); err != nil {
-			fmt.Fprintf(stderr, "  %s: %v\n", rel, err)
+		if err := d.writeSidecars(path, data); err != nil {
+			fmt.Fprintf(d.stderr, "  %s: %v\n", rel, err)
 			stats.Failed++
 			continue
 		}
@@ -211,11 +207,11 @@ func walk(root string, dryRun, force, quiet bool, stdout, stderr io.Writer) (Sta
 		stats.Written++
 		stats.BestBytes += best
 		if !quiet {
-			fmt.Fprintf(stdout, "  %s  %s -> %s\n", rel, humanBytes(info.Size()), humanBytes(best))
+			fmt.Fprintf(d.stdout, "  %s  %s -> %s\n", rel, humanBytes(info.Size()), humanBytes(best))
 		}
 	}
 
-	return stats, nil
+	return stats
 }
 
 func printSummary(w io.Writer, root string, s Stats, dryRun bool) {
@@ -233,15 +229,8 @@ func printSummary(w io.Writer, root string, s Stats, dryRun bool) {
 	if !dryRun && s.RawBytes > 0 {
 		fmt.Fprintf(w, "  raw total         : %s\n", humanBytes(s.RawBytes))
 		fmt.Fprintf(w, "  best-coding total : %s (%.1fx smaller)\n",
-			humanBytes(s.BestBytes), float64(s.RawBytes)/float64(max64(s.BestBytes, 1)))
+			humanBytes(s.BestBytes), float64(s.RawBytes)/float64(max(s.BestBytes, 1)))
 	}
-}
-
-func max64(a, b int64) int64 {
-	if a > b {
-		return a
-	}
-	return b
 }
 
 func humanBytes(n int64) string {

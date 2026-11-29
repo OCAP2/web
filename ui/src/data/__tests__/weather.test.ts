@@ -66,9 +66,12 @@ describe("parseWeatherPayload", () => {
   });
 
   it("prefers windSpeed when both spellings are present", () => {
-    expect(parseWeatherPayload({ overcast: 0.3, windSpeed: 2.0, windStr: 9.9 })).toEqual({
+    expect(parseWeatherPayload({ overcast: 0.3, windSpeed: 2.0, windStr: 9.9, gusts: 0.5, lightnings: 0.2, waves: 0.4 })).toEqual({
       overcast: 0.3,
       windSpeed: 2.0,
+      gusts: 0.5,
+      lightnings: 0.2,
+      waves: 0.4,
     });
   });
 });
@@ -89,6 +92,9 @@ describe("weather display helpers", () => {
     expect(moonPhaseName(0.8)).toBe("gibbous");
     expect(moonPhaseName(1)).toBe("full");
     expect(moonPhaseEmoji(0)).toBe("🌑");
+    expect(moonPhaseEmoji(0.25)).toBe("🌒");
+    expect(moonPhaseEmoji(0.5)).toBe("🌓");
+    expect(moonPhaseEmoji(0.75)).toBe("🌔");
     expect(moonPhaseEmoji(1)).toBe("🌕");
   });
 

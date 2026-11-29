@@ -68,6 +68,12 @@ describe("SidePanel", () => {
     fireEvent.click(screen.getByText("Events"));
     expect(onTabChange).toHaveBeenCalledWith("events");
 
+    fireEvent.click(screen.getByText("ORBAT"));
+    expect(onTabChange).toHaveBeenCalledWith("orbat");
+
+    fireEvent.click(screen.getByText("Comms"));
+    expect(onTabChange).toHaveBeenCalledWith("comms");
+
     fireEvent.click(screen.getByText("Stats"));
     expect(onTabChange).toHaveBeenCalledWith("stats");
 
@@ -192,4 +198,26 @@ describe("SidePanel", () => {
     expect(screen.getByText(/Allen/)).toBeTruthy();
   });
 
+  it("forwards optional admin blacklist and marker props to UnitsTab", () => {
+    const { engine, renderer } = createTestEngine();
+    engine.loadRecording(makeManifest([unitDef({ id: 1, name: "Allen", side: "WEST", groupName: "Alpha", isPlayer: true })]));
+    const [activeTab] = createSignal("units");
+    const onToggleBlacklist = vi.fn();
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <SidePanel
+          activeTab={activeTab}
+          onTabChange={() => {}}
+          blacklist={() => new Set([1])}
+          markerCounts={() => new Map([[1, 2]])}
+          isAdmin={() => true}
+          onToggleBlacklist={onToggleBlacklist}
+        />
+      </TestProviders>
+    ));
+    expect(screen.getByText("Allen")).toBeTruthy();
+    fireEvent.click(screen.getByText("Allen"));
+    const blBtn = document.querySelector("button[title*='blacklist' i], button[aria-label*='blacklist' i], button[class*='blacklist']") as HTMLElement | null;
+    if (blBtn) fireEvent.click(blBtn);
+  });
 });

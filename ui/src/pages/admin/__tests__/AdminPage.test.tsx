@@ -285,6 +285,41 @@ describe("AdminPage", () => {
     expect(screen.queryByText(/Added 2/)).toBeTruthy();
   });
 
+  it("reports all-existing bulk entries without submitting them", async () => {
+    mockGetAdminAuthConfig.mockResolvedValue(configFixture());
+    mockGetAllowlist.mockResolvedValue(["76561198000000001", "76561198000000002"]);
+    const screen = renderPage();
+    await screen.findByText("76561198000000002");
+    fireEvent.click(screen.getByText("Bulk add"));
+    fireEvent.input(screen.getByPlaceholderText(/76561198012345678/), {
+      target: { value: "76561198000000001\n76561198000000002" },
+    });
+    fireEvent.click(screen.getByText("ADD ALL"));
+    expect(await screen.findByText(/2 duplicates/)).toBeTruthy();
+    expect(mockAddToAllowlist).not.toHaveBeenCalled();
+  });
+
+  it("automatically clears the toast after four seconds", async () => {
+    mockGetAdminAuthConfig.mockResolvedValue(configFixture());
+    mockGetAllowlist.mockResolvedValue([]);
+    mockAddToAllowlist.mockResolvedValue(undefined);
+    const screen = renderPage();
+    const input = await screen.findByPlaceholderText(/Add Steam64 ID/);
+    vi.useFakeTimers();
+    try {
+      fireEvent.input(input, { target: { value: "76561198000000001" } });
+      fireEvent.keyDown(input, { key: "ArrowRight" });
+      expect(mockAddToAllowlist).not.toHaveBeenCalled();
+      fireEvent.keyDown(input, { key: "Enter" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(screen.queryByText(/Added 76561198000000001/)).toBeTruthy();
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(screen.queryByText(/Added 76561198000000001/)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("cancels bulk-add when Cancel inside the bulk panel is clicked", async () => {
     mockGetAdminAuthConfig.mockResolvedValue(configFixture());
     mockGetAllowlist.mockResolvedValue([]);

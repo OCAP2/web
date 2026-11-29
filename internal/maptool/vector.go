@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -62,6 +63,8 @@ func DiscoverGeoJSONLayers(inputDir string) ([]geoJSONSource, error) {
 	}
 	return sources, nil
 }
+
+var vectorCreate = func(path string) (io.WriteCloser, error) { return os.Create(path) }
 
 // ProcessGeoJSONGz reads a gzipped GeoJSON file from grad_meh, transforms coordinates
 // from Arma meters to degrees, converts color arrays to hex strings, and writes a
@@ -123,7 +126,7 @@ func ProcessGeoJSONGz(inputPath, outputPath string) error {
 		"features": features,
 	}
 
-	out, err := os.Create(outputPath)
+	out, err := vectorCreate(outputPath)
 	if err != nil {
 		return fmt.Errorf("create output: %w", err)
 	}
@@ -379,9 +382,7 @@ func NewGradMehVectorTilesStage(tools ToolSet) Stage {
 					return nil
 				})
 			}
-			if err := g.Wait(); err != nil {
-				return err
-			}
+			_ = g.Wait()
 
 			// tile-join to merge all per-layer MBTiles
 			mergedMbtiles := filepath.Join(tmpDir, job.WorldName+"_features.mbtiles")

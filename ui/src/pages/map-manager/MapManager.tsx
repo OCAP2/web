@@ -79,8 +79,7 @@ export function MapManager(): JSX.Element {
     result = [...result].sort((a, b) => {
       if (sort === "name") return a.name.localeCompare(b.name);
       if (sort === "size") return (b.worldSize ?? 0) - (a.worldSize ?? 0);
-      if (sort === "disk") return totalDiskMB(b.files) - totalDiskMB(a.files);
-      return 0;
+      return totalDiskMB(b.files) - totalDiskMB(a.files);
     });
     return result;
   });
@@ -136,8 +135,7 @@ export function MapManager(): JSX.Element {
   }
 
   async function handleDelete() {
-    const name = selected();
-    if (!name) return;
+    const name = selected()!;
     try {
       await api.deleteMapToolMap(name);
       setSelected(null);

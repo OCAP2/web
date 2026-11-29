@@ -385,4 +385,22 @@ describe("DetailSidebar world display name", () => {
     const { container } = renderSidebar(baseRec);
     expect(container.textContent).toContain("Altis");
   });
+
+  it("handles missing playerCount, unknown sorted sides, and zero alive/dead/kills fallbacks", () => {
+    const rec: Recording = {
+      ...baseRec,
+      playerCount: 0,
+      sideComposition: {
+        UNKNOWN_B: { units: 3, players: 0, dead: 3, kills: 1 } as any,
+        UNKNOWN_A: { units: 2, players: 1 } as any,
+      },
+    };
+    const { container } = renderSidebar(rec);
+    expect(container.textContent).toContain("\u2014");
+    expect(container.textContent).toContain("UNKNOWN_A");
+    expect(container.textContent).toContain("UNKNOWN_B");
+
+    const { container: c2 } = renderSidebar({ ...baseRec, playerCount: 42 });
+    expect(c2.textContent).toContain("42");
+  });
 });

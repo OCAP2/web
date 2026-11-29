@@ -22,6 +22,12 @@ const (
 	cookieNonce    = "ocap_auth_nonce"
 )
 
+var (
+	authRandRead      = rand.Read
+	openIDRedirectURL = openid.RedirectURL
+	jwtCreateToken    = func(m *JWTManager, subject string, opts ...ClaimOption) (string, error) { return m.Create(subject, opts...) }
+)
+
 // openIDVerifier abstracts OpenID verification for testing.
 type openIDVerifier interface {
 	Verify(discoveryURL string, cache openid.DiscoveryCache, nonceStore openid.NonceStore) (string, error)
@@ -65,7 +71,7 @@ func (h *Handler) SteamLogin(w http.ResponseWriter, r *http.Request) {
 	callbackURL := requestScheme(r) + "://" + host + prefix + "/api/v1/auth/steam/callback?nonce=" + nonce
 	realm := requestScheme(r) + "://" + host + prefix + "/"
 
-	redirectURL, err := openid.RedirectURL(steamOpenIDURL, callbackURL, realm)
+	redirectURL, err := openIDRedirectURL(steamOpenIDURL, callbackURL, realm)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -147,7 +153,7 @@ func (h *Handler) SteamCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Create JWT with Steam ID as subject and optional profile data
-	token, err := h.jwt.Create(steamID, claimOpts...)
+	token, err := jwtCreateToken(h.jwt, steamID, claimOpts...)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -190,7 +196,7 @@ func (h *Handler) PasswordLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token, err := h.jwt.Create("password", WithRole("viewer"))
+	token, err := jwtCreateToken(h.jwt, "password", WithRole("viewer"))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -370,7 +376,7 @@ func fetchSteamProfileFrom(baseURL, steamID, apiKey string) (name, avatar string
 
 func randomHex(n int) (string, error) {
 	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
+	if _, err := authRandRead(b); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil

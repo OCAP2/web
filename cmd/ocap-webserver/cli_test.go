@@ -82,7 +82,7 @@ func TestRunRoot_DispatchesSubcommands(t *testing.T) {
 	// convert and maptool dispatch to their respective Run functions. We can't
 	// trivially fake those without rewiring main, but invoking them with --help
 	// is harmless (returns 0 and prints usage to their own writer/stdout).
-	for _, sub := range []string{"convert", "maptool"} {
+	for _, sub := range []string{"convert", "maptool", "precompress"} {
 		t.Run(sub, func(t *testing.T) {
 			var serveCalled bool
 			var stdout, stderr bytes.Buffer

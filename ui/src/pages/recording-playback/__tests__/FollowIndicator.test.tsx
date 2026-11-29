@@ -101,4 +101,26 @@ describe("FollowIndicator", () => {
     // Chip should disappear
     expect(screen.queryByTestId("follow-indicator")).toBeNull();
   });
+
+  it("hides when follow target id does not match any entity and falls back to entity name/null side when outside entity frame range", () => {
+    const { engine, renderer } = createTestEngine();
+    engine.loadRecording(
+      makeManifest([
+        unitDef({ id: 1, name: "Sniper" }),
+        unitDef({ id: 2, name: "LateUnit", startFrame: 50, endFrame: 80 }),
+      ]),
+    );
+    engine.followEntity(999);
+
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <FollowIndicator />
+      </TestProviders>
+    ));
+
+    expect(screen.queryByTestId("follow-indicator")).toBeNull();
+
+    engine.followEntity(2);
+    expect(screen.getByTestId("follow-indicator").textContent).toContain("LateUnit");
+  });
 });

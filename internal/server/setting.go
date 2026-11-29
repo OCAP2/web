@@ -95,6 +95,8 @@ type HttpServer struct {
 	IdleTimeout       time.Duration `json:"idleTimeout" yaml:"idleTimeout"`
 }
 
+var settingAbs = filepath.Abs
+
 func NewSetting() (setting Setting, err error) {
 	viper.AutomaticEnv()
 	viper.SetEnvPrefix("ocap")
@@ -207,7 +209,7 @@ func NewSetting() (setting Setting, err error) {
 	// subprocesses run in a different cwd (runCmdDir), so a relative TMPDIR
 	// would resolve against the wrong dir.
 	if setting.Tmp != "" {
-		if setting.Tmp, err = filepath.Abs(setting.Tmp); err != nil {
+		if setting.Tmp, err = settingAbs(setting.Tmp); err != nil {
 			return setting, fmt.Errorf("resolve tmp directory: %w", err)
 		}
 		if err = os.MkdirAll(setting.Tmp, 0755); err != nil {

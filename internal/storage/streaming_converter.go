@@ -14,6 +14,21 @@ import (
 // DefaultChunkSize is the default number of frames per chunk (~5 minutes at 1 frame/second)
 const DefaultChunkSize = 300
 
+type chunkBucket interface {
+	Write(chunkIdx uint32, state *pbv1.EntityState) error
+	Flush() error
+	Read(chunkIdx uint32) ([]*pbv1.EntityState, error)
+	Cleanup() error
+}
+
+var (
+	scMkdirAll             = os.MkdirAll
+	scNewChunkBucket       = func(dir string) (chunkBucket, error) { return NewChunkBucket(dir) }
+	scProtoMarshal         = proto.Marshal
+	scWriteArtifact        = WriteArtifact
+	scWritePlayerSnapshots = WritePlayerSnapshots
+)
+
 // Converter transforms JSON recordings to chunked protobuf format
 // using streaming I/O to minimize memory usage.
 type Converter struct {
@@ -50,13 +65,13 @@ func (sc *Converter) Convert(ctx context.Context, jsonPath, outputPath string) e
 	}
 
 	// Create output directory
-	if err := os.MkdirAll(outputPath, 0755); err != nil {
+	if err := scMkdirAll(outputPath, 0755); err != nil {
 		return fmt.Errorf("create output directory: %w", err)
 	}
 
 	// Create temp bucket for chunk data
 	bucketDir := filepath.Join(outputPath, ".tmp_chunks")
-	bucket, err := NewChunkBucket(bucketDir)
+	bucket, err := scNewChunkBucket(bucketDir)
 	if err != nil {
 		return fmt.Errorf("create chunk bucket: %w", err)
 	}
@@ -226,7 +241,7 @@ func (sc *Converter) Convert(ctx context.Context, jsonPath, outputPath string) e
 
 	// Phase 2: Assemble chunks
 	chunksDir := filepath.Join(outputPath, "chunks")
-	if err := os.MkdirAll(chunksDir, 0755); err != nil {
+	if err := scMkdirAll(chunksDir, 0755); err != nil {
 		return fmt.Errorf("create chunks directory: %w", err)
 	}
 
@@ -253,7 +268,7 @@ func (sc *Converter) Convert(ctx context.Context, jsonPath, outputPath string) e
 	// time, so keeping them in the manifest would mean downloading all of them
 	// before the first frame renders.
 	manifestEvents, snapshotsByUnit := SplitPlayerSnapshots(events)
-	if err := WritePlayerSnapshots(outputPath, snapshotsByUnit); err != nil {
+	if err := scWritePlayerSnapshots(outputPath, snapshotsByUnit); err != nil {
 		return err
 	}
 
@@ -274,11 +289,11 @@ func (sc *Converter) Convert(ctx context.Context, jsonPath, outputPath string) e
 		SnapshotUnitIds:  SortedUnitIDs(snapshotsByUnit),
 	}
 
-	data, err := proto.Marshal(manifest)
+	data, err := scProtoMarshal(manifest)
 	if err != nil {
 		return fmt.Errorf("marshal manifest: %w", err)
 	}
-	if err := WriteArtifact(filepath.Join(outputPath, "manifest.pb"), data); err != nil {
+	if err := scWriteArtifact(filepath.Join(outputPath, "manifest.pb"), data); err != nil {
 		return fmt.Errorf("write manifest: %w", err)
 	}
 
@@ -286,7 +301,7 @@ func (sc *Converter) Convert(ctx context.Context, jsonPath, outputPath string) e
 }
 
 // assembleChunk reads entity states from the bucket, groups by frame, and writes the chunk.
-func (sc *Converter) assembleChunk(bucket *ChunkBucket, chunksDir string, chunkIdx uint32, frameCount uint32) error {
+func (sc *Converter) assembleChunk(bucket chunkBucket, chunksDir string, chunkIdx uint32, frameCount uint32) error {
 	states, err := bucket.Read(chunkIdx)
 	if err != nil {
 		return fmt.Errorf("read bucket: %w", err)
@@ -325,13 +340,13 @@ func (sc *Converter) assembleChunk(bucket *ChunkBucket, chunksDir string, chunkI
 	}
 
 	// Marshal and write
-	data, err := proto.Marshal(chunk)
+	data, err := scProtoMarshal(chunk)
 	if err != nil {
 		return fmt.Errorf("marshal chunk: %w", err)
 	}
 
 	path := filepath.Join(chunksDir, fmt.Sprintf("%04d.pb", chunkIdx))
-	if err := WriteArtifact(path, data); err != nil {
+	if err := scWriteArtifact(path, data); err != nil {
 		return fmt.Errorf("write chunk: %w", err)
 	}
 

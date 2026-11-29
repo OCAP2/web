@@ -225,10 +225,8 @@ export function overlaysForMedical(
         ? "head_s"
         : selected === "body"
           ? "torso_s"
-          : limbAsset(selected, "s");
-    if (selectedAsset) {
-      overlays.push({ id: `selected:${selected}`, asset: selectedAsset, tint: TINT.selected });
-    }
+          : limbAsset(selected, "s")!;
+    overlays.push({ id: `selected:${selected}`, asset: selectedAsset, tint: TINT.selected });
   }
 
   return overlays;

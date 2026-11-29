@@ -149,7 +149,12 @@ export function EventFilters(props: EventFiltersProps): JSX.Element {
   };
 
   return (
-    <div ref={panelRef} class={styles.wrapper}>
+    <div
+      ref={(el) => {
+        panelRef = el;
+      }}
+      class={styles.wrapper}
+    >
       <button
         class={styles.filterBtn}
         classList={{ [styles.filterBtnActive]: open() || isNonDefault(props.state()) }}

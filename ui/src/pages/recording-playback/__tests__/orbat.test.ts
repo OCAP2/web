@@ -314,6 +314,20 @@ describe("buildOrbat", () => {
     expect(buildOrbat(engine, "WEST", 1)).toEqual([]);
     expect(buildOrbat(engine, "EAST", 1)[0].members[0].name).toBe("Defector");
   });
+
+  it("skips vehicles and missing states, and groups unnamed/ungrouped units", () => {
+    const car = new Vehicle(50, "Car", "car", 0, 2, "car", [state()]);
+    const unnamed = unit(1, "", "WEST", "", [state({ name: "", groupName: "" })]);
+    const noState = unit(2, "Ghost", "WEST", "Alpha", [state()]);
+    const engine = fakeEngine([car, unnamed, noState], 2);
+    const origGetStateAt = engine.getStateAt.bind(engine);
+    engine.getStateAt = (id, frame) => (id === 2 ? null : origGetStateAt(id, frame));
+
+    const groups = buildOrbat(engine, "WEST", 0);
+    expect(groups).toHaveLength(1);
+    expect(groups[0].name).toBe("");
+    expect(groups[0].members[0].unitId).toBe(1);
+  });
 });
 
 describe("buildVehicleOccupancy", () => {
@@ -377,6 +391,32 @@ describe("buildVehicleOccupancy", () => {
 
     expect((await buildVehicleOccupancy(engine, 1, 4))[0].occupiedNow).toBe(true);
     expect((await buildVehicleOccupancy(engine, 3, 4))[0].occupiedNow).toBe(false);
+  });
+
+  it("returns empty when endFrame <= 0, tolerates missing state/samples, and sorts by peak then name", async () => {
+    expect(await buildVehicleOccupancy(fakeEngine([], 0), 0)).toEqual([]);
+    expect(await buildVehicleOccupancy(fakeEngine([], 5), 0)).toEqual([]);
+    const truckB = new Vehicle(9, "Bravo Truck", "truck", 0, 2, "truck", [
+      { ...state(), crewIds: undefined },
+      state({ crewIds: [1] }),
+    ]);
+    const truckA = new Vehicle(10, "Alpha Truck", "truck", 0, 2, "truck", [
+      state({ crewIds: [1] }),
+      state({ crewIds: [1] }),
+    ]);
+    const truckC = new Vehicle(11, "Heavy", "truck", 0, 2, "truck", [
+      state({ crewIds: [1, 2] }),
+    ]);
+    const occ = await buildVehicleOccupancy(fakeEngine([truckB, truckA, truckC], 2, 1000), 0, 3);
+    expect(occ.map((v) => v.name)).toEqual(["Heavy", "Alpha Truck", "Bravo Truck"]);
+
+    const { selectVehicleOccupancy } = await import("../orbat");
+    const sel = selectVehicleOccupancy(
+      fakeEngine([], 2),
+      [{ vehicleId: 1, name: "EmptySamples", samples: [], peak: 1, occupiedNow: false }],
+      0,
+    );
+    expect(sel[0].occupiedNow).toBe(false);
   });
 });
 
@@ -451,6 +491,13 @@ describe("buildMovementStats", () => {
 
     expect(await buildMovementStats(engine, { step: 1 })).toEqual([]);
     expect(await buildMovementStats(engine, { step: 1, playersOnly: false })).toHaveLength(1);
+  });
+
+  it("returns empty when endFrame <= 0 and defaults captureDelayMs when 0", async () => {
+    const walker = unit(1, "A", "WEST", "Alpha", [state({ position: [0, 0, 0] }), state({ position: [10, 0, 0] })]);
+    expect(await buildMovementStats(fakeEngine([walker], 0, 1000))).toEqual([]);
+    const stats = await buildMovementStats(fakeEngine([walker], 1, 0), { step: 1 });
+    expect(stats).toHaveLength(1);
   });
 });
 

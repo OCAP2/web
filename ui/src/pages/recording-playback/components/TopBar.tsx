@@ -44,8 +44,7 @@ export function TopBar(props: TopBarProps): JSX.Element {
   let copiedTimer: ReturnType<typeof setTimeout> | undefined;
 
   const handleShare = () => {
-    const id = props.recordingId();
-    if (!id) return;
+    const id = props.recordingId()!;
     const name = props.recordingFilename?.() ?? id;
     const url = new URL(window.location.origin);
     url.pathname = `${basePath}recording/${encodeURIComponent(id)}/${encodeURIComponent(name)}`;
@@ -61,8 +60,7 @@ export function TopBar(props: TopBarProps): JSX.Element {
   // ── Download ──
 
   const downloadHref = () => {
-    const filename = props.recordingFilename?.() ?? props.recordingId();
-    if (!filename) return "#";
+    const filename = props.recordingFilename?.() ?? props.recordingId()!;
     return `${basePath}data/${encodeURIComponent(filename)}.json.gz`;
   };
 

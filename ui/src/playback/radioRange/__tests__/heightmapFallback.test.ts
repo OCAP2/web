@@ -123,4 +123,55 @@ describe("heightmap.pmtiles fallback", () => {
     archive.getZxy.mockImplementation((z, x, y) => x === N / 2 + 1 ? undefined : original(z, x, y));
     expect(await load(42000) === undefined).toBe(true);
   });
+
+  it("declines mismatched tile dimensions, missing 2d canvas context, zero tile spans, thrown archive errors, and succeeds on local heightmap", async () => {
+    // 1. Mismatched bitmap width vs height -> returns undefined (line 335)
+    resetDemCache();
+    vi.stubGlobal("createImageBitmap", vi.fn(async () => ({ width: 128, height: 64, data: new Uint8ClampedArray(0), close: vi.fn() })));
+    expect(await load()).toBeUndefined();
+
+    // 2. OffscreenCanvas returning null context -> returns undefined (line 345)
+    resetDemCache();
+    vi.stubGlobal("createImageBitmap", vi.fn(async () => ({ width: TILE_SIZE, height: TILE_SIZE, data: new Uint8ClampedArray(0), close: vi.fn() })));
+    vi.stubGlobal("OffscreenCanvas", class { getContext() { return null; } });
+    expect(await load()).toBeUndefined();
+
+    // 3. Thrown error inside pmtiles -> catch returns undefined (line 378) + remote === local (line 299)
+    resetDemCache();
+    archive.getHeader.mockRejectedValueOnce(new Error("pmtiles boom"));
+    expect(await loadWorldDem({
+      tileBaseUrl: "/images/maps/localworld",
+      worldName: "localworld",
+      worldSize: 12800,
+      hasDem: false,
+      hasHeightmap: true,
+    })).toBeUndefined();
+
+    // 4. Zero-size tile bitmap -> tileSize <= 0 guard returns undefined
+    resetDemCache();
+    vi.stubGlobal("createImageBitmap", vi.fn(async () => ({ width: 0, height: 0, data: new Uint8ClampedArray(0), close: vi.fn() })));
+    expect(await load()).toBeUndefined();
+
+    // 5. Local heightmap succeeds immediately without falling through to remote (line 298)
+    resetDemCache();
+    vi.stubGlobal("OffscreenCanvas", Canvas);
+    vi.stubGlobal("createImageBitmap", vi.fn(async () => ({
+      width: TILE_SIZE,
+      height: TILE_SIZE,
+      data: (() => {
+        const d = new Uint8ClampedArray(TILE_SIZE * TILE_SIZE * 4);
+        for (let i = 0; i < d.length; i += 4) { d[i] = 0; d[i + 1] = 250; d[i + 2] = 0; d[i + 3] = 255; }
+        return d;
+      })(),
+      close: vi.fn(),
+    })));
+    const localOk = await loadWorldDem({
+      worldName: "localworld",
+      tileBaseUrl: "https://maps.test/remote",
+      worldSize: 12800,
+      hasDem: false,
+      hasHeightmap: true,
+    });
+    expect(localOk).toBeDefined();
+  });
 });

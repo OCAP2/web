@@ -13,12 +13,6 @@ import styles from "./CounterDisplay.module.css";
 export function CounterDisplay(): JSX.Element {
   const engine = useEngine();
 
-  const currentValues = () => {
-    const state = engine.counterState();
-    if (!state) return null;
-    return getCounterStateAtFrame(state, engine.currentFrame());
-  };
-
   return (
     <Show when={engine.counterState()}>
       {(state) => (
@@ -27,7 +21,7 @@ export function CounterDisplay(): JSX.Element {
             {state().type}
           </span>
           <div data-testid="counter-values" class="counter-values">
-            <Show when={currentValues()}>
+            <Show when={getCounterStateAtFrame(state(), engine.currentFrame())}>
               {(values) => (
                 <For each={state().sides}>
                   {(side) => (

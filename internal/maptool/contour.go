@@ -42,9 +42,6 @@ func GenerateContours(elevation []float32, gridW, gridH int, cellSize, originX, 
 		}
 
 		for _, line := range lines {
-			if len(line) < 2 {
-				continue
-			}
 			coords := make([][2]float64, len(line))
 			for i, pt := range line {
 				coords[i] = armaToGeoJSON(pt[0], pt[1])

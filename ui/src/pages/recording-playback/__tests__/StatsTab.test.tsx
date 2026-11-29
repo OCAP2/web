@@ -637,4 +637,65 @@ describe("StatsTab weather detail and movement", () => {
       expect(screen.getByText("No movement recorded")).toBeTruthy(),
     );
   });
+
+  it("handles wind without windDir, windDir without windSpeed, unnamed leaderboard unit, null movement side, and movement error catch", async () => {
+    const movMod = await import("../movement");
+    const { engine, renderer } = createTestEngine();
+    const pos = Array.from({ length: 10 }, () => ({
+      position: [100, 200] as [number, number],
+      direction: 0,
+      alive: 1 as const,
+    }));
+    const u1 = unitDef({ id: 7, name: "", side: "WEST", isPlayer: true, positions: pos, endFrame: 9 });
+    const u2 = unitDef({ id: 8, name: "Victim", side: "EAST", isPlayer: true, positions: pos, endFrame: 9 });
+    const events = [
+      {
+        type: "weather",
+        frameNum: 0,
+        payload: { overcast: 0.5, windSpeed: 5, humidity: 0.6, temperature: 18, gusts: 0.2, lightnings: 0.1, waves: 0.3 },
+      } as any,
+      { type: "weather", frameNum: 5, payload: { overcast: 0.5, rain: 0.2, fog: 0.1, moonPhase: 0.5, windDir: 90 } } as any,
+      killedEvent(2, 8, 7, "M4", 50),
+    ];
+    engine.loadRecording(makeManifest([u1, u2], events, 9));
+    engine.seekTo(2);
+
+    const spy = vi.spyOn(movMod, "buildMovementStats").mockResolvedValueOnce([
+      {
+        unitId: 99,
+        name: "NoSideRunner",
+        side: null,
+        onFoot: 100,
+        mounted: 0,
+        total: 100,
+        mountedFrames: 0,
+        trackedFrames: 5,
+        topSpeed: 5,
+      },
+    ]);
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <StatsTab />
+      </TestProviders>
+    ));
+    expect(screen.getByText("Unit 7")).toBeTruthy();
+    await vi.waitFor(() => {
+      expect(screen.getByText("NoSideRunner")).toBeTruthy();
+    });
+    engine.seekTo(5);
+
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    spy.mockRejectedValueOnce(new Error("boom"));
+    const { unmount } = render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <StatsTab />
+      </TestProviders>
+    ));
+    await vi.waitFor(() => {
+      expect(errSpy).toHaveBeenCalledWith("Failed to analyze movement", expect.any(Error));
+    });
+    unmount();
+    errSpy.mockRestore();
+    spy.mockRestore();
+  });
 });

@@ -70,10 +70,7 @@ func RestyleWorld(mapsDir, worldName string) error {
 
 	for _, v := range variants {
 		styleDoc := GenerateStyleDocument(styleCfg, v.variant)
-		data, err := json.MarshalIndent(styleDoc, "", "  ")
-		if err != nil {
-			return fmt.Errorf("marshal %s: %w", v.filename, err)
-		}
+		data, _ := json.MarshalIndent(styleDoc, "", "  ")
 		if err := os.WriteFile(filepath.Join(stylesDir, v.filename), data, 0644); err != nil {
 			return fmt.Errorf("write %s: %w", v.filename, err)
 		}

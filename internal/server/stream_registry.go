@@ -19,8 +19,8 @@ const completedTTL = time.Hour
 var streamMetaInterval = 15 * time.Second
 
 // streamReserveWait bounds how long a start waits for a concurrent start of
-// the same mission to finish setting it up.
-const streamReserveWait = 30 * time.Second
+// the same mission to finish setting it up; tests lower it.
+var streamReserveWait = 30 * time.Second
 
 // streamTestHooks let tests hold a session at points where races matter.
 // They are nil outside tests.

@@ -281,7 +281,7 @@ const UNIT_TYPE_LABELS: Record<string, string> = {
 export function formatUnitTypeLabel(role: string | null | undefined): string {
   const raw = (role ?? "").trim();
   if (!raw) return "";
-  const slot = raw.split("@")[0]?.trim() ?? "";
+  const slot = raw.split("@")[0].trim();
   if (!slot) return "";
   return UNIT_TYPE_LABELS[slot] ?? slot;
 }

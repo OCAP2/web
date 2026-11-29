@@ -189,11 +189,9 @@ export class ChunkManager {
   private storeInMemory(chunkIndex: number, chunk: ChunkData): void {
     // Evict if at capacity
     while (this.loadedChunks.size >= this.maxChunksInMemory) {
-      const oldest = this.chunkAccessOrder.shift();
-      if (oldest !== undefined && oldest !== chunkIndex) {
-        this.loadedChunks.delete(oldest);
-        this.callbacks.onChunkEvicted?.(oldest);
-      }
+      const oldest = this.chunkAccessOrder.shift()!;
+      this.loadedChunks.delete(oldest);
+      this.callbacks.onChunkEvicted?.(oldest);
     }
 
     this.loadedChunks.set(chunkIndex, chunk);

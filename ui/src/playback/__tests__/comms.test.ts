@@ -398,4 +398,52 @@ describe("transmissionsAtFrame", () => {
     expect(transmissionsAtFrame(all, 14)).toHaveLength(1);
     expect(transmissionsAtFrame(all, 15)).toEqual([]);
   });
+
+  it("handles non-finite frequencies, undefined codes, ACRE terrain reachability, and tie-breaking radios with lower/missing ranges", async () => {
+    const { netKey, formatFrequency, formatNet, buildNets, reachability } = await import("../comms");
+
+    expect(netKey(NaN, undefined as never)).toBe("?|");
+    expect(netKey(100, undefined as never)).toBe("100.000|");
+    expect(formatFrequency(NaN)).toBe("unknown");
+    expect(formatNet(NaN, "")).toBe("unknown");
+
+    // Two radios on same unit & net where second has lower/missing rangeMeters, plus missing mod and code tie-breaking
+    const nets = buildNets([
+      {
+        unitId: 1,
+        name: "Alpha",
+        side: "WEST",
+        radios: [
+          { class: "R0", mod: "", type: "SW", channel: 1, frequency: 50, code: "b" } as never,
+          { class: "R1", mod: "ACRE", type: "SW", channel: 1, frequency: 50, code: "a", rangeMeters: undefined as never, additional: false },
+          { class: "R1b", mod: "ACRE", type: "SW", channel: 1, frequency: 50, code: "a", rangeMeters: undefined as never, additional: false },
+          { class: "R2", mod: "ACRE", type: "SW", channel: 1, frequency: 50, code: "a", rangeMeters: 200, additional: false },
+          { class: "R3", mod: "ACRE", type: "SW", channel: 1, frequency: 50, code: "a", rangeMeters: 100, additional: false },
+          { class: "R4", mod: "ACRE", type: "SW", channel: 1, frequency: 51, code: undefined as never, rangeMeters: 0, additional: false },
+        ],
+      },
+    ]);
+    expect(nets.map((n) => n.code)).toEqual(["a", "b", ""]);
+    expect(nets[0].members[0].entry.class).toBe("R2");
+
+    // ACRE with DEM grid (covers inAcreRange branch line 235)
+    const grid = { worldSize: 1000, originX: 0, originY: 0, cellSize: 100, cols: 11, rows: 11, data: new Float32Array(121) };
+    const acreRes = reachability({
+      origin: [100, 100, 0],
+      peers: [{ unitId: 2, name: "B", side: "WEST", position: [200, 100, 0], monitoring: false }],
+      rangeMeters: 5000,
+      mod: "ACRE",
+      frequencyMHz: 60,
+      grid,
+      tfar: { terrainInterceptionCoefficient: 1, spreadingMode: "spherical", signalLossMultiplier: 1, source: "default" } as never,
+      acre: { terrainLoss: 0.5, signalModel: 2, source: "default" } as never,
+    });
+    expect(acreRes[0].inRange).toBe(true);
+
+    // pairTransmissions with undefined code
+    const paired = pairTransmissions([
+      { frameNum: 5, payload: { unitId: 1, radio: "r", type: "SW", action: "Start", channel: 1, additional: false, frequency: 60, code: undefined as never } },
+    ]);
+    expect(paired[0].code).toBe("");
+  });
 });

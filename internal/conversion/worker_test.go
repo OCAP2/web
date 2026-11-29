@@ -444,6 +444,9 @@ type errorMockRepo struct {
 	updateStatusErr          error
 	updateFormatErr          error
 	updateDurationErr        error
+	updateChunkCountErr      error
+	updateOperationStatsErr  error
+	statsBackfill            []server.Operation
 	failStatusUpdateOnID     int64  // only fail for this ID
 	failStatusUpdateAfter    string // only fail when setting this status
 }
@@ -504,6 +507,9 @@ func (m *errorMockRepo) UpdateSchemaVersion(ctx context.Context, id int64, versi
 }
 
 func (m *errorMockRepo) UpdateChunkCount(ctx context.Context, id int64, count int) error {
+	if m.updateChunkCountErr != nil {
+		return m.updateChunkCountErr
+	}
 	m.chunkCount[id] = count
 	return nil
 }
@@ -516,11 +522,11 @@ func (m *errorMockRepo) SelectByStatus(ctx context.Context, status string) ([]se
 }
 
 func (m *errorMockRepo) UpdateOperationStats(ctx context.Context, id int64, playerCount, killCount, playerKillCount int, sideComposition server.SideComposition) error {
-	return nil
+	return m.updateOperationStatsErr
 }
 
 func (m *errorMockRepo) SelectStatsBackfill(ctx context.Context) ([]server.Operation, error) {
-	return nil, nil
+	return m.statsBackfill, nil
 }
 
 func (m *errorMockRepo) ResetConversionStatus(ctx context.Context, fromStatus, toStatus string) (int64, error) {
@@ -1281,4 +1287,129 @@ func TestComputeStatsFor_MissingFileReturnsError(t *testing.T) {
 	assert.Error(t, err)
 	_, ok := repo.stats[7]
 	assert.False(t, ok, "no stats should be stored when the manifest cannot be read")
+}
+
+type stubEngine struct {
+	storage.Engine
+	convertErr     error
+	getManifestErr error
+	manifest       *storage.Manifest
+}
+
+func (s *stubEngine) Convert(ctx context.Context, jsonPath, outputPath string) error {
+	if s.convertErr != nil {
+		return s.convertErr
+	}
+	return s.Engine.Convert(ctx, jsonPath, outputPath)
+}
+
+func (s *stubEngine) GetManifest(ctx context.Context, filename string) (*storage.Manifest, error) {
+	if s.getManifestErr != nil {
+		return nil, s.getManifestErr
+	}
+	if s.manifest != nil {
+		return s.manifest, nil
+	}
+	return s.Engine.GetManifest(ctx, filename)
+}
+
+func TestWorker_CleanupInterrupted_SkipsV2AndHandlesRemoveError(t *testing.T) {
+	dir := t.TempDir()
+	repo := newMockRepo()
+	repo.byStatus[server.ConversionStatusConverting] = []server.Operation{
+		{ID: 1, Filename: "v2_mission"},
+		{ID: 2, Filename: "locked_mission"},
+	}
+
+	lockedDir := filepath.Join(dir, "locked_mission")
+	assert.NoError(t, os.MkdirAll(lockedDir, 0755))
+	lockedFile, err := os.Create(filepath.Join(lockedDir, "lock.tmp"))
+	assert.NoError(t, err)
+	defer lockedFile.Close()
+
+	worker := NewWorker(repo, Config{DataDir: dir})
+	worker.engine = &stubEngine{
+		Engine: storage.NewProtobufEngine(dir),
+		manifest: &storage.Manifest{
+			Version: 2,
+		},
+	}
+
+	// Only v2_mission matches manifest; to exercise locked_mission RemoveAll error,
+	// use a per-filename engine stub.
+	worker.engine = &perOpManifestEngine{
+		Engine: storage.NewProtobufEngine(dir),
+		manifests: map[string]*storage.Manifest{
+			"v2_mission": {Version: 2},
+		},
+	}
+
+	worker.cleanupInterrupted(context.Background())
+	assert.Equal(t, server.ConversionStatusPending, repo.status[1])
+	assert.Equal(t, server.ConversionStatusPending, repo.status[2])
+}
+
+type perOpManifestEngine struct {
+	storage.Engine
+	manifests map[string]*storage.Manifest
+}
+
+func (p *perOpManifestEngine) GetManifest(ctx context.Context, filename string) (*storage.Manifest, error) {
+	if m, ok := p.manifests[filename]; ok {
+		return m, nil
+	}
+	return nil, os.ErrNotExist
+}
+
+func TestWorker_ConvertOperation_ErrorsAndWarnings(t *testing.T) {
+	dir := t.TempDir()
+	jsonPath := filepath.Join(dir, "m1.json.gz")
+	f, err := os.Create(jsonPath)
+	assert.NoError(t, err)
+	gw := gzip.NewWriter(f)
+	_, err = gw.Write([]byte(`{"worldName":"altis","missionName":"M1","captureDelay":1,"endFrame":1,"entities":[],"events":[]}`))
+	assert.NoError(t, err)
+	assert.NoError(t, gw.Close())
+	assert.NoError(t, f.Close())
+
+	// 1. Engine Convert error
+	repo1 := newMockRepo()
+	w1 := NewWorker(repo1, Config{DataDir: dir})
+	w1.engine = &stubEngine{
+		Engine:         storage.NewProtobufEngine(dir),
+		convertErr:     fmt.Errorf("convert boom"),
+		getManifestErr: os.ErrNotExist,
+	}
+	err = w1.convertOperation(context.Background(), server.Operation{ID: 1, Filename: "m1"})
+	assert.ErrorContains(t, err, "conversion failed")
+
+	// 2. GetManifest error after successful Convert
+	repo2 := newMockRepo()
+	w2 := NewWorker(repo2, Config{DataDir: dir})
+	w2.engine = &stubEngine{
+		Engine:         storage.NewProtobufEngine(dir),
+		getManifestErr: fmt.Errorf("manifest boom"),
+	}
+	err = w2.convertOperation(context.Background(), server.Operation{ID: 2, Filename: "m1"})
+	assert.NoError(t, err)
+	assert.Equal(t, server.ConversionStatusCompleted, repo2.status[2])
+
+	// 3. UpdateChunkCount and UpdateOperationStats warnings
+	repo3 := newErrorMockRepo()
+	repo3.updateChunkCountErr = fmt.Errorf("chunk count boom")
+	repo3.updateOperationStatsErr = fmt.Errorf("stats boom")
+	w3 := NewWorker(repo3, Config{DataDir: dir})
+	err = w3.convertOperation(context.Background(), server.Operation{ID: 3, Filename: "m1"})
+	assert.NoError(t, err)
+	assert.Equal(t, server.ConversionStatusCompleted, repo3.status[3])
+}
+
+func TestWorker_BackfillStats_CancelledContext(t *testing.T) {
+	repo := newErrorMockRepo()
+	repo.statsBackfill = []server.Operation{{ID: 1, Filename: "m1"}}
+	w := NewWorker(repo, Config{DataDir: t.TempDir()})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	w.BackfillStats(ctx)
 }

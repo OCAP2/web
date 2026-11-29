@@ -9,7 +9,6 @@ import { GeneralMissionEvent } from "../../../playback/events/generalEvent";
 import { ChatEvent } from "../../../playback/events/chatEvent";
 import { CapturedEvent } from "../../../playback/events/capturedEvent";
 import { TerminalHackEvent } from "../../../playback/events/terminalHackEvent";
-import { PlayerSnapshotEvent } from "../../../playback/events/playerSnapshotEvent";
 import { ZeusModuleEvent, ZeusPingEvent } from "../../../playback/events/zeusEvents";
 import {
   ExplosionEvent,
@@ -112,9 +111,6 @@ export function EventsTab(): JSX.Element {
   });
 
   const passesEventType = (event: GameEvent, f: EventFilterState): boolean => {
-    // Detail snapshots drive the player profile and are intentionally hidden
-    // from the human-readable mission event log.
-    if (event instanceof PlayerSnapshotEvent) return false;
     if (event instanceof HitKilledEvent) {
       return event.type === "killed" ? f.showKills : f.showHits;
     }
@@ -142,8 +138,7 @@ export function EventsTab(): JSX.Element {
     if (!(event instanceof HitKilledEvent)) return true;
     const ff = event.isFriendlyFire();
     if (f.sideFilter === "friendlyFireOnly") return ff;
-    if (f.sideFilter === "hideFriendlyFire") return !ff;
-    return true;
+    return !ff;
   };
 
   const passesFactionFilter = (event: GameEvent, f: EventFilterState): boolean => {
@@ -469,7 +464,7 @@ export function EventsTab(): JSX.Element {
                           </span>
                           <Show when={event.payload.kind === "rearm"} fallback={
                             <span class={styles.eventDistance}>
-                              {Math.round((event.progress ?? 0) * 100)}%
+                              {Math.round(event.progress! * 100)}%
                             </span>
                           }>
                             <span class={styles.eventWeapon}>

@@ -94,14 +94,16 @@ export function ViewSettings(props: ViewSettingsProps): JSX.Element {
       const times = engine.timeConfig.times;
       return !!times && times.length > 0;
     }
-    if (mode === "mission") {
-      return !!engine.timeConfig.missionDate;
-    }
-    return false;
+    return !!engine.timeConfig.missionDate;
   };
 
   return (
-    <div ref={panelRef} style={{ position: "relative" }}>
+    <div
+      ref={(el) => {
+        panelRef = el;
+      }}
+      style={{ position: "relative" }}
+    >
       <button
         class={styles.settingsBtn}
         classList={{ [styles.settingsBtnActive]: open() }}

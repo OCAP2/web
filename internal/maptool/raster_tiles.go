@@ -11,11 +11,17 @@ import (
 	"time"
 )
 
+// runCmdHook is an optional test hook that intercepts external command execution.
+var runCmdHook func(ctx context.Context, dir, name string, args ...string) error
+
 // runCmd executes a command, capturing output silently. On success it logs the
 // duration; on error the captured output is included in the error message.
 // Output is not streamed to stdout/stderr to avoid garbled progress bars when
 // multiple commands run in parallel.
 func runCmd(ctx context.Context, name string, args ...string) error {
+	if runCmdHook != nil {
+		return runCmdHook(ctx, "", name, args...)
+	}
 	start := time.Now()
 	var buf bytes.Buffer
 	cmd := exec.CommandContext(ctx, name, args...)
@@ -31,6 +37,9 @@ func runCmd(ctx context.Context, name string, args ...string) error {
 // runCmdDir is like runCmd but sets the working directory for the command.
 // Use this when a tool writes temp files to CWD (e.g. gdal_fillnodata.py).
 func runCmdDir(ctx context.Context, dir, name string, args ...string) error {
+	if runCmdHook != nil {
+		return runCmdHook(ctx, dir, name, args...)
+	}
 	start := time.Now()
 	var buf bytes.Buffer
 	cmd := exec.CommandContext(ctx, name, args...)

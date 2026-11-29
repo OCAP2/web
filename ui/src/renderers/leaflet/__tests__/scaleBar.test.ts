@@ -273,3 +273,8 @@ describe("MapLibre / EPSG:3857 100 px span", () => {
     expect(formatScaleLabel(niceScaleDistance(3.73))).toBe("2 m");
   });
 });
+
+it("keeps the configured width for a zero-length measured span", () => {
+  expect(scaleBarWidthPx(1, 0, 80)).toBe(80);
+  expect(scaleBarWidthPx(0, 1, 80)).toBe(80);
+});

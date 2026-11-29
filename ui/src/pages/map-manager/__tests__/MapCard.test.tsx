@@ -136,4 +136,14 @@ describe("MapCard", () => {
     ));
     expect(container.textContent).not.toContain("Pipeline failed");
   });
+
+  it("falls back to dimmer border color for unknown status", () => {
+    const map: MapInfo = { ...baseMap, status: "unknown" as any };
+    const { container } = render(() => (
+      <I18nProvider locale="en">
+        <MapCard map={map} selected={false} baseUrl="" onSelect={() => {}} />
+      </I18nProvider>
+    ));
+    expect(container.textContent).toContain("Altis");
+  });
 });

@@ -182,4 +182,14 @@ describe("marchCoverage", () => {
     expect(north[1] - origin[1]).toBeLessThan(origin[1] - south[1]);
     expect(origin[1] - south[1]).toBeGreaterThan(4500);
   });
+
+  it("handles sub-meter horizontal distance in calcTerrainInterception and default bearings", () => {
+    const dem = makeFlatDem(1000, 10, 50);
+    expect(calcTerrainInterception(dem, 100, 100, 10, 100.2, 100.2, 10)).toBe(0);
+    const verts = marchCoverage(dem, [500, 500], {
+      rangeMeters: 100,
+      propagation: TFAR_DEFAULT_PROPAGATION,
+    });
+    expect(verts.length).toBeGreaterThanOrEqual(8);
+  });
 });

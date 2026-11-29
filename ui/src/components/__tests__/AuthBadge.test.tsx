@@ -173,4 +173,10 @@ describe("AuthBadge", () => {
     fireEvent.click(getByText("x"));
     expect(authState.dismissAuthError).toHaveBeenCalledOnce();
   });
+  it("ignores an empty password submission", () => {
+    authState.authMode.mockReturnValue("password");
+    const { container } = render(() => <I18nProvider locale="en"><AuthBadge /></I18nProvider>);
+    fireEvent.submit(container.querySelector("form")!);
+    expect(mockLoginWithPassword).not.toHaveBeenCalled();
+  });
 });

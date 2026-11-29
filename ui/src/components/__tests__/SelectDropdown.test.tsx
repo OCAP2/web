@@ -119,3 +119,11 @@ describe("SelectDropdown", () => {
     expect(screen.queryByText("Label B")).toBeNull();
   });
 });
+
+it("supports the wide layout", () => {
+  const { getByText } = render(() => (
+    <SelectDropdown value={() => "one"} options={["one", "two"]} getLabel={(option) => option} onSelect={() => {}} wide />
+  ));
+  fireEvent.click(getByText("one"));
+  expect(getByText("two")).toBeTruthy();
+});

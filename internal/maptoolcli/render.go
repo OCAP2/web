@@ -12,10 +12,15 @@ import (
 // Returns the resolved world name (used for summary reporting) and an error.
 type renderFunc func(ctx context.Context, inputZip, outDir string, fm formatter) (worldName string, err error)
 
+var (
+	mkTempDir = os.MkdirTemp
+	statPath  = os.Stat
+)
+
 // realRender is the production renderFunc that drives the real pipeline.
 func realRender(tools maptool.ToolSet) renderFunc {
 	return func(ctx context.Context, inputZip, outDir string, fm formatter) (string, error) {
-		extractDir, err := os.MkdirTemp("", "ocap-maptool-cli-")
+		extractDir, err := mkTempDir("", "ocap-maptool-cli-")
 		if err != nil {
 			return "", fmt.Errorf("create extract dir: %w", err)
 		}
@@ -39,7 +44,7 @@ func realRender(tools maptool.ToolSet) renderFunc {
 		if err := os.MkdirAll(outDir, 0755); err != nil {
 			return world, fmt.Errorf("create output dir: %w", err)
 		}
-		tempDir, err := os.MkdirTemp("", "ocap-maptool-cli-work-")
+		tempDir, err := mkTempDir("", "ocap-maptool-cli-work-")
 		if err != nil {
 			return world, fmt.Errorf("create temp dir: %w", err)
 		}
@@ -71,7 +76,7 @@ func realRender(tools maptool.ToolSet) renderFunc {
 // publishPartial atomically renames the partial dir to its final name.
 // If the final dir exists (force re-render path), it is removed first.
 func publishPartial(partialDir, finalDir string) error {
-	if _, err := os.Stat(finalDir); err == nil {
+	if _, err := statPath(finalDir); err == nil {
 		if err := os.RemoveAll(finalDir); err != nil {
 			return fmt.Errorf("remove existing final dir: %w", err)
 		}

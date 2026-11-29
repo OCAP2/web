@@ -17,10 +17,8 @@ export function useMapToolEvents(eventsUrl: () => string) {
     if (heartbeatTimer) clearTimeout(heartbeatTimer);
     heartbeatTimer = setTimeout(() => {
       // No data received for HEARTBEAT_TIMEOUT — connection is stale
-      if (es) {
-        es.close();
-        es = null;
-      }
+      es!.close();
+      es = null;
       setConnected(false);
       backoff = 1000;
       connect();
@@ -113,14 +111,10 @@ export function useMapToolEvents(eventsUrl: () => string) {
 
     es.onerror = () => {
       setConnected(false);
-      if (es) {
-        es.close();
-        es = null;
-      }
-      if (heartbeatTimer) {
-        clearTimeout(heartbeatTimer);
-        heartbeatTimer = null;
-      }
+      es!.close();
+      es = null;
+      clearTimeout(heartbeatTimer!);
+      heartbeatTimer = null;
       reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
         backoff = Math.min(backoff * 2, 30000);

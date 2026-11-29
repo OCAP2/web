@@ -21,9 +21,14 @@ import (
 	"github.com/go-fuego/fuego"
 )
 
+var (
+	osExit  = os.Exit
+	appFunc = app
+)
+
 func main() {
-	os.Exit(runRoot(os.Args[1:], os.Stdout, os.Stderr, func() int {
-		if err := app(); err != nil {
+	osExit(runRoot(os.Args[1:], os.Stdout, os.Stderr, func() int {
+		if err := appFunc(); err != nil {
 			log.Printf("fatal: %v", err)
 			return 1
 		}
@@ -31,8 +36,42 @@ func main() {
 	}))
 }
 
+type appDeps struct {
+	newSetting      func() (server.Setting, error)
+	newRepoOp       func(db, data string) (*server.RepoOperation, error)
+	newRepoMarker   func(dir string) (*server.RepoMarker, error)
+	newRepoAmmo     func(dir string) (*server.RepoAmmo, error)
+	failInterrupted func(ctx context.Context, repo *server.RepoOperation) (int64, error)
+	subFS           func(fsys fs.FS, dir string) (fs.FS, error)
+	detectTools     func() maptool.ToolSet
+	buildPipeline   func(maptool.ToolSet) func() *maptool.Pipeline
+	notifySignal    func(c chan<- os.Signal, sig ...os.Signal)
+	runServer       func(s *fuego.Server) error
+}
+
+func defaultAppDeps() appDeps {
+	return appDeps{
+		newSetting:      server.NewSetting,
+		newRepoOp:       server.NewRepoOperationWithDataDir,
+		newRepoMarker:   server.NewRepoMarker,
+		newRepoAmmo:     server.NewRepoAmmo,
+		failInterrupted: server.FailInterruptedStreams,
+		subFS:           fs.Sub,
+		detectTools:     maptool.DetectTools,
+		buildPipeline: func(tools maptool.ToolSet) func() *maptool.Pipeline {
+			return func() *maptool.Pipeline { return maptool.BuildGradMehPipeline(tools) }
+		},
+		notifySignal: signal.Notify,
+		runServer:    func(s *fuego.Server) error { return s.Run() },
+	}
+}
+
 func app() error {
-	setting, err := server.NewSetting()
+	return runApp(defaultAppDeps())
+}
+
+func runApp(d appDeps) error {
+	setting, err := d.newSetting()
 	if err != nil {
 		return fmt.Errorf("setting: %w", err)
 	}
@@ -64,17 +103,18 @@ func app() error {
 	// Docker polls the healthcheck every 30s; keep it out of info-level logs.
 	healthcheckPath := strings.TrimRight(setting.PrefixURL, "/") + "/api/healthcheck"
 
-	operation, err := server.NewRepoOperationWithDataDir(setting.DB, setting.Data)
+	operation, err := d.newRepoOp(setting.DB, setting.Data)
 	if err != nil {
 		return fmt.Errorf("operation: %w", err)
 	}
+	defer operation.Close()
 
-	marker, err := server.NewRepoMarker(setting.Markers)
+	marker, err := d.newRepoMarker(setting.Markers)
 	if err != nil {
 		return fmt.Errorf("marker: %w", err)
 	}
 
-	ammo, err := server.NewRepoAmmo(setting.Ammo)
+	ammo, err := d.newRepoAmmo(setting.Ammo)
 	if err != nil {
 		return fmt.Errorf("ammo: %w", err)
 	}
@@ -118,7 +158,7 @@ func app() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	if n, err := server.FailInterruptedStreams(ctx, operation); err != nil {
+	if n, err := d.failInterrupted(ctx, operation); err != nil {
 		slog.Error("failed to mark interrupted streaming sessions", "error", err)
 	} else if n > 0 {
 		slog.Warn("marked recordings interrupted by a shutdown as failed", "count", n)
@@ -129,7 +169,7 @@ func app() error {
 	if setting.Static != "" {
 		staticFS = os.DirFS(setting.Static)
 	} else {
-		staticFS, err = fs.Sub(frontend.DistFS, "dist")
+		staticFS, err = d.subFS(frontend.DistFS, "dist")
 		if err != nil {
 			return fmt.Errorf("embedded frontend: %w", err)
 		}
@@ -174,7 +214,7 @@ func app() error {
 	}
 
 	// Auto-detect maptool: enable if all required tools are available.
-	tools := maptool.DetectTools()
+	tools := d.detectTools()
 	if missing := tools.MissingRequired(); len(missing) > 0 {
 		names := make([]string, len(missing))
 		for i, t := range missing {
@@ -189,7 +229,7 @@ func app() error {
 			}
 			slog.Info("maptool", "tool", t.Name, "status", found, "required", t.Required)
 		}
-		newPipeline := func() *maptool.Pipeline { return maptool.BuildGradMehPipeline(tools) }
+		newPipeline := d.buildPipeline(tools)
 		jm := maptool.NewJobManager(setting.Maps, newPipeline)
 		go jm.Start(ctx)
 		handlerOpts = append(handlerOpts, server.WithMapTool(jm, tools, setting.Maps))
@@ -200,11 +240,11 @@ func app() error {
 	// Handle graceful shutdown
 	go func() {
 		quit := make(chan os.Signal, 1)
-		signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+		d.notifySignal(quit, syscall.SIGINT, syscall.SIGTERM)
 		<-quit
 		cancel()
 		s.Shutdown(context.Background())
 	}()
 
-	return s.Run()
+	return d.runServer(s)
 }

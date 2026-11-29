@@ -86,4 +86,34 @@ describe("BookmarkMenu", () => {
     expect(screen.queryByText("early")).toBeNull();
     void b;
   });
+
+  it("resets copied state after timer, ignores clipboard rejection, copies followed unit, and closes on outside pointerdown", async () => {
+    vi.useFakeTimers();
+    try {
+      const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("denied"));
+      Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+      const { engine } = setup();
+      engine.loadRecording(makeManifest([unitDef({ id: 5, name: "Unit5" })]));
+      engine.followEntity(5);
+      openPanel();
+
+      fireEvent.click(screen.getByText("Copy link to this moment"));
+      await Promise.resolve();
+      expect(screen.getByText("Link copied!")).toBeTruthy();
+      vi.advanceTimersByTime(1600);
+      expect(screen.getByText("Copy link to this moment")).toBeTruthy();
+
+      fireEvent.click(screen.getByText("Copy link to this moment"));
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const draftInput = screen.getByPlaceholderText("Label this moment");
+      fireEvent.keyDown(draftInput, { key: "Escape" });
+
+      fireEvent.pointerDown(document.body);
+      expect(screen.queryByText("Copy link to this moment")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

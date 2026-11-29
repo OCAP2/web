@@ -475,4 +475,15 @@ describe("focus editing shortcuts", () => {
 
     expect(onSetOut).not.toHaveBeenCalled();
   });
+
+  it("Escape does nothing when not editing focus", () => {
+    const onCancel = vi.fn();
+    setEditingFocusForShortcuts(false);
+    setFocusShortcutCallbacks({ onCancel });
+    registerShortcuts(engine);
+
+    fireKey("Escape");
+
+    expect(onCancel).not.toHaveBeenCalled();
+  });
 });

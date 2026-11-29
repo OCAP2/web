@@ -108,8 +108,7 @@ function pingLabel(
 }
 
 function moduleColor(): string {
-  const color = SIDE_COLORS_BRIGHT.VIRTUAL ?? "#9b59b6";
-  return color.replace("#", "");
+  return SIDE_COLORS_BRIGHT.VIRTUAL.replace("#", "");
 }
 
 /**
@@ -548,8 +547,7 @@ export function useRenderBridge(
       });
 
       for (const result of results) {
-        const target = snapshots.get(result.unitId)?.position;
-        if (!target) continue;
+        const target = snapshots.get(result.unitId)!.position;
         commsLines.push(
           renderer.addLine(origin, target, {
             color: result.inRange ? "#4ade80" : "#f87171",
@@ -785,7 +783,7 @@ export function useRenderBridge(
     const playing = engine.isPlaying();
     const speed = engine.playbackSpeed();
     const captureDelayMs = engine.captureDelayMs();
-    const frameIntervalSec = speed > 0 ? captureDelayMs / 1000 / speed : 1;
+    const frameIntervalSec = captureDelayMs / 1000 / speed;
     renderer.setSmoothingEnabled(playing, frameIntervalSec);
   });
 

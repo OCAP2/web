@@ -153,11 +153,11 @@ export function convertEvent(pb: PbEvent): EventDef | null {
       return {
         frameNum,
         type,
-        side: pb.side || "",
-        message: pb.message ?? "",
+        side: pb.side,
+        message: pb.message,
       };
     case "generalEvent":
-      return { frameNum, type, message: pb.message ?? "" };
+      return { frameNum, type, message: pb.message };
     case "inventorySnapshot":
     case "medicalSnapshot":
     case "staminaSnapshot":
@@ -284,7 +284,7 @@ export function convertEvent(pb: PbEvent): EventDef | null {
       };
     case "terminalHackStarted":
     case "terminalHackCanceled":
-      return { frameNum, type, unitName: pb.message ?? "" };
+      return { frameNum, type, unitName: pb.message };
     default:
       return null;
   }
@@ -310,11 +310,11 @@ function convertMarkerPosition(pb: PbMarkerPosition): [number, ...any] {
 
   // Append style overrides if any field is non-default
   if (pb.text || pb.color || pb.type || pb.brush || pb.size.length > 0) {
-    pos.push(pb.text ?? "");
-    pos.push(pb.color ?? "");
+    pos.push(pb.text);
+    pos.push(pb.color);
     pos.push(pb.size.length >= 2 ? [pb.size[0], pb.size[1]] : undefined);
-    pos.push(pb.type ?? "");
-    pos.push(pb.brush ?? "");
+    pos.push(pb.type);
+    pos.push(pb.brush);
   }
 
   return pos as [number, ...any];

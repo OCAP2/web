@@ -323,4 +323,81 @@ describe("BottomBar", () => {
     // Should seek to frame 30 (the first kill after frame 10)
     expect(engine.currentFrame()).toBe(30);
   });
+
+  it("passes null focusRange getter when showFullTimeline is true and updates on draft drag", () => {
+    const { engine, renderer } = createTestEngine();
+    engine.loadRecording(makeManifest([unitDef()], [], 100));
+    const [panelOpen] = createSignal(true);
+    const [timeMode] = createSignal<TimeMode>("elapsed");
+    const [focusRange] = createSignal<FocusRange | null>({ inFrame: 10, outFrame: 50 });
+    const [editingFocus] = createSignal(false);
+    const [focusDraft] = createSignal<FocusRange | null>(null);
+    const [showFullTimeline] = createSignal(true);
+    const [isAdmin] = createSignal(true);
+    const onDraftChange = vi.fn();
+
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <BottomBar
+          panelOpen={panelOpen}
+          onTogglePanel={vi.fn()}
+          timeMode={timeMode}
+          focusRange={focusRange}
+          editingFocus={editingFocus}
+          focusDraft={focusDraft}
+          onDraftChange={onDraftChange}
+          showFullTimeline={showFullTimeline}
+          onToggleFullTimeline={vi.fn()}
+          constrainToFocus={() => false}
+          isAdmin={isAdmin}
+          onStartFocusEdit={vi.fn()}
+          onSetIn={vi.fn()}
+          onSetOut={vi.fn()}
+          onClearFocus={vi.fn()}
+          onCancelFocus={vi.fn()}
+          onSaveFocus={vi.fn()}
+        />
+      </TestProviders>
+    ));
+
+    // Open Bookmarks inside BottomBar and click Add so BookmarkMenu invokes props.timeMode()
+    fireEvent.click(screen.getByTitle("Bookmarks"));
+    fireEvent.click(screen.getByText("Add"));
+    expect(screen.getByTitle("Bookmarks")).toBeTruthy();
+
+    // Drag focus handle in edit mode so BottomBar passes through onDraftChange
+    const [editing2] = createSignal(true);
+    const [draft2] = createSignal<FocusRange | null>({ inFrame: 20, outFrame: 80 });
+    const [full2] = createSignal(false);
+    const { container: c2 } = render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <BottomBar
+          panelOpen={panelOpen}
+          onTogglePanel={vi.fn()}
+          timeMode={timeMode}
+          focusRange={focusRange}
+          editingFocus={editing2}
+          focusDraft={draft2}
+          onDraftChange={onDraftChange}
+          showFullTimeline={full2}
+          onToggleFullTimeline={vi.fn()}
+          constrainToFocus={() => false}
+          isAdmin={isAdmin}
+          onStartFocusEdit={vi.fn()}
+          onSetIn={vi.fn()}
+          onSetOut={vi.fn()}
+          onClearFocus={vi.fn()}
+          onCancelFocus={vi.fn()}
+          onSaveFocus={vi.fn()}
+        />
+      </TestProviders>
+    ));
+    const track = c2.querySelector('[data-testid="scrubber-track"]') as HTMLElement;
+    (track as any).setPointerCapture = vi.fn();
+    vi.spyOn(track, "getBoundingClientRect").mockReturnValue({ left: 0, right: 100, width: 100, top: 0, bottom: 10, height: 10, x: 0, y: 0, toJSON: () => {} });
+    const handle = c2.querySelector('[class*="focusHandleIn"]') as HTMLElement;
+    fireEvent.pointerDown(handle, { pointerId: 1 });
+    fireEvent.pointerMove(track, { clientX: 30 });
+    expect(onDraftChange).toHaveBeenCalled();
+  });
 });
