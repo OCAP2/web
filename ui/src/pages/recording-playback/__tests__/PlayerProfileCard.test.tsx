@@ -70,6 +70,52 @@ function renderCard(
 describe("PlayerProfileCard", () => {
   const emptyGear = { weapons: [], magazines: [], assignedItems: [] };
 
+  it.each([
+    { target: "a vehicle", unitId: 50 },
+    { target: "a missing entity", unitId: 999 },
+  ])("opens the Zeus profile while remotely controlling $target", ({ unitId }) => {
+    const { engine, renderer } = createTestEngine();
+    engine.loadRecording(makeManifest(
+      [vehicleDef({ id: 50, startFrame: 1 })],
+      [
+        { frameNum: 0, type: "zeusEntity", payload: { curatorId: 2, name: "Zeus", playerUid: "demo", bodyUnitId: 0 } },
+        { frameNum: 1, type: "zeusRemoteControl", payload: { curatorId: 2, unitId, active: true } },
+        { frameNum: 1, type: "zeusCamera", payload: { curatorId: 2, x: 10, y: 20, dir: 0, fov: 1 } },
+      ],
+      2,
+    ));
+    engine.seekTo(1);
+    const zeus = engine.entityManager.getEntity(2);
+    if (!(zeus instanceof Unit)) throw new Error("Expected a Zeus unit");
+    expect(engine.entitySnapshots().get(zeus.id)?.controllingUnitId).toBe(unitId);
+
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ enabled: false, mode: "public" }));
+    try {
+      render(() => (
+        <TestProviders engine={engine} renderer={renderer}>
+          <PlayerProfileCard
+            unit={zeus}
+            kills={0}
+            deaths={0}
+            markerCount={0}
+            isBlacklisted={false}
+            isFollowed={false}
+            isAdmin={false}
+            showKillCount={true}
+            onClose={() => {}}
+            onToggleFollow={() => {}}
+          />
+        </TestProviders>
+      ));
+      expect(screen.getByRole("complementary", { name: "Zeus player profile" })).toBeTruthy();
+      expect(screen.queryByText(/controlling/i)).toBeNull();
+    } finally {
+      cleanup();
+      engine.dispose();
+      fetch.mockRestore();
+    }
+  });
+
   it("offers a Traits tab listing every recorded trait", () => {
     renderCard([
       snapshotEvent(5, "inventorySnapshot", {

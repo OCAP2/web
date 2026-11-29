@@ -354,7 +354,8 @@ export function PlayerProfileCard(props: Props): JSX.Element {
   const controllingHost = createMemo(() => {
     const unitId = engine.entitySnapshots().get(props.unit.id)?.controllingUnitId;
     if (unitId == null) return null;
-    const host = engine.entityManager.getEntity(unitId) as Unit;
+    const host = engine.entityManager.getEntity(unitId);
+    if (!(host instanceof Unit)) return null;
     return {
       name: host.name || String(unitId),
       type: formatUnitTypeLabel(host.roleAtFrame(engine.currentFrame())),
