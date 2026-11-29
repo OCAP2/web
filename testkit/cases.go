@@ -1,7 +1,7 @@
 package main
 
 // Bump this when case inputs or expected behavior change.
-const fixtureVersion = "ocap-local-v2"
+const fixtureVersion = "ocap-local-v3"
 
 type testStep struct {
 	target string
@@ -29,7 +29,7 @@ var cases = []testCase{
 		{"./internal/server", []string{"TestSteamCallback_MissingNonce", "TestSteamCallback_VerifyError", "TestSteamCallback_AllowlistMode_DeniedUser", "TestSteamCallback_AllowlistMode_DBErrorRedirectsToSteamError", "TestSteamCallback_AllowlistMode_AdminBypass", "TestSteamCallback_SteamAPIError", "TestSteamCallback_WithSteamAPIKey"}},
 	}},
 	{"stream-recovery", "Reconnect, repeated starts, partial replay, durable end, and discard retry", []testStep{
-		{"./internal/server", []string{"TestStreamResume_ReconnectContinuesSameRecording", "TestStreamResume_ConcurrentRepeatedStartsShareOneSession", "TestStreamResume_FullReplayReplacesPartialSegment", "TestStreamResume_IncompleteReplayKeepsEarlierSegments", "TestStreamResume_WebRestartMidMission", "TestStreamResume_EndNotAcknowledgedBeforeSaveSucceeds", "TestStreamDiscard_FailedRemovalIsRepeated", "TestStreamDiscard_LostAckResolvedByResume"}},
+		{"./internal/server", []string{"TestStreamResume_ReconnectContinuesSameRecording", "TestStreamResume_ConcurrentRepeatedStartsShareOneSession", "TestStreamResume_FullReplayReplacesPartialSegment", "TestStreamResume_IncompleteReplayKeepsEarlierSegments", "TestStreamResume_WebRestartMidMission", "TestStreamResume_EndNotAcknowledgedBeforeSaveSucceeds", "TestStreamDiscard_FailedRemovalIsRepeated", "TestStreamDiscard_LostAckResolvedByResume", "TestSendStreamPings_StopsOnWriteError"}},
 	}},
 	{"conversion-recovery", "Clean interrupted conversions without resetting stream-owned recordings", []testStep{
 		{"./internal/conversion", []string{"TestWorker_CleanupInterrupted", "TestWorker_CleanupInterrupted_RetryFailed", "TestWorker_CleanupInterrupted_LeavesStreaming", "TestConvertOperation_UpdateStorageFormatError", "TestNativeV2SurvivesLegacyConversionAndStatsBackfill"}},

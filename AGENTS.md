@@ -5,6 +5,7 @@ Start with [Contributing](CONTRIBUTING.md). Use [Maintainer context](docs/mainta
 - Read the nearest instructions before editing [Go internals](internal/AGENTS.md), [HTTP routes](internal/server/AGENTS.md), [map processing](internal/maptool/AGENTS.md), [protobuf schemas](pkg/schemas/AGENTS.md), or the [SolidJS UI](ui/AGENTS.md). `cmd/ocap-webserver` owns startup and CLI wiring. [Deployment verification](docs/operational-verification.md) covers startup, images, and platform checks.
 - Inspect the working tree before editing. Preserve existing local changes and use synthetic recordings, paths, identities, secrets, and provider responses for local checks. The [testkit](testkit/README.md) is available without an application startup.
 - Match [CI](.github/workflows) for Go tests and UI typecheck, lint, tests, and build when those surfaces change. Build the SPA before packaging the embedded binary. Keep tests close to the code they exercise.
+- Always aim for 100% coverage in every test suite. Preserve existing coverage, test normal and failure paths deterministically, and check the coverage report for affected code. [Coverage commands](CONTRIBUTING.md#running-tests)
 
 ## Agent workflows
 

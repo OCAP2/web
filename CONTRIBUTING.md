@@ -79,6 +79,16 @@ cd ui
 npm test
 ```
 
+Aim for 100% coverage in every test suite. Check the coverage report for the affected code and add deterministic tests for missing behavior, including errors. Report any remaining gaps when submitting the change.
+
+```bash
+# From the repository root
+go test -coverprofile=cover.out -coverpkg=./cmd/...,./internal/... ./...
+go tool cover -func=cover.out
+go test -cover ./testkit
+npm --prefix ui run test:coverage
+```
+
 ## Making Changes
 
 1. Create a branch from `main`

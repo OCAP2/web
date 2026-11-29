@@ -777,7 +777,7 @@ func TestHandlerAndAuthAndMaptool_100(t *testing.T) {
 }
 
 func TestHandlerStream_100PercentCoverage(t *testing.T) {
-	// 1. PongHandler (66-67), Ping tick error (78-84), Double start (166), Resume while active (184), ackBatch (250)
+	// 1. Pong handling, ping writes, double start, resume while active, and ackBatch.
 	h, mux, dir := newTestStreamHandlerWithRepo(t)
 	h.setting.Streaming.PingInterval = 10 * time.Millisecond
 	h.setting.Streaming.PingTimeout = 100 * time.Millisecond
@@ -807,7 +807,7 @@ func TestHandlerStream_100PercentCoverage(t *testing.T) {
 		st, _ := json.Marshal(core.SoldierState{SoldierID: 1, CaptureFrame: core.Frame(i)})
 		_ = c.WriteJSON(streaming.Envelope{Type: streaming.TypeSoldierState, Seq: uint64(i), Payload: st})
 	}
-	time.Sleep(25 * time.Millisecond) // let ping & ack tickers run
+	time.Sleep(25 * time.Millisecond) // let the ping ticker run
 	// Second start_mission on active session -> hits 166-168
 	require.NoError(t, c.WriteJSON(streaming.Envelope{Type: streaming.TypeStartMission, Seq: 9999, Payload: startPayload}))
 	_, _, _ = c.ReadMessage()

@@ -25,7 +25,7 @@ go run ./testkit run
 | `legacy-upload` | Repeated filename replacement, failed reload leaves the prior recording available, and legacy raw JSON playback |
 | `route-access` | Prefixed viewer route and admin mutation authorization through the mux, plus producer credential rejection |
 | `steam-boundary` | Fake OpenID verifier and loopback profile API, denied allowlist access and provider errors |
-| `stream-recovery` | Loopback reconnect, repeated starts, partial replacement, durable end and repeated discard |
+| `stream-recovery` | Loopback reconnect, repeated starts, partial replacement, durable end, repeated discard, and a failed keepalive write |
 | `conversion-recovery` | Temporary conversion artifacts, status failures and admin retry |
 | `playback-delivery` | Synthetic artifact serving and decoding, lazy sidecar replay and Gear exports, event-time factions, and bounded chunk traversal |
 | `map-boundary` | Synthetic ZIP and job lifecycle, authenticated SSE, stubbed CDN fallback |

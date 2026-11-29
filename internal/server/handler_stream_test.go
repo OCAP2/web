@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -28,6 +29,19 @@ func TestStreamingSettingDefaults(t *testing.T) {
 	assert.False(t, s.Streaming.Enabled)
 	assert.Equal(t, time.Duration(0), s.Streaming.PingInterval)
 	assert.Equal(t, time.Duration(0), s.Streaming.PingTimeout)
+}
+
+func TestSendStreamPings_StopsOnWriteError(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	writes := 0
+	sendStreamPings(ctx.Done(), time.Millisecond, func() error {
+		writes++
+		return errors.New("ping write failed")
+	})
+	require.NoError(t, ctx.Err(), "the ping loop must stop on the write error")
+	require.Equal(t, 1, writes, "the ping loop must not retry a broken transport")
 }
 
 func TestHandleStream_InvalidStartMetadata(t *testing.T) {
