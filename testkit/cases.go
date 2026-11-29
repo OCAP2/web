@@ -1,7 +1,7 @@
 package main
 
 // Bump this when case inputs or expected behavior change.
-const fixtureVersion = "ocap-local-v1"
+const fixtureVersion = "ocap-local-v2"
 
 type testStep struct {
 	target string
@@ -38,7 +38,15 @@ var cases = []testCase{
 	{"playback-delivery", "Negotiated recording artifacts and UI compatibility with stored formats", []testStep{
 		{"./internal/server", []string{"TestIntegration_ConversionAndStaticServing", "TestIntegration_PrecompressedArtifactServing"}},
 		{"./internal/storage", []string{"TestWriteArtifact_RemovesStaleSidecarsWhenPayloadShrinks"}},
-		{"ui", []string{"src/data/decoders/__tests__/streamingV2Compatibility.test.ts", "src/data/decoders/__tests__/protobufDecoder.test.ts", "src/data/__tests__/chunkManager.test.ts"}},
+		{"ui", []string{
+			"src/data/decoders/__tests__/streamingV2Compatibility.test.ts",
+			"src/data/decoders/__tests__/protobufDecoder.test.ts",
+			"src/data/__tests__/chunkManager.test.ts",
+			"src/pages/recording-playback/__tests__/snapshotReplay.integration.test.ts",
+			"src/pages/recording-playback/__tests__/convertedCombat.integration.test.ts",
+			"src/pages/recording-playback/__tests__/transmissionSidecars.integration.test.tsx",
+			"src/playback/__tests__/wholeMissionAnalysis.test.ts",
+		}},
 	}},
 	{"map-boundary", "Map import cleanup and failure state, event reconnect, and CDN fallback", []testStep{
 		{"./internal/server", []string{"TestImportMapToolZip_NotZip", "TestMapToolEventStream_Unauthorized", "TestMapToolEventStream_QueryToken"}},
