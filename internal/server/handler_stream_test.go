@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/OCAP2/extension/v5/pkg/streaming"
@@ -28,6 +30,24 @@ func TestStreamingSettingDefaults(t *testing.T) {
 	assert.False(t, s.Streaming.Enabled)
 	assert.Equal(t, time.Duration(0), s.Streaming.PingInterval)
 	assert.Equal(t, time.Duration(0), s.Streaming.PingTimeout)
+}
+
+func TestSendStreamPings_StopsOnWriteError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const interval = 30 * time.Second
+		ctx, cancel := context.WithTimeout(t.Context(), 2*interval)
+		defer cancel()
+
+		start := time.Now()
+		writes := 0
+		sendStreamPings(ctx.Done(), interval, func() error {
+			writes++
+			return errors.New("ping write failed")
+		})
+		require.NoError(t, ctx.Err(), "the ping loop must stop on the write error")
+		require.Equal(t, 1, writes, "the ping loop must not retry a broken transport")
+		require.Equal(t, interval, time.Since(start), "the loop stopped at the failed ping")
+	})
 }
 
 func TestHandleStream_InvalidStartMetadata(t *testing.T) {

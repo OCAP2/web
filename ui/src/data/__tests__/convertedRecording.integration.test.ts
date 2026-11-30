@@ -1,20 +1,19 @@
 /**
- * End-to-end check that a recording converted by `python/convert_recording_gear.py`
- * decodes and replays through the real UI code path: the JSON decoder, the event
- * manager's diff reconstruction, gear categorisation, the display-name derivation
- * and both Arsenal exports.
+ * Optional comparison for the historical gear migration. It decodes both
+ * recordings and compares the reconstructed snapshot chains, gear categories,
+ * display names, and both Arsenal exports.
  *
  * It also rebuilds the *original* recording's snapshot chains and compares them
  * against the converted ones, so a conversion that silently lost gear fails here
  * rather than in the browser.
  *
- * Both files are large local artifacts, so the suite skips itself when they are
- * not present. Point it somewhere else with OCAP_TEST_RECORDING / _V2.
+ * Set OCAP_TEST_RECORDING and OCAP_TEST_RECORDING_V3 to the original and
+ * converted local artifacts to run this corpus-specific comparison.
+ * The synthetic snapshot replay integration runs without these artifacts.
  */
 import { beforeAll, describe, expect, it } from "vitest";
 import { existsSync, readFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
-import { resolve } from "node:path";
 
 import { JsonDecoder } from "../decoders/jsonDecoder";
 import { applySnapshotDiff, isSnapshotDiff } from "../snapshotDiff";
@@ -38,13 +37,8 @@ import {
   exportVanillaArsenal,
 } from "../../pages/recording-playback/arsenalExport";
 
-const REPO = resolve(__dirname, "../../../../..");
-const ORIGINAL =
-  process.env.OCAP_TEST_RECORDING ??
-  resolve(REPO, "No20Wonder20Conwoy_20260824_210930.json.gz");
-const CONVERTED =
-  process.env.OCAP_TEST_RECORDING_V3 ??
-  resolve(REPO, "No20Wonder20Conwoy_20260824_210930.v3.json.gz");
+const ORIGINAL = process.env.OCAP_TEST_RECORDING ?? "";
+const CONVERTED = process.env.OCAP_TEST_RECORDING_V3 ?? "";
 
 const SNAPSHOT_TYPES: PlayerSnapshotType[] = [
   "inventorySnapshot",

@@ -1,0 +1,6 @@
+---
+name: contract-reviewer
+description: "Review an OCAP2 Web recording, authorization, HTTP, or playback contract independently."
+---
+
+Read the [repository guide](../../AGENTS.md) and [handoff instructions](../../docs/agent-workflows.md). Use the contract review skill on the specified diff. Follow the registered gate or writer through the UI, persisted artifact, or external consumer. Return severity, file and line, triggering input, concrete consequence, and remaining checks. Work read-only. Keep the assignment local and return it to the coordinator.

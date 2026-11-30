@@ -1,10 +1,14 @@
 # Contributing
 
+- [Maintainer context](docs/maintainer-context.md) maps contracts, failure recovery, and review evidence.
+- [Comment hygiene](docs/comment-hygiene.md) covers keeping rationale and directives where maintainers need them.
+- [Agent workflows](docs/agent-workflows.md) and the [local testkit](docs/testkit.md) document scoped handoffs and reproducible checks.
+
 ## Prerequisites
 
 | Tool | Version | Notes |
 |------|---------|-------|
-| [Go](https://golang.org/dl/) | 1.26+ | Backend |
+| [Go](https://golang.org/dl/) | See [go.mod](go.mod) | Backend, with a C compiler for SQLite |
 | [Node.js](https://nodejs.org/) | 24+ | Frontend build |
 | [protoc](https://grpc.io/docs/protoc-installation/) | 3+ | Only if editing `.proto` files |
 
@@ -52,12 +56,14 @@ The frontend is embedded into the binary via `//go:embed`, so you only need to r
 ```
 cmd/
   ocap-webserver/       # Server entry point and CLI commands
+  ocap-testkit/         # Local testkit entry point
 internal/
   server/               # HTTP handlers, repositories, configuration
   frontend/             # Embedded SPA (go:embed)
   conversion/           # Background format conversion worker
   storage/              # Storage engines (JSON, Protobuf)
   maptool/              # Map tile pipeline
+  testkit/              # Local testkit runner and case catalog
 pkg/schemas/
   protobuf/             # Protobuf schema and generated code
 ui/            # SolidJS + Vite + TypeScript frontend source
@@ -75,6 +81,17 @@ cd ui
 npm test
 ```
 
+Aim for 100% coverage in every test suite. Check the coverage report for the affected code and add deterministic tests for missing behavior, including errors. Report any remaining gaps when submitting the change.
+
+```bash
+# From the repository root
+go test -coverprofile=cover.out -coverpkg=./cmd/...,./internal/... ./...
+go tool cover -func=cover.out
+npm --prefix ui run test:coverage
+```
+
+Use [Go's `testing/synctest`](https://pkg.go.dev/testing/synctest) for timer and goroutine tests that stay in process. Wait for a competing goroutine to block with `synctest.Wait()` before checking an intermediate state. Keep real WebSocket and SQLite integration checks on the existing harnesses. Use the [testkit race option](docs/testkit.md#race-detector) when reviewing streaming or other concurrent Go changes.
+
 ## Making Changes
 
 1. Create a branch from `main`
@@ -90,18 +107,15 @@ npm test
 
 ## Protobuf Schema Changes
 
-If you modify `pkg/schemas/protobuf/v1/ocap.proto`:
+The schemas in [pkg/schemas](pkg/schemas) are the source. Regenerate Go with `protoc` and `protoc-gen-go` on PATH:
 
 ```bash
 go generate ./pkg/schemas/...
 ```
 
-This regenerates the Go code. The frontend uses `ts-proto` — regenerate TypeScript types with:
+Regenerate the affected TypeScript binding with the `ts-proto` version in its header. The decoders import [v1](ui/src/data/decoders/generated/ocap.pb.ts) or [v2](ui/src/data/decoders/generated/v2/ocap_v2.ts). Preserve the decoder-facing shapes and verify the generated diff and `playback-delivery` case. See the [open generation evidence](docs/context-evidence.md#open-evidence) for recovering the exact TypeScript options.
 
-```bash
-cd ui
-npx protoc --ts_proto_out=./src/generated --ts_proto_opt=esModuleInterop=true ../pkg/schemas/protobuf/v1/ocap.proto
-```
+Preserve field numbers, wire types, defaults, and field presence for stored recordings. Check the affected recording versions and every writer and decoder using the changed field.
 
 ## Docker Build
 

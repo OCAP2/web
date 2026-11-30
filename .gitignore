@@ -3,7 +3,7 @@
 .vscode
 
 # Local development
-.claude/settings.local.json
+/.agents/settings.local.json
 
 # Build artifacts
 /ocap-webserver
@@ -29,6 +29,7 @@ cover.out
 coverage.out
 coverage.html
 ui/coverage/
+/testkit/runs/
 
 # Frontend
 node_modules/

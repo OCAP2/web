@@ -52,6 +52,22 @@ func (h *Handler) HandleStream(w http.ResponseWriter, r *http.Request) {
 // ack ticks, so its buffer is released promptly.
 const ackBatch = 500
 
+func sendStreamPings(done <-chan struct{}, interval time.Duration, ping func() error) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if err := ping(); err != nil {
+				slog.Warn("stream: failed to write ping", "error", err)
+				return
+			}
+		case <-done:
+			return
+		}
+	}
+}
+
 func (h *Handler) streamLoop(ws *websocket.Conn) {
 	// Ping/pong keepalive
 	pingInterval := h.setting.Streaming.PingInterval
@@ -69,26 +85,12 @@ func (h *Handler) streamLoop(ws *websocket.Conn) {
 	})
 	ws.SetReadDeadline(time.Now().Add(pingInterval + pingTimeout))
 
-	// Ping ticker
 	done := make(chan struct{})
-	go func() {
-		ticker := time.NewTicker(pingInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				mu.Lock()
-				err := ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(pingTimeout))
-				mu.Unlock()
-				if err != nil {
-					slog.Warn("stream: failed to write ping", "error", err)
-					return
-				}
-			case <-done:
-				return
-			}
-		}
-	}()
+	go sendStreamPings(done, pingInterval, func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		return ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(pingTimeout))
+	})
 	defer close(done)
 
 	conn := &streamConn{ws: ws, writeMu: &mu}
