@@ -43,8 +43,8 @@ timeline. Older clients that omit the declaration keep their zero-based frames,
 legacy marker end sentinel and projectile trajectory field name. Unknown future
 message types are logged and skipped.
 
-Each accepted mission gets one unique storage key, used for its database row,
-v2 directory and legacy `.json.gz` backup. At mission end the web writes:
+Each accepted mission gets one unique storage key for its database row and
+protobuf directory. At mission end the web writes:
 
 - Native **v2 protobuf** metadata and chunks, retaining the richer entity states,
   telemetry, mission metadata, radio/ACE events, placed objects and focus ranges.
@@ -54,15 +54,19 @@ v2 directory and legacy `.json.gz` backup. At mission end the web writes:
 - Player snapshot sidecars using the existing `snapshots/<unitId>.pb` format and
   endpoint, keeping large inventories out of the startup manifest. Older v2 files
   with inline snapshots remain readable.
-- A **v1 JSON.gz backup** for legacy playback, downloads and fallback conversion.
-  Existing uploads, v1 conversion, schema-v1 protobuf and JSON playback retain
-  their existing paths. Legacy conversion never overwrites a native v2 recording.
+
+The existing viewer download URL serves a previously stored **v1 JSON.gz**
+when available. For native v2 recordings without that file, it converts the
+protobuf recording to v1 JSON on request. Each conversion holds the whole
+mission in memory, so the server runs one at a time and queues the rest.
+Existing uploads, v1 conversion, schema-v1 protobuf and JSON playback retain
+their existing paths.
 
 An end-mission acknowledgement is sent only after the recording and operation
 are saved. Direct v2 output is already finalized and needs no conversion job.
-If v2 writing fails, a successful legacy backup becomes the operation's source
-and follows the existing conversion setting. A failed save is reported by closing
-the connection without a success acknowledgement, and the row is marked failed.
+If v2 writing fails, the server closes the connection without a success
+acknowledgement and marks the row failed. A resumable producer can replay the
+mission.
 
 ### Resume after a network failure
 
@@ -211,9 +215,9 @@ received data and appends `partial` to the mission's existing tags. Repeated
 starts cannot silently discard an active mission. Their reconnect starts a new
 recording segment.
 
-The session retains history in web memory for its legacy backup. A web process
+The session retains history in web memory for protobuf finalization. A web process
 crash is not the same as a producer disconnect and does not guarantee a finalized
-backup; this protocol does not yet include a durable ingestion journal.
+recording. This protocol does not yet include a durable ingestion journal.
 
 ### Verification
 

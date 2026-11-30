@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -208,10 +207,6 @@ func TestWriterV2_ExtraBranches(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(dirPB, "manifest.pb", "sub"), 0755))
 	assert.ErrorContains(t, WriteV2Manifest(s, dirPB, 1), "write manifest.pb")
 
-	// WriteV2Manifest write manifest.json error (manifest.json is a directory)
-	dirJSON := t.TempDir()
-	require.NoError(t, os.MkdirAll(filepath.Join(dirJSON, "manifest.json"), 0755))
-	assert.ErrorContains(t, WriteV2Manifest(s, dirJSON, 1), "write manifest.json")
 }
 
 type fakeTempWriteCloser struct {
@@ -314,11 +309,6 @@ func TestIngestion_100PercentCoverage(t *testing.T) {
 	require.NoError(t, os.Remove(p1))
 	require.NoError(t, os.MkdirAll(p1, 0755))
 	assert.Error(t, sFin.Finalize(finDir))
-
-	// writer_v2.go:39 (manifestToJSON marshal fails with NaN World Latitude)
-	sNaN := NewSession()
-	sNaN.SetMission(nil, &core.World{WorldName: "altis", Latitude: float32(math.NaN())})
-	assert.ErrorContains(t, WriteV2Manifest(sNaN, t.TempDir(), 1), "marshal JSON archive")
 
 	// writer_v2.go:185, 186 (multiple soldiers & vehicles trigger sort comparators)
 	sSort := NewSession()

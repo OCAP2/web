@@ -32,7 +32,7 @@ func (e *JSONEngine) GetManifest(ctx context.Context, filename string) (*Manifes
 		MissionName:    getString(data, "missionName"),
 		EndFrame:       getUint32(data, "endFrame"),
 		ChunkSize:      300,
-		CaptureDelayMs: uint32(getFloat64(data, "captureDelay") * 1000),
+		CaptureDelayMs: CaptureDelayMillis(getFloat64(data, "captureDelay")),
 		ChunkCount:     1, // JSON is single "chunk"
 	}
 
@@ -143,4 +143,3 @@ func getFloat64(m map[string]interface{}, key string) float64 {
 func getUint32(m map[string]interface{}, key string) uint32 {
 	return uint32(getFloat64(m, key))
 }
-

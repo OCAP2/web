@@ -1,7 +1,7 @@
 package testkit
 
 // Bump this when case inputs or expected behavior change.
-const fixtureVersion = "ocap-local-v4"
+const fixtureVersion = "ocap-local-v5"
 
 type testStep struct {
 	target string
@@ -18,6 +18,7 @@ type testCase struct {
 var cases = []testCase{
 	{"filename-migration", "Legacy filename repair, rerun, and a failed candidate scan", []testStep{
 		{"./internal/server", []string{"TestMigrationRerun", "TestMigrationV11DecodeFilenames", "TestMigrationV11_DBCollisionSkipped", "TestMigrationV11_FilesystemCollisionSkipped", "TestMigrateDecodeFilenames_IterationErrorLeavesVersionUnchanged"}},
+		{"./internal/server", []string{"TestMigrationV16OperationsIndexes", "TestScanRejectsPartialResultsAfterIterationError"}},
 	}},
 	{"legacy-upload", "Recording replacement, failure without a row, and legacy playback", []testStep{
 		{"./internal/server", []string{"TestIntegration_UploadSameFilenameReplaces", "TestIntegration_FailedReuploadPreservesExisting", "TestIntegration_UploadWriteFailureLeavesNoRow", "TestIntegration_ServeLegacyRawJSONAsGz"}},
@@ -40,6 +41,8 @@ var cases = []testCase{
 			"TestStreamDiscard_LostAckResolvedByResume",
 			"TestStreamRegistryReserveWaitsForConcurrentStart",
 			"TestSendStreamPings_StopsOnWriteError",
+			"TestSendStreamPings_StopsWhenDoneCloses",
+			"TestHandleStream_V2FailureLeavesNoLegacyRecording",
 		}},
 	}},
 	{"conversion-recovery", "Clean interrupted conversions without resetting stream-owned recordings", []testStep{
@@ -49,6 +52,7 @@ var cases = []testCase{
 	{"playback-delivery", "Negotiated recording artifacts and UI compatibility with stored formats", []testStep{
 		{"./internal/server", []string{"TestIntegration_ConversionAndStaticServing", "TestIntegration_PrecompressedArtifactServing"}},
 		{"./internal/storage", []string{"TestWriteArtifact_RemovesStaleSidecarsWhenPayloadShrinks"}},
+		{"./internal/ingestion", []string{"TestExportV2AsV1JSONMatchesSessionConversion", "TestExportV2AsV1JSONErrorsAndCancellation"}},
 		{"ui", []string{
 			"src/data/decoders/__tests__/streamingV2Compatibility.test.ts",
 			"src/data/decoders/__tests__/protobufDecoder.test.ts",

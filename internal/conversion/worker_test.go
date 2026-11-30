@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/OCAP2/web/internal/server"
@@ -323,26 +324,12 @@ func TestTriggerConversion(t *testing.T) {
 		ChunkSize: 10,
 	})
 
-	// TriggerConversion is async, so we need to wait for it
-	worker.TriggerConversion(1, "trigger_mission")
-
-	// Wait for async conversion to complete
-	timeout := time.After(5 * time.Second)
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-timeout:
-			t.Fatal("Timeout waiting for async conversion")
-		case <-ticker.C:
-			if status, ok := repo.status[1]; ok && status == "completed" {
-				// Conversion completed
-				assert.Equal(t, "protobuf", repo.format[1])
-				return
-			}
-		}
-	}
+	synctest.Test(t, func(t *testing.T) {
+		worker.TriggerConversion(1, "trigger_mission")
+		synctest.Wait()
+		assert.Equal(t, server.ConversionStatusCompleted, repo.status[1])
+		assert.Equal(t, "protobuf", repo.format[1])
+	})
 }
 
 func TestTriggerConversion_Failure(t *testing.T) {
@@ -353,25 +340,11 @@ func TestTriggerConversion_Failure(t *testing.T) {
 		DataDir: dir,
 	})
 
-	// Trigger conversion for non-existent file
-	worker.TriggerConversion(99, "nonexistent_file")
-
-	// Wait for async conversion to fail
-	timeout := time.After(2 * time.Second)
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-timeout:
-			t.Fatal("Timeout waiting for async conversion failure")
-		case <-ticker.C:
-			if status, ok := repo.status[99]; ok && status == "failed" {
-				// Conversion failed as expected
-				return
-			}
-		}
-	}
+	synctest.Test(t, func(t *testing.T) {
+		worker.TriggerConversion(99, "nonexistent_file")
+		synctest.Wait()
+		assert.Equal(t, server.ConversionStatusFailed, repo.status[99])
+	})
 }
 
 func TestWorker_ContextCancellation(t *testing.T) {
@@ -722,11 +695,10 @@ func TestTriggerConversion_FailedStatusUpdateError(t *testing.T) {
 		DataDir: dir,
 	})
 
-	// TriggerConversion is async, just verify it doesn't panic
-	worker.TriggerConversion(1, "nonexistent")
-
-	// Give the goroutine time to run
-	time.Sleep(100 * time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		worker.TriggerConversion(1, "nonexistent")
+		synctest.Wait()
+	})
 }
 
 func TestComputeStats_DeduplicatesPlayersByName(t *testing.T) {

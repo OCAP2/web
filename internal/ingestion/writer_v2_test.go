@@ -203,10 +203,21 @@ func TestWriteV2Manifest_Roundtrip(t *testing.T) {
 	require.Len(t, manifest.Times, 1)
 	assert.Equal(t, "2025-01-15T10:30:00Z", manifest.Times[0].SystemTimeUtc)
 
-	// Verify JSON archive also exists.
-	jsonData, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
-	require.NoError(t, err)
-	assert.Contains(t, string(jsonData), "Test Mission")
+	assert.NoFileExists(t, filepath.Join(dir, "manifest.json"))
+}
+
+func TestBuildManifestCaptureDelayMillisRounding(t *testing.T) {
+	for _, test := range []struct {
+		seconds float32
+		want    uint32
+	}{
+		{seconds: 1.001, want: 1001},
+		{seconds: 0.251, want: 251},
+	} {
+		session := NewSession()
+		session.SetMission(&core.Mission{CaptureDelay: test.seconds}, &core.World{})
+		assert.Equal(t, test.want, buildManifest(session, 1).CaptureDelayMs)
+	}
 }
 
 func TestSoldierStateToProto(t *testing.T) {

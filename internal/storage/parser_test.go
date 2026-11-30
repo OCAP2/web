@@ -1,6 +1,8 @@
 package storage
 
 import (
+	"errors"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -87,6 +89,24 @@ func TestRegisterParserOverwrites(t *testing.T) {
 func TestParserV1_Version(t *testing.T) {
 	p := &ParserV1{}
 	assert.Equal(t, JSONInputVersionV1, p.Version())
+}
+
+func TestCaptureDelayMillis(t *testing.T) {
+	for _, test := range []struct {
+		seconds float64
+		want    uint32
+	}{
+		{seconds: 1.001, want: 1001},
+		{seconds: 0.251, want: 251},
+		{seconds: 0.0004, want: 0},
+		{seconds: 0.0005, want: 1},
+		{seconds: 0, want: 0},
+		{seconds: -1, want: 0},
+		{seconds: math.NaN(), want: 0},
+		{seconds: float64(math.MaxUint32), want: math.MaxUint32},
+	} {
+		assert.Equal(t, test.want, CaptureDelayMillis(test.seconds))
+	}
 }
 
 func TestParserV1_Parse_MinimalData(t *testing.T) {
@@ -1457,4 +1477,37 @@ func TestParserV1_collectEntityPositions_EdgeCases(t *testing.T) {
 		// Entry should be skipped
 		assert.Empty(t, result.Positions)
 	})
+}
+
+func TestParserV1_visitEntityPositionsMatchesCollector(t *testing.T) {
+	p := &ParserV1{}
+	positions := []interface{}{
+		[]interface{}{[]interface{}{10.0, 20.0, 30.0}, 90.0, 1.0, 0.0, "one", 1.0},
+		[]interface{}{[]interface{}{11.0, 21.0}, 91.0, 0.0, 7.0, "two", 0.0},
+		"malformed",
+		[]interface{}{[]interface{}{12.0, 22.0, 32.0}, 180.0, 1.0, []interface{}{3.0}, []interface{}{5.0, 7.0}},
+	}
+	collected := p.collectEntityPositions(map[string]interface{}{"positions": positions}, 12, 4, "unit")
+	var visited []EntityPosition
+	err := p.visitEntityPositions(positions, 4, "unit", func(position EntityPosition) error {
+		visited = append(visited, position)
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, collected.Positions, visited)
+	require.Equal(t, []uint32{4, 5, 7}, []uint32{visited[0].FrameNum, visited[1].FrameNum, visited[2].FrameNum})
+
+	wantErr := errors.New("stop visiting")
+	count := 0
+	err = p.visitEntityPositions(positions, 4, "unit", func(EntityPosition) error {
+		count++
+		return wantErr
+	})
+	require.ErrorIs(t, err, wantErr)
+	require.Equal(t, 1, count)
+
+	err = p.visitEntityPositions(positions[3:], 4, "vehicle", func(EntityPosition) error {
+		return wantErr
+	})
+	require.ErrorIs(t, err, wantErr)
 }

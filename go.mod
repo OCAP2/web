@@ -1,6 +1,6 @@
 module github.com/OCAP2/web
 
-go 1.27.2
+go 1.27.4
 
 require (
 	github.com/OCAP2/extension/v5 v5.0.2-0.20261027093953-0a7ce6a9b9a7

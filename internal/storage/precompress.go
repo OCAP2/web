@@ -86,7 +86,7 @@ func compress(encoding string, data []byte) ([]byte, error) {
 		return enc.EncodeAll(data, nil), nil
 	case EncodingGzip:
 		var buf bytes.Buffer
-		zw, _ := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+		zw, _ := gzip.NewWriterLevel(&buf, gzip.DefaultCompression)
 		_, _ = zw.Write(data)
 		_ = zw.Close()
 		return buf.Bytes(), nil

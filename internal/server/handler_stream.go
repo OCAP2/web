@@ -333,7 +333,7 @@ func (h *Handler) startStream(envelope streaming.Envelope, conn *streamConn) (*s
 	if err := os.MkdirAll(h.setting.Data, 0755); err != nil {
 		return refuse("streaming storage unavailable")
 	}
-	// Allocate one unique key for the row, v2 directory and legacy backup.
+	// Allocate one unique key for the operation and its protobuf artifacts.
 	output, err := streamMkdirTemp(h.setting.Data, ingestion.MakeFilename(payload.Mission.MissionName)+"_*")
 	if err != nil {
 		return refuse("streaming storage unavailable")
@@ -897,7 +897,7 @@ func withPartialTag(tag string) string {
 	return tag + ",partial"
 }
 
-// finalizeSession writes v2 protobuf + v1 JSON, stores an Operation, and triggers conversion.
+// finalizeSession writes the recording and publishes its completed operation.
 // If streamingOpID > 0, updates the existing "streaming" row instead of inserting a new one.
 func (h *Handler) finalizeSession(session *ingestion.Session, tag string, v2OutputDir string, streamingOpID int64) error {
 	if h.setting.Data == "" {
@@ -928,20 +928,19 @@ func (h *Handler) finalizeSession(session *ingestion.Session, tag string, v2Outp
 	if v2OutputDir == "" {
 		filename = ingestion.MakeFilename(missionName)
 	}
-	if err := session.WriteJSONGzNamed(h.setting.Data, filename); err != nil {
-		return fmt.Errorf("write JSON.gz: %w", err)
-	}
 
-	// Write v2 protobuf (manifest + finalize chunks).
 	var chunkCount int
-	hasV2 := session.ChunkFlusher() != nil && v2OutputDir != ""
+	hasV2 := v2OutputDir != ""
 	if hasV2 {
-		if err := session.Finalize(v2OutputDir); err != nil {
-			slog.Error("stream: v2 finalization failed, falling back to v1 only", "error", err)
-			hasV2 = false
-		} else {
-			chunkCount = int(session.ChunkFlusher().ChunkCount())
+		if session.ChunkFlusher() == nil {
+			return errors.New("native v2 session has no chunk flusher")
 		}
+		if err := session.Finalize(v2OutputDir); err != nil {
+			return fmt.Errorf("finalize v2 recording: %w", err)
+		}
+		chunkCount = int(session.ChunkFlusher().ChunkCount())
+	} else if err := session.WriteJSONGzNamed(h.setting.Data, filename); err != nil {
+		return fmt.Errorf("write JSON.gz: %w", err)
 	}
 
 	storageFormat := "json"
@@ -949,7 +948,6 @@ func (h *Handler) finalizeSession(session *ingestion.Session, tag string, v2Outp
 	conversionStatus := ConversionStatusPending
 
 	if hasV2 {
-		filename = filepath.Base(v2OutputDir)
 		storageFormat = "protobuf"
 		schemaVersion = uint32(storage.SchemaVersionV2)
 		conversionStatus = ConversionStatusCompleted // v2 is already in final format

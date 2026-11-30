@@ -293,6 +293,15 @@ func (r *RepoOperation) migration() (err error) {
 		}
 	}
 
+	if version < 16 {
+		if err = r.runMigration(16,
+			`CREATE INDEX IF NOT EXISTS idx_operations_date ON operations(date)`,
+			`CREATE INDEX IF NOT EXISTS idx_operations_conversion_status_id ON operations(conversion_status, id)`,
+		); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
@@ -642,6 +651,7 @@ func (r *RepoOperation) Select(ctx context.Context, filter Filter) ([]Operation,
 			AND date <= $2
 			AND date >= $3
 			AND tag LIKE '%' || $4 || '%'
+		ORDER BY id ASC
 	`
 	rows, err := r.db.QueryContext(
 		ctx,
@@ -690,6 +700,9 @@ func (*RepoOperation) scan(ctx context.Context, rows *sql.Rows) ([]Operation, er
 		}
 		o.SideComposition = unmarshalSideComposition(sideRaw)
 		ops = append(ops, o)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return ops, nil
 }
