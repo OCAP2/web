@@ -4,7 +4,7 @@ Contextual debt appears here when a route, fixture, or state transition shows wh
 
 ## Before editing
 
-Start with the [workflow evidence](context-evidence.md), the [streaming and storage contract](streaming-architecture.md), and the [operational verification runbook](operational-verification.md). Follow the affected input to its consumers, including SQLite, recording directories, UI decoders, and operator-facing status. Use the [testkit](../testkit/README.md) to run the named case or locate its existing tests.
+Start with the [workflow evidence](context-evidence.md), the [streaming and storage contract](streaming-architecture.md), and the [operational verification runbook](operational-verification.md). Follow the affected input to its consumers, including SQLite, recording directories, UI decoders, and operator-facing status. Use the [testkit](testkit.md) to run the named case or locate its existing tests.
 
 For changes to a contract, boundary, failure path, or guard, capture the intended change, affected consumers or versions, constraints that must survive, and planned check before editing. Review the diff against four questions.
 

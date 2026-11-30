@@ -1,4 +1,4 @@
-package main
+package testkit
 
 // Bump this when case inputs or expected behavior change.
 const fixtureVersion = "ocap-local-v3"

@@ -10,11 +10,13 @@ Use the [configuration and deployment guide](../README.md#configuration) for sto
 
 See the [Map Manager deployment notes](../README.md#docker). Use `OCAP_TMP` when the system temp volume lacks space for map processing. It redirects scratch for the server and the GDAL and tippecanoe subprocesses. The HTTP handler owns the extracted upload until submission. On successful processing, [JobManager](../internal/maptool/jobmanager.go) removes job scratch and the explicitly assigned extraction directory. Failed jobs can leave scratch and incomplete output. The scanner reads `error.json` for incomplete outputs so the cause survives reload or restart. Inspect the job error, tools, and scratch space before re-uploading. Use the admin cancel action for an active job. Inspect its resulting state and paths before removing any retained files.
 
-In a disposable full-image instance, import a small synthetic export. Verify the job reaches completion via the event stream, the map is listed, and its styles and tiles load in the browser. Cancel an import and run one import with a missing input to check status, retained artifacts, and recovery. Confirm the first and updated job lists agree after reconnect. The local [map-boundary case](../testkit/README.md#cases) exercises the Go and UI boundaries with synthetic input, without running GDAL, tippecanoe, or PMTiles.
+Preserve the world name from the export metadata and the output layout read by the scanner and playback. MapLibre styles sort categories to keep rendering stable when input layers arrive in a different order. [Scanner](../internal/maptool/scanner.go) · [Styles](../internal/maptool/styles.go)
+
+In a disposable full-image instance, import a small synthetic export. Verify the job reaches completion via the event stream, the map is listed, and its styles and tiles load in the browser. Cancel an import and run one import with a missing input to check status, retained artifacts, and recovery. Confirm the first and updated job lists agree after reconnect. The local [map-boundary case](testkit.md#cases) exercises the Go and UI boundaries with synthetic input, without running GDAL, tippecanoe, or PMTiles.
 
 ## Arsenal loadout import
 
-Use a sample loadout with a carried item, a loaded magazine, a binocular, and a modded assigned radio. In playback, open the player's Gear tab at the sample frame. Run the [playback-delivery case](../testkit/README.md#cases) to check reconstruction and both output formats locally.
+Use a sample loadout with a carried item, a loaded magazine, a binocular, and a modded assigned radio. In playback, open the player's Gear tab at the sample frame. Run the [playback-delivery case](testkit.md#cases) to check reconstruction and both output formats locally.
 
 1. Copy the vanilla export and import it with Ctrl+V in the editor or main-menu Virtual Arsenal. Use that environment because multiplayer clipboard access blocked this check in prior testing.
 2. Copy the ACE export and import it in ACE Arsenal with the same mod set. Confirm the radio occupies the radio slot and the binocular occupies its dedicated slot.

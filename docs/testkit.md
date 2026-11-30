@@ -3,9 +3,9 @@
 Run these commands from the repository root with the Go version in [go.mod](../go.mod), CGO and a C compiler for SQLite. Install the Go module dependencies and run `npm ci --prefix ui` before using UI cases. Use the Node version in [UI CI](../.github/workflows/ui.yml).
 
 ```sh
-go run ./testkit list
-go run ./testkit run filename-migration stream-recovery
-go run ./testkit run
+go run ./cmd/ocap-testkit list
+go run ./cmd/ocap-testkit run filename-migration stream-recovery
+go run ./cmd/ocap-testkit run
 ```
 
 The runner uses cached dependencies, disables Go module and toolchain downloads in test subprocesses, and passes through toolchain settings from a small environment allowlist. It uses temporary data from the tests, fake providers and loopback servers. Set any custom Go cache paths or compiler settings in the invoking shell. The runner uses the checked-out code and test dependencies. Its proxy settings are a fallback for standard HTTP clients. The cases must use fake or loopback providers for isolation.
@@ -14,7 +14,7 @@ On Windows, older MinGW distributions can fail to declare `GetTickCount64` when 
 
 ```powershell
 $env:CGO_CFLAGS='-O2 -g -D_WIN32_WINNT=0x0600'
-go run ./testkit run
+go run ./cmd/ocap-testkit run
 ```
 
 ## Cases
@@ -31,8 +31,8 @@ go run ./testkit run
 | `map-boundary` | Synthetic ZIP and job lifecycle, authenticated SSE, stubbed CDN fallback |
 | `startup` | Fake dependencies for startup, failure and shutdown wiring |
 
-Selectors and the fixture version are in [cases.go](cases.go). The runner executes every selected step and returns nonzero for failures. A missing or skipped named Go test fails the case. Logs and `report.json` are written to a new ignored directory under `testkit/runs/`. The report records HEAD, whether the checkout is dirty, testkit source hashes, toolchain, fixture version, commands and outcomes.
+Selectors and the fixture version are in [cases.go](../internal/testkit/cases.go). The runner executes every selected step and returns nonzero for failures. A missing or skipped named Go test fails the case. Logs and `report.json` are written to a new ignored directory under `testkit/runs/`. The report records HEAD, whether the checkout is dirty, testkit source hashes, toolchain, fixture version, commands and outcomes.
 
 ## Changing cases
 
-Use the production entry point with synthetic inputs and assert the downstream effect. Preserve exact selectors, keep the fixture version current, and avoid capturing deployment data. Run the green case, then make the smallest change that violates the same contract in a disposable clone and verify the expected failing assertion. The filename migration regression is recorded in [workflow evidence](../docs/context-evidence.md#verification). See [operational verification](../docs/operational-verification.md) for acceptance in a real environment.
+Use the production entry point with synthetic inputs and assert the downstream effect. Preserve exact selectors, keep the fixture version current, and avoid capturing deployment data. Run the green case, then make the smallest change that violates the same contract in a disposable clone and verify the expected failing assertion. The filename migration regression is recorded in [workflow evidence](context-evidence.md#verification). See [operational verification](operational-verification.md) for acceptance in a real environment.

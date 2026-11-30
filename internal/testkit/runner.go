@@ -1,4 +1,4 @@
-package main
+package testkit
 
 import (
 	"bytes"
@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,69 +40,63 @@ type stepResult struct {
 	Error      string   `json:"error,omitempty"`
 }
 
-func main() {
-	if err := run(os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
+type commandRunner func(ctx context.Context, dir string, env []string, args []string) ([]byte, error)
+
+// Run executes the requested local test cases and writes progress to the given streams.
+func Run(args []string, stdout, stderr io.Writer) error {
+	return run(args, stdout, stderr, executeCommand)
 }
 
-func run(args []string) error {
+func run(args []string, stdout, stderr io.Writer, execute commandRunner) error {
 	if len(args) == 1 && args[0] == "list" {
 		for _, c := range cases {
-			fmt.Printf("%-21s %s\n", c.name, c.description)
+			fmt.Fprintf(stdout, "%-21s %s\n", c.name, c.description)
 		}
 		return nil
 	}
 	if len(args) == 0 || args[0] != "run" {
-		return errors.New("usage: go run ./testkit list | run [case ...]")
+		return errors.New("usage: go run ./cmd/ocap-testkit list | run [case ...]")
 	}
 	selected, err := selectCases(args[1:])
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat("testkit/cases.go"); err != nil {
-		return errors.New("run from the repository root")
+	sources := make(map[string]string)
+	for _, path := range []string{"cmd/ocap-testkit/main.go", "internal/testkit/runner.go", "internal/testkit/cases.go"} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("run from the repository root: %w", err)
+		}
+		sources[path] = fmt.Sprintf("%x", sha256.Sum256(data))
 	}
 	env := testEnvironment()
-	revision, err := commandOutput(env, "git", "rev-parse", "HEAD")
+	revision, err := commandOutput(execute, env, "git", "rev-parse", "HEAD")
 	if err != nil {
 		return err
 	}
-	status, err := commandOutput(env, "git", "status", "--porcelain", "--untracked-files=normal")
+	status, err := commandOutput(execute, env, "git", "status", "--porcelain", "--untracked-files=normal")
 	if err != nil {
 		return err
 	}
 	report := runReport{
 		Revision: revision, Dirty: status != "", FixtureVersion: fixtureVersion,
-		StartedAt: time.Now().UTC(), Toolchain: map[string]string{}, TestkitSources: map[string]string{},
-	}
-	for _, path := range []string{"testkit/main.go", "testkit/cases.go"} {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		report.TestkitSources[path] = fmt.Sprintf("%x", sha256.Sum256(data))
+		StartedAt: time.Now().UTC(), Toolchain: map[string]string{}, TestkitSources: sources,
 	}
 	for _, tool := range [][]string{{"go", "version"}, {"go", "env", "-json", "CGO_ENABLED", "CC", "CGO_CFLAGS", "GOOS", "GOARCH"}, {"node", "--version"}} {
-		version, err := commandOutput(env, tool[0], tool[1:]...)
+		version, err := commandOutput(execute, env, tool...)
 		if err != nil {
 			version = err.Error()
 		}
 		report.Toolchain[strings.Join(tool, " ")] = version
 	}
-	compiler, err := commandOutput(env, "go", "env", "CC")
+	compiler, err := commandOutput(execute, env, "go", "env", "CC")
 	if err == nil {
-		version, err := commandOutput(env, compiler, "--version")
+		version, err := commandOutput(execute, env, compiler, "--version")
 		if err == nil {
 			report.Toolchain["C compiler"] = strings.SplitN(version, "\n", 2)[0]
 		}
 	}
-	const reportsDir = "testkit/runs"
-	if err := os.MkdirAll(reportsDir, 0o755); err != nil {
-		return err
-	}
-	runDir, err := os.MkdirTemp(reportsDir, report.StartedAt.Format("20060102T150405Z-"))
+	runDir, err := makeRunDir(report.StartedAt)
 	if err != nil {
 		return err
 	}
@@ -110,32 +105,47 @@ func run(args []string) error {
 		result := caseResult{Name: c.name, Status: "pass"}
 		for i, step := range c.steps {
 			log := fmt.Sprintf("%s-%d.log", c.name, i+1)
-			outcome := runStep(step, env, filepath.Join(runDir, log))
+			outcome := runStep(context.Background(), execute, step, env, filepath.Join(runDir, log))
 			result.Steps = append(result.Steps, outcome)
 			if outcome.Status == "fail" {
 				result.Status = "fail"
-				fmt.Fprintf(os.Stderr, "%s: %s (%s)\n", c.name, outcome.Error, log)
+				fmt.Fprintf(stderr, "%s: %s (%s)\n", c.name, outcome.Error, log)
 			}
 		}
-		fmt.Printf("%s %s\n", result.Status, c.name)
+		fmt.Fprintf(stdout, "%s %s\n", result.Status, c.name)
 		if result.Status == "fail" {
 			failed++
 		}
 		report.Cases = append(report.Cases, result)
 	}
-	data, err := json.MarshalIndent(report, "", "  ")
-	if err != nil {
-		return err
-	}
 	path := filepath.Join(runDir, "report.json")
-	if err := os.WriteFile(path, append(data, '\n'), 0o600); err != nil {
+	if err := writeReport(path, report); err != nil {
 		return err
 	}
-	fmt.Println(path)
+	fmt.Fprintln(stdout, path)
 	if failed > 0 {
 		return fmt.Errorf("%d of %d testkit cases failed", failed, len(selected))
 	}
 	return nil
+}
+
+const reportsDir = "testkit/runs"
+
+func makeRunDir(start time.Time) (string, error) {
+	if err := os.MkdirAll(reportsDir, 0o755); err != nil {
+		return "", err
+	}
+	return os.MkdirTemp(reportsDir, start.Format("20060102T150405Z-"))
+}
+
+func writeReport(path string, report runReport) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	encoder := json.NewEncoder(file)
+	encoder.SetIndent("", "  ")
+	return errors.Join(encoder.Encode(report), file.Close())
 }
 
 func selectCases(names []string) ([]testCase, error) {
@@ -150,7 +160,7 @@ func selectCases(names []string) ([]testCase, error) {
 	for _, name := range names {
 		c, exists := byName[name]
 		if !exists {
-			return nil, fmt.Errorf("unknown or repeated case %q (go run ./testkit list)", name)
+			return nil, fmt.Errorf("unknown or repeated case %q (go run ./cmd/ocap-testkit list)", name)
 		}
 		selected = append(selected, c)
 		delete(byName, name)
@@ -174,19 +184,23 @@ func testEnvironment() []string {
 		"HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1", "NO_PROXY=localhost,127.0.0.1,::1", "CI=true")
 }
 
-func commandOutput(env []string, name string, args ...string) (string, error) {
+func commandOutput(execute commandRunner, env []string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Env = env
-	output, err := cmd.Output()
+	output, err := execute(ctx, ".", env, args)
 	if err != nil {
-		return "", fmt.Errorf("%s %s: %w", name, strings.Join(args, " "), err)
+		return "", fmt.Errorf("%s: %w", strings.Join(args, " "), err)
 	}
 	return strings.TrimSpace(string(output)), nil
 }
 
-func runStep(step testStep, env []string, logPath string) (result stepResult) {
+func executeCommand(ctx context.Context, dir string, env []string, args []string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	cmd.Dir, cmd.Env, cmd.WaitDelay = dir, env, 2*time.Second
+	return cmd.CombinedOutput()
+}
+
+func runStep(ctx context.Context, execute commandRunner, step testStep, env []string, logPath string) (result stepResult) {
 	start := time.Now()
 	result = stepResult{Directory: ".", Status: "fail", Log: filepath.Base(logPath)}
 	defer func() { result.DurationMS = time.Since(start).Milliseconds() }()
@@ -203,11 +217,9 @@ func runStep(step testStep, env []string, logPath string) (result stepResult) {
 		pattern := "^(" + strings.Join(step.tests, "|") + ")$"
 		result.Command = []string{"go", "test", "-mod=readonly", "-count=1", "-timeout=90s", "-json", "-run", pattern, step.target}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, result.Command[0], result.Command[1:]...)
-	cmd.Dir, cmd.Env, cmd.WaitDelay = result.Directory, env, 2*time.Second
-	output, err := cmd.CombinedOutput()
+	output, err := execute(ctx, result.Directory, env, result.Command)
 	if logErr := os.WriteFile(logPath, output, 0o600); logErr != nil {
 		result.Error = logErr.Error()
 		return result

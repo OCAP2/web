@@ -2,8 +2,9 @@
 
 Start with [Contributing](CONTRIBUTING.md). Use [Maintainer context](docs/maintainer-context.md) to trace a contract, failure path, or guard and [Comment hygiene](docs/comment-hygiene.md) for comment changes.
 
-- Read the nearest instructions before editing [Go internals](internal/AGENTS.md), [HTTP routes](internal/server/AGENTS.md), [map processing](internal/maptool/AGENTS.md), [protobuf schemas](pkg/schemas/AGENTS.md), or the [SolidJS UI](ui/AGENTS.md). `cmd/ocap-webserver` owns startup and CLI wiring. [Deployment verification](docs/operational-verification.md) covers startup, images, and platform checks.
-- Inspect the working tree before editing. Preserve existing local changes and use synthetic recordings, paths, identities, secrets, and provider responses for local checks. The [testkit](testkit/README.md) is available without an application startup.
+- Verify [HTTP authorization](internal/server/handler.go) through the registered mux under a non-root prefix. Viewer, admin, and producer routes use different credentials. Use the [streaming contract](docs/streaming-architecture.md) for ingestion, recording formats, and playback. Follow the [schema generation instructions](CONTRIBUTING.md#protobuf-schema-changes) for protobuf changes.
+- Keep the UI's SolidJS, CSS module, and i18n conventions. Use the [operational runbook](docs/operational-verification.md) for startup, native map tooling, and Arsenal imports.
+- Inspect the working tree before editing. Preserve local changes and use synthetic recordings, paths, identities, secrets, and provider responses for local checks. The [testkit](docs/testkit.md) is available without an application startup.
 - Match [CI](.github/workflows) for Go tests and UI typecheck, lint, tests, and build when those surfaces change. Build the SPA before packaging the embedded binary. Keep tests close to the code they exercise.
 - Always aim for 100% coverage in every test suite. Preserve existing coverage, test normal and failure paths deterministically, and check the coverage report for affected code. [Coverage commands](CONTRIBUTING.md#running-tests)
 

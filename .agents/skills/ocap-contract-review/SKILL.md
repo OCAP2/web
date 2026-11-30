@@ -11,4 +11,4 @@ Read the [review questions](../../../docs/maintainer-context.md#before-editing) 
 - For recordings, follow manifest and chunk formats, frame bounds, field presence, and the status and files visible to readers. When changing stream ownership or retries, trace old and replacement sessions through save, discard, cancellation, and restart.
 - For maps, check job state and the tile/style paths against their consumers. If one operation succeeds and another fails, follow both projections into the UI and persisted state.
 
-Report concrete findings with the input, writer and reader locations, outcome, and the test that does or should exercise it. Mark actual provider or deployment verification separately. Use the [testkit](../../../testkit/README.md) for applicable local cases.
+Report concrete findings with the input, writer and reader locations, outcome, and the test that does or should exercise it. Mark actual provider or deployment verification separately. Use the [testkit](../../../docs/testkit.md) for applicable local cases.

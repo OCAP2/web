@@ -2,7 +2,7 @@
 
 - [Maintainer context](docs/maintainer-context.md) maps contracts, failure recovery, and review evidence.
 - [Comment hygiene](docs/comment-hygiene.md) covers keeping rationale and directives where maintainers need them.
-- [Agent workflows](docs/agent-workflows.md) and the [local testkit](testkit/README.md) document scoped handoffs and reproducible checks.
+- [Agent workflows](docs/agent-workflows.md) and the [local testkit](docs/testkit.md) document scoped handoffs and reproducible checks.
 
 ## Prerequisites
 
@@ -56,12 +56,14 @@ The frontend is embedded into the binary via `//go:embed`, so you only need to r
 ```
 cmd/
   ocap-webserver/       # Server entry point and CLI commands
+  ocap-testkit/         # Local testkit entry point
 internal/
   server/               # HTTP handlers, repositories, configuration
   frontend/             # Embedded SPA (go:embed)
   conversion/           # Background format conversion worker
   storage/              # Storage engines (JSON, Protobuf)
   maptool/              # Map tile pipeline
+  testkit/              # Local testkit runner and case catalog
 pkg/schemas/
   protobuf/             # Protobuf schema and generated code
 ui/            # SolidJS + Vite + TypeScript frontend source
@@ -85,7 +87,6 @@ Aim for 100% coverage in every test suite. Check the coverage report for the aff
 # From the repository root
 go test -coverprofile=cover.out -coverpkg=./cmd/...,./internal/... ./...
 go tool cover -func=cover.out
-go test -cover ./testkit
 npm --prefix ui run test:coverage
 ```
 
@@ -111,6 +112,8 @@ go generate ./pkg/schemas/...
 ```
 
 Regenerate the affected TypeScript binding with the `ts-proto` version in its header. The decoders import [v1](ui/src/data/decoders/generated/ocap.pb.ts) or [v2](ui/src/data/decoders/generated/v2/ocap_v2.ts). Preserve the decoder-facing shapes and verify the generated diff and `playback-delivery` case. See the [open generation evidence](docs/context-evidence.md#open-evidence) for recovering the exact TypeScript options.
+
+Preserve field numbers, wire types, defaults, and field presence for stored recordings. Check the affected recording versions and every writer and decoder using the changed field.
 
 ## Docker Build
 

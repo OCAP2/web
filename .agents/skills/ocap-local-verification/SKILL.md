@@ -5,10 +5,10 @@ description: "Select and run OCAP2 Web Go, SolidJS, schema, and agent-workflow c
 
 # ocap-local-verification
 
-Start with the [contributor setup](../../../CONTRIBUTING.md), [CI workflows](../../../.github/workflows), and the [testkit cases](../../../testkit/README.md#cases).
+Start with the [contributor setup](../../../CONTRIBUTING.md), [CI workflows](../../../.github/workflows), and the [testkit cases](../../../docs/testkit.md#cases).
 
 - Test the affected Go package with a named case or `go test ./internal/<package> -run '^TestName$' -count=1`. For shared changes, run `go test ./...`. SQLite needs CGO and a working C compiler. Real map tool integration requires its native tools.
 - For UI changes, run `npm --prefix ui test` or pass selected files after `--`. From `ui/`, run `npx tsc --noEmit`, `npx eslint src/`, and `npm run build` as applicable. Build before checking the embedded SPA.
-- For schema edits, regenerate bindings using the [contributor guide](../../../CONTRIBUTING.md#protobuf-schema-changes) and run `playback-delivery`. For agent guidance, run `python scripts/check_agent_workflows.py` and `git diff --check`.
+- For schema edits, regenerate bindings using the [contributor guide](../../../CONTRIBUTING.md#protobuf-schema-changes) and run `playback-delivery`. For agent guidance, run `go test ./internal/agentdocs` and `git diff --check`.
 
 Record exact commands, results, and skips. Use the [runbook](../../../docs/operational-verification.md) for checks that need a real browser, native tools, or deployed provider.
