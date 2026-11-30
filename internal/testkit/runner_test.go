@@ -174,10 +174,13 @@ func TestRunReportsOutputErrors(t *testing.T) {
 	})
 }
 
-func TestRunSucceedsWithoutOptionalToolVersion(t *testing.T) {
+func TestRunRecordsMixedCaseWithRaceDetector(t *testing.T) {
 	setupRoot(t)
 	writeFixture(t, "ui/fixture.test.ts", "// synthetic test")
-	useCases(t, testCase{"fixture", "UI report test", []testStep{{"ui", []string{"fixture.test.ts"}}}})
+	useCases(t, testCase{"fixture", "Mixed report test", []testStep{
+		{"./fixture", []string{"TestReady"}},
+		{"ui", []string{"fixture.test.ts"}},
+	}})
 	execute := func(ctx context.Context, dir string, env, args []string) ([]byte, error) {
 		if args[0] == "node" && args[1] == "--version" {
 			return nil, errors.New("version unavailable")
@@ -188,7 +191,7 @@ func TestRunSucceedsWithoutOptionalToolVersion(t *testing.T) {
 		}
 		return successfulCommand(ctx, dir, env, args)
 	}
-	require.NoError(t, run([]string{"run"}, io.Discard, io.Discard, execute))
+	require.NoError(t, run([]string{"run", "-race", "fixture"}, io.Discard, io.Discard, execute))
 	runs, err := os.ReadDir(reportsDir)
 	require.NoError(t, err)
 	require.Len(t, runs, 1)
@@ -199,6 +202,9 @@ func TestRunSucceedsWithoutOptionalToolVersion(t *testing.T) {
 	require.Equal(t, "node --version: version unavailable", report.Toolchain["node --version"])
 	require.Len(t, report.Cases, 1)
 	require.Equal(t, "pass", report.Cases[0].Status)
+	require.Len(t, report.Cases[0].Steps, 2)
+	require.Equal(t, []string{"go", "test", "-race", "-mod=readonly", "-count=1", "-timeout=90s", "-json", "-run", "^(TestReady)$", "./fixture"}, report.Cases[0].Steps[0].Command)
+	require.NotContains(t, report.Cases[0].Steps[1].Command, "-race")
 }
 
 func successfulCommand(_ context.Context, _ string, _ []string, args []string) ([]byte, error) {
@@ -211,13 +217,13 @@ func successfulCommand(_ context.Context, _ string, _ []string, args []string) (
 func TestRunStepReportsLogAndCancellationErrors(t *testing.T) {
 	step := testStep{"./fixture", []string{"TestReady"}}
 	dir := t.TempDir()
-	cannotLog := runStep(t.Context(), successfulCommand, step, nil, dir)
+	cannotLog := runStep(t.Context(), successfulCommand, step, nil, dir, false)
 	require.Equal(t, "fail", cannotLog.Status)
 	require.NotEmpty(t, cannotLog.Error)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	canceled := runStep(ctx, successfulCommand, step, nil, filepath.Join(dir, "case.log"))
+	canceled := runStep(ctx, successfulCommand, step, nil, filepath.Join(dir, "case.log"), false)
 	require.Equal(t, "fail", canceled.Status)
 	require.Equal(t, context.Canceled.Error(), canceled.Error)
 }

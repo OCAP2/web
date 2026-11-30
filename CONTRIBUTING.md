@@ -90,6 +90,8 @@ go tool cover -func=cover.out
 npm --prefix ui run test:coverage
 ```
 
+Use [Go's `testing/synctest`](https://pkg.go.dev/testing/synctest) for timer and goroutine tests that stay in process. Wait for a competing goroutine to block with `synctest.Wait()` before checking an intermediate state. Keep real WebSocket and SQLite integration checks on the existing harnesses. Use the [testkit race option](docs/testkit.md#race-detector) when reviewing streaming or other concurrent Go changes.
+
 ## Making Changes
 
 1. Create a branch from `main`

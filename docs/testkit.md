@@ -17,6 +17,16 @@ $env:CGO_CFLAGS='-O2 -g -D_WIN32_WINNT=0x0600'
 go run ./cmd/ocap-testkit run
 ```
 
+## Race detector
+
+Run the stream case with Go's race detector when changing ownership, retries, or background work.
+
+```sh
+go run ./cmd/ocap-testkit run -race stream-recovery
+```
+
+Put `-race` immediately after `run`. It instruments Go steps in the selected cases and records the exact command in the report. UI steps run normally. Use a [supported compiler and platform](https://go.dev/doc/articles/race_detector#Requirements). Coverage and race detection measure different things. The detector reports races on paths exercised by the selected tests. [Go race detector](https://go.dev/doc/articles/race_detector#How_To_Use)
+
 ## Cases
 
 | Case | Evidence |
@@ -25,7 +35,7 @@ go run ./cmd/ocap-testkit run
 | `legacy-upload` | Repeated filename replacement, failed reload leaves the prior recording available, and legacy raw JSON playback |
 | `route-access` | Prefixed viewer route and admin mutation authorization through the mux, plus producer credential rejection |
 | `steam-boundary` | Fake OpenID verifier and loopback profile API, denied allowlist access and provider errors |
-| `stream-recovery` | Loopback reconnect, repeated starts, partial replacement, durable end, repeated discard, and a failed keepalive write |
+| `stream-recovery` | Loopback reconnect, repeated starts, partial replacement, durable end, repeated discard, and fake-clock tests for reservation timeouts and a failed keepalive write |
 | `conversion-recovery` | Temporary conversion artifacts, status failures and admin retry |
 | `playback-delivery` | Synthetic artifact serving and decoding, lazy sidecar replay and Gear exports, event-time factions, and bounded chunk traversal |
 | `map-boundary` | Synthetic ZIP and job lifecycle, authenticated SSE, stubbed CDN fallback |

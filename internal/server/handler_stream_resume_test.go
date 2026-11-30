@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/OCAP2/extension/v5/pkg/streaming"
@@ -926,25 +927,43 @@ func TestStreamResume_ConcurrentRepeatedStartsShareOneSession(t *testing.T) {
 }
 
 func TestStreamRegistryReserveWaitsForConcurrentStart(t *testing.T) {
-	r := newStreamRegistry()
-	got, err := r.reserve("m", time.Second)
-	require.NoError(t, err)
-	require.Nil(t, got, "reserved")
+	synctest.Test(t, func(t *testing.T) {
+		const wait = time.Second
+		r := newStreamRegistry()
+		got, err := r.reserve("m", wait)
+		require.NoError(t, err)
+		require.Nil(t, got, "reserved")
 
-	// A second start waits, and fails when the first never finishes.
-	_, err = r.reserve("m", 50*time.Millisecond)
-	require.ErrorIs(t, err, errReserveTimeout)
+		start := time.Now()
+		_, err = r.reserve("m", wait)
+		require.ErrorIs(t, err, errReserveTimeout)
+		require.Equal(t, wait, time.Since(start), "a pending start waits for its deadline")
 
-	// A failed first start frees the id for the next one.
-	r.settle("m", nil)
-	got, err = r.reserve("m", time.Second)
-	require.NoError(t, err)
-	require.Nil(t, got)
+		r.settle("m", nil)
+		got, err = r.reserve("m", wait)
+		require.NoError(t, err)
+		require.Nil(t, got, "a failed start freed the reservation")
 
-	s := &streamSession{missionID: "m"}
-	done := make(chan *streamSession)
-	go func() { got, _ := r.reserve("m", time.Second); done <- got }()
-	time.Sleep(20 * time.Millisecond)
-	r.settle("m", s)
-	assert.Same(t, s, <-done, "the waiting start gets the session")
+		type result struct {
+			session *streamSession
+			err     error
+		}
+		done := make(chan result, 1)
+		go func() {
+			session, err := r.reserve("m", wait)
+			done <- result{session, err}
+		}()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("the competing start returned before the reservation settled")
+		default:
+		}
+
+		s := &streamSession{missionID: "m"}
+		r.settle("m", s)
+		completed := <-done
+		require.NoError(t, completed.err)
+		require.Same(t, s, completed.session, "the waiting start gets the session")
+	})
 }

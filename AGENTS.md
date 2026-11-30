@@ -12,6 +12,8 @@ Start with [Contributing](CONTRIBUTING.md). Use [Maintainer context](docs/mainta
 
 Use [roles and handoffs](docs/agent-workflows.md) for independent exploration, a disjoint implementation assignment, or a fresh review of a consequential change. The coordinator owns integration and final verification.
 
+Use [Go source navigation](docs/agent-workflows.md#go-source-navigation) for symbol-level caller evidence.
+
 | Skill | Use when |
 | --- | --- |
 | [ocap-context-recovery](.agents/skills/ocap-context-recovery/SKILL.md) | Recover why a constraint exists and how to verify it |

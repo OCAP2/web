@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/OCAP2/extension/v5/pkg/streaming"
@@ -32,16 +33,21 @@ func TestStreamingSettingDefaults(t *testing.T) {
 }
 
 func TestSendStreamPings_StopsOnWriteError(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		const interval = 30 * time.Second
+		ctx, cancel := context.WithTimeout(t.Context(), 2*interval)
+		defer cancel()
 
-	writes := 0
-	sendStreamPings(ctx.Done(), time.Millisecond, func() error {
-		writes++
-		return errors.New("ping write failed")
+		start := time.Now()
+		writes := 0
+		sendStreamPings(ctx.Done(), interval, func() error {
+			writes++
+			return errors.New("ping write failed")
+		})
+		require.NoError(t, ctx.Err(), "the ping loop must stop on the write error")
+		require.Equal(t, 1, writes, "the ping loop must not retry a broken transport")
+		require.Equal(t, interval, time.Since(start), "the loop stopped at the failed ping")
 	})
-	require.NoError(t, ctx.Err(), "the ping loop must stop on the write error")
-	require.Equal(t, 1, writes, "the ping loop must not retry a broken transport")
 }
 
 func TestHandleStream_InvalidStartMetadata(t *testing.T) {

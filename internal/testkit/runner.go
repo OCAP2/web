@@ -55,9 +55,14 @@ func run(args []string, stdout, stderr io.Writer, execute commandRunner) error {
 		return nil
 	}
 	if len(args) == 0 || args[0] != "run" {
-		return errors.New("usage: go run ./cmd/ocap-testkit list | run [case ...]")
+		return errors.New("usage: go run ./cmd/ocap-testkit list | run [-race] [case ...]")
 	}
-	selected, err := selectCases(args[1:])
+	names := args[1:]
+	race := len(names) > 0 && names[0] == "-race"
+	if race {
+		names = names[1:]
+	}
+	selected, err := selectCases(names)
 	if err != nil {
 		return err
 	}
@@ -105,7 +110,7 @@ func run(args []string, stdout, stderr io.Writer, execute commandRunner) error {
 		result := caseResult{Name: c.name, Status: "pass"}
 		for i, step := range c.steps {
 			log := fmt.Sprintf("%s-%d.log", c.name, i+1)
-			outcome := runStep(context.Background(), execute, step, env, filepath.Join(runDir, log))
+			outcome := runStep(context.Background(), execute, step, env, filepath.Join(runDir, log), race)
 			result.Steps = append(result.Steps, outcome)
 			if outcome.Status == "fail" {
 				result.Status = "fail"
@@ -200,7 +205,7 @@ func executeCommand(ctx context.Context, dir string, env []string, args []string
 	return cmd.CombinedOutput()
 }
 
-func runStep(ctx context.Context, execute commandRunner, step testStep, env []string, logPath string) (result stepResult) {
+func runStep(ctx context.Context, execute commandRunner, step testStep, env []string, logPath string, race bool) (result stepResult) {
 	start := time.Now()
 	result = stepResult{Directory: ".", Status: "fail", Log: filepath.Base(logPath)}
 	defer func() { result.DurationMS = time.Since(start).Milliseconds() }()
@@ -215,7 +220,11 @@ func runStep(ctx context.Context, execute commandRunner, step testStep, env []st
 		}
 	} else {
 		pattern := "^(" + strings.Join(step.tests, "|") + ")$"
-		result.Command = []string{"go", "test", "-mod=readonly", "-count=1", "-timeout=90s", "-json", "-run", pattern, step.target}
+		result.Command = []string{"go", "test"}
+		if race {
+			result.Command = append(result.Command, "-race")
+		}
+		result.Command = append(result.Command, "-mod=readonly", "-count=1", "-timeout=90s", "-json", "-run", pattern, step.target)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
