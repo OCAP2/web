@@ -1,5 +1,5 @@
-// Package ingestion accumulates streaming missions for protobuf storage and
-// exports legacy v1 JSON.
+// Package ingestion accumulates streaming missions, writes them as v2
+// protobuf and v1 JSON, and exports stored v2 recordings as v1 JSON.
 package ingestion
 
 import (
@@ -85,6 +85,9 @@ type Session struct {
 	placedEvents   []core.PlacedObjectEvent
 	focusStart     *core.Frame
 	focusRanges    []core.FocusRange
+
+	// skipManifestJSON leaves out manifest.json; see SetManifestJSON.
+	skipManifestJSON bool
 }
 
 // NewSession creates an empty ingestion session.
@@ -278,6 +281,13 @@ func (s *Session) SetChunkFlusher(cf *ChunkFlusher) {
 // ChunkFlusher returns the attached chunk flusher, or nil.
 func (s *Session) ChunkFlusher() *ChunkFlusher {
 	return s.chunkFlusher
+}
+
+// SetManifestJSON sets whether Finalize writes manifest.json, a readable
+// summary of the v2 manifest for debugging, next to manifest.pb. It does
+// unless set otherwise.
+func (s *Session) SetManifestJSON(write bool) {
+	s.skipManifestJSON = !write
 }
 
 // Finalize flushes remaining chunks and writes the v2 manifest.

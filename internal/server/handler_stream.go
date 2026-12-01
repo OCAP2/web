@@ -333,7 +333,7 @@ func (h *Handler) startStream(envelope streaming.Envelope, conn *streamConn) (*s
 	if err := os.MkdirAll(h.setting.Data, 0755); err != nil {
 		return refuse("streaming storage unavailable")
 	}
-	// Allocate one unique key for the operation and its protobuf artifacts.
+	// Allocate one unique key for the row, v2 directory and v1 JSON copy.
 	output, err := streamMkdirTemp(h.setting.Data, ingestion.MakeFilename(payload.Mission.MissionName)+"_*")
 	if err != nil {
 		return refuse("streaming storage unavailable")
@@ -897,7 +897,10 @@ func withPartialTag(tag string) string {
 	return tag + ",partial"
 }
 
-// finalizeSession writes the recording and publishes its completed operation.
+// finalizeSession writes the recording and publishes its operation: v2
+// protobuf with a v1 JSON copy, which the save falls back to if v2 fails (see
+// Streaming.ProtobufOnly and DisableV1Fallback), or v1 JSON alone, which is
+// converted.
 // If streamingOpID > 0, updates the existing "streaming" row instead of inserting a new one.
 func (h *Handler) finalizeSession(session *ingestion.Session, tag string, v2OutputDir string, streamingOpID int64) error {
 	if h.setting.Data == "" {
@@ -929,18 +932,46 @@ func (h *Handler) finalizeSession(session *ingestion.Session, tag string, v2Outp
 		filename = ingestion.MakeFilename(missionName)
 	}
 
+	writeV1 := func() error {
+		if err := session.WriteJSONGzNamed(h.setting.Data, filename); err != nil {
+			return fmt.Errorf("write JSON.gz: %w", err)
+		}
+		return nil
+	}
+
+	// A native v2 recording gets its v1 copy first, ready to stand in for it,
+	// unless streaming.protobufOnly leaves it out.
+	opts := h.setting.Streaming
+	hasV2 := session.ChunkFlusher() != nil && v2OutputDir != ""
+	wroteV1 := !hasV2 || !opts.ProtobufOnly
+	if wroteV1 {
+		if err := writeV1(); err != nil {
+			return err
+		}
+	}
+
+	// Write v2 protobuf (manifest + finalize chunks).
 	var chunkCount int
-	hasV2 := v2OutputDir != ""
 	if hasV2 {
-		if session.ChunkFlusher() == nil {
-			return errors.New("native v2 session has no chunk flusher")
-		}
+		session.SetManifestJSON(!opts.ProtobufOnly)
 		if err := session.Finalize(v2OutputDir); err != nil {
-			return fmt.Errorf("finalize v2 recording: %w", err)
+			if opts.DisableV1Fallback {
+				if wroteV1 {
+					// Nothing may be served or converted from a failed save.
+					_ = os.Remove(filepath.Join(h.setting.Data, filename+".json.gz"))
+				}
+				return fmt.Errorf("finalize v2 recording: %w", err)
+			}
+			slog.Error("stream: v2 finalization failed, falling back to v1 only", "error", err)
+			if !wroteV1 {
+				if err := writeV1(); err != nil {
+					return err
+				}
+			}
+			hasV2 = false
+		} else {
+			chunkCount = int(session.ChunkFlusher().ChunkCount())
 		}
-		chunkCount = int(session.ChunkFlusher().ChunkCount())
-	} else if err := session.WriteJSONGzNamed(h.setting.Data, filename); err != nil {
-		return fmt.Errorf("write JSON.gz: %w", err)
 	}
 
 	storageFormat := "json"

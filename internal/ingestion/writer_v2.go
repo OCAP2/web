@@ -3,6 +3,7 @@ package ingestion
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -16,7 +17,8 @@ import (
 
 const defaultChunkSize = 300
 
-// WriteV2Manifest writes the v2 protobuf manifest from session data.
+// WriteV2Manifest writes the v2 protobuf manifest from session data, and a
+// JSON summary for debugging unless the session skips it.
 // Chunks are expected to have been written already by the ChunkFlusher.
 func WriteV2Manifest(session *Session, outputDir string, chunkCount uint32) error {
 	manifest := buildManifest(session, chunkCount)
@@ -31,6 +33,18 @@ func WriteV2Manifest(session *Session, outputDir string, chunkCount uint32) erro
 	}
 	if err := writeAtomic(filepath.Join(outputDir, "manifest.pb"), data); err != nil {
 		return fmt.Errorf("write manifest.pb: %w", err)
+	}
+	if session.skipManifestJSON {
+		return nil
+	}
+
+	// Write JSON archive for debugging.
+	jsonData, err := json.MarshalIndent(manifestToJSON(manifest), "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal JSON archive: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(outputDir, "manifest.json"), jsonData, 0644); err != nil {
+		return fmt.Errorf("write manifest.json: %w", err)
 	}
 
 	return nil
@@ -527,6 +541,59 @@ func parseMarkerSizeF32(sizeStr string) []float32 {
 		f32[i] = float32(v)
 	}
 	return f32
+}
+
+// manifestToJSON creates a JSON-serializable representation of the manifest for debugging.
+func manifestToJSON(m *pbv2.Manifest) map[string]any {
+	result := map[string]any{
+		"version":        m.Version,
+		"frameCount":     m.FrameCount,
+		"chunkSize":      m.ChunkSize,
+		"captureDelayMs": m.CaptureDelayMs,
+		"chunkCount":     m.ChunkCount,
+	}
+
+	if m.World != nil {
+		result["world"] = map[string]any{
+			"worldName":   m.World.WorldName,
+			"worldSize":   m.World.WorldSize,
+			"latitude":    m.World.Latitude,
+			"longitude":   m.World.Longitude,
+			"author":      m.World.Author,
+			"displayName": m.World.DisplayName,
+		}
+	}
+
+	if m.Mission != nil {
+		mission := map[string]any{
+			"missionName":      m.Mission.MissionName,
+			"briefingName":     m.Mission.BriefingName,
+			"author":           m.Mission.Author,
+			"serverName":       m.Mission.ServerName,
+			"extensionVersion": m.Mission.ExtensionVersion,
+			"addonVersion":     m.Mission.AddonVersion,
+			"extensionBuild":   m.Mission.ExtensionBuild,
+			"tag":              m.Mission.Tag,
+		}
+		if m.Mission.PlayableSlots != nil {
+			mission["playableSlots"] = m.Mission.PlayableSlots
+		}
+		if m.Mission.SideFriendly != nil {
+			mission["sideFriendly"] = m.Mission.SideFriendly
+		}
+		if len(m.Mission.Addons) > 0 {
+			mission["addons"] = m.Mission.Addons
+		}
+		result["mission"] = mission
+	}
+
+	result["soldierCount"] = len(m.Soldiers)
+	result["vehicleCount"] = len(m.Vehicles)
+	result["eventCount"] = len(m.Events)
+	result["markerCount"] = len(m.Markers)
+	result["timeCount"] = len(m.Times)
+
+	return result
 }
 
 // telemetryToProtoEvent converts a core.TelemetryEvent to a v2 proto Event.

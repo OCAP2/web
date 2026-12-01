@@ -203,6 +203,20 @@ func TestWriteV2Manifest_Roundtrip(t *testing.T) {
 	require.Len(t, manifest.Times, 1)
 	assert.Equal(t, "2025-01-15T10:30:00Z", manifest.Times[0].SystemTimeUtc)
 
+	// Verify JSON archive also exists.
+	jsonData, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+	require.NoError(t, err)
+	assert.Contains(t, string(jsonData), "Test Mission")
+}
+
+func TestWriteV2Manifest_WithoutManifestJSON(t *testing.T) {
+	session := NewSession()
+	session.SetMission(&core.Mission{MissionName: "Protobuf Only", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+	session.SetManifestJSON(false)
+	dir := t.TempDir()
+
+	require.NoError(t, WriteV2Manifest(session, dir, 1))
+	assert.FileExists(t, filepath.Join(dir, "manifest.pb"))
 	assert.NoFileExists(t, filepath.Join(dir, "manifest.json"))
 }
 

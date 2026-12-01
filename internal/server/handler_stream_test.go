@@ -14,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/OCAP2/extension/v5/pkg/streaming"
 	"github.com/OCAP2/web/internal/storage"
 	pbv2 "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
 	"github.com/go-fuego/fuego"
@@ -29,6 +30,9 @@ func TestStreamingSettingDefaults(t *testing.T) {
 	assert.False(t, s.Streaming.Enabled)
 	assert.Equal(t, time.Duration(0), s.Streaming.PingInterval)
 	assert.Equal(t, time.Duration(0), s.Streaming.PingTimeout)
+	// Native v2 recordings keep their v1 JSON copy and fallback.
+	assert.False(t, s.Streaming.ProtobufOnly)
+	assert.False(t, s.Streaming.DisableV1Fallback)
 }
 
 func TestSendStreamPings_StopsOnWriteError(t *testing.T) {
@@ -108,52 +112,116 @@ func TestHandleStream_InvalidStartMetadata(t *testing.T) {
 	}
 }
 
-func TestHandleStream_FinalizationFailureIsNotAcknowledged(t *testing.T) {
-	h, mux, dir := newTestStreamHandlerWithRepo(t)
+// dialTestStream connects a producer to the stream endpoint served by mux.
+func dialTestStream(t *testing.T, mux http.Handler) *websocket.Conn {
+	t.Helper()
 	srv := httptest.NewServer(mux)
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 	c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/api/v1/stream?secret=test-secret", nil)
 	require.NoError(t, err)
-	defer c.Close()
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+// blockV2Chunks makes the final flush of a recording's v2 chunks fail.
+func blockV2Chunks(t *testing.T, dir, filename string) {
+	t.Helper()
+	chunkDir := filepath.Join(dir, filename, "chunks")
+	require.NoError(t, os.Rename(chunkDir, chunkDir+".unavailable"))
+	require.NoError(t, os.WriteFile(chunkDir, []byte("blocked"), 0600))
+}
+
+// requireSaveRefused waits for the server to close the connection without
+// acknowledging end_mission, and returns the operation it marked failed.
+func requireSaveRefused(t *testing.T, h *Handler, c *websocket.Conn, filename string) *Operation {
+	t.Helper()
+	require.NoError(t, c.SetReadDeadline(time.Now().Add(time.Second)))
+	_, _, err := c.ReadMessage()
+	require.True(t, websocket.IsCloseError(err, websocket.CloseInternalServerErr), "%v", err)
+	stored, err := h.repoOperation.GetByFilename(context.Background(), filename)
+	require.NoError(t, err)
+	require.Equal(t, ConversionStatusFailed, stored.ConversionStatus)
+	return stored
+}
+
+func TestHandleStream_FinalizationFailureIsNotAcknowledged(t *testing.T) {
+	h, mux, dir := newTestStreamHandlerWithRepo(t)
+	c := dialTestStream(t, mux)
 	sendStartMission(t, c, "Failure", "altis")
 	ops, err := h.repoOperation.Select(context.Background(), Filter{})
 	require.NoError(t, err)
 	require.Len(t, ops, 1)
-	// A nonempty directory blocks atomic publication of the protobuf manifest.
-	require.NoError(t, os.MkdirAll(filepath.Join(dir, ops[0].Filename, "manifest.pb", "blocked"), 0755))
+	// A directory blocks atomic publication of the legacy backup.
+	require.NoError(t, os.Mkdir(filepath.Join(dir, ops[0].Filename+".json.gz"), 0755))
 	require.NoError(t, c.WriteJSON(map[string]string{"type": "end_mission"}))
-	c.SetReadDeadline(time.Now().Add(time.Second))
-	_, _, err = c.ReadMessage()
-	require.True(t, websocket.IsCloseError(err, websocket.CloseInternalServerErr), "%v", err)
-	stored, err := h.repoOperation.GetByFilename(context.Background(), ops[0].Filename)
-	require.NoError(t, err)
-	require.Equal(t, ConversionStatusFailed, stored.ConversionStatus)
+	requireSaveRefused(t, h, c, ops[0].Filename)
 }
 
-func TestHandleStream_V2FailureLeavesNoLegacyRecording(t *testing.T) {
+func TestHandleStream_V2FailurePreservesLegacyFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		protobufOnly bool // the v1 JSON is written only once v2 failed
+	}{{name: "v1 copy"}, {name: "protobuf only", protobufOnly: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, mux, dir := newTestStreamHandlerWithRepo(t)
+			h.setting.Streaming.ProtobufOnly = tc.protobufOnly
+			c := dialTestStream(t, mux)
+			sendStartMission(t, c, "Fallback", "altis")
+			ops, err := h.repoOperation.Select(context.Background(), Filter{})
+			require.NoError(t, err)
+			require.Len(t, ops, 1)
+			blockV2Chunks(t, dir, ops[0].Filename)
+			require.NoError(t, c.WriteJSON(map[string]string{"type": "end_mission"}))
+			var ack streaming.AckMessage
+			require.NoError(t, c.ReadJSON(&ack))
+			require.Equal(t, "end_mission", ack.For)
+			stored, err := h.repoOperation.GetByFilename(context.Background(), ops[0].Filename)
+			require.NoError(t, err)
+			require.Equal(t, "json", stored.StorageFormat)
+			require.Equal(t, uint32(1), stored.SchemaVersion)
+			require.Equal(t, ConversionStatusCompleted, stored.ConversionStatus)
+			_, err = storage.NewJSONEngine(dir).GetManifest(context.Background(), stored.Filename)
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestHandleStream_V2AndLegacyFallbackFailureIsNotAcknowledged(t *testing.T) {
 	h, mux, dir := newTestStreamHandlerWithRepo(t)
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/api/v1/stream?secret=test-secret", nil)
-	require.NoError(t, err)
-	defer c.Close()
-	sendStartMission(t, c, "Fallback", "altis")
+	h.setting.Streaming.ProtobufOnly = true
+	c := dialTestStream(t, mux)
+	sendStartMission(t, c, "No Fallback Left", "altis")
 	ops, err := h.repoOperation.Select(context.Background(), Filter{})
 	require.NoError(t, err)
 	require.Len(t, ops, 1)
-	chunkDir := filepath.Join(dir, ops[0].Filename, "chunks")
-	require.NoError(t, os.Rename(chunkDir, chunkDir+".unavailable"))
-	require.NoError(t, os.WriteFile(chunkDir, []byte("blocked"), 0600))
+	blockV2Chunks(t, dir, ops[0].Filename)
+	require.NoError(t, os.Mkdir(filepath.Join(dir, ops[0].Filename+".json.gz"), 0755))
 	require.NoError(t, c.WriteJSON(map[string]string{"type": "end_mission"}))
-	require.NoError(t, c.SetReadDeadline(time.Now().Add(time.Second)))
-	_, _, err = c.ReadMessage()
-	require.True(t, websocket.IsCloseError(err, websocket.CloseInternalServerErr), "%v", err)
-	stored, err := h.repoOperation.GetByFilename(context.Background(), ops[0].Filename)
-	require.NoError(t, err)
-	require.Equal(t, "protobuf", stored.StorageFormat)
-	require.Equal(t, uint32(storage.SchemaVersionV2), stored.SchemaVersion)
-	require.Equal(t, ConversionStatusFailed, stored.ConversionStatus)
-	require.NoFileExists(t, filepath.Join(dir, stored.Filename+".json.gz"))
+	requireSaveRefused(t, h, c, ops[0].Filename)
+}
+
+func TestHandleStream_V2FailureWithoutFallbackLeavesNoLegacyRecording(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		protobufOnly bool // no v1 copy was written before v2 failed
+	}{{name: "v1 copy"}, {name: "protobuf only", protobufOnly: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, mux, dir := newTestStreamHandlerWithRepo(t)
+			h.setting.Streaming.ProtobufOnly = tc.protobufOnly
+			h.setting.Streaming.DisableV1Fallback = true
+			c := dialTestStream(t, mux)
+			sendStartMission(t, c, "Fallback", "altis")
+			ops, err := h.repoOperation.Select(context.Background(), Filter{})
+			require.NoError(t, err)
+			require.Len(t, ops, 1)
+			blockV2Chunks(t, dir, ops[0].Filename)
+			require.NoError(t, c.WriteJSON(map[string]string{"type": "end_mission"}))
+			stored := requireSaveRefused(t, h, c, ops[0].Filename)
+			require.Equal(t, "protobuf", stored.StorageFormat)
+			require.Equal(t, uint32(storage.SchemaVersionV2), stored.SchemaVersion)
+			require.NoFileExists(t, filepath.Join(dir, stored.Filename+".json.gz"))
+		})
+	}
 }
 
 func newTestStreamHandler(enabled bool) (*Handler, *http.ServeMux) {
@@ -484,7 +552,13 @@ func TestNewHandler_StreamRouteRegistered(t *testing.T) {
 }
 
 func TestHandleStream_FullLifecycle(t *testing.T) {
+	t.Run("v1 copy", func(t *testing.T) { testStreamFullLifecycle(t, false) })
+	t.Run("protobuf only", func(t *testing.T) { testStreamFullLifecycle(t, true) })
+}
+
+func testStreamFullLifecycle(t *testing.T, protobufOnly bool) {
 	hdlr, e, dir := newTestStreamHandlerWithRepo(t)
+	hdlr.setting.Streaming.ProtobufOnly = protobufOnly
 	srv := httptest.NewServer(e)
 	defer srv.Close()
 
@@ -549,8 +623,19 @@ func TestHandleStream_FullLifecycle(t *testing.T) {
 	assert.Equal(t, 1, op.PlayerCount)
 	assert.Equal(t, 1, op.SideComposition["WEST"].Players)
 	assert.FileExists(t, filepath.Join(dir, op.Filename, "manifest.pb"))
-	assert.NoFileExists(t, filepath.Join(dir, op.Filename, "manifest.json"))
-	assert.NoFileExists(t, filepath.Join(dir, op.Filename+".json.gz"))
+	if protobufOnly {
+		assert.NoFileExists(t, filepath.Join(dir, op.Filename, "manifest.json"))
+		assert.NoFileExists(t, filepath.Join(dir, op.Filename+".json.gz"))
+	} else {
+		assert.FileExists(t, filepath.Join(dir, op.Filename, "manifest.json"))
+		legacy, err := storage.NewJSONEngine(dir).GetManifest(context.Background(), op.Filename)
+		require.NoError(t, err, "the v1 JSON copy shares the recording's storage key")
+		assert.Equal(t, "Lifecycle Test", legacy.MissionName)
+		// Legacy JSON uses entity IDs as array indexes, including empty slots.
+		require.Len(t, legacy.Entities, 2)
+		assert.Equal(t, uint32(1), legacy.Entities[1].ID)
+		assert.Equal(t, "TestPlayer", legacy.Entities[1].Name)
+	}
 
 	// Upstream's revision-based backfill must not replace freshly finalized stats.
 	backfill, err := hdlr.repoOperation.SelectStatsBackfill(context.Background())
@@ -585,7 +670,7 @@ func TestHandleStream_CrashDisconnectFinalizes(t *testing.T) {
 	// Simulate crash: just close without end_mission
 	conn.Close()
 
-	// A legacy producer disconnect still publishes a partial protobuf recording.
+	// A legacy producer disconnect still publishes a partial recording.
 	require.Eventually(t, func() bool {
 		ops, err := h.repoOperation.Select(context.Background(), Filter{})
 		return err == nil && len(ops) == 1 && ops[0].ConversionStatus == ConversionStatusCompleted
@@ -594,5 +679,5 @@ func TestHandleStream_CrashDisconnectFinalizes(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, ops, 1)
 	require.FileExists(t, filepath.Join(dir, ops[0].Filename, "manifest.pb"))
-	require.NoFileExists(t, filepath.Join(dir, ops[0].Filename+".json.gz"))
+	require.FileExists(t, filepath.Join(dir, ops[0].Filename+".json.gz"))
 }

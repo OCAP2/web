@@ -1002,7 +1002,6 @@ func TestHandlerStream_100PercentCoverage(t *testing.T) {
 		repoOperation:     h.repoOperation,
 		conversionTrigger: &mockConvTrigger{},
 	}
-	assert.ErrorContains(t, hV1.finalizeSession(sessV1, "", filepath.Join(t.TempDir(), "native"), 0), "has no chunk flusher")
 	missingData := &Handler{setting: Setting{Data: filepath.Join(t.TempDir(), "missing")}}
 	assert.ErrorContains(t, missingData.finalizeSession(sessV1, "", "", 0), "write JSON.gz")
 	// v2OutputDir == "" + FocusRanges non-empty + conversionTrigger != nil -> hits 925, 967-970, 1010!

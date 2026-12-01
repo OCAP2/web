@@ -98,6 +98,7 @@ func TestRecordingRouteAccess(t *testing.T) {
 		session.SetChunkFlusher(flusher)
 		session.HandleAddSoldier(core.Soldier{ID: 1, UnitName: "Synthetic player", IsPlayer: true})
 		session.HandleSoldierState(core.SoldierState{SoldierID: 1, UnitName: "Synthetic player", IsPlayer: true})
+		session.SetManifestJSON(false) // stored as with streaming.protobufOnly: no v1 copy
 		require.NoError(t, session.Finalize(nativeDir))
 
 		path := "/ocap/data/native.json.gz"

@@ -821,10 +821,10 @@ func TestStreamResume_EndNotAcknowledgedBeforeSaveSucceeds(t *testing.T) {
 	last := sendStates(t, c, 2, 1, 3)
 	rh.waitSeq("m-slow", last)
 
-	// The save is slow, then fails: a nonempty directory blocks the protobuf manifest.
+	// The save is slow, then fails: a directory blocks the legacy backup.
 	ops := rh.ops()
 	require.Len(t, ops, 1)
-	require.NoError(t, os.MkdirAll(filepath.Join(rh.dir, ops[0].Filename, "manifest.pb", "blocked"), 0o755))
+	require.NoError(t, os.Mkdir(filepath.Join(rh.dir, ops[0].Filename+".json.gz"), 0o755))
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }

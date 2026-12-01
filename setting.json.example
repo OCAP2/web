@@ -39,7 +39,9 @@
 		"pingTimeout": "10s",
 		"resumeGrace": "5m",
 		"ackInterval": "1s",
-		"maxSessions": 0
+		"maxSessions": 0,
+		"protobufOnly": false,
+		"disableV1Fallback": false
 	},
 	"auth": {
 		"mode": "public",

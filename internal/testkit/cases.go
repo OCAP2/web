@@ -42,7 +42,8 @@ var cases = []testCase{
 			"TestStreamRegistryReserveWaitsForConcurrentStart",
 			"TestSendStreamPings_StopsOnWriteError",
 			"TestSendStreamPings_StopsWhenDoneCloses",
-			"TestHandleStream_V2FailureLeavesNoLegacyRecording",
+			"TestHandleStream_V2FailurePreservesLegacyFallback",
+			"TestHandleStream_V2FailureWithoutFallbackLeavesNoLegacyRecording",
 		}},
 	}},
 	{"conversion-recovery", "Clean interrupted conversions without resetting stream-owned recordings", []testStep{

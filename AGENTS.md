@@ -3,7 +3,7 @@
 Start with [Contributing](CONTRIBUTING.md). Use [Maintainer context](docs/maintainer-context.md) to trace a contract, failure path, or guard and [Comment hygiene](docs/comment-hygiene.md) for comment changes.
 
 - Verify [HTTP authorization](internal/server/handler.go) through the registered mux under a non-root prefix. Viewer, admin, and producer routes use different credentials. Use the [streaming contract](docs/streaming-architecture.md) for ingestion, recording formats, and playback. Follow the [schema generation instructions](CONTRIBUTING.md#protobuf-schema-changes) for protobuf changes.
-- Store native v2 recordings as protobuf and convert them to v1 JSON on demand for downloads. Keep existing v1 JSON and schema-v1 protobuf recordings readable.
+- Native v2 recordings get a v1 JSON copy and fall back to it when v2 writing fails; `streaming.protobufOnly` and `streaming.disableV1Fallback` opt out. A download of a v2 recording without the copy converts it on demand. Keep existing v1 JSON and schema-v1 protobuf recordings readable.
 - Keep the UI's SolidJS, CSS module, and i18n conventions. Use the [operational runbook](docs/operational-verification.md) for startup, native map tooling, and Arsenal imports.
 - Inspect the working tree before editing. Preserve local changes and use synthetic recordings, paths, identities, secrets, and provider responses for local checks. The [testkit](docs/testkit.md) is available without an application startup.
 - Match [CI](.github/workflows) for Go tests and UI typecheck, lint, tests, and build when those surfaces change. Build the SPA before packaging the embedded binary. Keep tests close to the code they exercise.
