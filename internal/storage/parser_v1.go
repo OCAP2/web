@@ -25,7 +25,7 @@ func (p *ParserV1) Parse(data map[string]interface{}, chunkSize uint32) (*ParseR
 		MissionName:      getString(data, "missionName"),
 		EndFrame:         getUint32(data, "endFrame"),
 		ChunkSize:        chunkSize,
-		CaptureDelayMs:   uint32(getFloat64(data, "captureDelay") * 1000),
+		CaptureDelayMs:   CaptureDelayMillis(getFloat64(data, "captureDelay")),
 		ExtensionVersion: getString(data, "extensionVersion"),
 		AddonVersion:     getString(data, "addonVersion"),
 	}
@@ -511,7 +511,14 @@ func (p *ParserV1) collectEntityPositions(em map[string]interface{}, entityID ui
 		EntityID:  entityID,
 		Positions: make([]EntityPosition, 0, len(positions)),
 	}
+	_ = p.visitEntityPositions(positions, startFrame, entityType, func(pos EntityPosition) error {
+		data.Positions = append(data.Positions, pos)
+		return nil
+	})
+	return data
+}
 
+func (p *ParserV1) visitEntityPositions(positions []interface{}, startFrame uint32, entityType string, visit func(EntityPosition) error) error {
 	for i, posData := range positions {
 		posArr, ok := posData.([]interface{})
 		if !ok || len(posArr) < 3 {
@@ -588,7 +595,9 @@ func (p *ParserV1) collectEntityPositions(em map[string]interface{}, entityID ui
 						expanded.CrewIDs = make([]uint32, len(pos.CrewIDs))
 						copy(expanded.CrewIDs, pos.CrewIDs)
 					}
-					data.Positions = append(data.Positions, expanded)
+					if err := visit(expanded); err != nil {
+						return err
+					}
 				}
 				continue
 			}
@@ -596,10 +605,12 @@ func (p *ParserV1) collectEntityPositions(em map[string]interface{}, entityID ui
 
 		// Dense format: one position per frame
 		pos.FrameNum = startFrame + uint32(i)
-		data.Positions = append(data.Positions, pos)
+		if err := visit(pos); err != nil {
+			return err
+		}
 	}
 
-	return data
+	return nil
 }
 
 // parseFramesFired extracts fired frame data from an entity

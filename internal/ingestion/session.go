@@ -1,5 +1,5 @@
-// Package ingestion accumulates streaming mission data and produces
-// v1 JSON recordings for the conversion pipeline.
+// Package ingestion accumulates streaming missions, writes them as v2
+// protobuf and v1 JSON, and exports stored v2 recordings as v1 JSON.
 package ingestion
 
 import (
@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -83,6 +85,9 @@ type Session struct {
 	placedEvents   []core.PlacedObjectEvent
 	focusStart     *core.Frame
 	focusRanges    []core.FocusRange
+
+	// skipManifestJSON leaves out manifest.json; see SetManifestJSON.
+	skipManifestJSON bool
 }
 
 // NewSession creates an empty ingestion session.
@@ -276,6 +281,13 @@ func (s *Session) SetChunkFlusher(cf *ChunkFlusher) {
 // ChunkFlusher returns the attached chunk flusher, or nil.
 func (s *Session) ChunkFlusher() *ChunkFlusher {
 	return s.chunkFlusher
+}
+
+// SetManifestJSON sets whether Finalize writes manifest.json, a readable
+// summary of the v2 manifest for debugging, next to manifest.pb. It does
+// unless set otherwise.
+func (s *Session) SetManifestJSON(write bool) {
+	s.skipManifestJSON = !write
 }
 
 // Finalize flushes remaining chunks and writes the v2 manifest.
@@ -931,6 +943,12 @@ func (s *Session) eventsToV1() []any {
 		default:
 			if e.general != nil {
 				switch e.eventType {
+				case "connected", "disconnected":
+					event := []any{e.general.CaptureFrame, e.eventType, e.general.Message}
+					if uid := stringFromExtra(e.general.ExtraData, "playerUid"); uid != "" {
+						event = append(event, uid)
+					}
+					events = append(events, event)
 				case "endMission":
 					events = append(events, []any{e.frame, "endMission", []any{stringFromExtra(e.general.ExtraData, "side"), e.general.Message}})
 				case "captured", "contested":
@@ -968,7 +986,8 @@ func (s *Session) eventsToV1() []any {
 func (s *Session) markersToV1() []any {
 	markers := make([]any, 0, len(s.markers))
 
-	for _, rec := range s.markers {
+	for _, name := range slices.Sorted(maps.Keys(s.markers)) {
+		rec := s.markers[name]
 		m := rec.Marker
 
 		posArray := make([][]any, 0, 1+len(rec.States))

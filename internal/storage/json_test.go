@@ -97,6 +97,14 @@ func TestJSONEngineGetManifestGzipped(t *testing.T) {
 	assert.False(t, manifest.Entities[0].IsPlayer)
 }
 
+func TestJSONEngineGetManifestRoundsCaptureDelayToNearestMillisecond(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "rounded.json"), []byte(`{"captureDelay":0.251}`), 0644))
+	manifest, err := NewJSONEngine(dir).GetManifest(context.Background(), "rounded")
+	require.NoError(t, err)
+	assert.Equal(t, uint32(251), manifest.CaptureDelayMs)
+}
+
 func TestJSONEngineNotFound(t *testing.T) {
 	engine := NewJSONEngine(t.TempDir())
 

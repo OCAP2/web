@@ -57,6 +57,9 @@ func TestWriteArtifact_WritesRawAndSidecars(t *testing.T) {
 
 	assert.Equal(t, payload, readZstd(t, path+".zst"), "zstd sidecar round-trips")
 	assert.Equal(t, payload, readGzip(t, path+".gz"), "gzip sidecar round-trips")
+	info, err := os.Stat(path + ".gz")
+	require.NoError(t, err)
+	assert.Less(t, info.Size(), int64(len(payload)))
 
 	zstdInfo, err := os.Stat(path + ".zst")
 	require.NoError(t, err)

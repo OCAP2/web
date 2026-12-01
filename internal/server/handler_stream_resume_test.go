@@ -3,10 +3,12 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 	"strings"
 	"sync"
 	"testing"
@@ -924,6 +926,31 @@ func TestStreamResume_ConcurrentRepeatedStartsShareOneSession(t *testing.T) {
 	}
 	sendEnv(t, second, streaming.TypeEndMission, 2, nil)
 	readUntil(t, second, isAckFor(streaming.TypeEndMission))
+}
+
+func TestStreamRecoveryLeakProfile(t *testing.T) {
+	if os.Getenv("OCAP_STREAM_LEAK_PROFILE") != "1" {
+		t.Skip("set OCAP_STREAM_LEAK_PROFILE=1 to print a goroutine leak diagnostic")
+	}
+
+	rh := newResumeHarness(t, time.Minute)
+	for i := 0; i < 3; i++ {
+		missionID := fmt.Sprintf("leak-profile-%d", i)
+		first := rh.dial()
+		startResumable(t, first, "Leak Profile", missionID, "profile-producer")
+		first.Close()
+
+		resumed := rh.dial()
+		sendEnv(t, resumed, streaming.TypeResume, 0, streaming.ResumePayload{MissionID: missionID, ProducerID: "profile-producer"})
+		ack := readUntil(t, resumed, isType(streaming.ServerResumeOK))
+		sendEnv(t, resumed, streaming.TypeDiscardMission, ack.Seq+1, nil)
+		readUntil(t, resumed, isAckFor(streaming.TypeDiscardMission))
+		require.Zero(t, rh.h.streamRegistry().activeCount())
+	}
+
+	profile := pprof.Lookup("goroutineleak")
+	require.NotNil(t, profile, "Go 1.27 should expose the goroutine leak profile")
+	require.NoError(t, profile.WriteTo(os.Stderr, 1))
 }
 
 func TestStreamRegistryReserveWaitsForConcurrentStart(t *testing.T) {

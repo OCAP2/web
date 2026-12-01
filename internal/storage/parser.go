@@ -1,6 +1,21 @@
 package storage
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+)
+
+// CaptureDelayMillis converts a capture interval to the manifest's millisecond precision.
+func CaptureDelayMillis(seconds float64) uint32 {
+	if !(seconds > 0) {
+		return 0
+	}
+	millis := math.Round(seconds * 1000)
+	if millis >= math.MaxUint32 {
+		return math.MaxUint32
+	}
+	return uint32(millis)
+}
 
 // ParseResult contains parsed data in a schema-agnostic format.
 // This is the intermediate representation produced by parsing JSON input,

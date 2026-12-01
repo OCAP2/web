@@ -82,6 +82,14 @@ type Streaming struct {
 	// MaxSessions limits missions ingested at once; each holds its history
 	// in memory. A producer turned away retries. 0 means no limit.
 	MaxSessions int `json:"maxSessions" yaml:"maxSessions"`
+	// ProtobufOnly stores a native v2 recording without its v1 .json.gz copy
+	// and debug manifest.json. Its v1 JSON download is generated on request.
+	ProtobufOnly bool `json:"protobufOnly" yaml:"protobufOnly"`
+	// DisableV1Fallback fails a save whose v2 recording cannot be written,
+	// instead of keeping the mission as v1 JSON: the producer gets no
+	// acknowledgement, the operation is marked failed, and a resumable
+	// producer sends the mission again.
+	DisableV1Fallback bool `json:"disableV1Fallback" yaml:"disableV1Fallback"`
 }
 
 type CORSConfig struct {
@@ -147,6 +155,8 @@ func NewSetting() (setting Setting, err error) {
 	viper.SetDefault("streaming.resumeGrace", "5m")
 	viper.SetDefault("streaming.ackInterval", "1s")
 	viper.SetDefault("streaming.maxSessions", 0)
+	viper.SetDefault("streaming.protobufOnly", false)
+	viper.SetDefault("streaming.disableV1Fallback", false)
 	viper.SetDefault("auth.sessionTTL", "24h")
 	viper.SetDefault("auth.adminSteamIds", []string{})
 	viper.SetDefault("auth.steamApiKey", "")

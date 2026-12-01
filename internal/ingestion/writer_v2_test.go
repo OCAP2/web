@@ -209,6 +209,31 @@ func TestWriteV2Manifest_Roundtrip(t *testing.T) {
 	assert.Contains(t, string(jsonData), "Test Mission")
 }
 
+func TestWriteV2Manifest_WithoutManifestJSON(t *testing.T) {
+	session := NewSession()
+	session.SetMission(&core.Mission{MissionName: "Protobuf Only", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+	session.SetManifestJSON(false)
+	dir := t.TempDir()
+
+	require.NoError(t, WriteV2Manifest(session, dir, 1))
+	assert.FileExists(t, filepath.Join(dir, "manifest.pb"))
+	assert.NoFileExists(t, filepath.Join(dir, "manifest.json"))
+}
+
+func TestBuildManifestCaptureDelayMillisRounding(t *testing.T) {
+	for _, test := range []struct {
+		seconds float32
+		want    uint32
+	}{
+		{seconds: 1.001, want: 1001},
+		{seconds: 0.251, want: 251},
+	} {
+		session := NewSession()
+		session.SetMission(&core.Mission{CaptureDelay: test.seconds}, &core.World{})
+		assert.Equal(t, test.want, buildManifest(session, 1).CaptureDelayMs)
+	}
+}
+
 func TestSoldierStateToProto(t *testing.T) {
 	vehicleID := uint16(10)
 	st := core.SoldierState{

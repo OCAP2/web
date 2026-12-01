@@ -21,7 +21,7 @@ Each archive contains the binary and required assets (markers, ammo icons).
 
 ### Build from source
 
-Requires [Go 1.26+](https://golang.org/dl/) and [Node.js 24+](https://nodejs.org/).
+Requires [Go 1.27.4+](https://golang.org/dl/) and [Node.js 24+](https://nodejs.org/).
 
 ```bash
 # Build the frontend
@@ -227,6 +227,8 @@ Live mission data can be streamed to the server via WebSocket.
 | `streaming.resumeGrace` | `OCAP_STREAMING_RESUMEGRACE` | How long a disconnected mission waits for its producer to resume before it is saved as partial | `5m` |
 | `streaming.ackInterval` | `OCAP_STREAMING_ACKINTERVAL` | How often received messages are acknowledged to a resuming producer | `1s` |
 | `streaming.maxSessions` | `OCAP_STREAMING_MAXSESSIONS` | Missions ingested at once (each is held in memory until saved); a producer turned away retries. `0` = no limit | `0` |
+| `streaming.protobufOnly` | `OCAP_STREAMING_PROTOBUFONLY` | Store streamed recordings only as protobuf, without the v1 `.json.gz` copy and the debug `manifest.json`. Their v1 JSON download is generated on request | `false` |
+| `streaming.disableV1Fallback` | `OCAP_STREAMING_DISABLEV1FALLBACK` | When a streamed recording cannot be written as protobuf, fail the save instead of keeping the mission as v1 JSON. The producer gets no acknowledgement, the recording is marked failed, and a resumable extension sends the mission again | `false` |
 
 ### CORS
 

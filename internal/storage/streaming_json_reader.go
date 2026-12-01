@@ -149,7 +149,7 @@ func (sr *StreamingJSONReader) Process(callbacks StreamingCallbacks) (StreamingM
 				}
 			case "captureDelay":
 				if f, ok := val.(float64); ok {
-					meta.CaptureDelayMs = uint32(f * 1000)
+					meta.CaptureDelayMs = CaptureDelayMillis(f)
 				}
 			case "extensionVersion":
 				if s, ok := val.(string); ok {

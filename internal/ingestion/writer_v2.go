@@ -11,12 +11,14 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/OCAP2/extension/v5/pkg/core"
+	"github.com/OCAP2/web/internal/storage"
 	pbv2 "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
 )
 
 const defaultChunkSize = 300
 
-// WriteV2Manifest writes the v2 protobuf manifest and a JSON archive from session data.
+// WriteV2Manifest writes the v2 protobuf manifest from session data, and a
+// JSON summary for debugging unless the session skips it.
 // Chunks are expected to have been written already by the ChunkFlusher.
 func WriteV2Manifest(session *Session, outputDir string, chunkCount uint32) error {
 	manifest := buildManifest(session, chunkCount)
@@ -31,6 +33,9 @@ func WriteV2Manifest(session *Session, outputDir string, chunkCount uint32) erro
 	}
 	if err := writeAtomic(filepath.Join(outputDir, "manifest.pb"), data); err != nil {
 		return fmt.Errorf("write manifest.pb: %w", err)
+	}
+	if session.skipManifestJSON {
+		return nil
 	}
 
 	// Write JSON archive for debugging.
@@ -465,7 +470,7 @@ func sideStringToProto(s string) pbv2.Side {
 
 func captureDelayMs(session *Session) uint32 {
 	if session.mission != nil && session.mission.CaptureDelay > 0 {
-		return uint32(session.mission.CaptureDelay * 1000)
+		return storage.CaptureDelayMillis(float64(session.mission.CaptureDelay))
 	}
 	return 1000
 }

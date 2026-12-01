@@ -128,12 +128,11 @@ func (sc *Converter) Convert(ctx context.Context, jsonPath, outputPath string) e
 			entities = append(entities, def)
 
 			// Collect positions and bucket them to disk
-			posData := parser.collectEntityPositions(em, def.Id, startFrame, entityType)
-			if posData != nil {
-				for _, pos := range posData.Positions {
+			if positions, ok := em["positions"].([]interface{}); ok {
+				if err := parser.visitEntityPositions(positions, startFrame, entityType, func(pos EntityPosition) error {
 					chunkIdx := pos.FrameNum / sc.ChunkSize
 					state := &pbv1.EntityState{
-						EntityId:    posData.EntityID,
+						EntityId:    def.Id,
 						FrameNum:    pos.FrameNum,
 						PosX:        pos.PosX,
 						PosY:        pos.PosY,
@@ -151,6 +150,9 @@ func (sc *Converter) Convert(ctx context.Context, jsonPath, outputPath string) e
 					if err := bucket.Write(chunkIdx, state); err != nil {
 						return fmt.Errorf("bucket write: %w", err)
 					}
+					return nil
+				}); err != nil {
+					return err
 				}
 			}
 

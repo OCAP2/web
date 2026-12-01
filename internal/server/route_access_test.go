@@ -1,6 +1,8 @@
 package server
 
 import (
+	"compress/gzip"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,6 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OCAP2/extension/v5/pkg/core"
+	"github.com/OCAP2/web/internal/ingestion"
+	"github.com/OCAP2/web/internal/storage"
 	"github.com/go-fuego/fuego"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -77,4 +82,74 @@ func TestRecordingRouteAccess(t *testing.T) {
 	_, err = repo.GetByID(t.Context(), operationID)
 	assert.NoError(t, err, "viewer request must preserve the recording row")
 	assert.FileExists(t, recordingPath, "viewer request must preserve the recording file")
+
+	t.Run("native v2 download uses the same viewer route", func(t *testing.T) {
+		native := &Operation{
+			WorldName: "altis", MissionName: "Native mission", Filename: "native",
+			Date: "2026-01-02", StorageFormat: "protobuf", SchemaVersion: uint32(storage.SchemaVersionV2),
+			ConversionStatus: ConversionStatusCompleted,
+		}
+		require.NoError(t, repo.Store(t.Context(), native))
+		nativeDir := filepath.Join(dataDir, native.Filename)
+		flusher, err := ingestion.NewChunkFlusher(nativeDir, 300)
+		require.NoError(t, err)
+		session := ingestion.NewSession()
+		session.SetMission(&core.Mission{MissionName: native.MissionName, CaptureDelay: 1}, &core.World{WorldName: native.WorldName})
+		session.SetChunkFlusher(flusher)
+		session.HandleAddSoldier(core.Soldier{ID: 1, UnitName: "Synthetic player", IsPlayer: true})
+		session.HandleSoldierState(core.SoldierState{SoldierID: 1, UnitName: "Synthetic player", IsPlayer: true})
+		session.SetManifestJSON(false) // stored as with streaming.protobufOnly: no v1 copy
+		require.NoError(t, session.Finalize(nativeDir))
+
+		path := "/ocap/data/native.json.gz"
+		fakeNetwork := httptest.NewTestServer(t, server.Mux)
+		client := fakeNetwork.Client()
+		request := func(method string, token string) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(method, path, nil)
+			if token != "" {
+				req.Header.Set("Authorization", "Bearer "+token)
+			}
+			rec := httptest.NewRecorder()
+			server.Mux.ServeHTTP(rec, req)
+			return rec
+		}
+		require.Equal(t, http.StatusUnauthorized, request(http.MethodGet, "").Code)
+		head := request(http.MethodHead, viewerToken)
+		require.Equal(t, http.StatusOK, head.Code)
+		require.Empty(t, head.Body.Bytes())
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, fakeNetwork.URL+path, nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+viewerToken)
+		req.Header.Set("Accept-Encoding", "gzip")
+		response, err := client.Do(req)
+		require.NoError(t, err)
+		defer response.Body.Close()
+		require.Equal(t, http.StatusOK, response.StatusCode)
+		require.Equal(t, "gzip", response.Header.Get("Content-Encoding"))
+		gz, err := gzip.NewReader(response.Body)
+		require.NoError(t, err)
+		defer gz.Close()
+		var legacy struct {
+			MissionName string `json:"missionName"`
+			Entities    []struct {
+				ID   int    `json:"id"`
+				Name string `json:"name"`
+			} `json:"entities"`
+		}
+		require.NoError(t, json.NewDecoder(gz).Decode(&legacy))
+		require.Equal(t, native.MissionName, legacy.MissionName)
+		require.Len(t, legacy.Entities, 2)
+		require.Equal(t, 1, legacy.Entities[1].ID)
+		require.Equal(t, "Synthetic player", legacy.Entities[1].Name)
+		require.NoFileExists(t, filepath.Join(dataDir, "native.json.gz"))
+		require.NoFileExists(t, filepath.Join(nativeDir, "manifest.json"))
+		require.NoError(t, os.Remove(filepath.Join(nativeDir, "chunks", "0000.pb")))
+		require.Equal(t, http.StatusInternalServerError, request(http.MethodGet, viewerToken).Code)
+		require.NoError(t, os.WriteFile(filepath.Join(nativeDir, "manifest.pb"), []byte{0xff}, 0o644))
+		require.Equal(t, http.StatusInternalServerError, request(http.MethodGet, viewerToken).Code)
+		require.NoError(t, os.Remove(filepath.Join(nativeDir, "manifest.pb")))
+		require.Equal(t, http.StatusNotFound, request(http.MethodGet, viewerToken).Code)
+		require.NoError(t, repo.UpdateConversionStatus(t.Context(), native.ID, ConversionStatusStreaming))
+		require.Equal(t, http.StatusNotFound, request(http.MethodGet, viewerToken).Code)
+	})
 }

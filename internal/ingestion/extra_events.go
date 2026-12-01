@@ -37,7 +37,7 @@ func (s *Session) hasGeneralEvent(name string) bool {
 func (s *Session) appendExtraV1Events(events []any) []any {
 	// The addon emits native serverFps/weather general events when its tracking
 	// is on. Telemetry-derived samples are only a fallback for when they are
-	// absent, otherwise the v1 backup reports each reading twice.
+	// absent, otherwise the v1 export reports each reading twice.
 	hasNativeFps := s.hasGeneralEvent("serverFps")
 	hasNativeWeather := s.hasGeneralEvent("weather")
 	for _, e := range s.radio {

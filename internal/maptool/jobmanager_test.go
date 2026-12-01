@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -69,24 +70,26 @@ func TestJobManager_ListJobs_WithItems(t *testing.T) {
 }
 
 func TestJobManager_SubmitFunc(t *testing.T) {
-	jm := NewJobManager(t.TempDir(), func() *Pipeline { return noopPipeline() })
-	go jm.Start(context.Background())
-	defer jm.Stop()
+	synctest.Test(t, func(t *testing.T) {
+		jm := NewJobManager(t.TempDir(), func() *Pipeline { return noopPipeline() })
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go jm.Start(ctx)
 
-	called := false
-	snap, err := jm.SubmitFunc("test-1", "restyle", func(ctx context.Context, job *Job) error {
-		called = true
-		return nil
+		called := false
+		snap, err := jm.SubmitFunc("test-1", "restyle", func(ctx context.Context, job *Job) error {
+			called = true
+			return nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "restyle", snap.WorldName)
+
+		synctest.Wait()
+		assert.True(t, called)
+		got := jm.GetJob("test-1")
+		require.NotNil(t, got)
+		assert.Equal(t, StatusDone, got.Status)
 	})
-	require.NoError(t, err)
-	assert.Equal(t, "restyle", snap.WorldName)
-
-	time.Sleep(500 * time.Millisecond)
-
-	assert.True(t, called)
-	got := jm.GetJob("test-1")
-	require.NotNil(t, got)
-	assert.Equal(t, StatusDone, got.Status)
 }
 
 func TestJobManager_SubmitFunc_Error(t *testing.T) {

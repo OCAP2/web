@@ -913,7 +913,9 @@ func TestHandlerStream_100PercentCoverage(t *testing.T) {
 	sessDone.SetMission(&core.Mission{MissionName: "EndBad", CaptureDelay: 1}, &core.World{WorldName: "altis"})
 	ownerC := &streamConn{}
 	ssEnd := &streamSession{session: sessDone, owner: ownerC, outputDir: filepath.Join(dir, "endbad"), counts: map[string]int{"x": 1}}
-	require.NoError(t, os.MkdirAll(ssEnd.outputDir, 0755))
+	flusher, err := ingestion.NewChunkFlusher(ssEnd.outputDir, 300)
+	require.NoError(t, err)
+	sessDone.SetChunkFlusher(flusher)
 	assert.Equal(t, endSaved, h.endStream(ssEnd, ownerC, streaming.Envelope{Type: streaming.TypeEndMission, Payload: json.RawMessage(`{bad`)}))
 
 	// startStream reserve timeout (280) & discardStreamed reserve timeout (693) & discardStreamed retry exhaustion (713)
@@ -1000,6 +1002,8 @@ func TestHandlerStream_100PercentCoverage(t *testing.T) {
 		repoOperation:     h.repoOperation,
 		conversionTrigger: &mockConvTrigger{},
 	}
+	missingData := &Handler{setting: Setting{Data: filepath.Join(t.TempDir(), "missing")}}
+	assert.ErrorContains(t, missingData.finalizeSession(sessV1, "", "", 0), "write JSON.gz")
 	// v2OutputDir == "" + FocusRanges non-empty + conversionTrigger != nil -> hits 925, 967-970, 1010!
 	assert.NoError(t, hV1.finalizeSession(sessV1, "", "", 0))
 

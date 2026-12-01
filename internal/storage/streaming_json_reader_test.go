@@ -14,6 +14,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestStreamingJSONReaderRoundsCaptureDelay(t *testing.T) {
+	reader := NewStreamingJSONReader(bytes.NewBufferString(`{"captureDelay":1.001}`))
+	meta, err := reader.Process(StreamingCallbacks{})
+	require.NoError(t, err)
+	assert.EqualValues(t, 1001, meta.CaptureDelayMs)
+}
+
 func TestStreamingJSONReader_Metadata(t *testing.T) {
 	data := makeTestJSON(t)
 	reader := NewStreamingJSONReader(bytes.NewReader(data))

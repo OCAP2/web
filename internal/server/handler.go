@@ -556,6 +556,9 @@ func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {
 	if strings.HasSuffix(relativePath, ".json.gz") {
 		f, err := os.Open(absolutePath)
 		if err != nil {
+			if os.IsNotExist(err) && h.serveV2AsV1Download(w, r, relativePath) {
+				return
+			}
 			http.NotFound(w, r)
 			return
 		}
