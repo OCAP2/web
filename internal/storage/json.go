@@ -40,20 +40,7 @@ func (e *JSONEngine) GetManifest(ctx context.Context, filename string) (*Manifes
 	if entities, ok := data["entities"].([]interface{}); ok {
 		for _, ent := range entities {
 			if em, ok := ent.(map[string]interface{}); ok {
-				def := EntityDef{
-					ID:         getUint32(em, "id"),
-					Type:       getString(em, "type"),
-					Name:       getString(em, "name"),
-					Side:       getString(em, "side"),
-					Group:      getString(em, "group"),
-					Role:       getString(em, "role"),
-					StartFrame: getUint32(em, "startFrameNum"),
-					IsPlayer:   getFloat64(em, "isPlayer") == 1,
-				}
-				if em["class"] != nil {
-					def.VehicleClass = getString(em, "class")
-				}
-				manifest.Entities = append(manifest.Entities, def)
+				manifest.Entities = append(manifest.Entities, entityDefFromJSON(em))
 			}
 		}
 	}
@@ -75,20 +62,87 @@ func (e *JSONEngine) GetManifest(ctx context.Context, filename string) (*Manifes
 	return manifest, nil
 }
 
-func (e *JSONEngine) loadJSON(filename string) (map[string]interface{}, error) {
-	// Try gzipped first
-	path := filepath.Join(e.dataDir, filename+".json.gz")
-	if _, err := os.Stat(path); err == nil {
-		return e.loadGzipJSON(path)
+// StreamManifest reads the manifest GetManifest does in one streaming pass,
+// holding a single entity or event in memory rather than the whole recording.
+// The player index reads v1 recordings this way, converted ones included:
+// their JSON has the Steam UIDs that the v1 protobuf manifest lacks.
+func (e *JSONEngine) StreamManifest(ctx context.Context, filename string) (*Manifest, error) {
+	// The reader detects gzip from the content.
+	path, _ := e.jsonPath(filename)
+	if path == "" {
+		return nil, fmt.Errorf("recording not found: %s", filename)
 	}
+	reader, err := OpenStreamingJSONReader(path)
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
 
-	// Try uncompressed
+	manifest := &Manifest{Version: 1, ChunkSize: 300, ChunkCount: 1}
+	meta, err := reader.Process(StreamingCallbacks{
+		OnEntity: func(em map[string]interface{}) error {
+			manifest.Entities = append(manifest.Entities, entityDefFromJSON(em))
+			return nil
+		},
+		OnEvent: func(evtArr []interface{}) error {
+			if event := parseEventArray(evtArr); event != nil {
+				manifest.Events = append(manifest.Events, *event)
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	manifest.WorldName = meta.WorldName
+	manifest.MissionName = meta.MissionName
+	manifest.EndFrame = meta.EndFrame
+	manifest.CaptureDelayMs = meta.CaptureDelayMs
+	return manifest, nil
+}
+
+// entityDefFromJSON reads one v1 JSON entity.
+func entityDefFromJSON(em map[string]interface{}) EntityDef {
+	def := EntityDef{
+		ID:         getUint32(em, "id"),
+		Type:       getString(em, "type"),
+		Name:       getString(em, "name"),
+		Side:       getString(em, "side"),
+		Group:      getString(em, "group"),
+		Role:       getString(em, "role"),
+		StartFrame: getUint32(em, "startFrameNum"),
+		IsPlayer:   getFloat64(em, "isPlayer") == 1,
+		PlayerUID:  getString(em, "playerUid"),
+	}
+	if em["class"] != nil {
+		def.VehicleClass = getString(em, "class")
+	}
+	return def
+}
+
+// jsonPath finds a recording's JSON, gzipped first; it is empty when there is
+// none.
+func (e *JSONEngine) jsonPath(filename string) (path string, gzipped bool) {
+	path = filepath.Join(e.dataDir, filename+".json.gz")
+	if _, err := os.Stat(path); err == nil {
+		return path, true
+	}
 	path = filepath.Join(e.dataDir, filename+".json")
 	if _, err := os.Stat(path); err == nil {
-		return e.loadPlainJSON(path)
+		return path, false
 	}
+	return "", false
+}
 
-	return nil, fmt.Errorf("recording not found: %s", filename)
+func (e *JSONEngine) loadJSON(filename string) (map[string]interface{}, error) {
+	path, gzipped := e.jsonPath(filename)
+	if path == "" {
+		return nil, fmt.Errorf("recording not found: %s", filename)
+	}
+	if gzipped {
+		return e.loadGzipJSON(path)
+	}
+	return e.loadPlainJSON(path)
 }
 
 func (e *JSONEngine) loadGzipJSON(path string) (map[string]interface{}, error) {

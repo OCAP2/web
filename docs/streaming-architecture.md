@@ -43,6 +43,14 @@ timeline. Older clients that omit the declaration keep their zero-based frames,
 legacy marker end sentinel and projectile trajectory field name. Unknown future
 message types are logged and skipped.
 
+A chat message that starts with `#login`, in any case, carries the server admin
+password. The addon masks it before sending, and the web masks it again on
+receipt for older addons: the command is kept and everything after it becomes
+`********`, a fixed mask that does not reveal the password's length. The v1
+export of a stored v2 recording and playback mask one saved before this rule.
+The v1 JSON chat entry is `[frame, "chat", message, fromName, channel]`; copies
+written earlier end at the message.
+
 Each accepted mission gets one unique storage key, used for its database row,
 v2 directory and v1 `.json.gz` copy. At mission end the web writes:
 

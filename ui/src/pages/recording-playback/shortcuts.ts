@@ -7,7 +7,7 @@ import { HitKilledEvent } from "../../playback/events/hitKilledEvent";
 
 export const [leftPanelVisible, setLeftPanelVisible] = createSignal(true);
 
-/** Active tab in the side panel: "units" | "events" | "stats" | "chat" */
+/** Active tab in the side panel: one of the SidePanel tab ids, such as "units" or "chat". */
 export const [activePanelTab, setActivePanelTab] = createSignal("units");
 
 /** Currently selected side in the units tab — drives briefing marker filtering. */

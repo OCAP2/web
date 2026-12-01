@@ -683,6 +683,82 @@ export interface Recording {
   focusEnd?: number;
 }
 
+/** One page of the recording list and the number of matches across all pages. */
+export interface RecordingPage {
+  recordings: Recording[];
+  total: number;
+}
+
+/** Every stored recording at a glance, for the list header and filters. */
+export interface RecordingsSummary {
+  total: number;
+  worlds: string[];
+  tags: string[];
+  maxPlayers: number;
+  totalKills: number;
+}
+
+/**
+ * Identifies a player: by Steam UID when their recordings have one, otherwise
+ * by in-game name.
+ */
+export interface PlayerRef {
+  uid?: string;
+  name?: string;
+}
+
+/**
+ * A player in a search result. `uid` is the Steam UID, absent for a player
+ * recorded without one; `name` is the one used in their latest recording.
+ */
+export interface PlayerSummary {
+  uid?: string;
+  name: string;
+  missions: number;
+  kills: number;
+  deaths: number;
+  lastPlayed: string;
+}
+
+/** A player's part in one recording. */
+export interface PlayerMission {
+  operationId: string;
+  missionName: string;
+  worldName: string;
+  date: string;
+  tag: string;
+  filename: string;
+  missionDuration: number;
+  name: string;
+  side: string;
+  role: string;
+  group: string;
+  kills: number;
+  vehicleKills: number;
+  teamKills: number;
+  deaths: number;
+}
+
+/** A player's record across every indexed recording, newest recording first. */
+export interface PlayerProfile {
+  /** Steam UID, absent for a player recorded without one. */
+  uid?: string;
+  /** The name used in the latest recording. */
+  name: string;
+  /** Other names the player used, newest first. */
+  aliases: string[];
+  missions: number;
+  kills: number;
+  vehicleKills: number;
+  teamKills: number;
+  deaths: number;
+  firstPlayed: string;
+  lastPlayed: string;
+  /** Recordings played per side. */
+  sides: Record<string, number>;
+  recordings: PlayerMission[];
+}
+
 /** Per-world map configuration (from map.json). */
 export interface WorldConfig {
   worldName: string;

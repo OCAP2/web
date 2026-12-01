@@ -1026,6 +1026,10 @@ func (h *Handler) finalizeSession(session *ingestion.Session, tag string, v2Outp
 		stats.PlayerCount, stats.KillCount, stats.PlayerKillCount, sideComp); err != nil {
 		slog.Warn("stream: failed to update operation stats", "error", err)
 	}
+	// A v1 recording handed to conversion is indexed when it converts.
+	if hasV2 || h.conversionTrigger == nil {
+		h.indexPlayers(ctx, op.ID, op.Filename)
+	}
 
 	slog.Info("stream: finalized",
 		"id", op.ID,

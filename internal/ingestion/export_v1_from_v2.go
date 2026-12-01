@@ -222,7 +222,8 @@ func appendV2Event(s *Session, e *pbv2.Event) {
 	case *pbv2.Event_Chat:
 		c := ev.Chat
 		id := uint(c.SoldierId)
-		s.events = append(s.events, eventRecord{eventType: "chat", frame: frame, chat: &core.ChatEvent{CaptureFrame: frame, SoldierID: &id, Channel: c.Channel, FromName: c.FromName, Message: c.Message, PlayerUID: c.PlayerUid}})
+		// Recordings saved before ingestion masked #login still hold the password.
+		s.events = append(s.events, eventRecord{eventType: "chat", frame: frame, chat: &core.ChatEvent{CaptureFrame: frame, SoldierID: &id, Channel: c.Channel, FromName: c.FromName, Message: RedactLoginCommand(c.Message), PlayerUID: c.PlayerUid}})
 	case *pbv2.Event_General:
 		g := ev.General
 		var extra map[string]any

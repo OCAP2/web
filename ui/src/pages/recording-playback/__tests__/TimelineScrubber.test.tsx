@@ -827,7 +827,7 @@ describe("TimelineScrubber (handle dragging)", () => {
         connectEvent(10, "disconnected", "P1"),
         terminalHackEvent(11, "terminalHackStarted", "P1"),
         { frameNum: 12, type: "explosion", payload: { name: "Bomb", side: "WEST", radius: 10, x: 0, y: 0 } } as unknown as NonNullable<Parameters<typeof makeManifest>[1]>[number],
-        { frameNum: 13, type: "chat", payload: { channel: "Global", fromId: 1, fromName: "P1", message: "msg" } } as unknown as NonNullable<Parameters<typeof makeManifest>[1]>[number],
+        { frameNum: 13, type: "chat", channel: "Global", fromName: "P1", message: "msg" },
         { frameNum: 14, type: "killed", victimId: 99, causedById: 1, weapon: "AK", distance: 10 } as unknown as NonNullable<Parameters<typeof makeManifest>[1]>[number],
       ],
       100,

@@ -1,0 +1,309 @@
+/* ─── Layout ─── */
+
+.page {
+  width: 100%;
+  height: 100vh;
+  background: var(--bg-dark);
+  color: var(--text-primary);
+  font-family: var(--font-heading);
+  display: flex;
+  flex-direction: column;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 24px 12px;
+  flex-shrink: 0;
+  border-bottom: var(--border-subtle);
+  color: var(--text-muted);
+}
+
+.backBtn {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-md);
+  background: var(--bg-interactive);
+  border: var(--border-subtle);
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: filter 0.15s ease;
+}
+
+.backBtn:hover {
+  filter: brightness(1.15);
+}
+
+.title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.body {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+
+/* ─── Player list ─── */
+
+.listPane {
+  width: 300px;
+  flex-shrink: 0;
+  border-right: var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.searchWrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  margin: 12px;
+}
+
+.searchIcon {
+  position: absolute;
+  left: 10px;
+  color: var(--text-dimmer);
+  display: flex;
+}
+
+.searchInput {
+  width: 100%;
+  padding: 8px 10px 8px 32px;
+  border-radius: 6px;
+  border: var(--border-subtle);
+  background: var(--bg-interactive);
+  color: var(--text-primary);
+  font-size: 13px;
+  outline: none;
+}
+
+.searchInput:focus {
+  border-color: color-mix(in srgb, var(--accent-primary) 50%, transparent);
+}
+
+.listTitle,
+.sectionTitle {
+  padding: 4px 14px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-dimmer);
+}
+
+.list {
+  list-style: none;
+  margin: 0;
+  padding: 4px 8px 16px;
+  overflow-y: auto;
+}
+
+.listItem {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.listItem:hover {
+  background: var(--bg-interactive);
+}
+
+.listItemActive {
+  background: color-mix(in srgb, var(--accent-primary) 12%, transparent);
+  border-color: color-mix(in srgb, var(--accent-primary) 30%, transparent);
+  color: var(--text-primary);
+}
+
+.listName {
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.listMeta {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-dimmer);
+}
+
+/* Marks a player recorded without a Steam UID, matched by name instead. */
+.listTag {
+  margin-left: 6px;
+  font-family: var(--font-body);
+  color: var(--text-dimmest);
+}
+
+.hint {
+  padding: 24px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-dimmer);
+}
+
+/* ─── Profile ─── */
+
+.profilePane {
+  flex: 1;
+  overflow-y: auto;
+  min-width: 0;
+}
+
+.profile {
+  max-width: 1000px;
+  padding: 24px 28px 60px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.profileHeader {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.profileName {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 700;
+}
+
+.profileDates {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.profileIdentity {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.uid {
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+  user-select: all;
+}
+
+.stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+  gap: 8px;
+}
+
+.stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.statValue {
+  font-family: var(--font-mono);
+  font-size: 22px;
+  font-weight: 700;
+}
+
+.statLabel {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.sectionTitle {
+  padding: 6px 0 0;
+}
+
+.sides {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.side {
+  padding: 3px 8px;
+  border: 1px solid;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.table th {
+  text-align: left;
+  padding: 6px 8px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-dimmer);
+  border-bottom: var(--border-subtle);
+}
+
+.table td {
+  padding: 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+  color: var(--text-secondary);
+}
+
+.row {
+  cursor: pointer;
+}
+
+.row:hover td {
+  background: var(--bg-interactive);
+  color: var(--text-primary);
+}
+
+.num {
+  text-align: right;
+  font-family: var(--font-mono);
+}
+
+.mono {
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+
+@media (max-width: 768px) {
+  .body {
+    flex-direction: column;
+  }
+
+  .listPane {
+    width: 100%;
+    max-height: 40vh;
+    border-right: none;
+    border-bottom: var(--border-subtle);
+  }
+}

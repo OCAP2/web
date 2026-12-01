@@ -498,6 +498,123 @@ describe("ApiClient", () => {
     });
   });
 
+  // ─── Paged recordings, summary and players ───
+
+  describe("getRecordingsPage", () => {
+    const raw = { id: 7, world_name: "altis", mission_name: "Op Paged", mission_duration: 60, filename: "paged", date: "2026-01-01" };
+
+    function mockPage(data: unknown, headers?: Record<string, string>) {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue({
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          json: () => Promise.resolve(data),
+          headers: headers ? new Headers(headers) : undefined,
+        }),
+      );
+    }
+
+    it("sends every filter and reads the total header", async () => {
+      mockPage([raw], { "X-Total-Count": "42" });
+      const client = new ApiClient("/aar/");
+      const page = await client.getRecordingsPage({
+        q: "op", tag: "TvT", worlds: ["altis", "stratis"], player: "Nosey", playerUid: "76561190000000001",
+        sort: "name", dir: "desc", limit: 50, offset: 100,
+      });
+
+      const url = (fetch as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
+      expect(url).toBe("/aar/api/v1/operations?q=op&tag=TvT&world=altis&world=stratis&player=Nosey&playerUid=76561190000000001&sort=name&dir=desc&limit=50&offset=100");
+      expect(page.total).toBe(42);
+      expect(page.recordings).toEqual([expect.objectContaining({ id: "7", missionName: "Op Paged", worldName: "altis" })]);
+    });
+
+    it("sends only the page when no filter is set", async () => {
+      mockPage([], { "X-Total-Count": "0" });
+      await new ApiClient().getRecordingsPage({ limit: 10, offset: 0 });
+      const url = (fetch as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
+      expect(url).toBe("/api/v1/operations?limit=10&offset=0");
+    });
+
+    it("counts the recordings it got when the server sends no total", async () => {
+      mockPage([raw, raw], {});
+      expect((await new ApiClient().getRecordingsPage({ limit: 10, offset: 5 })).total).toBe(7);
+      mockPage([raw]);
+      expect((await new ApiClient().getRecordingsPage({ limit: 10, offset: 0 })).total).toBe(1);
+    });
+
+    it("redirects to login on 401", async () => {
+      window.history.replaceState(null, "", "/players");
+      mockFetchError(401, "Unauthorized");
+      await expect(new ApiClient().getRecordingsPage({ limit: 10, offset: 0 })).rejects.toBeInstanceOf(ApiError);
+      expect(sessionStorage.getItem("ocap_return_to")).toBe("/players");
+      sessionStorage.removeItem("ocap_return_to");
+      window.history.replaceState(null, "", "/");
+    });
+
+    it("rethrows other errors without redirecting", async () => {
+      sessionStorage.removeItem("ocap_return_to");
+      mockFetchError(500, "Server Error");
+      await expect(new ApiClient().getRecordingsSummary()).rejects.toMatchObject({ status: 500 });
+      expect(sessionStorage.getItem("ocap_return_to")).toBeNull();
+    });
+  });
+
+  describe("getRecordingsSummary", () => {
+    it("fetches the summary", async () => {
+      const summary = { total: 3, worlds: ["altis"], tags: ["TvT"], maxPlayers: 40, totalKills: 12 };
+      mockFetchJson(summary);
+      expect(await new ApiClient("/aar").getRecordingsSummary()).toEqual(summary);
+      expect(fetch).toHaveBeenCalledWith("/aar/api/v1/operations/summary", expect.anything());
+    });
+
+    it("fills in what the server left out", async () => {
+      mockFetchJson({});
+      expect(await new ApiClient().getRecordingsSummary()).toEqual({ total: 0, worlds: [], tags: [], maxPlayers: 0, totalKills: 0 });
+    });
+  });
+
+  describe("searchPlayers", () => {
+    it("searches by name with a limit", async () => {
+      const players = [{ name: "Nosey", missions: 3, kills: 5, deaths: 1, lastPlayed: "2026-01-01" }];
+      mockFetchJson(players);
+      expect(await new ApiClient().searchPlayers("no sey", 8)).toEqual(players);
+      expect(fetch).toHaveBeenCalledWith("/api/v1/players?q=no+sey&limit=8", expect.anything());
+    });
+  });
+
+  describe("getPlayerProfile", () => {
+    const rawProfile = {
+      name: "Nosey", missions: 1, kills: 1, vehicleKills: 0, teamKills: 0, deaths: 0,
+      firstPlayed: "2026-01-01", lastPlayed: "2026-01-01", sides: { WEST: 1 },
+      recordings: [{ operationId: 9, missionName: "Op", worldName: "altis", date: "2026-01-01", tag: "", filename: "op", missionDuration: 60, name: "Nosey", side: "WEST", role: "", group: "", kills: 1, vehicleKills: 0, teamKills: 0, deaths: 0 }],
+    };
+
+    it("fetches a player recorded without a Steam UID by name and turns recording ids into strings", async () => {
+      mockFetchJson(rawProfile);
+      const profile = await new ApiClient().getPlayerProfile({ name: "Nosey #1" });
+      expect(fetch).toHaveBeenCalledWith("/api/v1/players/profile?name=Nosey+%231", expect.anything());
+      expect(profile.recordings[0].operationId).toBe("9");
+      expect(profile.sides).toEqual({ WEST: 1 });
+      expect(profile.aliases, "a server that sends no aliases means none").toEqual([]);
+    });
+
+    it("fetches a player by Steam UID, which wins over the name", async () => {
+      mockFetchJson({ ...rawProfile, uid: "76561190000000001", aliases: ["Ghost"] });
+      const profile = await new ApiClient().getPlayerProfile({ uid: "76561190000000001", name: "Nosey" });
+      expect(fetch).toHaveBeenCalledWith("/api/v1/players/profile?uid=76561190000000001", expect.anything());
+      expect(profile.uid).toBe("76561190000000001");
+      expect(profile.aliases).toEqual(["Ghost"]);
+    });
+
+    it("sends an empty name when given neither", async () => {
+      mockFetchJson(rawProfile);
+      await new ApiClient().getPlayerProfile({});
+      expect(fetch).toHaveBeenCalledWith("/api/v1/players/profile?name=", expect.anything());
+    });
+  });
+
   // ─── getSteamLoginUrl ───
 
   describe("getSteamLoginUrl", () => {

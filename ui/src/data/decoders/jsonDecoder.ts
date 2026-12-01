@@ -305,6 +305,18 @@ function convertEvent(raw: RawJsonEvent): EventDef | null {
         position: capPos ? [capPos[0], capPos[1]] as [number, number] : undefined,
       };
     }
+    case "chat": {
+      // [frameNum, "chat", message, fromName, channel]; copies written before
+      // the sender was added end at the message.
+      if (typeof raw[2] !== "string") return null;
+      return {
+        frameNum,
+        type,
+        message: raw[2],
+        fromName: typeof raw[3] === "string" ? raw[3] : "",
+        channel: typeof raw[4] === "string" ? raw[4] : "",
+      };
+    }
     case "terminalHackStarted":
     case "terminalHackCanceled": {
       // [frameNum, type, [unitName, unitColor, terminalColor, terminalID, ...]]

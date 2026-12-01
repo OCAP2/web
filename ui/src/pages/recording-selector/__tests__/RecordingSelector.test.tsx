@@ -6,7 +6,8 @@ import { CustomizeProvider } from "../../../hooks/useCustomize";
 import { AuthProvider } from "../../../hooks/useAuth";
 import { setAuthToken } from "../../../data/apiClient";
 import { RecordingSelector } from "..";
-import type { Recording } from "../../../data/types";
+import { SEARCH_DEBOUNCE_MS } from "../RecordingSelector";
+import type { PlayerSummary, Recording } from "../../../data/types";
 
 // ─── Helpers ───
 
@@ -54,27 +55,100 @@ const mockRecordings: Recording[] = [
   },
 ];
 
-function mockFetchWith(ops: Recording[]) {
-  globalThis.fetch = vi.fn().mockResolvedValue({
-    ok: true,
-    json: () =>
-      Promise.resolve(
-        ops.map((op) => ({
-          id: Number(op.id),
-          world_name: op.worldName,
-          mission_name: op.missionName,
-          mission_duration: op.missionDuration,
-          filename: `${op.id}.json`,
-          date: op.date,
-          tag: op.tag,
-          storageFormat: op.storageFormat,
-          conversionStatus: op.conversionStatus,
-          player_count: op.playerCount,
-          kill_count: op.killCount,
-          player_kill_count: op.playerKillCount,
-        })),
-      ),
-  } as Response);
+function rawRecording(op: Recording) {
+  return {
+    id: Number(op.id),
+    world_name: op.worldName,
+    mission_name: op.missionName,
+    mission_duration: op.missionDuration,
+    filename: `${op.id}.json`,
+    date: op.date,
+    tag: op.tag,
+    storageFormat: op.storageFormat,
+    conversionStatus: op.conversionStatus,
+    player_count: op.playerCount,
+    kill_count: op.killCount,
+    player_kill_count: op.playerKillCount,
+  };
+}
+
+function jsonResponse(data: unknown, headers: Record<string, string> = {}): Response {
+  return {
+    ok: true, status: 200, statusText: "OK",
+    json: () => Promise.resolve(data),
+    headers: new Headers(headers),
+  } as unknown as Response;
+}
+
+/** The recording list as the server pages it: filtered, sorted, then sliced. */
+function serveRecordings(ops: Recording[], url: URL): Response {
+  const params = url.searchParams;
+  const q = (params.get("q") ?? "").toLowerCase();
+  const tag = params.get("tag") ?? "";
+  const worlds = params.getAll("world");
+  let result = ops.filter((op) =>
+    (!q || op.missionName.toLowerCase().includes(q) || op.worldName.toLowerCase().includes(q)) &&
+    (!tag || (op.tag ?? "").includes(tag)) &&
+    (worlds.length === 0 || worlds.includes(op.worldName)),
+  );
+  const sort = params.get("sort");
+  if (sort) {
+    const sign = params.get("dir") === "desc" ? -1 : 1;
+    result = [...result].sort((a, b) => {
+      if (sort === "name") return sign * a.missionName.localeCompare(b.missionName);
+      if (sort === "duration") return sign * (a.missionDuration - b.missionDuration);
+      return sign * a.date.localeCompare(b.date);
+    });
+  }
+  const offset = Number(params.get("offset") ?? 0);
+  const limit = Number(params.get("limit") ?? result.length);
+  return jsonResponse(result.slice(offset, offset + limit).map(rawRecording), { "X-Total-Count": String(result.length) });
+}
+
+function summaryOf(ops: Recording[]) {
+  return {
+    total: ops.length,
+    worlds: [...new Set(ops.map((op) => op.worldName))],
+    tags: [...new Set(ops.map((op) => op.tag).filter(Boolean))],
+    maxPlayers: Math.max(0, ...ops.map((op) => op.playerCount ?? 0)),
+    totalKills: ops.reduce((sum, op) => sum + (op.killCount ?? 0), 0),
+  };
+}
+
+interface FakeServerOptions {
+  players?: PlayerSummary[];
+  /** Answers a URL before the defaults do; undefined falls through. */
+  route?: (url: URL, init?: RequestInit) => Promise<Response> | undefined;
+}
+
+/** A fetch that answers like the server: paged recordings, their summary and player search. */
+function fakeServer(ops: Recording[], options: FakeServerOptions = {}) {
+  return vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), "http://localhost");
+    const routed = options.route?.(url, init);
+    if (routed) return routed;
+    if ((init?.method ?? "GET") !== "GET") return Promise.resolve(jsonResponse({}));
+    switch (url.pathname) {
+      case "/api/v1/operations":
+        return Promise.resolve(serveRecordings(ops, url));
+      case "/api/v1/operations/summary":
+        return Promise.resolve(jsonResponse(summaryOf(ops)));
+      case "/api/v1/players": {
+        const q = (url.searchParams.get("q") ?? "").toLowerCase();
+        return Promise.resolve(jsonResponse((options.players ?? []).filter((p) => p.name.toLowerCase().includes(q))));
+      }
+      case "/api/v1/customize":
+        return Promise.resolve(jsonResponse({}));
+      case "/api/v1/auth/me":
+        return Promise.resolve(jsonResponse({ authenticated: false }));
+      default:
+        return Promise.resolve(jsonResponse([]));
+    }
+  });
+}
+
+function mockFetchWith(ops: Recording[], options?: FakeServerOptions) {
+  globalThis.fetch = fakeServer(ops, options);
 }
 
 /** Lightweight stub that renders location state without needing Leaflet/engine */
@@ -88,11 +162,18 @@ function RecordingStub() {
   );
 }
 
+/** Stands in for the players page, showing the query it was opened with. */
+function PlayersStub() {
+  const location = useLocation();
+  return <div data-testid="players-stub">{location.search}</div>;
+}
+
 function renderPage() {
   return render(() => (
     <Router root={(p) => <I18nProvider locale="en"><CustomizeProvider><AuthProvider>{p.children}</AuthProvider></CustomizeProvider></I18nProvider>}>
       <Route path="/" component={RecordingSelector} />
       <Route path="/recording/:id/:name" component={RecordingStub} />
+      <Route path="/players" component={PlayersStub} />
     </Router>
   ));
 }
@@ -656,7 +737,7 @@ describe("RecordingSelector", () => {
     await findByTestId("recording-1");
 
     // 2 unique maps: Altis and Stratis
-    expect(screen.getByText("2")).toBeDefined();
+    expect(await screen.findByText("2")).toBeDefined();
     expect(screen.getAllByText("Maps").length).toBeGreaterThan(0);
   });
 
@@ -751,7 +832,7 @@ describe("RecordingSelector (player/kill columns)", () => {
 
     // Column headers for players and kills should be visible
     // t("players") = "Players", t("total_kills") = "Kills"
-    expect(screen.getAllByText("Players").length).toBeGreaterThanOrEqual(1);
+    expect((await screen.findAllByText("Players")).length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText("Kills").length).toBeGreaterThanOrEqual(1);
   });
 
@@ -761,8 +842,8 @@ describe("RecordingSelector (player/kill columns)", () => {
 
     // maxPlayers = 32, label t("max_players") = "Max Players"
     // "32" appears in both the stat pill and the row, so check for at least one
+    expect(await screen.findByText("Max Players")).toBeDefined();
     expect(screen.getAllByText("32").length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText("Max Players")).toBeDefined();
   });
 
   it("shows totalKills stat pill", async () => {
@@ -770,7 +851,7 @@ describe("RecordingSelector (player/kill columns)", () => {
     await findByTestId("recording-10");
 
     // totalKills = 150 + 50 = 200, label t("total_kills") = "Kills"
-    expect(screen.getByText("200")).toBeDefined();
+    expect(await screen.findByText("200")).toBeDefined();
   });
 });
 
@@ -862,6 +943,7 @@ function mockAdminFetch(ops: Recording[]) {
     conversionStatus: op.conversionStatus,
   }));
 
+  const server = fakeServer(ops);
   return vi.fn().mockImplementation((url: string, init?: RequestInit) => {
     const u = typeof url === "string" ? url : "";
 
@@ -915,11 +997,8 @@ function mockAdminFetch(ops: Recording[]) {
       } as Response);
     }
 
-    // Default: operations list
-    return Promise.resolve({
-      ok: true, status: 200, statusText: "OK",
-      json: () => Promise.resolve(rawOps),
-    } as Response);
+    // Default: the recording list, its summary and the rest as the server answers them
+    return server(url, init);
   });
 }
 
@@ -1043,7 +1122,7 @@ describe("RecordingSelector (Admin)", () => {
     await findByTestId("launch-button");
 
     // Click Edit in sidebar
-    fireEvent.click(screen.getByRole("button", { name: /Edit/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Edit/ }));
 
     // Edit modal should appear
     await vi.waitFor(() => {
@@ -1069,7 +1148,7 @@ describe("RecordingSelector (Admin)", () => {
     await findByTestId("launch-button");
 
     // Click Delete in sidebar
-    fireEvent.click(screen.getByRole("button", { name: /Delete/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Delete/ }));
 
     // Confirm dialog should appear (title + danger button both say "Delete Recording")
     await vi.waitFor(() => {
@@ -1096,7 +1175,7 @@ describe("RecordingSelector (Admin)", () => {
     await findByTestId("launch-button");
 
     // Retry button should be visible for failed operation
-    const retryBtn = screen.getByRole("button", { name: /Retry/ });
+    const retryBtn = await screen.findByRole("button", { name: /Retry/ });
     fireEvent.click(retryBtn);
 
     // Verify retry API was called
@@ -1457,41 +1536,22 @@ describe("RecordingSelector (Admin)", () => {
 
   it("handles getVersion/getWorlds failures, custom logos, empty list ArrowDown, sort asc->desc, map filter search/pills/outside-click, modal cancel, and map-manager nav", async () => {
     setAuthToken("valid-token");
-    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
-      const u = typeof url === "string" ? url : "";
-      if (u.includes("/api/v1/auth/me")) {
-        return Promise.resolve({
-          ok: true, status: 200, statusText: "OK",
-          json: () => Promise.resolve({ authenticated: true, role: "admin", steamId: "1", steamName: "Admin" }),
-        } as Response);
-      }
-      if (u.includes("/api/version") || u.includes("/api/v1/worlds")) {
-        return Promise.reject(new Error("fail"));
-      }
-      if (u.includes("/api/v1/customize")) {
-        return Promise.resolve({
-          ok: true, status: 200, statusText: "OK",
-          json: () => Promise.resolve({ enabled: true, websiteLogo: "https://example.com/logo.png", websiteURL: "https://example.com" }),
-        } as Response);
-      }
-      if (u.includes("/api/v1/maptool/tools")) {
-        return Promise.resolve({
-          ok: true, status: 200, statusText: "OK",
-          json: () => Promise.resolve([{ name: "pmtiles", found: true, required: true }]),
-        } as Response);
-      }
-      return Promise.resolve({
-        ok: true, status: 200, statusText: "OK",
-        json: () => Promise.resolve(mockRecordings.map((op) => ({
-          id: Number(op.id),
-          world_name: op.worldName,
-          mission_name: op.missionName,
-          mission_duration: op.missionDuration,
-          filename: `${op.id}.json`,
-          date: op.date,
-          tag: op.tag,
-        }))),
-      } as Response);
+    mockFetchWith(mockRecordings, {
+      route: (url) => {
+        if (url.pathname === "/api/v1/auth/me") {
+          return Promise.resolve(jsonResponse({ authenticated: true, role: "admin", steamId: "1", steamName: "Admin" }));
+        }
+        if (url.pathname === "/api/version" || url.pathname === "/api/v1/worlds") {
+          return Promise.reject(new Error("fail"));
+        }
+        if (url.pathname === "/api/v1/customize") {
+          return Promise.resolve(jsonResponse({ enabled: true, websiteLogo: "https://example.com/logo.png", websiteURL: "https://example.com" }));
+        }
+        if (url.pathname === "/api/v1/maptool/tools") {
+          return Promise.resolve(jsonResponse([{ name: "pmtiles", found: true, required: true }]));
+        }
+        return undefined;
+      },
     });
 
     const { findByTestId } = renderPage();
@@ -1514,7 +1574,7 @@ describe("RecordingSelector (Admin)", () => {
     fireEvent.click(document.querySelector("div[class*='langOverlay']") as HTMLElement);
 
     // MapFilterDropdown: open, search matching world, clear search, search non-matching, select map, click pill to remove, outside click closes
-    const trigger = screen.getByTestId("map-filter-dropdown-trigger");
+    const trigger = await screen.findByTestId("map-filter-dropdown-trigger");
     fireEvent.click(trigger);
     const dropdown = await screen.findByTestId("map-filter-dropdown");
     const mapSearchInput = dropdown.querySelector("input") as HTMLInputElement;
@@ -1534,13 +1594,14 @@ describe("RecordingSelector (Admin)", () => {
     // ArrowDown when filtered list is empty
     const searchInput = screen.getByTestId("search-input") as HTMLInputElement;
     fireEvent.input(searchInput, { target: { value: "no-match-xyz" } });
+    await screen.findByText(/No recordings found/);
     fireEvent.keyDown(window, { key: "ArrowDown" });
     fireEvent.input(searchInput, { target: { value: "" } });
 
     // Edit modal Cancel & Delete confirm Cancel
     fireEvent.click(await findByTestId("recording-1"));
     await findByTestId("launch-button");
-    fireEvent.click(screen.getByRole("button", { name: /Edit/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Edit/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
     expect(screen.queryByText("Edit Recording")).toBeNull();
 
@@ -1577,40 +1638,22 @@ describe("RecordingSelector (Admin)", () => {
   it("matches map dropdown filter by raw worldName fallback and handles stale selectedId after reload", async () => {
     let returnEmptyOps = false;
     setAuthToken("valid-token");
-    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
-      const u = typeof url === "string" ? url : "";
-      if (u.includes("/api/v1/auth/me")) {
-        return Promise.resolve({
-          ok: true, status: 200,
-          json: () => Promise.resolve({ authenticated: !returnEmptyOps, role: "admin", steamId: "1", steamName: "Admin" }),
-        } as Response);
-      }
-      if (u.includes("/api/v1/auth/logout")) {
-        returnEmptyOps = true;
-        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) } as Response);
-      }
-      if (u.includes("/api/v1/worlds")) {
-        return Promise.resolve({
-          ok: true, status: 200,
-          json: () => Promise.resolve([{ name: "Altis", displayName: "Isle Display" }]),
-        } as Response);
-      }
-      return Promise.resolve({
-        ok: true, status: 200,
-        json: () => Promise.resolve(
-          returnEmptyOps
-            ? []
-            : mockRecordings.map((op) => ({
-                id: Number(op.id),
-                world_name: op.worldName,
-                mission_name: op.missionName,
-                mission_duration: op.missionDuration,
-                filename: `${op.id}.json`,
-                date: op.date,
-                tag: op.tag,
-              })),
-        ),
-      } as Response);
+    const withRecordings = fakeServer(mockRecordings);
+    const withoutRecordings = fakeServer([]);
+    mockFetchWith([], {
+      route: (url, init) => {
+        if (url.pathname === "/api/v1/auth/me") {
+          return Promise.resolve(jsonResponse({ authenticated: !returnEmptyOps, role: "admin", steamId: "1", steamName: "Admin" }));
+        }
+        if (url.pathname === "/api/v1/auth/logout") {
+          returnEmptyOps = true;
+          return Promise.resolve(jsonResponse({}));
+        }
+        if (url.pathname === "/api/v1/worlds") {
+          return Promise.resolve(jsonResponse([{ name: "Altis", displayName: "Isle Display" }]));
+        }
+        return (returnEmptyOps ? withoutRecordings : withRecordings)(url.href, init) as Promise<Response>;
+      },
     });
 
     const { findByTestId } = renderPage();
@@ -1619,7 +1662,7 @@ describe("RecordingSelector (Admin)", () => {
     await findByTestId("detail-sidebar");
 
     // Open map filter and search by raw "altis" (displayName is "Isle Display")
-    fireEvent.click(screen.getByTestId("map-filter-dropdown-trigger"));
+    fireEvent.click(await screen.findByTestId("map-filter-dropdown-trigger"));
     const dropdown = await screen.findByTestId("map-filter-dropdown");
     const input = dropdown.querySelector("input") as HTMLInputElement;
     fireEvent.input(input, { target: { value: "altis" } });
@@ -1681,4 +1724,249 @@ describe("RecordingSelector (Admin)", () => {
     await findByTestId("loading-screen");
   });
 
+});
+
+// ─── Server paging ───
+
+/** A response the client reads as a failed request. */
+function failedResponse(): Response {
+  return { ok: false, status: 500, statusText: "Server Error", text: () => Promise.resolve("") } as unknown as Response;
+}
+
+/** The recording list requests made so far. */
+function listRequests(): URL[] {
+  return (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls
+    .map(([input]) => new URL(String(input), "http://localhost"))
+    .filter((url) => url.pathname === "/api/v1/operations");
+}
+
+function recordingRows(): HTMLElement[] {
+  return screen.queryAllByTestId(/^recording-\d+$/);
+}
+
+describe("RecordingSelector (server paging)", () => {
+  const seven: Recording[] = Array.from({ length: 7 }, (_, i) => ({
+    id: String(i + 1),
+    worldName: "Altis",
+    missionName: `Op ${i + 1}`,
+    missionDuration: 60 * (i + 1),
+    date: `2024-01-0${i + 1}`,
+    tag: "TvT",
+  }));
+
+  /** Pages of at most three rows, so a short list still spans pages. */
+  function smallPage(url: URL): Response {
+    url.searchParams.set("limit", "3");
+    return serveRecordings(seven, url);
+  }
+
+  beforeEach(() => window.history.replaceState(null, "", "/"));
+  afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+
+  it("asks the server for one sorted page at a time", async () => {
+    mockFetchWith(seven);
+    renderPage();
+    await screen.findByTestId("recording-1");
+    const first = listRequests()[0];
+    expect(first.searchParams.get("limit")).toBe("100");
+    expect(first.searchParams.get("offset")).toBe("0");
+    expect(first.searchParams.get("sort")).toBe("date");
+    expect(first.searchParams.get("dir")).toBe("desc");
+  });
+
+  it("loads further pages until every match is loaded", async () => {
+    mockFetchWith(seven, {
+      route: (url) => (url.pathname === "/api/v1/operations" ? Promise.resolve(smallPage(url)) : undefined),
+    });
+    renderPage();
+    await vi.waitFor(() => expect(recordingRows()).toHaveLength(7));
+    expect(screen.getByText(/7 of 7 recordings/)).toBeDefined();
+    expect(listRequests().map((url) => url.searchParams.get("offset"))).toEqual(["0", "3", "6"]);
+  });
+
+  it("stops loading more after a failed page until the list reloads", async () => {
+    mockFetchWith(seven, {
+      route: (url) => {
+        if (url.pathname !== "/api/v1/operations") return undefined;
+        return Promise.resolve(url.searchParams.get("offset") === "0" ? smallPage(url) : failedResponse());
+      },
+    });
+    renderPage();
+    await vi.waitFor(() => expect(listRequests()).toHaveLength(2));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(recordingRows()).toHaveLength(3);
+    expect(listRequests()).toHaveLength(2);
+
+    fireEvent.click(screen.getByRole("button", { name: "Name" }));
+    await vi.waitFor(() => expect(listRequests()).toHaveLength(4));
+  });
+
+  it("drops pages answered after the filters changed", async () => {
+    const pending: Array<{ url: URL; answer: (failed?: boolean) => void }> = [];
+    mockFetchWith(seven, {
+      route: (url) => {
+        if (url.pathname !== "/api/v1/operations") return undefined;
+        return new Promise<Response>((resolve) => {
+          pending.push({ url, answer: (failed) => resolve(failed ? failedResponse() : smallPage(url)) });
+        });
+      },
+    });
+    renderPage();
+    const search = screen.getByTestId("search-input") as HTMLInputElement;
+
+    // A first page that answers after the search changed is dropped.
+    await vi.waitFor(() => expect(pending).toHaveLength(1));
+    fireEvent.input(search, { target: { value: "Op 1" } });
+    await vi.waitFor(() => expect(pending).toHaveLength(2));
+    pending[1].answer();
+    await vi.waitFor(() => expect(recordingRows()).toHaveLength(1));
+    pending[0].answer();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(recordingRows()).toHaveLength(1);
+
+    // So is a next page, whether it arrives or fails.
+    fireEvent.input(search, { target: { value: "" } });
+    await vi.waitFor(() => expect(pending).toHaveLength(3));
+    pending[2].answer();
+    await vi.waitFor(() => expect(pending).toHaveLength(4));
+    expect(screen.getByTestId("loading-more")).toBeDefined();
+    fireEvent.input(search, { target: { value: "Op" } });
+    await vi.waitFor(() => expect(pending).toHaveLength(5));
+    pending[3].answer();
+    pending[4].answer();
+    await vi.waitFor(() => expect(pending).toHaveLength(6));
+    fireEvent.click(screen.getByRole("button", { name: "Name" }));
+    await vi.waitFor(() => expect(pending).toHaveLength(7));
+    pending[5].answer(true);
+    pending[6].answer();
+    await vi.waitFor(() => expect(pending).toHaveLength(8), { timeout: 2000 });
+    expect(pending[7].url.searchParams.get("offset")).toBe("3");
+    expect(screen.queryByTestId("loading-more")).not.toBeNull();
+  });
+});
+
+// ─── Player search ───
+
+describe("RecordingSelector (player search)", () => {
+  const players: PlayerSummary[] = [
+    { name: "Nosey", missions: 3, kills: 5, deaths: 1, lastPlayed: "2024-05-01" },
+    { name: "Nomad", missions: 1, kills: 0, deaths: 2, lastPlayed: "2024-04-01" },
+  ];
+
+  function playerRequests(): URL[] {
+    return (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls
+      .map(([input]) => new URL(String(input), "http://localhost"))
+      .filter((url) => url.pathname === "/api/v1/players");
+  }
+
+  beforeEach(() => window.history.replaceState(null, "", "/"));
+  afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+
+  it("suggests players matching the search and opens their profile", async () => {
+    mockFetchWith(mockRecordings, { players });
+    renderPage();
+    await screen.findByTestId("recording-1");
+    fireEvent.input(screen.getByTestId("search-input"), { target: { value: "nos" } });
+
+    const suggestions = await screen.findByTestId("player-suggestions");
+    expect(within(suggestions).getByText("Nosey")).toBeDefined();
+    expect(within(suggestions).getByText("3 missions")).toBeDefined();
+    expect(within(suggestions).queryByText("Nomad")).toBeNull();
+    expect(playerRequests()[0].searchParams.get("limit")).toBe("5");
+
+    const nosey = screen.getByTestId("player-suggestion-Nosey");
+    expect(fireEvent.mouseDown(nosey)).toBe(false);
+    fireEvent.click(nosey);
+    expect((await screen.findByTestId("players-stub")).textContent).toBe("?name=Nosey");
+  });
+
+  it("opens a suggested player with a Steam UID by it", async () => {
+    mockFetchWith(mockRecordings, {
+      players: [{ uid: "76561190000000005", name: "Viper", missions: 2, kills: 4, deaths: 0, lastPlayed: "2024-06-01" }],
+    });
+    renderPage();
+    await screen.findByTestId("recording-1");
+    fireEvent.input(screen.getByTestId("search-input"), { target: { value: "vip" } });
+    fireEvent.click(await screen.findByTestId("player-suggestion-76561190000000005"));
+    expect((await screen.findByTestId("players-stub")).textContent).toBe("?uid=76561190000000005");
+  });
+
+  it("hides the suggestions on blur and Escape and shows them again on focus", async () => {
+    mockFetchWith(mockRecordings, { players });
+    renderPage();
+    await screen.findByTestId("recording-1");
+    const input = screen.getByTestId("search-input");
+    fireEvent.input(input, { target: { value: "no" } });
+    await screen.findByTestId("player-suggestions");
+
+    fireEvent.blur(input);
+    expect(screen.queryByTestId("player-suggestions")).toBeNull();
+    fireEvent.focus(input);
+    expect(screen.getByTestId("player-suggestions")).toBeDefined();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("player-suggestions")).toBeNull();
+  });
+
+  it("does not look up players for a one-letter search", async () => {
+    mockFetchWith(mockRecordings, { players });
+    renderPage();
+    await screen.findByTestId("recording-1");
+    fireEvent.input(screen.getByTestId("search-input"), { target: { value: "n" } });
+    await vi.waitFor(() => expect(listRequests().some((url) => url.searchParams.get("q") === "n")).toBe(true));
+    expect(playerRequests()).toHaveLength(0);
+  });
+
+  it("shows no suggestions when the player search fails", async () => {
+    mockFetchWith(mockRecordings, {
+      route: (url) => (url.pathname === "/api/v1/players" ? Promise.resolve(failedResponse()) : undefined),
+    });
+    renderPage();
+    await screen.findByTestId("recording-1");
+    fireEvent.input(screen.getByTestId("search-input"), { target: { value: "nos" } });
+    await vi.waitFor(() => expect(playerRequests()).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByTestId("player-suggestions")).toBeNull();
+  });
+
+  it("drops player results for an older search", async () => {
+    const answers: Array<(found: PlayerSummary[]) => void> = [];
+    mockFetchWith(mockRecordings, {
+      route: (url) => {
+        if (url.pathname !== "/api/v1/players") return undefined;
+        return new Promise<Response>((resolve) => answers.push((found) => resolve(jsonResponse(found))));
+      },
+    });
+    renderPage();
+    await screen.findByTestId("recording-1");
+    const input = screen.getByTestId("search-input");
+    fireEvent.input(input, { target: { value: "no" } });
+    await vi.waitFor(() => expect(answers).toHaveLength(1));
+    fireEvent.input(input, { target: { value: "nos" } });
+    await vi.waitFor(() => expect(answers).toHaveLength(2));
+
+    answers[1]([players[0]]);
+    await screen.findByTestId("player-suggestion-Nosey");
+    answers[0](players);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByTestId("player-suggestion-Nomad")).toBeNull();
+  });
+
+  it("clearing the filters drops a search still being typed", async () => {
+    mockFetchWith(mockRecordings, { players });
+    renderPage();
+    await screen.findByTestId("recording-1");
+    fireEvent.input(screen.getByTestId("search-input"), { target: { value: "Bravo" } });
+    fireEvent.click(screen.getByTestId("clear-filters"));
+    await new Promise((resolve) => setTimeout(resolve, SEARCH_DEBOUNCE_MS + 50));
+    expect(listRequests().some((url) => url.searchParams.has("q"))).toBe(false);
+    expect(recordingRows()).toHaveLength(5);
+  });
+
+  it("opens the players page from the header", async () => {
+    mockFetchWith(mockRecordings);
+    renderPage();
+    await screen.findByTestId("recording-1");
+    fireEvent.click(screen.getByTestId("players-button"));
+    expect((await screen.findByTestId("players-stub")).textContent).toBe("");
+  });
 });

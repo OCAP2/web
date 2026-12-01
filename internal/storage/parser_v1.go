@@ -158,10 +158,13 @@ func parseEventArray(evtArr []interface{}) *Event {
 		Type:     eventType,
 	}
 
-	// Connect/disconnect events: [frameNum, "type", "playerName"]
+	// Connect/disconnect events: [frameNum, "type", "playerName", "playerUid"?]
 	if event.Type == "connected" || event.Type == "disconnected" {
 		if len(evtArr) > 2 {
 			event.Message = toString(evtArr[2])
+		}
+		if len(evtArr) > 3 {
+			event.PlayerUID = toString(evtArr[3])
 		}
 		return event
 	}

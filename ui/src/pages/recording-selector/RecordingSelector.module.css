@@ -271,6 +271,74 @@
   align-items: center;
 }
 
+/* ── Player suggestions under the search box ── */
+
+.playerSuggestions {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  z-index: var(--z-dropdown);
+  background: color-mix(in srgb, var(--bg-dark) 97%, transparent);
+  backdrop-filter: blur(16px);
+  border: var(--border-subtle);
+  border-radius: 6px;
+  box-shadow: var(--shadow-dropdown);
+  animation: fadeIn 0.15s ease-out;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+}
+
+.playerSuggestionsTitle {
+  padding: 6px 8px 4px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-dimmer);
+}
+
+.playerSuggestion {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  text-align: left;
+  font-size: 12px;
+}
+
+.playerSuggestion:hover {
+  background: var(--bg-interactive);
+  color: var(--text-primary);
+}
+
+.playerSuggestionName {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.playerSuggestionMeta {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-dimmer);
+}
+
+.loadingMore {
+  padding: 12px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
 .searchIcon {
   position: absolute;
   left: 12px;

@@ -199,6 +199,10 @@ func runApp(d appDeps) error {
 		},
 	)
 
+	// Streamed recordings reach player search through the indexer; uploads
+	// through conversion or the stats computer below.
+	handlerOpts = append(handlerOpts, server.WithPlayerIndexer(worker))
+
 	if setting.Conversion.Enabled {
 		// Pass worker to handler for event-driven conversion on upload
 		handlerOpts = append(handlerOpts, server.WithConversionTrigger(worker))

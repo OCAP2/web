@@ -3630,4 +3630,39 @@ export const translations: Record<string, Record<Locale, string>> = {
   fps_counts_failed: { en: "Unit and vehicle counts could not be loaded.", ru: "Не удалось подсчитать юнитов и технику.", de: "Einheiten und Fahrzeuge konnten nicht gezählt werden.", cs: "Počty jednotek a vozidel se nepodařilo načíst.", it: "Impossibile caricare il conteggio di unità e veicoli.", fr: "Impossible de charger le nombre d'unités et de véhicules.", fi: "Yksiköiden ja ajoneuvojen määrää ei voitu ladata.", uk: "Не вдалося підрахувати юнітів і техніку." },
   fps_chart_fps: { en: "Server FPS over the mission", ru: "FPS сервера за миссию", de: "Server-FPS im Missionsverlauf", cs: "FPS serveru během mise", it: "FPS server durante la missione", fr: "FPS serveur au fil de la mission", fi: "Palvelimen FPS tehtävän aikana", uk: "FPS сервера протягом місії" },
   fps_chart_population: { en: "Alive units and vehicles over the mission", ru: "Живые юниты и техника за миссию", de: "Lebende Einheiten und Fahrzeuge im Missionsverlauf", cs: "Živé jednotky a vozidla během mise", it: "Unità e veicoli attivi durante la missione", fr: "Unités et véhicules en vie au fil de la mission", fi: "Elossa olevat yksiköt ja ajoneuvot tehtävän aikana", uk: "Живі юніти й техніка протягом місії" },
+
+  // ─── Chat tab ───
+  search_chat: { en: "Search chat...", ru: "Поиск в чате...", de: "Chat durchsuchen...", cs: "Hledat v chatu...", it: "Cerca nella chat...", fr: "Rechercher dans le chat...", fi: "Hae chatista...", uk: "Пошук у чаті..." },
+  no_chat_messages: { en: "No chat messages up to this point", ru: "К этому моменту сообщений нет", de: "Bis hierhin keine Chat-Nachrichten", cs: "Do této chvíle žádné zprávy", it: "Nessun messaggio fino a questo punto", fr: "Aucun message jusqu'ici", fi: "Ei viestejä tähän kohtaan mennessä", uk: "До цього моменту повідомлень немає" },
+  chat_system: { en: "System", ru: "Система", de: "System", cs: "Systém", it: "Sistema", fr: "Système", fi: "Järjestelmä", uk: "Система" },
+  all: { en: "All", ru: "Все", de: "Alle", cs: "Vše", it: "Tutti", fr: "Tous", fi: "Kaikki", uk: "Усі" },
+
+  // ─── Recording list paging ───
+  loading_more: { en: "Loading more...", ru: "Загрузка...", de: "Weitere werden geladen...", cs: "Načítání dalších...", it: "Caricamento...", fr: "Chargement...", fi: "Ladataan lisää...", uk: "Завантаження..." },
+
+  // ─── Player search and profiles ───
+  players_title: { en: "Players", ru: "Игроки", de: "Spieler", cs: "Hráči", it: "Giocatori", fr: "Joueurs", fi: "Pelaajat", uk: "Гравці" },
+  players_button: { en: "Player profiles", ru: "Профили игроков", de: "Spielerprofile", cs: "Profily hráčů", it: "Profili giocatori", fr: "Profils des joueurs", fi: "Pelaajaprofiilit", uk: "Профілі гравців" },
+  players_search_placeholder: { en: "Search players by name...", ru: "Поиск игрока по имени...", de: "Spieler nach Namen suchen...", cs: "Hledat hráče podle jména...", it: "Cerca giocatori per nome...", fr: "Rechercher un joueur par nom...", fi: "Hae pelaajia nimellä...", uk: "Пошук гравця за іменем..." },
+  players_top: { en: "Most active players", ru: "Самые активные игроки", de: "Aktivste Spieler", cs: "Nejaktivnější hráči", it: "Giocatori più attivi", fr: "Joueurs les plus actifs", fi: "Aktiivisimmat pelaajat", uk: "Найактивніші гравці" },
+  players_none: { en: "No players found", ru: "Игроки не найдены", de: "Keine Spieler gefunden", cs: "Žádní hráči nenalezeni", it: "Nessun giocatore trovato", fr: "Aucun joueur trouvé", fi: "Pelaajia ei löytynyt", uk: "Гравців не знайдено" },
+  players_select_hint: { en: "Pick a player to see their profile", ru: "Выберите игрока, чтобы открыть профиль", de: "Wähle einen Spieler, um sein Profil zu sehen", cs: "Vyberte hráče pro zobrazení profilu", it: "Scegli un giocatore per vederne il profilo", fr: "Choisissez un joueur pour voir son profil", fi: "Valitse pelaaja nähdäksesi profiilin", uk: "Оберіть гравця, щоб відкрити профіль" },
+  players_missions_count: { en: "{count} missions", ru: "миссий: {count}", de: "{count} Missionen", cs: "{count} misí", it: "{count} missioni", fr: "{count} missions", fi: "{count} tehtävää", uk: "місій: {count}" },
+  player_not_found: { en: "This player is in no indexed recording", ru: "Игрок не найден ни в одной записи", de: "Dieser Spieler ist in keiner indizierten Aufnahme", cs: "Hráč není v žádném indexovaném záznamu", it: "Questo giocatore non è in nessuna registrazione indicizzata", fr: "Ce joueur n'apparaît dans aucun enregistrement indexé", fi: "Pelaajaa ei ole yhdessäkään indeksoidussa tallenteessa", uk: "Гравця немає в жодному індексованому записі" },
+  player_steam_id: { en: "Steam ID", ru: "Steam ID", de: "Steam-ID", cs: "Steam ID", it: "Steam ID", fr: "Steam ID", fi: "Steam-tunnus", uk: "Steam ID" },
+  player_no_steam_id: { en: "no Steam ID", ru: "без Steam ID", de: "ohne Steam-ID", cs: "bez Steam ID", it: "senza Steam ID", fr: "sans Steam ID", fi: "ei Steam-tunnusta", uk: "без Steam ID" },
+  player_matched_by_name: { en: "Recorded without a Steam ID, so matched by in-game name", ru: "Записан без Steam ID, поэтому сопоставлен по игровому имени", de: "Ohne Steam-ID aufgezeichnet, daher nach Spielernamen zugeordnet", cs: "Nahráno bez Steam ID, proto přiřazeno podle herního jména", it: "Registrato senza Steam ID, quindi associato per nome in gioco", fr: "Enregistré sans Steam ID, donc associé par nom en jeu", fi: "Tallennettu ilman Steam-tunnusta, joten yhdistetty pelinimen perusteella", uk: "Записано без Steam ID, тому зіставлено за ігровим ім'ям" },
+  player_other_names: { en: "Other names", ru: "Другие имена", de: "Weitere Namen", cs: "Další jména", it: "Altri nomi", fr: "Autres noms", fi: "Muut nimet", uk: "Інші імена" },
+  player_load_failed: { en: "Could not load this player", ru: "Не удалось загрузить игрока", de: "Spieler konnte nicht geladen werden", cs: "Hráče se nepodařilo načíst", it: "Impossibile caricare il giocatore", fr: "Impossible de charger ce joueur", fi: "Pelaajaa ei voitu ladata", uk: "Не вдалося завантажити гравця" },
+  player_missions: { en: "Missions", ru: "Миссии", de: "Missionen", cs: "Mise", it: "Missioni", fr: "Missions", fi: "Tehtävät", uk: "Місії" },
+  player_kd: { en: "K/D", ru: "У/С", de: "K/D", cs: "K/D", it: "K/D", fr: "K/D", fi: "K/D", uk: "В/С" },
+  player_vehicle_kills: { en: "Vehicle kills", ru: "Уничтожено техники", de: "Fahrzeugabschüsse", cs: "Zničená vozidla", it: "Veicoli distrutti", fr: "Véhicules détruits", fi: "Tuhotut ajoneuvot", uk: "Знищено техніки" },
+  player_team_kills: { en: "Team kills", ru: "Убийства своих", de: "Teamkills", cs: "Zabití spojenců", it: "Uccisioni alleate", fr: "Tirs fratricides", fi: "Omien tapot", uk: "Вбивства своїх" },
+  player_first_played: { en: "First played", ru: "Впервые", de: "Zuerst gespielt", cs: "Poprvé", it: "Prima partita", fr: "Première partie", fi: "Ensimmäinen peli", uk: "Уперше" },
+  player_last_played: { en: "Last played", ru: "Последний раз", de: "Zuletzt gespielt", cs: "Naposledy", it: "Ultima partita", fr: "Dernière partie", fi: "Viimeisin peli", uk: "Востаннє" },
+  player_sides: { en: "Sides played", ru: "Стороны", de: "Gespielte Seiten", cs: "Hrané strany", it: "Fazioni giocate", fr: "Camps joués", fi: "Pelatut puolet", uk: "Сторони" },
+  player_recordings: { en: "Recordings", ru: "Записи", de: "Aufnahmen", cs: "Záznamy", it: "Registrazioni", fr: "Enregistrements", fi: "Tallenteet", uk: "Записи" },
+  player_role: { en: "Role", ru: "Роль", de: "Rolle", cs: "Role", it: "Ruolo", fr: "Rôle", fi: "Rooli", uk: "Роль" },
+  player_side: { en: "Side", ru: "Сторона", de: "Seite", cs: "Strana", it: "Fazione", fr: "Camp", fi: "Puoli", uk: "Сторона" },
+  player_open_recording: { en: "Open recording", ru: "Открыть запись", de: "Aufnahme öffnen", cs: "Otevřít záznam", it: "Apri registrazione", fr: "Ouvrir l'enregistrement", fi: "Avaa tallenne", uk: "Відкрити запис" },
 };

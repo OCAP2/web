@@ -83,7 +83,9 @@
   /* ── Playback layout ── */
   --pb-top-height: 48px;
   --pb-bottom-height: 94px;
-  --pb-panel-default-width: 32.5rem;
+  /* Fits the seven side panel tabs on one row in the longest locale (cs, fi:
+     49 label characters at --font-size-md). Narrower viewports wrap them. */
+  --pb-panel-default-width: 36rem;
   --pb-panel-available-width: calc(100vw - 3rem);
   --pb-panel-width: min(var(--pb-panel-default-width), var(--pb-panel-available-width));
 }

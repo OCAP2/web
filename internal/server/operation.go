@@ -64,12 +64,37 @@ type Operation struct {
 	FocusEnd         *int64          `json:"focusEnd"`
 }
 
+// Filter selects, orders and pages recordings. Its zero value returns every
+// recording in id order, which is what clients that do not page rely on.
 type Filter struct {
-	Name  string `query:"name"`
-	Older string `query:"older"`
-	Newer string `query:"newer"`
-	Tag   string `query:"tag"`
+	Name      string   `query:"name" description:"Mission name contains"`
+	Older     string   `query:"older" description:"Recorded on or before this date (YYYY-MM-DD)"`
+	Newer     string   `query:"newer" description:"Recorded on or after this date (YYYY-MM-DD)"`
+	Tag       string   `query:"tag" description:"Tag contains"`
+	Query     string   `query:"q" description:"Mission name, world name or world display name contains"`
+	Worlds    []string `query:"world" description:"Recorded on one of these worlds; repeat or comma-separate"`
+	Player    string   `query:"player" description:"Recordings a player of this in-game name, any case, took part in"`
+	PlayerUID string   `query:"playerUid" description:"Recordings the player with this Steam UID took part in"`
+	Sort      string   `query:"sort" description:"date, name or duration; omitted keeps id order"`
+	Dir       string   `query:"dir" description:"asc (default) or desc"`
+	Limit     int      `query:"limit" description:"Page size, at most 500; omitted or 0 returns every match"`
+	Offset    int      `query:"offset" description:"Matches to skip before the page"`
+
+	// queryWorlds are the worlds whose display name contains Query. Display
+	// names live in the maps directory, not the database, so the handler
+	// resolves them.
+	queryWorlds []string
 }
+
+// operationSortColumns maps a Filter.Sort value to its ORDER BY expression.
+var operationSortColumns = map[string]string{
+	"date":     "date",
+	"name":     "mission_name COLLATE NOCASE",
+	"duration": "mission_duration",
+}
+
+// escapeLike escapes LIKE wildcards so user input matches literally under ESCAPE '\'.
+var escapeLike = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace
 
 type RepoOperation struct {
 	db      *sql.DB
@@ -298,6 +323,38 @@ func (r *RepoOperation) migration() (err error) {
 			`CREATE INDEX IF NOT EXISTS idx_operations_date ON operations(date)`,
 			`CREATE INDEX IF NOT EXISTS idx_operations_conversion_status_id ON operations(conversion_status, id)`,
 		); err != nil {
+			return err
+		}
+	}
+
+	if version < 17 {
+		// The player index behind player search and profiles. A player is
+		// keyed by Steam UID when the recording has one and by lower-cased
+		// in-game name otherwise (see PlayerKey); player_index_revision makes
+		// the conversion worker index every completed recording once.
+		stmts := []string{
+			`CREATE TABLE IF NOT EXISTS operation_players (
+				operation_id INTEGER NOT NULL,
+				player_key TEXT NOT NULL,
+				player_uid TEXT NOT NULL DEFAULT '',
+				name_key TEXT NOT NULL,
+				name TEXT NOT NULL,
+				side TEXT NOT NULL DEFAULT '',
+				role TEXT NOT NULL DEFAULT '',
+				group_name TEXT NOT NULL DEFAULT '',
+				kills INTEGER NOT NULL DEFAULT 0,
+				vehicle_kills INTEGER NOT NULL DEFAULT 0,
+				team_kills INTEGER NOT NULL DEFAULT 0,
+				deaths INTEGER NOT NULL DEFAULT 0,
+				PRIMARY KEY (operation_id, player_key)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_operation_players_player_key ON operation_players(player_key)`,
+			`CREATE INDEX IF NOT EXISTS idx_operation_players_name_key ON operation_players(name_key)`,
+		}
+		if !r.hasColumn("operations", "player_index_revision") {
+			stmts = append(stmts, `ALTER TABLE operations ADD COLUMN player_index_revision INTEGER DEFAULT 0`)
+		}
+		if err = r.runMigration(17, stmts...); err != nil {
 			return err
 		}
 	}
@@ -621,6 +678,11 @@ func (r *RepoOperation) StoreReplacingByFilename(ctx context.Context, operation 
 		operation.Filename); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM operation_players WHERE operation_id IN (SELECT id FROM operations WHERE filename = ?)`,
+		operation.Filename); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM operations WHERE filename = ?`, operation.Filename); err != nil {
 		return err
 	}
@@ -630,43 +692,95 @@ func (r *RepoOperation) StoreReplacingByFilename(ctx context.Context, operation 
 	return tx.Commit()
 }
 
+// Select returns the recordings matching filter, ordered and paged as it asks.
+// The caller validates Sort and Dir; an unknown Sort keeps id order.
 func (r *RepoOperation) Select(ctx context.Context, filter Filter) ([]Operation, error) {
-	// Set defaults for date filters
-	older := filter.Older
-	if older == "" {
-		older = "9999-12-31"
-	}
-	newer := filter.Newer
-	if newer == "" {
-		newer = "0000-01-01"
+	where, args := filter.where()
+
+	order := "id ASC"
+	if column, ok := operationSortColumns[filter.Sort]; ok {
+		dir := "ASC"
+		if filter.Dir == "desc" {
+			dir = "DESC"
+		}
+		order = column + " " + dir + ", id " + dir
 	}
 
-	query := `
-		SELECT
-			` + operationColumns + `
-		FROM
-			operations
-		WHERE
-			mission_name LIKE '%' || $1 || '%'
-			AND date <= $2
-			AND date >= $3
-			AND tag LIKE '%' || $4 || '%'
-		ORDER BY id ASC
-	`
-	rows, err := r.db.QueryContext(
-		ctx,
-		query,
-		filter.Name,
-		older,
-		newer,
-		filter.Tag,
-	)
+	query := `SELECT ` + operationColumns + ` FROM operations WHERE ` + where + ` ORDER BY ` + order
+	if filter.Limit > 0 {
+		query += ` LIMIT ? OFFSET ?`
+		args = append(args, filter.Limit, filter.Offset)
+	}
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
 	return r.scan(ctx, rows)
+}
+
+// Count returns how many recordings match filter, ignoring its page.
+func (r *RepoOperation) Count(ctx context.Context, filter Filter) (int, error) {
+	where, args := filter.where()
+	var n int
+	err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM operations WHERE `+where, args...).Scan(&n)
+	return n, err
+}
+
+// where builds the WHERE clause shared by Select and Count.
+func (f Filter) where() (string, []any) {
+	older := f.Older
+	if older == "" {
+		older = "9999-12-31"
+	}
+	newer := f.Newer
+	if newer == "" {
+		newer = "0000-01-01"
+	}
+
+	clauses := []string{
+		`mission_name LIKE '%' || ? || '%'`,
+		`date <= ?`,
+		`date >= ?`,
+		`tag LIKE '%' || ? || '%'`,
+	}
+	args := []any{f.Name, older, newer, f.Tag}
+
+	if f.Query != "" {
+		match := `mission_name LIKE '%' || ? || '%' ESCAPE '\' OR world_name LIKE '%' || ? || '%' ESCAPE '\'`
+		q := escapeLike(f.Query)
+		args = append(args, q, q)
+		if len(f.queryWorlds) > 0 {
+			match += ` OR world_name IN (` + placeholders(len(f.queryWorlds)) + `)`
+			for _, w := range f.queryWorlds {
+				args = append(args, w)
+			}
+		}
+		clauses = append(clauses, `(`+match+`)`)
+	}
+	if len(f.Worlds) > 0 {
+		clauses = append(clauses, `world_name IN (`+placeholders(len(f.Worlds))+`)`)
+		for _, w := range f.Worlds {
+			args = append(args, strings.ToLower(w))
+		}
+	}
+	if f.Player != "" {
+		clauses = append(clauses, `id IN (SELECT operation_id FROM operation_players WHERE name_key = ?)`)
+		args = append(args, NameKey(f.Player))
+	}
+	if f.PlayerUID != "" {
+		clauses = append(clauses, `id IN (SELECT operation_id FROM operation_players WHERE player_key = ?)`)
+		args = append(args, PlayerKey(f.PlayerUID, ""))
+	}
+
+	return strings.Join(clauses, " AND "), args
+}
+
+// placeholders returns n comma-separated SQL placeholders.
+func placeholders(n int) string {
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
 }
 
 func (*RepoOperation) scan(ctx context.Context, rows *sql.Rows) ([]Operation, error) {
@@ -798,8 +912,11 @@ func (r *RepoOperation) ResetConversionStatus(ctx context.Context, fromStatus, t
 	return result.RowsAffected()
 }
 
-// Delete removes an operation record from the database.
+// Delete removes an operation record and its player index rows from the database.
 func (r *RepoOperation) Delete(ctx context.Context, id int64) error {
+	if _, err := r.db.ExecContext(ctx, `DELETE FROM operation_players WHERE operation_id = ?`, id); err != nil {
+		return err
+	}
 	result, err := r.db.ExecContext(ctx, `DELETE FROM operations WHERE id = ?`, id)
 	if err != nil {
 		return err

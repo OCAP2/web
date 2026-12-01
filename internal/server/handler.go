@@ -67,6 +67,13 @@ type StatsComputer interface {
 	ComputeStatsFor(ctx context.Context, id int64, filename string) error
 }
 
+// PlayerIndexer indexes the players of one recording for player search and
+// profiles. Uploads are indexed with their stats or by conversion; this covers
+// streamed recordings, which neither touches.
+type PlayerIndexer interface {
+	IndexPlayersFor(ctx context.Context, id int64, filename string) error
+}
+
 type Handler struct {
 	repoOperation     *RepoOperation
 	repoMarker        *RepoMarker
@@ -75,6 +82,7 @@ type Handler struct {
 	jwt               *JWTManager
 	conversionTrigger ConversionTrigger   // optional, nil if conversion disabled
 	statsComputer     StatsComputer       // optional, set when conversion is disabled
+	playerIndexer     PlayerIndexer       // optional, nil leaves streamed recordings to the backfill
 	staticFS          fs.FS               // optional, nil disables static file serving
 	maptoolMgr        *maptool.JobManager // optional, nil if maptool disabled
 	maptoolCfg        *maptoolConfig      // optional, nil if maptool disabled
@@ -106,6 +114,14 @@ func WithConversionTrigger(trigger ConversionTrigger) HandlerOption {
 func WithStatsComputer(computer StatsComputer) HandlerOption {
 	return func(h *Handler) {
 		h.statsComputer = computer
+	}
+}
+
+// WithPlayerIndexer sets the indexer that adds streamed recordings to player
+// search and profiles once they are saved.
+func WithPlayerIndexer(indexer PlayerIndexer) HandlerOption {
+	return func(h *Handler) {
+		h.playerIndexer = indexer
 	}
 }
 
@@ -179,10 +195,14 @@ func NewHandler(
 	// Viewer-gated endpoints (require valid JWT in non-public modes)
 	viewer := fuego.Group(g, "")
 	fuego.Use(viewer, hdlr.requireViewer)
-	fuego.Get(viewer, "/api/v1/operations", hdlr.GetOperations, fuego.OptionTags("Recordings"))
+	fuego.Get(viewer, "/api/v1/operations", hdlr.GetOperations, fuego.OptionTags("Recordings"),
+		fuego.OptionResponseHeader("X-Total-Count", "Recordings matching the filter, ignoring limit and offset"))
+	fuego.Get(viewer, "/api/v1/operations/summary", hdlr.GetOperationsSummary, fuego.OptionTags("Recordings"))
 	fuego.Get(viewer, "/api/v1/operations/{id}", hdlr.GetOperation, fuego.OptionTags("Recordings"))
 	fuego.Get(viewer, "/api/v1/operations/{id}/marker-blacklist", hdlr.GetMarkerBlacklist, fuego.OptionTags("Recordings"))
 	fuego.Get(viewer, "/api/v1/worlds", hdlr.GetWorlds, fuego.OptionTags("Recordings"))
+	fuego.Get(viewer, "/api/v1/players", hdlr.SearchPlayers, fuego.OptionTags("Players"))
+	fuego.Get(viewer, "/api/v1/players/profile", hdlr.GetPlayerProfile, fuego.OptionTags("Players"))
 
 	// Assets (static file serving)
 	cacheMiddleware := hdlr.cacheControl(CacheDuration)
@@ -287,19 +307,29 @@ func (*Handler) cacheControl(duration time.Duration) func(http.Handler) http.Han
 	}
 }
 
+// GetOperations lists the recordings matching the query, one page of them when
+// limit is set. X-Total-Count carries the number of matches across all pages.
 func (h *Handler) GetOperations(c fuego.Context[any, Filter]) ([]Operation, error) {
 	ctx := c.Context()
-	filter := Filter{
-		Name:  c.QueryParam("name"),
-		Older: c.QueryParam("older"),
-		Newer: c.QueryParam("newer"),
-		Tag:   c.QueryParam("tag"),
+	filter, err := h.operationFilter(c)
+	if err != nil {
+		return nil, fuego.BadRequestError{Err: err, Detail: err.Error()}
 	}
 
+	total := -1
+	if filter.Limit > 0 {
+		if total, err = h.repoOperation.Count(ctx, filter); err != nil {
+			return nil, err
+		}
+	}
 	ops, err := h.repoOperation.Select(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
+	if total < 0 {
+		total = len(ops)
+	}
+	c.SetHeader("X-Total-Count", strconv.Itoa(total))
 
 	return ops, nil
 }
