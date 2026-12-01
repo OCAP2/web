@@ -2,6 +2,14 @@ import { GameEvent } from "./gameEvent";
 
 const LOGIN_COMMAND = "#login";
 
+/**
+ * Whitespace around a #login command: JavaScript's, which adds U+FEFF to
+ * Unicode White_Space, and U+0085, which the server and the addon count too.
+ */
+const LEADING_SPACE = /^[\s\u0085]+/;
+const TRAILING_SPACE = /[\s\u0085]+$/;
+const ONLY_SPACE = /^[\s\u0085]*$/;
+
 /** Stands in for everything typed after #login, fixed so it does not reveal the password's length. */
 export const LOGIN_MASK = "********";
 
@@ -13,10 +21,10 @@ export const LOGIN_MASK = "********";
  * way; this covers recordings saved before they did.
  */
 export function redactLoginCommand(message: string): string {
-  const trimmed = message.trim();
+  const trimmed = message.replace(LEADING_SPACE, "").replace(TRAILING_SPACE, "");
   const command = trimmed.slice(0, LOGIN_COMMAND.length);
   if (command.toLowerCase() !== LOGIN_COMMAND) return message;
-  return trimmed.slice(LOGIN_COMMAND.length).trim() === "" ? command : `${command} ${LOGIN_MASK}`;
+  return ONLY_SPACE.test(trimmed.slice(LOGIN_COMMAND.length)) ? command : `${command} ${LOGIN_MASK}`;
 }
 
 /**

@@ -105,6 +105,17 @@ func WriteArtifact(path string, data []byte) error {
 	return WriteSidecars(path, data)
 }
 
+// ReplaceArtifact replaces an artifact that may already be served, and its
+// precompressed sidecars. The raw file is renamed into place, so a request
+// reads the old bytes or the new ones; a sidecar older than it is never
+// served (see the server's servePrecompressed), so none outlives the change.
+func ReplaceArtifact(path string, data []byte) error {
+	if err := writeFileAtomic(path, data); err != nil {
+		return err
+	}
+	return WriteSidecars(path, data)
+}
+
 // WriteSidecars writes just the precompressed variants of an artifact whose raw
 // bytes are already on disk. Conversion reaches it through WriteArtifact; the
 // backfill command uses it directly, so an existing recording gains sidecars

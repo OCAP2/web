@@ -520,12 +520,12 @@ describe("ApiClient", () => {
       mockPage([raw], { "X-Total-Count": "42" });
       const client = new ApiClient("/aar/");
       const page = await client.getRecordingsPage({
-        q: "op", tag: "TvT", worlds: ["altis", "stratis"], player: "Nosey", playerUid: "76561190000000001",
+        q: "op", tag: "TvT", tagExact: "COOP", worlds: ["altis", "stratis"], player: "Nosey", playerUid: "76561190000000001",
         sort: "name", dir: "desc", limit: 50, offset: 100,
       });
 
       const url = (fetch as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
-      expect(url).toBe("/aar/api/v1/operations?q=op&tag=TvT&world=altis&world=stratis&player=Nosey&playerUid=76561190000000001&sort=name&dir=desc&limit=50&offset=100");
+      expect(url).toBe("/aar/api/v1/operations?q=op&tag=TvT&tagExact=COOP&world=altis&world=stratis&player=Nosey&playerUid=76561190000000001&sort=name&dir=desc&limit=50&offset=100");
       expect(page.total).toBe(42);
       expect(page.recordings).toEqual([expect.objectContaining({ id: "7", missionName: "Op Paged", worldName: "altis" })]);
     });

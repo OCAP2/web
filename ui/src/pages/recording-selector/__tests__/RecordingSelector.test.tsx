@@ -85,10 +85,12 @@ function serveRecordings(ops: Recording[], url: URL): Response {
   const params = url.searchParams;
   const q = (params.get("q") ?? "").toLowerCase();
   const tag = params.get("tag") ?? "";
+  const tagExact = params.get("tagExact") ?? "";
   const worlds = params.getAll("world");
   let result = ops.filter((op) =>
     (!q || op.missionName.toLowerCase().includes(q) || op.worldName.toLowerCase().includes(q)) &&
     (!tag || (op.tag ?? "").includes(tag)) &&
+    (!tagExact || op.tag === tagExact) &&
     (worlds.length === 0 || worlds.includes(op.worldName)),
   );
   const sort = params.get("sort");
@@ -306,6 +308,22 @@ describe("RecordingSelector", () => {
       expect(queryByTestId("recording-3")).toBeNull();
     });
     expect(queryByTestId("recording-2")).not.toBeNull();
+  });
+
+  it("selects exactly the clicked tag, not every tag containing it", async () => {
+    mockFetchWith([
+      ...mockRecordings,
+      { id: "9", worldName: "Altis", missionName: "Op Training", missionDuration: 60, date: "2024-04-01", tag: "COOP-training" },
+    ]);
+    const { findByTestId, queryByTestId } = renderPage();
+    await findByTestId("recording-9");
+
+    fireEvent.click(screen.getByTestId("tag-filter-COOP"));
+    await vi.waitFor(() => expect(queryByTestId("recording-9")).toBeNull());
+    expect(queryByTestId("recording-2")).not.toBeNull();
+    const last = listRequests()[listRequests().length - 1];
+    expect(last.searchParams.get("tagExact")).toBe("COOP");
+    expect(last.searchParams.has("tag")).toBe(false);
   });
 
   it("toggles tag filter off when clicked again", async () => {

@@ -256,14 +256,146 @@ func TestPlayerIndexBySteamUID(t *testing.T) {
 	})
 }
 
-func TestPlayerProfileAliases(t *testing.T) {
-	p := &PlayerProfile{Aliases: []string{}, Sides: map[string]int{}}
-	for _, name := range []string{"N0sey", "Ghost", "nosey", "GHOST", "n0sey", "Nosey"} {
-		p.add(PlayerMission{OperationPlayer: OperationPlayer{Name: name}})
+// A player with a Steam UID can use several names in one recording. Each is
+// searchable and listed, and the recording still counts once.
+func TestPlayerIndexKeepsEveryNameOfARecording(t *testing.T) {
+	repo := newPlayersRepo(t)
+	ctx := t.Context()
+	const uid = "76561190000000001"
+	first := storePlayerOp(t, repo, "first", "Op First", "altis", "2026-01-01")
+	second := storePlayerOp(t, repo, "second", "Op Second", "altis", "2026-02-01")
+	require.NoError(t, repo.ReplaceOperationPlayers(ctx, first, []OperationPlayer{
+		{UID: uid, Name: "Nosey", OtherNames: []string{"Raven", "GHOST", "raven"}, Kills: 2},
+	}))
+	require.NoError(t, repo.ReplaceOperationPlayers(ctx, second, []OperationPlayer{{UID: uid, Name: "Ghost", Kills: 1}}))
+
+	players, err := repo.SearchPlayers(ctx, "raven", 10)
+	require.NoError(t, err)
+	require.Len(t, players, 1)
+	assert.Equal(t, PlayerSummary{UID: uid, Name: "Ghost", Missions: 2, Kills: 3, LastPlayed: "2026-02-01"}, players[0],
+		"a second name finds the player, and no recording counts twice")
+
+	profile, err := repo.GetPlayerProfile(ctx, uid, "")
+	require.NoError(t, err)
+	assert.Equal(t, "Ghost", profile.Name)
+	assert.Equal(t, []string{"Nosey", "Raven"}, profile.Aliases, "each other name once, in any case, newest first")
+	assert.Empty(t, profile.Recordings[0].OtherNames)
+	assert.Equal(t, []string{"Raven", "GHOST", "raven"}, profile.Recordings[1].OtherNames)
+
+	ops, err := repo.Select(ctx, Filter{Player: "RAVEN"})
+	require.NoError(t, err)
+	require.Len(t, ops, 1)
+	assert.Equal(t, first, ops[0].ID)
+}
+
+func TestOperationPlayerAddName(t *testing.T) {
+	p := OperationPlayer{Name: "Nosey"}
+	for _, name := range []string{"nosey", " Raven ", "RAVEN", "Ghost"} {
+		p.AddName(name)
 	}
-	assert.Equal(t, "N0sey", p.Name)
-	assert.Equal(t, []string{"Ghost", "nosey"}, p.Aliases, "each other name once, in any case, newest first")
-	assert.Equal(t, 6, p.Missions)
+	assert.Equal(t, []string{"Raven", "Ghost"}, p.OtherNames)
+}
+
+// Recordings sort by the instant their date names. An RFC3339 date sorts by
+// its time and offset, not as text, and a plain date counts as midnight UTC.
+func TestRecordingsSortByInstant(t *testing.T) {
+	repo := newPlayersRepo(t)
+	ctx := t.Context()
+	for _, op := range []*Operation{
+		{WorldName: "altis", MissionName: "Late on the first", Filename: "late", Date: "2026-01-01T23:30:00Z"},
+		{WorldName: "altis", MissionName: "Early on the second", Filename: "early", Date: "2026-01-02T00:30:00+02:00"},
+		{WorldName: "altis", MissionName: "Second", Filename: "second", Date: "2026-01-02"},
+	} {
+		require.NoError(t, repo.Store(ctx, op))
+	}
+	page := func(f Filter) []string {
+		t.Helper()
+		ops, err := repo.Select(ctx, f)
+		require.NoError(t, err)
+		var names []string
+		for _, op := range ops {
+			names = append(names, op.Filename)
+		}
+		return names
+	}
+	assert.Equal(t, []string{"second", "late", "early"}, page(Filter{Sort: "date", Dir: "desc"}))
+	assert.Equal(t, []string{"late"}, page(Filter{Sort: "date", Dir: "desc", Limit: 1, Offset: 1}),
+		"23:30Z on the first is newer than 00:30+02:00 on the second")
+	assert.Equal(t, []string{"early", "late", "second"}, page(Filter{Sort: "date", Dir: "asc"}))
+
+	ids := map[string]int64{}
+	ops, err := repo.Select(ctx, Filter{})
+	require.NoError(t, err)
+	for _, op := range ops {
+		ids[op.Filename] = op.ID
+	}
+	for _, filename := range []string{"late", "early"} {
+		require.NoError(t, repo.ReplaceOperationPlayers(ctx, ids[filename], []OperationPlayer{{UID: "76561190000000001", Name: filename}}))
+	}
+	profile, err := repo.GetPlayerProfile(ctx, "76561190000000001", "")
+	require.NoError(t, err)
+	assert.Equal(t, "late", profile.Name, "the profile is named as in the latest recording by time")
+	assert.Equal(t, "2026-01-02T00:30:00+02:00", profile.FirstPlayed)
+	found, err := repo.SearchPlayers(ctx, "", 10)
+	require.NoError(t, err)
+	assert.Equal(t, "late", found[0].Name)
+	assert.Equal(t, "2026-01-01T23:30:00Z", found[0].LastPlayed)
+}
+
+// A world name saved in mixed case is lowercased, so the world the summary
+// offers selects its recordings.
+func TestWorldNamesAreStoredLowercase(t *testing.T) {
+	repo := newPlayersRepo(t)
+	ctx := t.Context()
+	op := &Operation{WorldName: "altis", MissionName: "Streamed", Filename: "streamed", Date: "2026-01-01"}
+	require.NoError(t, repo.Store(ctx, op))
+	op.WorldName = "Altis"
+	require.NoError(t, repo.Update(ctx, op))
+
+	summary, err := repo.Summary(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"altis"}, summary.Worlds)
+	ops, err := repo.Select(ctx, Filter{Worlds: []string{"Altis"}})
+	require.NoError(t, err)
+	assert.Len(t, ops, 1)
+}
+
+func TestMigrationV18LowercasesWorldNames(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "operations.db")
+	repo, err := NewRepoOperation(path)
+	require.NoError(t, err)
+	mustExec(t, repo.db, `INSERT INTO operations (world_name, mission_name, mission_duration, filename, date, tag)
+		VALUES ('Stratis', 'Saved mixed case', 0, 'mixed', '2026-01-01', '')`)
+	mustExec(t, repo.db, `DELETE FROM version WHERE db >= 18`)
+	require.NoError(t, repo.Close())
+
+	repo, err = NewRepoOperation(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, repo.Close()) })
+	ops, err := repo.Select(t.Context(), Filter{Worlds: []string{"stratis"}})
+	require.NoError(t, err)
+	require.Len(t, ops, 1)
+	assert.Equal(t, "stratis", ops[0].WorldName)
+}
+
+func TestTagExactMatchesOneTag(t *testing.T) {
+	repo := newPlayersRepo(t)
+	ctx := t.Context()
+	for _, tag := range []string{"COOP", "COOP-training", "coop"} {
+		require.NoError(t, repo.Store(ctx, &Operation{WorldName: "altis", MissionName: tag, Filename: tag, Date: "2026-01-01", Tag: tag}))
+	}
+	tags := func(f Filter) []string {
+		t.Helper()
+		ops, err := repo.Select(ctx, f)
+		require.NoError(t, err)
+		var out []string
+		for _, op := range ops {
+			out = append(out, op.Tag)
+		}
+		return out
+	}
+	assert.Equal(t, []string{"COOP"}, tags(Filter{TagExact: "COOP"}))
+	assert.Equal(t, []string{"COOP", "COOP-training", "coop"}, tags(Filter{Tag: "COOP"}), "tag keeps its contains semantics")
 }
 
 func TestSelectPlayerIndexBackfill(t *testing.T) {
@@ -303,15 +435,18 @@ func TestReplaceOperationPlayersErrors(t *testing.T) {
 	})
 
 	for name, trigger := range map[string]string{
-		"delete": `CREATE TRIGGER fail BEFORE DELETE ON operation_players BEGIN SELECT RAISE(ABORT, 'delete failed'); END`,
-		"insert": `CREATE TRIGGER fail BEFORE INSERT ON operation_players BEGIN SELECT RAISE(ABORT, 'insert failed'); END`,
-		"update": `CREATE TRIGGER fail BEFORE UPDATE ON operations BEGIN SELECT RAISE(ABORT, 'update failed'); END`,
+		"delete":       `CREATE TRIGGER fail BEFORE DELETE ON operation_players BEGIN SELECT RAISE(ABORT, 'delete failed'); END`,
+		"insert":       `CREATE TRIGGER fail BEFORE INSERT ON operation_players BEGIN SELECT RAISE(ABORT, 'insert failed'); END`,
+		"names delete": `CREATE TRIGGER fail BEFORE DELETE ON operation_player_names BEGIN SELECT RAISE(ABORT, 'names delete failed'); END`,
+		"names insert": `CREATE TRIGGER fail BEFORE INSERT ON operation_player_names BEGIN SELECT RAISE(ABORT, 'names insert failed'); END`,
+		"update":       `CREATE TRIGGER fail BEFORE UPDATE ON operations BEGIN SELECT RAISE(ABORT, 'update failed'); END`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			repo := newPlayersRepo(t)
 			id := storePlayerOp(t, repo, "op", "Op", "altis", "2026-01-01")
-			// The delete only fires on an existing row.
+			// The deletes only fire on existing rows.
 			mustExec(t, repo.db, `INSERT INTO operation_players (operation_id, player_key, name_key, name) VALUES (1, 'name:old', 'old', 'Old')`)
+			mustExec(t, repo.db, `INSERT INTO operation_player_names VALUES (1, 'name:old', 0, 'old', 'Old')`)
 			mustExec(t, repo.db, trigger)
 			assert.ErrorContains(t, repo.ReplaceOperationPlayers(t.Context(), id, players), name+" failed")
 
@@ -345,6 +480,7 @@ func TestPlayerQueriesFailures(t *testing.T) {
 			operation_id INTEGER, player_key TEXT, player_uid TEXT, name_key TEXT, name TEXT, side TEXT, role TEXT,
 			group_name TEXT, kills INTEGER, vehicle_kills INTEGER, team_kills INTEGER, deaths INTEGER)`)
 		mustExec(t, repo.db, `INSERT INTO operation_players VALUES (`+itoa(id)+`, 'name:ghost', '', 'ghost', NULL, '', '', '', 0, 0, 0, 0)`)
+		mustExec(t, repo.db, `INSERT INTO operation_player_names VALUES (`+itoa(id)+`, 'name:ghost', 0, 'ghost', 'ghost')`)
 
 		_, err := repo.SearchPlayers(t.Context(), "ghost", 10)
 		assert.ErrorContains(t, err, "converting NULL to string")
@@ -352,18 +488,34 @@ func TestPlayerQueriesFailures(t *testing.T) {
 		assert.ErrorContains(t, err, "converting NULL to string")
 	})
 
-	t.Run("delete fails before the recording is removed", func(t *testing.T) {
+	t.Run("unreadable names", func(t *testing.T) {
 		repo := newPlayersRepo(t)
 		id := storePlayerOp(t, repo, "op", "Op", "altis", "2026-01-01")
-		mustExec(t, repo.db, `INSERT INTO operation_players (operation_id, player_key, name_key, name) VALUES (`+itoa(id)+`, 'name:n', 'n', 'N')`)
-		mustExec(t, repo.db, `CREATE TRIGGER fail BEFORE DELETE ON operation_players BEGIN SELECT RAISE(ABORT, 'players delete failed'); END`)
-		assert.ErrorContains(t, repo.Delete(t.Context(), id), "players delete failed")
-		_, err := repo.GetByID(t.Context(), itoa(id))
-		assert.NoError(t, err, "the recording stays when its players cannot be removed")
+		require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, []OperationPlayer{{Name: "Ghost"}}))
+		mustExec(t, repo.db, `DROP TABLE operation_player_names`)
+		_, err := repo.GetPlayerProfile(t.Context(), "", "ghost")
+		assert.ErrorContains(t, err, "operation_player_names")
 
-		replacement := &Operation{WorldName: "altis", MissionName: "Op", Filename: "op", Date: "2026-01-02"}
-		assert.ErrorContains(t, repo.StoreReplacingByFilename(t.Context(), replacement), "players delete failed")
+		mustExec(t, repo.db, `CREATE TABLE operation_player_names (operation_id INTEGER, player_key TEXT, ordinal INTEGER, name_key TEXT, name TEXT)`)
+		mustExec(t, repo.db, `INSERT INTO operation_player_names VALUES (`+itoa(id)+`, 'name:ghost', 1, 'ghost', NULL)`)
+		_, err = repo.GetPlayerProfile(t.Context(), "", "ghost")
+		assert.ErrorContains(t, err, "converting NULL to string")
 	})
+
+	for _, table := range []string{"operation_players", "operation_player_names"} {
+		t.Run("delete from "+table+" fails before the recording is removed", func(t *testing.T) {
+			repo := newPlayersRepo(t)
+			id := storePlayerOp(t, repo, "op", "Op", "altis", "2026-01-01")
+			require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, []OperationPlayer{{Name: "N"}}))
+			mustExec(t, repo.db, `CREATE TRIGGER fail BEFORE DELETE ON `+table+` BEGIN SELECT RAISE(ABORT, 'players delete failed'); END`)
+			assert.ErrorContains(t, repo.Delete(t.Context(), id), "players delete failed")
+			_, err := repo.GetByID(t.Context(), itoa(id))
+			assert.NoError(t, err, "the recording stays when its players cannot be removed")
+
+			replacement := &Operation{WorldName: "altis", MissionName: "Op", Filename: "op", Date: "2026-01-02"}
+			assert.ErrorContains(t, repo.StoreReplacingByFilename(t.Context(), replacement), "players delete failed")
+		})
+	}
 }
 
 func TestOperationsSummary(t *testing.T) {
@@ -461,25 +613,30 @@ func TestSelectFiltersSortsAndPages(t *testing.T) {
 	assert.Equal(t, 2, n, "count ignores the page")
 }
 
-func TestMigrationV17PlayerIndex(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "operations.db")
-	repo, err := NewRepoOperation(path)
-	require.NoError(t, err)
-	mustExec(t, repo.db, `DELETE FROM version WHERE db >= 17`)
-	mustExec(t, repo.db, `CREATE TRIGGER block_v17 BEFORE INSERT ON version WHEN NEW.db = 17
-		BEGIN SELECT RAISE(ABORT, 'blocked migration'); END`)
-	require.ErrorContains(t, repo.migration(), "blocked migration")
-	mustExec(t, repo.db, `DROP TRIGGER block_v17`)
-	require.NoError(t, repo.Close())
+func TestMigrationsSinceV17(t *testing.T) {
+	for _, version := range []string{"17", "18", "19"} {
+		t.Run(version, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "operations.db")
+			repo, err := NewRepoOperation(path)
+			require.NoError(t, err)
+			mustExec(t, repo.db, `DELETE FROM version WHERE db >= `+version)
+			mustExec(t, repo.db, `CREATE TRIGGER block BEFORE INSERT ON version WHEN NEW.db = `+version+`
+				BEGIN SELECT RAISE(ABORT, 'blocked migration'); END`)
+			require.ErrorContains(t, repo.migration(), "blocked migration")
+			mustExec(t, repo.db, `DROP TRIGGER block`)
+			require.NoError(t, repo.Close())
 
-	// Rerunning over the existing column and table completes the migration.
-	repo, err = NewRepoOperation(path)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, repo.Close()) })
-	var version int
-	require.NoError(t, repo.db.QueryRow(`SELECT MAX(db) FROM version`).Scan(&version))
-	assert.Equal(t, 17, version)
-	assert.True(t, repo.hasColumn("operations", "player_index_revision"))
+			// Rerunning over the existing columns and tables completes the migrations.
+			repo, err = NewRepoOperation(path)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, repo.Close()) })
+			var latest int
+			require.NoError(t, repo.db.QueryRow(`SELECT MAX(db) FROM version`).Scan(&latest))
+			assert.Equal(t, 19, latest)
+			assert.True(t, repo.hasColumn("operations", "player_index_revision"))
+			assert.True(t, repo.hasColumn("operations", "chat_redaction_revision"))
+		})
+	}
 }
 
 func TestPlaceholders(t *testing.T) {

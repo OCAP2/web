@@ -83,6 +83,7 @@ type Handler struct {
 	conversionTrigger ConversionTrigger   // optional, nil if conversion disabled
 	statsComputer     StatsComputer       // optional, set when conversion is disabled
 	playerIndexer     PlayerIndexer       // optional, nil leaves streamed recordings to the backfill
+	chatRedactor      *ChatRedactor       // masks #login passwords in stored files before serving them
 	staticFS          fs.FS               // optional, nil disables static file serving
 	maptoolMgr        *maptool.JobManager // optional, nil if maptool disabled
 	maptoolCfg        *maptoolConfig      // optional, nil if maptool disabled
@@ -169,6 +170,9 @@ func NewHandler(
 	// Apply options
 	for _, opt := range opts {
 		opt(&hdlr)
+	}
+	if hdlr.chatRedactor == nil {
+		hdlr.chatRedactor = NewChatRedactor(repoOperation, setting.Data)
 	}
 
 	hdlr.jwt = NewJWTManager(setting.Secret, setting.Auth.SessionTTL)
@@ -579,6 +583,16 @@ func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	absolutePath := filepath.Join(h.setting.Data, relativePath)
+
+	// A recording stored before chat was masked may still hold a #login
+	// password; mask it before any of its chat leaves the server.
+	if name, ok := chatRecording(relativePath); ok && h.chatRedactor != nil {
+		if err := h.chatRedactor.Ensure(r.Context(), name); err != nil {
+			slog.Error("not serving a recording that could not be checked for #login passwords", "filename", name, "error", err)
+			http.Error(w, "recording temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+	}
 
 	// For .json.gz files, check if the content is actually gzipped
 	// before setting Content-Encoding. Legacy uploads may have stored

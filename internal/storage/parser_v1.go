@@ -4,6 +4,8 @@ package storage
 import (
 	"encoding/json"
 	"strings"
+
+	"github.com/OCAP2/web/internal/redact"
 )
 
 func init() {
@@ -140,6 +142,14 @@ func (p *ParserV1) parseEvent(evtArr []interface{}) *Event {
 	return parseEventArray(evtArr)
 }
 
+// ChatPayload carries a chat event's fields as JSON in the message of an Event,
+// and of a converted v1 protobuf event, where the UI decodes the same keys.
+type ChatPayload struct {
+	Message  string `json:"message"`
+	FromName string `json:"fromName"`
+	Channel  string `json:"channel"`
+}
+
 // parseEventArray converts a JSON event array to schema-agnostic Event.
 func parseEventArray(evtArr []interface{}) *Event {
 	if len(evtArr) < 2 {
@@ -200,6 +210,25 @@ func parseEventArray(evtArr []interface{}) *Event {
 				event.Message = string(encoded)
 			}
 		}
+		return event
+	}
+
+	// Chat: [frameNum, "chat", message, fromName?, channel?]. The fields travel
+	// as JSON in the message, as for the structured events above, with the
+	// password of a #login command masked on the way.
+	if event.Type == "chat" {
+		var payload ChatPayload
+		if len(evtArr) > 2 {
+			payload.Message = redact.LoginCommand(toString(evtArr[2]))
+		}
+		if len(evtArr) > 3 {
+			payload.FromName = toString(evtArr[3])
+		}
+		if len(evtArr) > 4 {
+			payload.Channel = toString(evtArr[4])
+		}
+		encoded, _ := json.Marshal(payload)
+		event.Message = string(encoded)
 		return event
 	}
 

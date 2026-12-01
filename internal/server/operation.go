@@ -71,6 +71,7 @@ type Filter struct {
 	Older     string   `query:"older" description:"Recorded on or before this date (YYYY-MM-DD)"`
 	Newer     string   `query:"newer" description:"Recorded on or after this date (YYYY-MM-DD)"`
 	Tag       string   `query:"tag" description:"Tag contains"`
+	TagExact  string   `query:"tagExact" description:"Tag equals, in the same case"`
 	Query     string   `query:"q" description:"Mission name, world name or world display name contains"`
 	Worlds    []string `query:"world" description:"Recorded on one of these worlds; repeat or comma-separate"`
 	Player    string   `query:"player" description:"Recordings a player of this in-game name, any case, took part in"`
@@ -87,8 +88,10 @@ type Filter struct {
 }
 
 // operationSortColumns maps a Filter.Sort value to its ORDER BY expression.
+// A date is a calendar date or an RFC3339 time with an offset; julianday
+// turns both into the instant they name, so they sort by time, not as text.
 var operationSortColumns = map[string]string{
-	"date":     "date",
+	"date":     "julianday(date)",
 	"name":     "mission_name COLLATE NOCASE",
 	"duration": "mission_duration",
 }
@@ -330,8 +333,10 @@ func (r *RepoOperation) migration() (err error) {
 	if version < 17 {
 		// The player index behind player search and profiles. A player is
 		// keyed by Steam UID when the recording has one and by lower-cased
-		// in-game name otherwise (see PlayerKey); player_index_revision makes
-		// the conversion worker index every completed recording once.
+		// in-game name otherwise (see PlayerKey), with one row per recording;
+		// operation_player_names holds every name they used in it, the first
+		// being the row's name. player_index_revision makes the conversion
+		// worker index every completed recording once.
 		stmts := []string{
 			`CREATE TABLE IF NOT EXISTS operation_players (
 				operation_id INTEGER NOT NULL,
@@ -349,12 +354,45 @@ func (r *RepoOperation) migration() (err error) {
 				PRIMARY KEY (operation_id, player_key)
 			)`,
 			`CREATE INDEX IF NOT EXISTS idx_operation_players_player_key ON operation_players(player_key)`,
-			`CREATE INDEX IF NOT EXISTS idx_operation_players_name_key ON operation_players(name_key)`,
+			`CREATE TABLE IF NOT EXISTS operation_player_names (
+				operation_id INTEGER NOT NULL,
+				player_key TEXT NOT NULL,
+				ordinal INTEGER NOT NULL,
+				name_key TEXT NOT NULL,
+				name TEXT NOT NULL,
+				PRIMARY KEY (operation_id, player_key, ordinal)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_operation_player_names_player_key ON operation_player_names(player_key)`,
+			`CREATE INDEX IF NOT EXISTS idx_operation_player_names_name_key ON operation_player_names(name_key)`,
 		}
 		if !r.hasColumn("operations", "player_index_revision") {
 			stmts = append(stmts, `ALTER TABLE operations ADD COLUMN player_index_revision INTEGER DEFAULT 0`)
 		}
 		if err = r.runMigration(17, stmts...); err != nil {
+			return err
+		}
+	}
+
+	if version < 18 {
+		// Saving a streamed recording kept the world name as the producer sent
+		// it, so a mixed-case name reached the summary but no world filter.
+		// Update lowercases it now, as Store always did; this fixes the rows
+		// saved before, as migration 10 did for older ones.
+		if err = r.runMigration(18,
+			`UPDATE operations SET world_name = LOWER(world_name) WHERE world_name != LOWER(world_name)`,
+		); err != nil {
+			return err
+		}
+	}
+
+	if version < 19 {
+		// chat_redaction_revision marks a recording whose files are known to
+		// hold no #login password; see ChatRedactor.
+		var stmts []string
+		if !r.hasColumn("operations", "chat_redaction_revision") {
+			stmts = append(stmts, `ALTER TABLE operations ADD COLUMN chat_redaction_revision INTEGER NOT NULL DEFAULT 0`)
+		}
+		if err = r.runMigration(19, stmts...); err != nil {
 			return err
 		}
 	}
@@ -678,9 +716,7 @@ func (r *RepoOperation) StoreReplacingByFilename(ctx context.Context, operation 
 		operation.Filename); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM operation_players WHERE operation_id IN (SELECT id FROM operations WHERE filename = ?)`,
-		operation.Filename); err != nil {
+	if err := deletePlayerIndex(ctx, tx, `IN (SELECT id FROM operations WHERE filename = ?)`, operation.Filename); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM operations WHERE filename = ?`, operation.Filename); err != nil {
@@ -766,8 +802,12 @@ func (f Filter) where() (string, []any) {
 			args = append(args, strings.ToLower(w))
 		}
 	}
+	if f.TagExact != "" {
+		clauses = append(clauses, `tag = ?`)
+		args = append(args, f.TagExact)
+	}
 	if f.Player != "" {
-		clauses = append(clauses, `id IN (SELECT operation_id FROM operation_players WHERE name_key = ?)`)
+		clauses = append(clauses, `id IN (SELECT operation_id FROM operation_player_names WHERE name_key = ?)`)
 		args = append(args, NameKey(f.Player))
 	}
 	if f.PlayerUID != "" {
@@ -914,7 +954,7 @@ func (r *RepoOperation) ResetConversionStatus(ctx context.Context, fromStatus, t
 
 // Delete removes an operation record and its player index rows from the database.
 func (r *RepoOperation) Delete(ctx context.Context, id int64) error {
-	if _, err := r.db.ExecContext(ctx, `DELETE FROM operation_players WHERE operation_id = ?`, id); err != nil {
+	if err := deletePlayerIndex(ctx, r.db, `= ?`, id); err != nil {
 		return err
 	}
 	result, err := r.db.ExecContext(ctx, `DELETE FROM operations WHERE id = ?`, id)
@@ -1019,6 +1059,7 @@ func unmarshalSideComposition(raw string) SideComposition {
 }
 
 // Update writes the streaming-finalize mutable fields for an existing operation.
+// The world name is lowercased, as Store does, so the world filter matches it.
 // Stats columns (player_count, kill_count, side_composition, player_kill_count)
 // are owned by UpdateStreamingMeta / UpdateOperationStats and not touched here.
 func (r *RepoOperation) Update(ctx context.Context, op *Operation) error {
@@ -1028,7 +1069,7 @@ func (r *RepoOperation) Update(ctx context.Context, op *Operation) error {
 			date = ?, tag = ?, storage_format = ?, conversion_status = ?,
 			schema_version = ?, chunk_count = ?, focus_start = ?, focus_end = ?
 		WHERE id = ?`,
-		op.WorldName, op.MissionName, op.MissionDuration, op.Filename,
+		strings.ToLower(op.WorldName), op.MissionName, op.MissionDuration, op.Filename,
 		op.Date, op.Tag, op.StorageFormat, op.ConversionStatus,
 		op.SchemaVersion, op.ChunkCount, op.FocusStart, op.FocusEnd, op.ID)
 	return err

@@ -250,3 +250,25 @@ func TestWriteSidecars_CompressFailureAborts(t *testing.T) {
 	// The stale sidecars are untouched: the abort happens before any write.
 	assert.DirExists(t, filepath.Join(dir))
 }
+
+// Replacing an artifact rewrites the sidecars too, so a stale compressed copy
+// of the old bytes can never answer in place of the new ones.
+func TestReplaceArtifact(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "manifest.pb")
+	require.NoError(t, WriteArtifact(path, compressiblePayload()))
+
+	replacement := bytes.Repeat([]byte("masked manifest bytes "), 4096)
+	require.NoError(t, ReplaceArtifact(path, replacement))
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, replacement, raw)
+	assert.Equal(t, replacement, readGzip(t, path+".gz"))
+
+	assert.Error(t, ReplaceArtifact(filepath.Join(dir, "missing", "manifest.pb"), replacement))
+}
+
+func TestManifestVersion(t *testing.T) {
+	assert.Equal(t, uint64(2), ManifestVersion([]byte{0x08, 0x02}))
+	assert.Equal(t, uint64(0), ManifestVersion(nil))
+}

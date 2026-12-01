@@ -90,6 +90,12 @@ func (e *ProtobufEngine) GetManifest(ctx context.Context, filename string) (*Man
 	return manifest, nil
 }
 
+// ManifestVersion returns the schema version a protobuf manifest declares, 1
+// for a converted recording and 2 for a native one, or 0 when it declares none.
+func ManifestVersion(data []byte) uint64 {
+	return protobufVersion(data)
+}
+
 func protobufVersion(data []byte) uint64 {
 	for len(data) > 0 {
 		num, typ, n := protowire.ConsumeTag(data)

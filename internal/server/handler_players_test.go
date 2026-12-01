@@ -95,6 +95,15 @@ func TestGetOperationsPaging(t *testing.T) {
 		assert.Equal(t, "two", ops[0].Filename)
 	})
 
+	t.Run("tagExact selects one tag exactly", func(t *testing.T) {
+		require.NoError(t, repo.UpdateOperation(t.Context(), 1, "One", "COOP", "2026-01-01", nil, nil))
+		require.NoError(t, repo.UpdateOperation(t.Context(), 2, "Two", "COOP-training", "2026-01-02", nil, nil))
+		ops, err := h.GetOperations(listContext(map[string]string{"tagExact": "COOP"}))
+		require.NoError(t, err)
+		require.Len(t, ops, 1)
+		assert.Equal(t, "one", ops[0].Filename)
+	})
+
 	t.Run("playerUid limits the list to that player's recordings", func(t *testing.T) {
 		require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), 3, []OperationPlayer{{UID: "76561190000000001", Name: "Viper"}}))
 		c := listContext(map[string]string{"playerUid": " 76561190000000001 "})

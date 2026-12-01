@@ -185,6 +185,8 @@ export interface RecordingQuery {
   q?: string;
   /** Tag contains. */
   tag?: string;
+  /** Tag equals, in the same case: what a tag chip selects. */
+  tagExact?: string;
   /** Recorded on one of these worlds. */
   worlds?: string[];
   /** Recordings a player of this in-game name took part in. */
@@ -266,6 +268,7 @@ export class ApiClient {
     const params = new URLSearchParams();
     if (query.q) params.set("q", query.q);
     if (query.tag) params.set("tag", query.tag);
+    if (query.tagExact) params.set("tagExact", query.tagExact);
     for (const world of query.worlds ?? []) params.append("world", world);
     if (query.player) params.set("player", query.player);
     if (query.playerUid) params.set("playerUid", query.playerUid);

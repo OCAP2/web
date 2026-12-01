@@ -139,7 +139,7 @@ func TestComputePlayersBySteamUID(t *testing.T) {
 	}
 
 	assert.Equal(t, []server.OperationPlayer{
-		{UID: nosey, Name: "Nosey", Side: "WEST", Kills: 1},
+		{UID: nosey, Name: "Nosey", OtherNames: []string{"Nosey alt"}, Side: "WEST", Kills: 1},
 		{UID: raven, Name: "Raven", Side: "EAST", Deaths: 1},
 		{UID: twinA, Name: "Twin"},
 		{UID: twinB, Name: "Twin"},
@@ -148,6 +148,35 @@ func TestComputePlayersBySteamUID(t *testing.T) {
 		{UID: viper, Name: "Viper", Side: "EAST"},
 		{UID: zeus, Name: "Game Master", Side: "VIRTUAL", Role: "Zeus"},
 	}, computePlayers(manifest))
+}
+
+// Two units of one recording that share a Steam UID are one player under both
+// names: searchable by either, with the other listed, and counted once.
+func TestPlayerIndexKeepsBothNamesOfAUID(t *testing.T) {
+	dir := t.TempDir()
+	writeRecording(t, dir, "renamed", `{
+		"worldName": "altis", "missionName": "Renamed", "captureDelay": 1, "endFrame": 10,
+		"entities": [
+			{"id": 1, "type": "unit", "name": "Nosey", "side": "WEST", "isPlayer": 1, "playerUid": "76561190000000001", "startFrameNum": 0, "positions": [], "framesFired": []},
+			{"id": 2, "type": "unit", "name": "Raven", "side": "WEST", "isPlayer": 1, "playerUid": "76561190000000001", "startFrameNum": 5, "positions": [], "framesFired": []}
+		],
+		"events": [], "times": []
+	}`)
+	repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = repo.Close() })
+	op := &server.Operation{WorldName: "altis", MissionName: "Renamed", Filename: "renamed", Date: "2026-01-01", ConversionStatus: server.ConversionStatusCompleted}
+	require.NoError(t, repo.Store(t.Context(), op))
+	NewWorker(repo, Config{DataDir: dir}).BackfillStats(t.Context())
+
+	found, err := repo.SearchPlayers(t.Context(), "raven", 10)
+	require.NoError(t, err)
+	require.Len(t, found, 1)
+	assert.Equal(t, 1, found[0].Missions)
+	profile, err := repo.GetPlayerProfile(t.Context(), "76561190000000001", "")
+	require.NoError(t, err)
+	assert.Equal(t, "Nosey", profile.Name)
+	assert.Equal(t, []string{"Raven"}, profile.Aliases)
 }
 
 // TestPlayerIndexEndToEnd indexes a JSON recording into a real repository and

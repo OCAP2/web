@@ -60,6 +60,7 @@ func (h *Handler) operationFilter(c fuego.Context[any, Filter]) (Filter, error) 
 		Older:     c.QueryParam("older"),
 		Newer:     c.QueryParam("newer"),
 		Tag:       c.QueryParam("tag"),
+		TagExact:  c.QueryParam("tagExact"),
 		Query:     strings.TrimSpace(c.QueryParam("q")),
 		Player:    c.QueryParam("player"),
 		PlayerUID: strings.TrimSpace(c.QueryParam("playerUid")),

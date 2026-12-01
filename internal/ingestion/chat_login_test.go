@@ -9,30 +9,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestRedactLoginCommand(t *testing.T) {
-	for _, tc := range []struct {
-		message string
-		want    string
-	}{
-		{"#login synthetic-password", "#login ********"},
-		{"  #LOGIN synthetic-password  ", "#LOGIN ********"},
-		{"#Login\tsynthetic password with spaces", "#Login ********"},
-		{"#loginsynthetic", "#login ********"},
-		{"#login", "#login"},
-		{" #login   ", "#login"},
-		{"#login ********", "#login ********"},
-		{"#logout", "#logout"},
-		{"#log", "#log"},
-		{"say #login later", "say #login later"},
-		{"", ""},
-		{"  moving up  ", "  moving up  "},
-	} {
-		t.Run(tc.message, func(t *testing.T) {
-			assert.Equal(t, tc.want, RedactLoginCommand(tc.message))
-		})
-	}
-}
-
 func TestHandleChatEventMasksLoginPassword(t *testing.T) {
 	s := NewSession()
 	s.HandleChatEvent(core.ChatEvent{CaptureFrame: 3, Channel: "Global", FromName: "Nosey", Message: " #login synthetic-password"})

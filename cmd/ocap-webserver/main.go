@@ -239,6 +239,12 @@ func runApp(d appDeps) error {
 		handlerOpts = append(handlerOpts, server.WithMapTool(jm, tools, setting.Maps))
 	}
 
+	// Recordings stored before chat was masked are masked before they are
+	// served, and swept once in the background.
+	chatRedactor := server.NewChatRedactor(operation, setting.Data)
+	handlerOpts = append(handlerOpts, server.WithChatRedactor(chatRedactor))
+	go chatRedactor.Backfill(ctx)
+
 	server.NewHandler(s, operation, marker, ammo, setting, handlerOpts...)
 
 	// Handle graceful shutdown

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/OCAP2/extension/v5/pkg/core"
+	"github.com/OCAP2/web/internal/redact"
 )
 
 // soldierRecord tracks a soldier and their accumulated states/events.
@@ -461,33 +462,10 @@ func (s *Session) HandleGeneralEvent(evt core.GeneralEvent) {
 	s.trackFrame(evt.CaptureFrame)
 }
 
-// loginCommand starts the chat command that logs a player in as server admin.
-const loginCommand = "#login"
-
-// loginMask stands in for everything typed after #login. It is fixed, so it
-// does not reveal the password's length; the OCAP addon masks the same way.
-const loginMask = "********"
-
-// RedactLoginCommand masks the server admin password in an Arma #login chat
-// command. The command, matched in any case and ignoring surrounding
-// whitespace, is kept, so playback still shows the login, and everything
-// typed after it becomes loginMask. Any other message is returned unchanged.
-func RedactLoginCommand(message string) string {
-	m := strings.TrimSpace(message)
-	if len(m) < len(loginCommand) || !strings.EqualFold(m[:len(loginCommand)], loginCommand) {
-		return message
-	}
-	command := m[:len(loginCommand)]
-	if strings.TrimSpace(m[len(loginCommand):]) == "" {
-		return command
-	}
-	return command + " " + loginMask
-}
-
 // HandleChatEvent stores a chat event. The password in a #login command is
 // masked first, so it never reaches a recording.
 func (s *Session) HandleChatEvent(evt core.ChatEvent) {
-	evt.Message = RedactLoginCommand(evt.Message)
+	evt.Message = redact.LoginCommand(evt.Message)
 	s.events = append(s.events, eventRecord{
 		eventType: "chat",
 		frame:     evt.CaptureFrame,

@@ -111,7 +111,7 @@ export function RecordingSelector(): JSX.Element {
 
   const pageQuery = (offset: number): RecordingQuery => ({
     q: query() || undefined,
-    tag: tagFilter() ?? undefined,
+    tagExact: tagFilter() ?? undefined,
     worlds: [...mapFilter()],
     sort: sortBy() as RecordingSort,
     dir: sortDir() as "asc" | "desc",
