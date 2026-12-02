@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"slices"
 	"strings"
 )
@@ -82,6 +83,11 @@ type OperationsSummary struct {
 	TotalKills int      `json:"totalKills"`
 }
 
+// playerRecencyOrder orders a player's recordings, joined as o, newest first:
+// by the instant of their date, then by id for recordings of the same date,
+// as streamed recordings with a calendar date have.
+const playerRecencyOrder = `julianday(o.date) DESC, o.id DESC`
+
 // NameKey is how player names are matched: in any case, ignoring surrounding
 // whitespace.
 func NameKey(name string) string {
@@ -89,10 +95,10 @@ func NameKey(name string) string {
 }
 
 // AddName records another name the player used in the recording, once in any
-// case.
+// case. A blank name is no name.
 func (p *OperationPlayer) AddName(name string) {
 	key := NameKey(name)
-	if key == NameKey(p.Name) || slices.ContainsFunc(p.OtherNames, func(other string) bool { return NameKey(other) == key }) {
+	if key == "" || key == NameKey(p.Name) || slices.ContainsFunc(p.OtherNames, func(other string) bool { return NameKey(other) == key }) {
 		return
 	}
 	p.OtherNames = append(p.OtherNames, strings.TrimSpace(name))
@@ -124,7 +130,10 @@ func PlayerKey(uid, name string) string {
 }
 
 // ReplaceOperationPlayers replaces the player index rows of an operation and
-// marks it indexed at CurrentPlayerIndexRevision.
+// marks it indexed at CurrentPlayerIndexRevision. It returns ErrNotFound, and
+// writes nothing, when the operation is gone: a job that read a recording
+// before it was deleted or replaced, which gives the new one another id, must
+// not leave its players searchable.
 func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, players []OperationPlayer) error {
 	tx, err := dbBegin(r.db)
 	if err != nil {
@@ -132,6 +141,18 @@ func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, p
 	}
 	defer tx.Rollback()
 
+	// Marking first takes the write lock, so the operation cannot be deleted
+	// before this commits, and tells whether it is still there.
+	var live int64
+	err = tx.QueryRowContext(ctx,
+		`UPDATE operations SET player_index_revision = ? WHERE id = ? RETURNING id`, CurrentPlayerIndexRevision, id,
+	).Scan(&live)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
 	if err := deletePlayerIndex(ctx, tx, `= ?`, id); err != nil {
 		return err
 	}
@@ -154,10 +175,6 @@ func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, p
 				return err
 			}
 		}
-	}
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE operations SET player_index_revision = ? WHERE id = ?`, CurrentPlayerIndexRevision, id); err != nil {
-		return err
 	}
 	return tx.Commit()
 }
@@ -184,19 +201,28 @@ func (r *RepoOperation) SelectPlayerIndexBackfill(ctx context.Context) ([]Operat
 func (r *RepoOperation) SearchPlayers(ctx context.Context, query string, limit int) ([]PlayerSummary, error) {
 	// The subquery picks the players, by any name they used in any recording,
 	// so every recording of a match counts, not only those under the name
-	// searched for, and none counts twice. SQLite takes bare columns from the
-	// row that holds the single max(), so name and date are those of the
-	// player's latest recording, by instant rather than as text.
+	// searched for, and none counts twice. Name and date are those of the
+	// player's latest recording in the order GetPlayerProfile lists them, by
+	// instant and then id, so the two agree when dates tie.
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT p.player_uid, p.name, COUNT(*), SUM(p.kills), SUM(p.deaths), o.date, MAX(julianday(o.date))
-		FROM operation_players p
-		JOIN operations o ON o.id = p.operation_id
-		WHERE p.player_key IN (
-			SELECT player_key FROM operation_player_names WHERE name_key LIKE '%' || ? || '%' ESCAPE '\'
-			UNION
-			SELECT player_key FROM operation_players WHERE player_uid = ?)
-		GROUP BY p.player_key
-		ORDER BY COUNT(*) DESC, p.name_key ASC, p.player_key ASC
+		SELECT player_uid, name, missions, kills, deaths, date
+		FROM (
+			SELECT p.player_key, p.player_uid, p.name, p.name_key, o.date,
+				ROW_NUMBER() OVER latest AS recency,
+				COUNT(*) OVER player AS missions,
+				SUM(p.kills) OVER player AS kills,
+				SUM(p.deaths) OVER player AS deaths
+			FROM operation_players p
+			JOIN operations o ON o.id = p.operation_id
+			WHERE p.player_key IN (
+				SELECT player_key FROM operation_player_names WHERE name_key LIKE '%' || ? || '%' ESCAPE '\'
+				UNION
+				SELECT player_key FROM operation_players WHERE player_uid = ?)
+			WINDOW player AS (PARTITION BY p.player_key),
+				latest AS (PARTITION BY p.player_key ORDER BY `+playerRecencyOrder+`)
+		)
+		WHERE recency = 1
+		ORDER BY missions DESC, name_key ASC, player_key ASC
 		LIMIT ?`, escapeLike(NameKey(query)), strings.TrimSpace(query), limit)
 	if err != nil {
 		return nil, err
@@ -206,8 +232,7 @@ func (r *RepoOperation) SearchPlayers(ctx context.Context, query string, limit i
 	players := []PlayerSummary{}
 	for rows.Next() {
 		var p PlayerSummary
-		var latest sql.NullFloat64
-		if err := rows.Scan(&p.UID, &p.Name, &p.Missions, &p.Kills, &p.Deaths, &p.LastPlayed, &latest); err != nil {
+		if err := rows.Scan(&p.UID, &p.Name, &p.Missions, &p.Kills, &p.Deaths, &p.LastPlayed); err != nil {
 			return nil, err
 		}
 		players = append(players, p)
@@ -226,7 +251,7 @@ func (r *RepoOperation) GetPlayerProfile(ctx context.Context, uid, name string) 
 		FROM operation_players p
 		JOIN operations o ON o.id = p.operation_id
 		WHERE p.player_key = ?
-		ORDER BY julianday(o.date) DESC, o.id DESC`, key)
+		ORDER BY `+playerRecencyOrder, key)
 	if err != nil {
 		return nil, err
 	}
@@ -262,7 +287,7 @@ func (r *RepoOperation) addPlayerNames(ctx context.Context, key string, profile 
 		FROM operation_player_names n
 		JOIN operations o ON o.id = n.operation_id
 		WHERE n.player_key = ?
-		ORDER BY julianday(o.date) DESC, o.id DESC, n.ordinal`, key)
+		ORDER BY `+playerRecencyOrder+`, n.ordinal`, key)
 	if err != nil {
 		return err
 	}

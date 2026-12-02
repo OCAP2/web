@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OCAP2/web/internal/ingestion"
 	"github.com/OCAP2/web/internal/storage"
 	pbv2 "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
 	"github.com/go-fuego/fuego"
@@ -170,43 +172,63 @@ func TestChatRedactorBackfill(t *testing.T) {
 	})
 }
 
-// storeLeakyRecording lays out a native v2 recording saved before ingestion
-// masked chat: a manifest with precompressed sidecars and its v1 copy, both
-// holding a #login password.
-func storeLeakyRecording(t *testing.T, dataDir, filename string) {
-	t.Helper()
+// leakyManifest is a native v2 manifest saved before ingestion masked chat,
+// big enough to carry precompressed sidecars.
+func leakyManifest() *pbv2.Manifest {
 	manifest := &pbv2.Manifest{Version: 2, FrameCount: 10, Events: []*pbv2.Event{
 		{FrameNum: 2, Event: &pbv2.Event_Chat{Chat: &pbv2.ChatEvent{Message: "#login " + leakedPassword, FromName: "Nosey", Channel: "Global"}}},
 	}}
 	for i := range 200 {
 		manifest.Soldiers = append(manifest.Soldiers, &pbv2.SoldierDef{Id: uint32(i), Name: "Rifleman"})
 	}
-	data, err := proto.Marshal(manifest)
+	return manifest
+}
+
+// leakyJSON is a v1 recording whose chat holds a #login password.
+const leakyJSON = `{"worldName":"altis","events":[[2,"chat","#login ` + leakedPassword + `","Nosey","Global"]]}`
+
+func gzipBytes(t *testing.T, content string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	_, err := gz.Write([]byte(content))
+	require.NoError(t, err)
+	require.NoError(t, gz.Close())
+	return buf.Bytes()
+}
+
+// storeLeakyRecording lays out a native v2 recording saved before ingestion
+// masked chat: a manifest with precompressed sidecars and its v1 copy, both
+// holding a #login password.
+func storeLeakyRecording(t *testing.T, dataDir, filename string) {
+	t.Helper()
+	data, err := proto.Marshal(leakyManifest())
 	require.NoError(t, err)
 	require.NoError(t, os.MkdirAll(filepath.Join(dataDir, filename), 0o755))
 	require.NoError(t, storage.WriteArtifact(filepath.Join(dataDir, filename, "manifest.pb"), data))
-
-	var copyJSON bytes.Buffer
-	gz := gzip.NewWriter(&copyJSON)
-	_, err = gz.Write([]byte(`{"worldName":"altis","events":[[2,"chat","#login ` + leakedPassword + `","Nosey","Global"]]}`))
-	require.NoError(t, err)
-	require.NoError(t, gz.Close())
-	require.NoError(t, os.WriteFile(filepath.Join(dataDir, filename+".json.gz"), copyJSON.Bytes(), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, filename+".json.gz"), gzipBytes(t, leakyJSON), 0o644))
 }
 
-// A recording stored before masking never reaches a client with its password,
-// in any of the files and encodings that carry its chat.
-func TestStoredPasswordsNeverLeaveTheServer(t *testing.T) {
+// redactionServer is the registered mux under a non-root prefix, with the
+// chat redactor GetData runs and a viewer's token.
+type redactionServer struct {
+	dataDir  string
+	repo     *RepoOperation
+	redactor *ChatRedactor
+	srv      *fuego.Server
+	viewer   string
+}
+
+const redactionSecret = "synthetic-test-secret"
+
+func newRedactionServer(t *testing.T) *redactionServer {
+	t.Helper()
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
-	storeLeakyRecording(t, dataDir, "leaky")
-	require.NoError(t, os.MkdirAll(filepath.Join(dataDir, "broken"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "broken", "manifest.pb"), []byte{0x08, 0x02, 0xff}, 0o644))
-
+	require.NoError(t, os.MkdirAll(dataDir, 0o755))
 	repo, err := NewRepoOperation(filepath.Join(dir, "operations.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, repo.Close()) })
-	storePlayerOp(t, repo, "leaky", "Leaky", "altis", "2026-01-01")
 
 	for _, sub := range []string{"markers", "ammo"} {
 		require.NoError(t, os.MkdirAll(filepath.Join(dir, sub), 0o755))
@@ -216,57 +238,219 @@ func TestStoredPasswordsNeverLeaveTheServer(t *testing.T) {
 	repoAmmo, err := NewRepoAmmo(filepath.Join(dir, "ammo"))
 	require.NoError(t, err)
 	setting := Setting{
-		PrefixURL: "/ocap", Secret: "synthetic-test-secret", Data: dataDir,
+		PrefixURL: "/ocap", Secret: redactionSecret, Data: dataDir,
 		Auth: Auth{Mode: "password", SessionTTL: time.Hour},
 	}
+	redactor := NewChatRedactor(repo, dataDir)
 	srv := fuego.NewServer(fuego.WithoutStartupMessages(), fuego.WithoutAutoGroupTags(), fuego.WithSecurity(OpenAPISecuritySchemes))
-	NewHandler(srv, repo, repoMarker, repoAmmo, setting, WithChatRedactor(NewChatRedactor(repo, dataDir)))
+	NewHandler(srv, repo, repoMarker, repoAmmo, setting, WithChatRedactor(redactor))
 	viewer, err := NewJWTManager(setting.Secret, setting.Auth.SessionTTL).Create("synthetic-viewer", WithRole("viewer"))
 	require.NoError(t, err)
+	return &redactionServer{dataDir: dataDir, repo: repo, redactor: redactor, srv: srv, viewer: viewer}
+}
 
-	get := func(path, encoding string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodGet, path, nil)
-		req.Header.Set("Authorization", "Bearer "+viewer)
-		if encoding != "" {
-			req.Header.Set("Accept-Encoding", encoding)
-		}
-		rec := httptest.NewRecorder()
-		srv.Mux.ServeHTTP(rec, req)
-		return rec
+func (s *redactionServer) get(path, encoding string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Header.Set("Authorization", "Bearer "+s.viewer)
+	if encoding != "" {
+		req.Header.Set("Accept-Encoding", encoding)
 	}
-	manifestChat := func(t *testing.T, data []byte) string {
-		t.Helper()
-		var m pbv2.Manifest
-		require.NoError(t, proto.Unmarshal(data, &m))
-		return m.Events[0].GetChat().Message
-	}
+	rec := httptest.NewRecorder()
+	s.srv.Mux.ServeHTTP(rec, req)
+	return rec
+}
 
-	rec := get("/ocap/data/leaky.json.gz", "")
+// upload posts a recording the way the addon does.
+func (s *redactionServer) upload(t *testing.T, filename string, content []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	body := new(bytes.Buffer)
+	form := multipart.NewWriter(body)
+	for field, value := range map[string]string{
+		"secret": redactionSecret, "filename": filename + ".json", "worldName": "altis",
+		"missionName": "Synthetic upload", "missionDuration": "60",
+	} {
+		require.NoError(t, form.WriteField(field, value))
+	}
+	part, err := form.CreateFormFile("file", filename+".json")
+	require.NoError(t, err)
+	_, err = part.Write(content)
+	require.NoError(t, err)
+	require.NoError(t, form.Close())
+	req := httptest.NewRequest(http.MethodPost, "/ocap/api/v1/operations/add", body)
+	req.Header.Set("Content-Type", form.FormDataContentType())
+	rec := httptest.NewRecorder()
+	s.srv.Mux.ServeHTTP(rec, req)
+	return rec
+}
+
+// body returns a response's payload, decoded from its content coding.
+func responseBody(t *testing.T, rec *httptest.ResponseRecorder) []byte {
+	t.Helper()
+	switch rec.Header().Get("Content-Encoding") {
+	case "gzip":
+		return decodeGzip(t, rec.Body.Bytes())
+	case "zstd":
+		return decodeZstd(t, rec.Body.Bytes())
+	}
+	return rec.Body.Bytes()
+}
+
+func manifestChat(t *testing.T, data []byte) string {
+	t.Helper()
+	var m pbv2.Manifest
+	require.NoError(t, proto.Unmarshal(data, &m))
+	return m.Events[0].GetChat().Message
+}
+
+// A recording stored before masking never reaches a client with its password,
+// in any of the files and encodings that carry its chat.
+func TestStoredPasswordsNeverLeaveTheServer(t *testing.T) {
+	s := newRedactionServer(t)
+	storeLeakyRecording(t, s.dataDir, "leaky")
+	require.NoError(t, os.MkdirAll(filepath.Join(s.dataDir, "broken"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(s.dataDir, "broken", "manifest.pb"), []byte{0x08, 0x02, 0xff}, 0o644))
+	storePlayerOp(t, s.repo, "leaky", "Leaky", "altis", "2026-01-01")
+
+	rec := s.get("/ocap/data/leaky.json.gz", "")
 	require.Equal(t, http.StatusOK, rec.Code)
-	copyJSON := string(decodeGzip(t, rec.Body.Bytes()))
+	copyJSON := string(responseBody(t, rec))
 	assert.NotContains(t, copyJSON, leakedPassword, "the stored v1 copy is served masked")
 	assert.Contains(t, copyJSON, `"#login ********"`)
 
 	for _, encoding := range []string{"", "gzip", "zstd"} {
-		rec = get("/ocap/data/leaky/manifest.pb", encoding)
+		rec = s.get("/ocap/data/leaky/manifest.pb", encoding)
 		require.Equal(t, http.StatusOK, rec.Code, encoding)
-		body := rec.Body.Bytes()
-		switch rec.Header().Get("Content-Encoding") {
-		case "gzip":
-			body = decodeGzip(t, body)
-		case "zstd":
-			body = decodeZstd(t, body)
-		}
-		assert.Equal(t, "#login ********", manifestChat(t, body), "manifest with Accept-Encoding %q", encoding)
+		assert.Equal(t, "#login ********", manifestChat(t, responseBody(t, rec)), "manifest with Accept-Encoding %q", encoding)
 	}
-	rec = get("/ocap/data/leaky/manifest.pb.zst", "")
+	rec = s.get("/ocap/data/leaky/manifest.pb.zst", "")
 	require.Equal(t, http.StatusOK, rec.Code)
 	assert.Equal(t, "#login ********", manifestChat(t, decodeZstd(t, rec.Body.Bytes())), "a sidecar asked for by name")
 
-	revision, _, err := repo.ChatRedactionRevision(t.Context(), "leaky")
+	revision, _, err := s.repo.ChatRedactionRevision(t.Context(), "leaky")
 	require.NoError(t, err)
 	assert.Equal(t, CurrentChatRedactionRevision, revision)
 
-	assert.Equal(t, http.StatusServiceUnavailable, get("/ocap/data/broken/manifest.pb", "").Code,
+	assert.Equal(t, http.StatusServiceUnavailable, s.get("/ocap/data/broken/manifest.pb", "").Code,
 		"a recording that cannot be checked is not served")
+
+	t.Run("a command spelled with JSON escapes", func(t *testing.T) {
+		escaped := `{"events":[[2,"chat","#\u006c\u006f\u0067\u0069\u006e ` + leakedPassword + `","Nosey","Global"]]}`
+		require.NoError(t, os.WriteFile(filepath.Join(s.dataDir, "escaped.json.gz"), gzipBytes(t, escaped), 0o644))
+		storePlayerOp(t, s.repo, "escaped", "Escaped", "altis", "2026-01-02")
+		rec := s.get("/ocap/data/escaped.json.gz", "")
+		require.Equal(t, http.StatusOK, rec.Code)
+		body := string(responseBody(t, rec))
+		assert.NotContains(t, body, leakedPassword)
+		assert.Contains(t, body, `"#login ********"`)
+	})
+
+	t.Run("both names of a v1 JSON", func(t *testing.T) {
+		require.NoError(t, os.WriteFile(filepath.Join(s.dataDir, "both.json.gz"), gzipBytes(t, leakyJSON), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(s.dataDir, "both.json"), []byte(leakyJSON), 0o644))
+		storePlayerOp(t, s.repo, "both", "Both", "altis", "2026-01-03")
+		for _, name := range []string{"both.json.gz", "both.json"} {
+			rec := s.get("/ocap/data/"+name, "")
+			require.Equal(t, http.StatusOK, rec.Code, name)
+			assert.NotContains(t, string(responseBody(t, rec)), leakedPassword, name)
+		}
+	})
+}
+
+// A check that failed after masking the manifest but before its sidecars
+// leaves the recording unmarked; the next request finds the stale sidecar and
+// writes it again, and no request ever receives it.
+func TestStaleSidecarAfterAFailedMaskIsNotServed(t *testing.T) {
+	s := newRedactionServer(t)
+	storeLeakyRecording(t, s.dataDir, "half")
+	storePlayerOp(t, s.repo, "half", "Half", "altis", "2026-01-01")
+
+	failed := false
+	s.redactor.redact = func(dataDir, filename string) (bool, error) {
+		if failed {
+			return ingestion.RedactStoredChat(dataDir, filename)
+		}
+		failed = true
+		masked := leakyManifest()
+		masked.Events[0].GetChat().Message = "#login ********"
+		data, err := proto.Marshal(masked)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dataDir, filename, "manifest.pb"), data, 0o644))
+		return false, errors.New("disk full before the sidecars")
+	}
+
+	assert.Equal(t, http.StatusServiceUnavailable, s.get("/ocap/data/half/manifest.pb.zst", "").Code)
+	leftover, err := os.ReadFile(filepath.Join(s.dataDir, "half", "manifest.pb.zst"))
+	require.NoError(t, err)
+	require.Contains(t, string(decodeZstd(t, leftover)), leakedPassword, "the failure left a stale sidecar")
+
+	for _, path := range []string{"/ocap/data/half/manifest.pb.zst", "/ocap/data/half/manifest.pb.gz"} {
+		rec := s.get(path, "")
+		require.Equal(t, http.StatusOK, rec.Code, path)
+		data := rec.Body.Bytes()
+		if path[len(path)-3:] == "zst" {
+			data = decodeZstd(t, data)
+		} else {
+			data = decodeGzip(t, data)
+		}
+		assert.Equal(t, "#login ********", manifestChat(t, data), path)
+	}
+}
+
+// An upload is masked before it is published. Replacing a recording already
+// marked as checked leaves the old mark in place until the new row is
+// written, and for good when that write fails, so the file itself has to be
+// clean.
+func TestReplacingUploadIsMaskedBeforeItIsPublished(t *testing.T) {
+	t.Run("the metadata write fails", func(t *testing.T) {
+		s := newRedactionServer(t)
+		require.NoError(t, os.WriteFile(filepath.Join(s.dataDir, "replaced.json.gz"), gzipBytes(t, `{"events":[]}`), 0o644))
+		storePlayerOp(t, s.repo, "replaced", "Replaced", "altis", "2026-01-01")
+		require.NoError(t, s.repo.MarkChatRedacted(t.Context(), "replaced", CurrentChatRedactionRevision))
+		_, err := s.repo.db.Exec(`CREATE TRIGGER fail_insert BEFORE INSERT ON operations BEGIN SELECT RAISE(FAIL, 'metadata write failed'); END`)
+		require.NoError(t, err)
+
+		rec := s.upload(t, "replaced", []byte(leakyJSON))
+		require.Equal(t, http.StatusInternalServerError, rec.Code)
+		revision, _, err := s.repo.ChatRedactionRevision(t.Context(), "replaced")
+		require.NoError(t, err)
+		require.Equal(t, CurrentChatRedactionRevision, revision, "the old row is still marked as checked")
+
+		rec = s.get("/ocap/data/replaced.json.gz", "")
+		require.Equal(t, http.StatusOK, rec.Code)
+		body := string(responseBody(t, rec))
+		assert.NotContains(t, body, leakedPassword)
+		assert.Contains(t, body, `"#login ********"`, "the published upload is the new one")
+	})
+
+	t.Run("the replacement succeeds", func(t *testing.T) {
+		s := newRedactionServer(t)
+		rec := s.upload(t, "fresh", gzipBytes(t, leakyJSON))
+		require.Equal(t, http.StatusOK, rec.Code)
+		stored, err := os.ReadFile(filepath.Join(s.dataDir, "fresh.json.gz"))
+		require.NoError(t, err)
+		assert.NotContains(t, string(decodeGzip(t, stored)), leakedPassword, "the file on disk was never unmasked")
+	})
+
+	t.Run("an upload that is not a JSON recording is refused", func(t *testing.T) {
+		s := newRedactionServer(t)
+		require.NoError(t, os.WriteFile(filepath.Join(s.dataDir, "kept.json.gz"), gzipBytes(t, `{"events":[]}`), 0o644))
+		rec := s.upload(t, "kept", []byte("#login "+leakedPassword))
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.NotContains(t, rec.Body.String(), leakedPassword)
+		stored, err := os.ReadFile(filepath.Join(s.dataDir, "kept.json.gz"))
+		require.NoError(t, err)
+		assert.Equal(t, `{"events":[]}`, string(decodeGzip(t, stored)), "the recording it would replace is kept")
+		leftovers, err := filepath.Glob(filepath.Join(s.dataDir, "*.tmp*"))
+		require.NoError(t, err)
+		assert.Empty(t, leftovers)
+	})
+
+	t.Run("masking fails", func(t *testing.T) {
+		s := newRedactionServer(t)
+		orig := redactUpload
+		t.Cleanup(func() { redactUpload = orig })
+		redactUpload = func(string) (bool, error) { return false, errors.New("disk full") }
+		assert.Equal(t, http.StatusInternalServerError, s.upload(t, "failed", []byte(leakyJSON)).Code)
+		assert.NoFileExists(t, filepath.Join(s.dataDir, "failed.json.gz"))
+	})
 }

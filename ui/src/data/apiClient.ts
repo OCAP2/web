@@ -196,7 +196,13 @@ export interface RecordingQuery {
   sort?: RecordingSort;
   dir?: "asc" | "desc";
   limit: number;
-  offset: number;
+  /** Matches to skip. */
+  offset?: number;
+  /**
+   * The `next` of the page before: continues right behind its last
+   * recording, however the list changed since.
+   */
+  after?: string;
 }
 
 // ─── API Client ───
@@ -262,7 +268,7 @@ export class ApiClient {
 
   /**
    * Fetch one page of the recording list.
-   * GET {baseUrl}/api/v1/operations?limit=&offset=&...
+   * GET {baseUrl}/api/v1/operations?limit=&after=&...
    */
   async getRecordingsPage(query: RecordingQuery): Promise<RecordingPage> {
     const params = new URLSearchParams();
@@ -275,15 +281,18 @@ export class ApiClient {
     if (query.sort) params.set("sort", query.sort);
     if (query.dir) params.set("dir", query.dir);
     params.set("limit", String(query.limit));
-    params.set("offset", String(query.offset));
+    if (query.offset !== undefined) params.set("offset", String(query.offset));
+    if (query.after) params.set("after", query.after);
 
     const response = await this.fetchViewer(`${this.baseUrl}/api/v1/operations?${params}`);
     const recordings = ((await response.json()) as RawRecording[]).map(mapRecording);
-    // A server without paging answers with every recording and no total.
+    // A server without paging answers with every recording, no total and no
+    // next page.
     const total = Number(response.headers?.get("X-Total-Count") ?? NaN);
     return {
       recordings,
-      total: Number.isFinite(total) ? total : query.offset + recordings.length,
+      total: Number.isFinite(total) ? total : (query.offset ?? 0) + recordings.length,
+      next: response.headers?.get("X-Next-Cursor") || null,
     };
   }
 

@@ -48,12 +48,12 @@ var cases = []testCase{
 	}},
 	{"conversion-recovery", "Clean interrupted conversions without resetting stream-owned recordings", []testStep{
 		{"./internal/conversion", []string{"TestWorker_CleanupInterrupted", "TestWorker_CleanupInterrupted_RetryFailed", "TestWorker_CleanupInterrupted_LeavesStreaming", "TestConvertOperation_UpdateStorageFormatError", "TestNativeV2SurvivesLegacyConversionAndStatsBackfill"}},
-		{"./internal/server", []string{"TestRetryConversion", "TestRetryConversion_NotFailed", "TestHandlerAdmin_RetryV2AndDeleteLocked"}},
+		{"./internal/server", []string{"TestRetryConversion", "TestRetryConversion_NotFailed", "TestHandlerAdmin_RetryV2AndDeleteLocked", "TestStalePlayerIndexJobWritesNothing"}},
 	}},
 	{"playback-delivery", "Negotiated recording artifacts and UI compatibility with stored formats", []testStep{
-		{"./internal/server", []string{"TestIntegration_ConversionAndStaticServing", "TestIntegration_PrecompressedArtifactServing", "TestStoredPasswordsNeverLeaveTheServer"}},
-		{"./internal/storage", []string{"TestWriteArtifact_RemovesStaleSidecarsWhenPayloadShrinks", "TestConvertKeepsChat"}},
-		{"./internal/ingestion", []string{"TestExportV2AsV1JSONMatchesSessionConversion", "TestExportV2AsV1JSONErrorsAndCancellation", "TestRedactStoredChatMasksV2ManifestAndCopy"}},
+		{"./internal/server", []string{"TestIntegration_ConversionAndStaticServing", "TestIntegration_PrecompressedArtifactServing", "TestStoredPasswordsNeverLeaveTheServer", "TestStaleSidecarAfterAFailedMaskIsNotServed", "TestReplacingUploadIsMaskedBeforeItIsPublished"}},
+		{"./internal/storage", []string{"TestWriteArtifact_RemovesStaleSidecarsWhenPayloadShrinks", "TestReplaceArtifactNeverLeavesOldSidecars", "TestConvertKeepsChat"}},
+		{"./internal/ingestion", []string{"TestExportV2AsV1JSONMatchesSessionConversion", "TestExportV2AsV1JSONErrorsAndCancellation", "TestRedactStoredChatMasksV2ManifestAndCopy", "TestRedactStoredChatRewritesStaleSidecars"}},
 		{"ui", []string{
 			"src/data/decoders/__tests__/streamingV2Compatibility.test.ts",
 			"src/data/decoders/__tests__/protobufDecoder.test.ts",

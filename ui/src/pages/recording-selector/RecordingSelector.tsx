@@ -75,6 +75,9 @@ export function RecordingSelector(): JSX.Element {
   // far, `total` the matches across all pages and `summary` every recording.
   const [summary, setSummary] = createSignal<RecordingsSummary>(EMPTY_SUMMARY);
   const [total, setTotal] = createSignal(0);
+  // Where the next page starts: right behind the last recording loaded, so a
+  // recording added or deleted meanwhile neither repeats nor skips one.
+  const [nextPage, setNextPage] = createSignal<string | null>(null);
   const [loadingMore, setLoadingMore] = createSignal(false);
   // A failed next page stops loading more until the list is reloaded, rather
   // than retrying on every render.
@@ -109,14 +112,14 @@ export function RecordingSelector(): JSX.Element {
     });
   });
 
-  const pageQuery = (offset: number): RecordingQuery => ({
+  const pageQuery = (after: string | null): RecordingQuery => ({
     q: query() || undefined,
     tagExact: tagFilter() ?? undefined,
     worlds: [...mapFilter()],
     sort: sortBy() as RecordingSort,
     dir: sortDir() as "asc" | "desc",
     limit: PAGE_SIZE,
-    offset,
+    after: after ?? undefined,
   });
 
   const loadFirstPage = async () => {
@@ -125,11 +128,12 @@ export function RecordingSelector(): JSX.Element {
       setLoading(true);
       setPageFailed(false);
     });
-    const page = await api.getRecordingsPage(pageQuery(0)).catch(() => ({ recordings: [], total: 0 }));
+    const page = await api.getRecordingsPage(pageQuery(null)).catch(() => ({ recordings: [], total: 0, next: null }));
     if (generation !== pageGeneration) return;
     batch(() => {
       setRecordings(page.recordings);
       setTotal(page.total);
+      setNextPage(page.next);
       setLoading(false);
     });
   };
@@ -138,11 +142,17 @@ export function RecordingSelector(): JSX.Element {
     const generation = pageGeneration;
     setLoadingMore(true);
     try {
-      const page = await api.getRecordingsPage(pageQuery(recordings().length));
+      const page = await api.getRecordingsPage(pageQuery(nextPage()));
       if (generation === pageGeneration) {
         batch(() => {
-          setRecordings((loaded) => [...loaded, ...page.recordings]);
+          // A recording whose date was edited can move behind the cursor and
+          // come again; it is listed once.
+          setRecordings((loaded) => {
+            const seen = new Set(loaded.map((rec) => rec.id));
+            return [...loaded, ...page.recordings.filter((rec) => !seen.has(rec.id))];
+          });
           setTotal(page.total);
+          setNextPage(page.next);
         });
       }
     } catch {
@@ -272,7 +282,7 @@ export function RecordingSelector(): JSX.Element {
     const items = virtualizer.getVirtualItems();
     const last = items[items.length - 1];
     const loaded = recordings().length;
-    if (last && last.index >= loaded - LOAD_AHEAD && loaded < total() && !loading() && !loadingMore() && !pageFailed()) {
+    if (last && last.index >= loaded - LOAD_AHEAD && nextPage() !== null && !loading() && !loadingMore() && !pageFailed()) {
       void loadMore();
     }
   });

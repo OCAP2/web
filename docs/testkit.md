@@ -38,8 +38,8 @@ For a diagnostic goroutine-leak profile after three synthetic reconnect-and-disc
 | `route-access` | Prefixed viewer access to stored JSON and v2-generated downloads, protected admin mutations, and producer credential rejection |
 | `steam-boundary` | Fake OpenID verifier and loopback profile API, denied allowlist access and provider errors |
 | `stream-recovery` | Loopback reconnect, repeated starts, partial replacement, durable end, repeated discard, and fake-clock tests for reservation timeouts and a failed keepalive write |
-| `conversion-recovery` | Temporary conversion artifacts, status failures and admin retry |
-| `playback-delivery` | Synthetic artifact serving and decoding, v2 to v1 export, lazy sidecar replay and Gear exports, event-time factions, bounded chunk traversal, converted chat, and #login passwords masked in stored files before serving |
+| `conversion-recovery` | Temporary conversion artifacts, status failures, admin retry, and player index jobs that finish after their recording was deleted or replaced |
+| `playback-delivery` | Synthetic artifact serving and decoding, v2 to v1 export, lazy sidecar replay and Gear exports, event-time factions, bounded chunk traversal, converted chat, and #login passwords masked in stored files, their sidecars and uploads before any is served |
 | `map-boundary` | Synthetic ZIP and job lifecycle, authenticated SSE, stubbed CDN fallback |
 | `startup` | Fake dependencies for startup, failure and shutdown wiring |
 

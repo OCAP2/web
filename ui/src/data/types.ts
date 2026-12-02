@@ -687,6 +687,8 @@ export interface Recording {
 export interface RecordingPage {
   recordings: Recording[];
   total: number;
+  /** Continues behind this page, as RecordingQuery.after; null on the last. */
+  next: string | null;
 }
 
 /** Every stored recording at a glance, for the list header and filters. */

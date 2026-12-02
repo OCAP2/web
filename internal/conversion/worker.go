@@ -334,7 +334,8 @@ func computeStats(manifest *storage.Manifest) (playerCount, killCount, playerKil
 // computePlayers derives each player's part in a recording from its manifest.
 // A player is their Steam UID when the recording has one and their name
 // otherwise (see server.PlayerKey), one player across respawns; side, role and
-// group come from their first unit, and every other name they used is kept. Kills count like the playback stats tab:
+// group come from their first unit, and every other name they used is kept,
+// on a unit, a Zeus slot or a connection. Kills count like the playback stats tab:
 // a team kill is also a kill, a vehicle kill is not, and a suicide is a death
 // but no kill. Zeus operators take part on the VIRTUAL side.
 func computePlayers(manifest *storage.Manifest) []server.OperationPlayer {
@@ -418,6 +419,16 @@ func computePlayers(manifest *storage.Manifest) []server.OperationPlayer {
 	}
 	for _, slot := range zeus {
 		player(uidOf(slot.name, slot.uid), slot.name, "VIRTUAL", "Zeus", "")
+	}
+	// A connection can carry another name of a player who took part. It adds
+	// that name, but takes no part on its own: a connection alone is an
+	// observer, or someone who left before taking a slot.
+	for _, evt := range manifest.Events {
+		if evt.Type == "connected" || evt.Type == "disconnected" {
+			if p := byKey[server.PlayerKey(uidOf(evt.Message, evt.PlayerUID), evt.Message)]; p != nil {
+				p.AddName(evt.Message)
+			}
+		}
 	}
 
 	for _, evt := range manifest.Events {

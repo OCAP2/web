@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,8 +13,25 @@ import (
 	"path/filepath"
 	"strings"
 
-	_ "github.com/mattn/go-sqlite3"
+	"github.com/mattn/go-sqlite3"
 )
+
+// operationsDriver is SQLite with the functions the operations queries call.
+const operationsDriver = "sqlite3_ocap"
+
+func init() {
+	sql.Register(operationsDriver, &sqlite3.SQLiteDriver{
+		ConnectHook: func(conn *sqlite3.SQLiteConn) error {
+			return conn.RegisterFunc("ocap_fold", foldText, true)
+		},
+	})
+}
+
+// foldText lowercases text for the recording search, in every script: SQLite's
+// own lower() and LIKE fold ASCII only, so "évac" would miss "Évacuation".
+func foldText(text string) string {
+	return strings.ToLower(text)
+}
 
 // Conversion status constants for operations.
 const (
@@ -80,6 +98,7 @@ type Filter struct {
 	Dir       string   `query:"dir" description:"asc (default) or desc"`
 	Limit     int      `query:"limit" description:"Page size, at most 500; omitted or 0 returns every match"`
 	Offset    int      `query:"offset" description:"Matches to skip before the page"`
+	After     string   `query:"after" description:"X-Next-Cursor of the previous page: continues right after its last recording, however the list changed since"`
 
 	// queryWorlds are the worlds whose display name contains Query. Display
 	// names live in the maps directory, not the database, so the handler
@@ -87,13 +106,71 @@ type Filter struct {
 	queryWorlds []string
 }
 
-// operationSortColumns maps a Filter.Sort value to its ORDER BY expression.
-// A date is a calendar date or an RFC3339 time with an offset; julianday
-// turns both into the instant they name, so they sort by time, not as text.
-var operationSortColumns = map[string]string{
-	"date":     "julianday(date)",
-	"name":     "mission_name COLLATE NOCASE",
-	"duration": "mission_duration",
+// operationSort is how one Filter.Sort value orders recordings, by an
+// expression of the row, and the id after it. Bound is the same expression of
+// a value a page cursor carries, so the next page starts where one ended.
+type operationSort struct {
+	column string
+	bound  string
+	value  func(Operation) any
+}
+
+// operationSorts maps a Filter.Sort value to its order. A date is a calendar
+// date or an RFC3339 time with an offset; julianday turns both into the
+// instant they name, so they sort by time, not as text. One it cannot read
+// sorts first, as NULL would, but compares equal to itself, so a cursor can
+// pass it.
+var operationSorts = map[string]operationSort{
+	"date": {
+		column: "COALESCE(julianday(date), -1e18)", bound: "COALESCE(julianday(?), -1e18)",
+		value: func(op Operation) any { return op.Date },
+	},
+	"name": {
+		column: "mission_name COLLATE NOCASE", bound: "?",
+		value: func(op Operation) any { return op.MissionName },
+	},
+	"duration": {
+		column: "mission_duration", bound: "?",
+		value: func(op Operation) any { return op.MissionDuration },
+	},
+}
+
+// ErrInvalidCursor is returned for an After that no page produced.
+var ErrInvalidCursor = errors.New("invalid page cursor")
+
+// pageCursor is the position after the last recording of a page: its sort
+// value and id.
+type pageCursor struct {
+	Value any   `json:"v"`
+	ID    int64 `json:"id"`
+}
+
+// NextCursor returns the cursor of the page after ops, a full page of filter,
+// or "" when ops is the last page.
+func (f Filter) NextCursor(ops []Operation) string {
+	if f.Limit <= 0 || len(ops) < f.Limit {
+		return ""
+	}
+	last := ops[len(ops)-1]
+	cursor := pageCursor{ID: last.ID}
+	if sort, ok := operationSorts[f.Sort]; ok {
+		cursor.Value = sort.value(last)
+	}
+	data, _ := json.Marshal(cursor) // strings, numbers and nil always encode
+	return base64.RawURLEncoding.EncodeToString(data)
+}
+
+// decodeCursor reads a cursor NextCursor returned.
+func decodeCursor(encoded string) (pageCursor, error) {
+	var cursor pageCursor
+	data, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err == nil {
+		err = json.Unmarshal(data, &cursor)
+	}
+	if err != nil {
+		return cursor, fmt.Errorf("%w: %w", ErrInvalidCursor, err)
+	}
+	return cursor, nil
 }
 
 // escapeLike escapes LIKE wildcards so user input matches literally under ESCAPE '\'.
@@ -117,7 +194,7 @@ var (
 // including filesystem migrations that rename mission data files/directories
 // under dataDir. If dataDir is empty, filesystem migrations are skipped.
 func NewRepoOperationWithDataDir(pathDB, dataDir string) (*RepoOperation, error) {
-	db, err := sqlOpen("sqlite3", pathDB)
+	db, err := sqlOpen(operationsDriver, pathDB)
 	if err != nil {
 		return nil, err
 	}
@@ -729,17 +806,33 @@ func (r *RepoOperation) StoreReplacingByFilename(ctx context.Context, operation 
 }
 
 // Select returns the recordings matching filter, ordered and paged as it asks.
-// The caller validates Sort and Dir; an unknown Sort keeps id order.
+// The caller validates Sort and Dir; an unknown Sort keeps id order. After
+// starts the page right behind the recording a cursor names, by its order
+// rather than a count, so recordings added or deleted meanwhile neither repeat
+// one nor skip one.
 func (r *RepoOperation) Select(ctx context.Context, filter Filter) ([]Operation, error) {
 	where, args := filter.where()
 
-	order := "id ASC"
-	if column, ok := operationSortColumns[filter.Sort]; ok {
-		dir := "ASC"
+	order, after := "id ASC", "id > ?"
+	sort, sorted := operationSorts[filter.Sort]
+	if sorted {
+		dir, cmp := "ASC", ">"
 		if filter.Dir == "desc" {
-			dir = "DESC"
+			dir, cmp = "DESC", "<"
 		}
-		order = column + " " + dir + ", id " + dir
+		order = sort.column + " " + dir + ", id " + dir
+		after = "(" + sort.column + ", id) " + cmp + " (" + sort.bound + ", ?)"
+	}
+	if filter.After != "" {
+		cursor, err := decodeCursor(filter.After)
+		if err != nil {
+			return nil, err
+		}
+		where += " AND " + after
+		if sorted {
+			args = append(args, cursor.Value)
+		}
+		args = append(args, cursor.ID)
 	}
 
 	query := `SELECT ` + operationColumns + ` FROM operations WHERE ` + where + ` ORDER BY ` + order
@@ -785,8 +878,8 @@ func (f Filter) where() (string, []any) {
 	args := []any{f.Name, older, newer, f.Tag}
 
 	if f.Query != "" {
-		match := `mission_name LIKE '%' || ? || '%' ESCAPE '\' OR world_name LIKE '%' || ? || '%' ESCAPE '\'`
-		q := escapeLike(f.Query)
+		match := `instr(ocap_fold(mission_name), ?) > 0 OR instr(ocap_fold(world_name), ?) > 0`
+		q := foldText(f.Query)
 		args = append(args, q, q)
 		if len(f.queryWorlds) > 0 {
 			match += ` OR world_name IN (` + placeholders(len(f.queryWorlds)) + `)`

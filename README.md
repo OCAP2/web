@@ -268,13 +268,14 @@ Behind a reverse proxy every request comes from the proxy's address. To log the 
 
 ## Recording List and Player Profiles
 
-The recording list is paged on the server. `GET /api/v1/operations` takes these optional query parameters, and its `X-Total-Count` header carries the number of matches across all pages. Without `limit` it returns every match in id order, as before.
+The recording list is paged on the server. `GET /api/v1/operations` takes these optional query parameters, and its `X-Total-Count` header carries the number of matches across all pages. Without `limit` it returns every match in id order, as before. A full page also carries `X-Next-Cursor`: passed back as `after`, it continues right behind that page's last recording, so recordings added or deleted in between neither repeat one nor skip one.
 
 | Parameter | Description |
 |-----------|-------------|
-| `limit`, `offset` | Page size (at most 500) and matches to skip |
+| `limit`, `after` | Page size (at most 500) and the `X-Next-Cursor` of the page before |
+| `offset` | Matches to skip, counted when the request runs |
 | `sort`, `dir` | `date` (by the instant, offsets of RFC3339 dates included), `name` or `duration`; `asc` (default) or `desc` |
-| `q` | Mission name, world name or installed world display name contains |
+| `q` | Mission name, world name or installed world display name contains, in any case of any script |
 | `world` | Recorded on one of these worlds; repeat or comma-separate |
 | `player` | Recordings a player of this in-game name took part in |
 | `playerUid` | Recordings the player with this Steam UID took part in |
@@ -283,7 +284,7 @@ The recording list is paged on the server. `GET /api/v1/operations` takes these 
 
 `GET /api/v1/operations/summary` returns the totals and filter options of every recording. World names are stored in lower case, so each world it offers selects its recordings.
 
-Players are indexed per recording by Steam UID when the recording has one and by in-game name otherwise, so a player keeps one profile under every name they play as, including several names in one recording, which still counts once. The UID comes from the player's unit, connection or Zeus slot; a unit recorded without one takes the UID its name was seen with in the same recording. A player recorded without any UID has a separate profile by name. Converted recordings are indexed from their JSON source, because the v1 protobuf has no UIDs. The index is built when a recording is converted, streamed or uploaded, and recordings stored before it existed are indexed once at startup.
+Players are indexed per recording by Steam UID when the recording has one and by in-game name otherwise, so a player keeps one profile under every name they play as, including several names in one recording, which still counts once. The UID and every name come from the player's units, connections and Zeus slots, though a connection alone does not count as taking part. A unit recorded without a UID takes the one its name was seen with in the same recording. A player recorded without any UID has a separate profile by name. Converted recordings are indexed from their JSON source, because the v1 protobuf has no UIDs. The index is built when a recording is converted, streamed or uploaded, and recordings stored before it existed are indexed once at startup.
 
 `GET /api/v1/players?q=` searches players by any name they used or by exact Steam UID. `GET /api/v1/players/profile?uid=` returns one player's missions, kills, deaths, sides and other names across recordings; `?name=` finds a player recorded without a UID. The **Players** page in the UI, reached from the header or from player matches under the recording search, shows the same data.
 

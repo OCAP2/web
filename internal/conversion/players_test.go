@@ -131,6 +131,9 @@ func TestComputePlayersBySteamUID(t *testing.T) {
 			{Type: "connected", Message: "Raven", PlayerUID: raven},
 			{Type: "disconnected", Message: "Raven"},
 			{Type: "connected", Message: "", PlayerUID: "no name"},
+			{Type: "connected", Message: "", PlayerUID: nosey}, // a connection without a name adds none
+			{Type: "connected", Message: "Nosey on the server", PlayerUID: nosey},
+			{Type: "connected", Message: "Watcher", PlayerUID: "76561190000000007"}, // connected, never took part
 			{Type: "killed", SourceID: 2, TargetID: 3},
 			{Type: "zeusEntity", Message: `{"name": "Game Master", "playerUid": "` + zeus + `"}`},
 			{Type: "zeusEntity", Message: `{"name": "Viper"}`},                                   // the Viper unit's UID
@@ -139,7 +142,7 @@ func TestComputePlayersBySteamUID(t *testing.T) {
 	}
 
 	assert.Equal(t, []server.OperationPlayer{
-		{UID: nosey, Name: "Nosey", OtherNames: []string{"Nosey alt"}, Side: "WEST", Kills: 1},
+		{UID: nosey, Name: "Nosey", OtherNames: []string{"Nosey alt", "Nosey on the server"}, Side: "WEST", Kills: 1},
 		{UID: raven, Name: "Raven", Side: "EAST", Deaths: 1},
 		{UID: twinA, Name: "Twin"},
 		{UID: twinB, Name: "Twin"},
@@ -177,6 +180,47 @@ func TestPlayerIndexKeepsBothNamesOfAUID(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "Nosey", profile.Name)
 	assert.Equal(t, []string{"Raven"}, profile.Aliases)
+}
+
+// A player's connection can carry another name than their unit. That name
+// finds them and is listed as an alias, without another participation; a
+// connection alone indexes no one.
+func TestPlayerIndexKeepsConnectionNames(t *testing.T) {
+	dir := t.TempDir()
+	writeRecording(t, dir, "joined", `{
+		"worldName": "altis", "missionName": "Joined", "captureDelay": 1, "endFrame": 10,
+		"entities": [
+			{"id": 1, "type": "unit", "name": "Raven", "side": "WEST", "isPlayer": 1, "playerUid": "76561190000000001", "startFrameNum": 0, "positions": [], "framesFired": []}
+		],
+		"events": [
+			[0, "connected", "Nosey", "76561190000000001"],
+			[0, "connected", "Watcher", "76561190000000009"],
+			[9, "disconnected", "Nosey", "76561190000000001"]
+		],
+		"times": []
+	}`)
+	repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = repo.Close() })
+	op := &server.Operation{WorldName: "altis", MissionName: "Joined", Filename: "joined", Date: "2026-01-01", ConversionStatus: server.ConversionStatusCompleted}
+	require.NoError(t, repo.Store(t.Context(), op))
+	NewWorker(repo, Config{DataDir: dir}).BackfillStats(t.Context())
+
+	found, err := repo.SearchPlayers(t.Context(), "nosey", 10)
+	require.NoError(t, err)
+	require.Len(t, found, 1)
+	assert.Equal(t, server.PlayerSummary{UID: "76561190000000001", Name: "Raven", Missions: 1, LastPlayed: "2026-01-01"}, found[0])
+	profile, err := repo.GetPlayerProfile(t.Context(), "76561190000000001", "")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Nosey"}, profile.Aliases)
+	assert.Equal(t, []string{"Nosey"}, profile.Recordings[0].OtherNames)
+
+	found, err = repo.SearchPlayers(t.Context(), "watcher", 10)
+	require.NoError(t, err)
+	assert.Empty(t, found, "a connection alone takes no part")
+	ops, err := repo.Select(t.Context(), server.Filter{Player: "Nosey"})
+	require.NoError(t, err)
+	assert.Len(t, ops, 1)
 }
 
 // TestPlayerIndexEndToEnd indexes a JSON recording into a real repository and

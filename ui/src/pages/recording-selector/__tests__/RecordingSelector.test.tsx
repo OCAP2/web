@@ -93,18 +93,31 @@ function serveRecordings(ops: Recording[], url: URL): Response {
     (!tagExact || op.tag === tagExact) &&
     (worlds.length === 0 || worlds.includes(op.worldName)),
   );
+  // Sorted by the value asked for, then by id, and continued behind a cursor
+  // of both, as the server does.
   const sort = params.get("sort");
-  if (sort) {
-    const sign = params.get("dir") === "desc" ? -1 : 1;
-    result = [...result].sort((a, b) => {
-      if (sort === "name") return sign * a.missionName.localeCompare(b.missionName);
-      if (sort === "duration") return sign * (a.missionDuration - b.missionDuration);
-      return sign * a.date.localeCompare(b.date);
-    });
+  const sign = params.get("dir") === "desc" ? -1 : 1;
+  const position = (op: Recording): [string | number, number] => [
+    sort === "name" ? op.missionName : sort === "duration" ? op.missionDuration : sort === "date" ? op.date : 0,
+    Number(op.id),
+  ];
+  const order = ([av, aid]: [string | number, number], [bv, bid]: [string | number, number]) => {
+    const primary = typeof av === "string" ? av.localeCompare(String(bv)) : av - Number(bv);
+    return sort ? sign * (primary || aid - bid) : aid - bid;
+  };
+  result = [...result].sort((a, b) => order(position(a), position(b)));
+  const total = result.length;
+  const after = params.get("after");
+  if (after) {
+    const cursor = JSON.parse(after) as [string | number, number];
+    result = result.filter((op) => order(position(op), cursor) > 0);
   }
   const offset = Number(params.get("offset") ?? 0);
   const limit = Number(params.get("limit") ?? result.length);
-  return jsonResponse(result.slice(offset, offset + limit).map(rawRecording), { "X-Total-Count": String(result.length) });
+  const page = result.slice(offset, offset + limit);
+  const headers: Record<string, string> = { "X-Total-Count": String(total) };
+  if (page.length === limit) headers["X-Next-Cursor"] = JSON.stringify(position(page[page.length - 1]));
+  return jsonResponse(page.map(rawRecording), headers);
 }
 
 function summaryOf(ops: Recording[]) {
@@ -1787,7 +1800,8 @@ describe("RecordingSelector (server paging)", () => {
     await screen.findByTestId("recording-1");
     const first = listRequests()[0];
     expect(first.searchParams.get("limit")).toBe("100");
-    expect(first.searchParams.get("offset")).toBe("0");
+    expect(first.searchParams.has("after")).toBe(false);
+    expect(first.searchParams.has("offset")).toBe(false);
     expect(first.searchParams.get("sort")).toBe("date");
     expect(first.searchParams.get("dir")).toBe("desc");
   });
@@ -1799,14 +1813,56 @@ describe("RecordingSelector (server paging)", () => {
     renderPage();
     await vi.waitFor(() => expect(recordingRows()).toHaveLength(7));
     expect(screen.getByText(/7 of 7 recordings/)).toBeDefined();
-    expect(listRequests().map((url) => url.searchParams.get("offset"))).toEqual(["0", "3", "6"]);
+    const cursors = listRequests().map((url) => url.searchParams.get("after"));
+    expect(cursors).toEqual([null, expect.any(String), expect.any(String)]);
+    expect(listRequests().every((url) => !url.searchParams.has("offset"))).toBe(true);
+  });
+
+  it("continues behind the last loaded recording while the list changes", async () => {
+    const live = [...seven];
+    let requests = 0;
+    mockFetchWith(seven, {
+      route: (url) => {
+        if (url.pathname !== "/api/v1/operations") return undefined;
+        requests++;
+        // A newer recording arrives after the first page, and a loaded one is
+        // deleted after the second: an offset would repeat and then skip one.
+        if (requests === 2) live.push({ ...seven[0], id: "8", missionName: "Op 8", date: "2024-02-01" });
+        if (requests === 3) live.splice(live.findIndex((rec) => rec.id === "6"), 1);
+        url.searchParams.set("limit", "3");
+        return Promise.resolve(serveRecordings(live, url));
+      },
+    });
+    renderPage();
+    await vi.waitFor(() => expect(listRequests()).toHaveLength(3));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const ids = recordingRows().map((row) => row.getAttribute("data-testid"));
+    expect(ids).toEqual(["recording-7", "recording-6", "recording-5", "recording-4", "recording-3", "recording-2", "recording-1"]);
+    expect(listRequests()).toHaveLength(3);
+  });
+
+  it("lists a recording once when a page repeats it", async () => {
+    mockFetchWith(seven, {
+      route: (url) => {
+        if (url.pathname !== "/api/v1/operations") return undefined;
+        const repeated = url.searchParams.has("after") ? [seven[4], seven[0]] : [seven[6], seven[5], seven[4]];
+        return Promise.resolve(jsonResponse(repeated.map(rawRecording), {
+          "X-Total-Count": "4",
+          ...(url.searchParams.has("after") ? {} : { "X-Next-Cursor": "next" }),
+        }));
+      },
+    });
+    renderPage();
+    await vi.waitFor(() => expect(recordingRows()).toHaveLength(4));
+    expect(recordingRows().map((row) => row.getAttribute("data-testid"))).toEqual(
+      ["recording-7", "recording-6", "recording-5", "recording-1"]);
   });
 
   it("stops loading more after a failed page until the list reloads", async () => {
     mockFetchWith(seven, {
       route: (url) => {
         if (url.pathname !== "/api/v1/operations") return undefined;
-        return Promise.resolve(url.searchParams.get("offset") === "0" ? smallPage(url) : failedResponse());
+        return Promise.resolve(url.searchParams.has("after") ? failedResponse() : smallPage(url));
       },
     });
     renderPage();
@@ -1858,7 +1914,7 @@ describe("RecordingSelector (server paging)", () => {
     pending[5].answer(true);
     pending[6].answer();
     await vi.waitFor(() => expect(pending).toHaveLength(8), { timeout: 2000 });
-    expect(pending[7].url.searchParams.get("offset")).toBe("3");
+    expect(pending[7].url.searchParams.get("after")).not.toBeNull();
     expect(screen.queryByTestId("loading-more")).not.toBeNull();
   });
 });

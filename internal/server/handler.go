@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/OCAP2/web/internal/ingestion"
 	"github.com/OCAP2/web/internal/maptool"
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/go-fuego/fuego"
@@ -200,7 +201,8 @@ func NewHandler(
 	viewer := fuego.Group(g, "")
 	fuego.Use(viewer, hdlr.requireViewer)
 	fuego.Get(viewer, "/api/v1/operations", hdlr.GetOperations, fuego.OptionTags("Recordings"),
-		fuego.OptionResponseHeader("X-Total-Count", "Recordings matching the filter, ignoring limit and offset"))
+		fuego.OptionResponseHeader("X-Total-Count", "Recordings matching the filter, ignoring limit, offset and after"),
+		fuego.OptionResponseHeader("X-Next-Cursor", "The after of the next page; absent on the last"))
 	fuego.Get(viewer, "/api/v1/operations/summary", hdlr.GetOperationsSummary, fuego.OptionTags("Recordings"))
 	fuego.Get(viewer, "/api/v1/operations/{id}", hdlr.GetOperation, fuego.OptionTags("Recordings"))
 	fuego.Get(viewer, "/api/v1/operations/{id}/marker-blacklist", hdlr.GetMarkerBlacklist, fuego.OptionTags("Recordings"))
@@ -312,7 +314,8 @@ func (*Handler) cacheControl(duration time.Duration) func(http.Handler) http.Han
 }
 
 // GetOperations lists the recordings matching the query, one page of them when
-// limit is set. X-Total-Count carries the number of matches across all pages.
+// limit is set. X-Total-Count carries the number of matches across all pages,
+// and X-Next-Cursor, on a full page, the after that continues behind it.
 func (h *Handler) GetOperations(c fuego.Context[any, Filter]) ([]Operation, error) {
 	ctx := c.Context()
 	filter, err := h.operationFilter(c)
@@ -327,6 +330,9 @@ func (h *Handler) GetOperations(c fuego.Context[any, Filter]) ([]Operation, erro
 		}
 	}
 	ops, err := h.repoOperation.Select(ctx, filter)
+	if errors.Is(err, ErrInvalidCursor) {
+		return nil, fuego.BadRequestError{Err: err, Detail: "after is not a cursor this server returned"}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -334,6 +340,9 @@ func (h *Handler) GetOperations(c fuego.Context[any, Filter]) ([]Operation, erro
 		total = len(ops)
 	}
 	c.SetHeader("X-Total-Count", strconv.Itoa(total))
+	if next := filter.NextCursor(ops); next != "" {
+		c.SetHeader("X-Next-Cursor", next)
+	}
 
 	return ops, nil
 }
@@ -527,6 +536,19 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 	if writeErr != nil {
 		os.Remove(tmpPath)
 		http.Error(w, writeErr.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	// Mask #login passwords before the upload is published: a replaced
+	// recording stays marked as checked until its row is written below, or
+	// for good if that fails, and is served without a check in between.
+	if _, err := redactUpload(tmpPath); err != nil {
+		os.Remove(tmpPath)
+		status := http.StatusInternalServerError
+		if errors.Is(err, ingestion.ErrUnreadableRecording) {
+			status = http.StatusBadRequest
+		}
+		http.Error(w, err.Error(), status)
 		return
 	}
 
@@ -833,6 +855,7 @@ type uploadTempFile interface {
 
 var (
 	createUploadFile     = func(p string) (uploadTempFile, error) { return os.Create(p) }
+	redactUpload         = ingestion.RedactJSONFile
 	renameUploadFile     = os.Rename
 	removeStaleUploadDir = os.RemoveAll
 )

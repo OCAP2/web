@@ -48,11 +48,18 @@ password. The addon masks it before sending, and the web masks it again on
 receipt for older addons: the command is kept and everything after it becomes
 `********`, a fixed mask that does not reveal the password's length. Both skip
 the same leading whitespace: Unicode White_Space and U+FEFF. Files stored
-before this rule, the v2 manifest with its precompressed sidecars and the v1
-JSON, are masked in place before the server first serves any of them, and
-swept once at startup; `chat_redaction_revision` marks a recording as done.
-Conversion carries chat into v1 protobuf as JSON in the event message, masked
-too, and playback masks again. The v1 JSON chat entry is `[frame, "chat",
+before this rule are masked in place before the server first serves any of
+them, and swept once at startup: the v2 manifest and each precompressed sidecar
+that differs from it, since a sidecar can be requested by name, and the v1 JSON
+under both `.json.gz` and `.json`. JSON chat is matched as decoded, since a
+writer may spell letters as `\u` escapes. `chat_redaction_revision` marks a
+recording once every one of these files is clean; a JSON the server cannot
+read is not marked and not served. A sidecar is removed before its artifact is
+replaced, so a failure part way leaves none of the old bytes. An upload is
+masked before it is published, because a replaced recording keeps its mark
+until the new row is written, and an upload that is not a JSON object is
+refused. Conversion carries chat into v1 protobuf as JSON in the event
+message, masked too, and playback masks again. The v1 JSON chat entry is `[frame, "chat",
 message, fromName, channel]`; copies written earlier end at the message.
 
 Each accepted mission gets one unique storage key, used for its database row,

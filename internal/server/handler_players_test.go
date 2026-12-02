@@ -70,6 +70,29 @@ func TestGetOperationsPaging(t *testing.T) {
 		assert.Equal(t, "3", c.Header("X-Total-Count"))
 	})
 
+	t.Run("a full page carries the cursor of the next", func(t *testing.T) {
+		c := listContext(map[string]string{"sort": "date", "dir": "desc", "limit": "2"})
+		ops, err := h.GetOperations(c)
+		require.NoError(t, err)
+		require.Len(t, ops, 2)
+		next := c.Header("X-Next-Cursor")
+		require.NotEmpty(t, next)
+
+		c = listContext(map[string]string{"sort": "date", "dir": "desc", "limit": "2", "after": next})
+		ops, err = h.GetOperations(c)
+		require.NoError(t, err)
+		require.Len(t, ops, 1)
+		assert.Equal(t, "one", ops[0].Filename)
+		assert.Equal(t, "3", c.Header("X-Total-Count"), "the total counts every page")
+		assert.Empty(t, c.Header("X-Next-Cursor"), "the last page has none")
+	})
+
+	t.Run("an after that is no cursor is a bad request", func(t *testing.T) {
+		_, err := h.GetOperations(listContext(map[string]string{"limit": "2", "after": "not a cursor"}))
+		var bad fuego.BadRequestError
+		require.ErrorAs(t, err, &bad)
+	})
+
 	t.Run("worlds may repeat and be comma-separated", func(t *testing.T) {
 		c := listContext(map[string]string{"world": "altis, ,"})
 		c.UrlValues.Add("world", "STRATIS")

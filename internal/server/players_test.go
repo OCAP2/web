@@ -2,7 +2,9 @@ package server
 
 import (
 	"database/sql"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -288,9 +290,243 @@ func TestPlayerIndexKeepsEveryNameOfARecording(t *testing.T) {
 	assert.Equal(t, first, ops[0].ID)
 }
 
+// Recordings of the same date, as streamed ones with a calendar date are, are
+// ordered by id: search and the profile both name the player as in the later.
+func TestPlayerSearchAndProfileAgreeOnSameDayRecordings(t *testing.T) {
+	// Indexed in either order, so the order rows are stored in cannot decide.
+	for name, olderFirst := range map[string]bool{"older indexed first": true, "newer indexed first": false} {
+		t.Run(name, func(t *testing.T) {
+			repo := newPlayersRepo(t)
+			ctx := t.Context()
+			const uid = "76561190000000001"
+			older := storePlayerOp(t, repo, "older", "Older", "altis", "2026-03-01")
+			newer := storePlayerOp(t, repo, "newer", "Newer", "altis", "2026-03-01")
+			index := []func(){
+				func() {
+					require.NoError(t, repo.ReplaceOperationPlayers(ctx, older, []OperationPlayer{{UID: uid, Name: "Old"}}))
+				},
+				func() {
+					require.NoError(t, repo.ReplaceOperationPlayers(ctx, newer, []OperationPlayer{{UID: uid, Name: "New"}}))
+				},
+			}
+			if !olderFirst {
+				index[0], index[1] = index[1], index[0]
+			}
+			index[0]()
+			index[1]()
+
+			found, err := repo.SearchPlayers(ctx, "", 10)
+			require.NoError(t, err)
+			require.Len(t, found, 1)
+			profile, err := repo.GetPlayerProfile(ctx, uid, "")
+			require.NoError(t, err)
+			assert.Equal(t, "New", found[0].Name)
+			assert.Equal(t, profile.Name, found[0].Name)
+			assert.Equal(t, profile.LastPlayed, found[0].LastPlayed)
+			assert.Equal(t, []string{"Old"}, profile.Aliases)
+		})
+	}
+}
+
+// A job that read a recording before it was deleted or replaced finishes
+// after: its players must not become searchable under a recording that is
+// gone, and the replacement keeps only its own.
+func TestStalePlayerIndexJobWritesNothing(t *testing.T) {
+	ctx := t.Context()
+	stale := []OperationPlayer{{UID: "76561190000000001", Name: "Nosey", OtherNames: []string{"Raven"}}}
+
+	t.Run("after deletion", func(t *testing.T) {
+		repo := newPlayersRepo(t)
+		survivor := storePlayerOp(t, repo, "survivor", "Survivor", "altis", "2026-01-01")
+		require.NoError(t, repo.ReplaceOperationPlayers(ctx, survivor, []OperationPlayer{{UID: "76561190000000001", Name: "Nosey"}}))
+		deleted := storePlayerOp(t, repo, "deleted", "Deleted", "altis", "2026-01-02")
+		require.NoError(t, repo.Delete(ctx, deleted))
+
+		assert.ErrorIs(t, repo.ReplaceOperationPlayers(ctx, deleted, stale), ErrNotFound)
+		found, err := repo.SearchPlayers(ctx, "raven", 10)
+		require.NoError(t, err)
+		assert.Empty(t, found, "a name from the deleted recording finds no one")
+		var n int
+		require.NoError(t, repo.db.QueryRow(`SELECT COUNT(*) FROM operation_player_names WHERE operation_id = ?`, deleted).Scan(&n))
+		assert.Zero(t, n)
+	})
+
+	t.Run("after replacement", func(t *testing.T) {
+		repo := newPlayersRepo(t)
+		old := storePlayerOp(t, repo, "replaced", "Replaced", "altis", "2026-01-01")
+		replacement := &Operation{WorldName: "altis", MissionName: "Replacement", Filename: "replaced", Date: "2026-01-02"}
+		require.NoError(t, repo.StoreReplacingByFilename(ctx, replacement))
+		require.NotEqual(t, old, replacement.ID)
+		require.NoError(t, repo.ReplaceOperationPlayers(ctx, replacement.ID, []OperationPlayer{{UID: "76561190000000002", Name: "Ghost"}}))
+
+		assert.ErrorIs(t, repo.ReplaceOperationPlayers(ctx, old, stale), ErrNotFound)
+		found, err := repo.SearchPlayers(ctx, "", 10)
+		require.NoError(t, err)
+		require.Len(t, found, 1)
+		assert.Equal(t, "Ghost", found[0].Name, "only the replacement's players are indexed")
+	})
+}
+
+// The recording search matches in any case in every script, as the list did
+// when it filtered in the browser, before counting and paging.
+func TestRecordingSearchFoldsEveryScript(t *testing.T) {
+	repo := newPlayersRepo(t)
+	ctx := t.Context()
+	storePlayerOp(t, repo, "evac", "Évacuation de Kavala", "altis", "2026-01-01")
+	storePlayerOp(t, repo, "op", "ОПЕРАЦИЯ Гроза", "chernarus", "2026-01-02")
+	storePlayerOp(t, repo, "plain", "Plain", "stratis", "2026-01-03")
+	for query, want := range map[string]string{
+		"évac":       "evac",
+		"ÉVACUATION": "evac",
+		"операция":   "op",
+		"гроза":      "op",
+		"CHERNARUS":  "op",
+		"100%":       "",
+		"_":          "",
+	} {
+		filter := Filter{Query: query, Limit: 10}
+		ops, err := repo.Select(ctx, filter)
+		require.NoError(t, err)
+		count, err := repo.Count(ctx, filter)
+		require.NoError(t, err)
+		if want == "" {
+			assert.Empty(t, ops, query)
+			assert.Zero(t, count, query)
+			continue
+		}
+		require.Len(t, ops, 1, query)
+		assert.Equal(t, want, ops[0].Filename, query)
+		assert.Equal(t, 1, count, query)
+	}
+}
+
+// pageThrough reads every page of filter, Limit at a time, by cursor, calling
+// between before each page after the first.
+func pageThrough(t *testing.T, repo *RepoOperation, filter Filter, between func(page int)) []string {
+	t.Helper()
+	var names []string
+	for page := 0; ; page++ {
+		if page > 0 && between != nil {
+			between(page)
+		}
+		ops, err := repo.Select(t.Context(), filter)
+		require.NoError(t, err)
+		for _, op := range ops {
+			names = append(names, op.Filename)
+		}
+		if filter.After = filter.NextCursor(ops); filter.After == "" {
+			return names
+		}
+		require.Less(t, page, 50, "paging ends")
+	}
+}
+
+// Pages continue behind the last recording of the one before, by its place in
+// the order, not by a count: a recording added or deleted between two pages
+// neither repeats one nor skips one.
+func TestRecordingPagesSurviveChangesBetweenThem(t *testing.T) {
+	ctx := t.Context()
+	store := func(t *testing.T, repo *RepoOperation, filename, date string) int64 {
+		t.Helper()
+		op := &Operation{WorldName: "altis", MissionName: filename, Filename: filename, Date: date}
+		require.NoError(t, repo.Store(ctx, op))
+		return op.ID
+	}
+	seed := func(t *testing.T) (*RepoOperation, map[string]int64) {
+		repo := newPlayersRepo(t)
+		ids := map[string]int64{}
+		for i, name := range []string{"r1", "r2", "r3", "r4"} {
+			ids[name] = store(t, repo, name, fmt.Sprintf("2026-01-0%d", i+1))
+		}
+		return repo, ids
+	}
+	newestFirst := Filter{Sort: "date", Dir: "desc", Limit: 2}
+
+	t.Run("an insertion before the cursor repeats nothing", func(t *testing.T) {
+		repo, _ := seed(t)
+		got := pageThrough(t, repo, newestFirst, func(page int) {
+			store(t, repo, fmt.Sprintf("new%d", page), "2026-01-05")
+		})
+		assert.Equal(t, []string{"r4", "r3", "r2", "r1"}, got)
+	})
+
+	t.Run("a deletion before the cursor skips nothing", func(t *testing.T) {
+		repo, ids := seed(t)
+		got := pageThrough(t, repo, newestFirst, func(page int) {
+			if page == 1 {
+				require.NoError(t, repo.Delete(ctx, ids["r4"]))
+			}
+		})
+		assert.Equal(t, []string{"r4", "r3", "r2", "r1"}, got)
+	})
+
+	t.Run("the recording the cursor names may be gone", func(t *testing.T) {
+		repo, ids := seed(t)
+		got := pageThrough(t, repo, newestFirst, func(page int) {
+			if page == 1 {
+				require.NoError(t, repo.Delete(ctx, ids["r3"]))
+			}
+		})
+		assert.Equal(t, []string{"r4", "r3", "r2", "r1"}, got)
+	})
+}
+
+// Every order pages through to exactly the unpaged list, ties and all: equal
+// names in another case, equal durations, equal dates and a date julianday
+// cannot read.
+func TestRecordingPagesMatchTheUnpagedListInEveryOrder(t *testing.T) {
+	repo := newPlayersRepo(t)
+	for i, op := range []*Operation{
+		{MissionName: "alpha", MissionDuration: 60, Date: "2026-01-02"},
+		{MissionName: "Alpha", MissionDuration: 30, Date: "2026-01-02"},
+		{MissionName: "BETA", MissionDuration: 60, Date: "2026-01-01T23:00:00-02:00"},
+		{MissionName: "beta", MissionDuration: 90.5, Date: "2026-13-01"},
+		{MissionName: "Évac", MissionDuration: 30, Date: "2026-01-03"},
+		{MissionName: "gamma", MissionDuration: 0, Date: "2026-99-99"},
+	} {
+		op.WorldName, op.Filename = "altis", fmt.Sprintf("op%d", i+1)
+		require.NoError(t, repo.Store(t.Context(), op))
+	}
+	for _, sort := range []string{"", "date", "name", "duration"} {
+		for _, dir := range []string{"asc", "desc"} {
+			filter := Filter{Sort: sort, Dir: dir}
+			ops, err := repo.Select(t.Context(), filter)
+			require.NoError(t, err)
+			var want []string
+			for _, op := range ops {
+				want = append(want, op.Filename)
+			}
+			require.Len(t, want, 6)
+			for _, limit := range []int{1, 2, 4} {
+				filter.Limit = limit
+				assert.Equal(t, want, pageThrough(t, repo, filter, nil), "sort %q %s by %d", sort, dir, limit)
+			}
+		}
+	}
+}
+
+func TestPageCursors(t *testing.T) {
+	ops := []Operation{{ID: 7, Date: "2026-01-01", MissionName: "Op", MissionDuration: 1.5}}
+	assert.Empty(t, Filter{}.NextCursor(ops), "an unpaged list has no next page")
+	assert.Empty(t, Filter{Limit: 2}.NextCursor(ops), "nor does a page short of its limit")
+
+	for sort, value := range map[string]any{"": nil, "date": "2026-01-01", "name": "Op", "duration": 1.5} {
+		cursor, err := decodeCursor(Filter{Sort: sort, Limit: 1}.NextCursor(ops))
+		require.NoError(t, err)
+		assert.Equal(t, pageCursor{Value: value, ID: 7}, cursor, sort)
+	}
+
+	for _, bad := range []string{"%%%", base64.RawURLEncoding.EncodeToString([]byte("not json"))} {
+		_, err := decodeCursor(bad)
+		assert.ErrorIs(t, err, ErrInvalidCursor)
+		_, err = newPlayersRepo(t).Select(t.Context(), Filter{After: bad})
+		assert.ErrorIs(t, err, ErrInvalidCursor)
+	}
+}
+
 func TestOperationPlayerAddName(t *testing.T) {
 	p := OperationPlayer{Name: "Nosey"}
-	for _, name := range []string{"nosey", " Raven ", "RAVEN", "Ghost"} {
+	for _, name := range []string{"nosey", " Raven ", "RAVEN", "  ", "Ghost"} {
 		p.AddName(name)
 	}
 	assert.Equal(t, []string{"Raven", "Ghost"}, p.OtherNames)

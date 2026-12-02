@@ -66,6 +66,7 @@ func (h *Handler) operationFilter(c fuego.Context[any, Filter]) (Filter, error) 
 		PlayerUID: strings.TrimSpace(c.QueryParam("playerUid")),
 		Sort:      c.QueryParam("sort"),
 		Dir:       c.QueryParam("dir"),
+		After:     c.QueryParam("after"),
 	}
 	for _, value := range c.QueryParamArr("world") {
 		for _, world := range strings.Split(value, ",") {
@@ -74,7 +75,7 @@ func (h *Handler) operationFilter(c fuego.Context[any, Filter]) (Filter, error) 
 			}
 		}
 	}
-	if _, ok := operationSortColumns[f.Sort]; f.Sort != "" && !ok {
+	if _, ok := operationSorts[f.Sort]; f.Sort != "" && !ok {
 		return f, errors.New("sort must be date, name or duration")
 	}
 	if f.Dir != "" && f.Dir != "asc" && f.Dir != "desc" {

@@ -106,14 +106,51 @@ func WriteArtifact(path string, data []byte) error {
 }
 
 // ReplaceArtifact replaces an artifact that may already be served, and its
-// precompressed sidecars. The raw file is renamed into place, so a request
-// reads the old bytes or the new ones; a sidecar older than it is never
-// served (see the server's servePrecompressed), so none outlives the change.
+// precompressed sidecars. The old sidecars go first: a sidecar can be asked
+// for by name, so none may outlive the bytes it was made from, even when a
+// later step fails. The raw file is then renamed into place, so a request
+// reads the old bytes or the new ones, and the sidecars are written again.
 func ReplaceArtifact(path string, data []byte) error {
+	if err := removeSidecars(path); err != nil {
+		return err
+	}
 	if err := writeFileAtomic(path, data); err != nil {
 		return err
 	}
 	return WriteSidecars(path, data)
+}
+
+// SidecarsMatch reports whether every precompressed sidecar of path that
+// exists decodes to data. One that does not decode does not match.
+func SidecarsMatch(path string, data []byte) (bool, error) {
+	for _, encoding := range PrecompressEncodings {
+		encoded, err := os.ReadFile(path + PrecompressSuffix[encoding])
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		decoded, err := decompress(encoding, encoded)
+		if err != nil || !bytes.Equal(decoded, data) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// decompress decodes a sidecar written with one of PrecompressEncodings.
+func decompress(encoding string, data []byte) ([]byte, error) {
+	if encoding == EncodingZstd {
+		dec, _ := zstd.NewReader(nil) // fails only on invalid options; none are given
+		defer dec.Close()
+		return dec.DecodeAll(data, nil)
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	return io.ReadAll(zr)
 }
 
 // WriteSidecars writes just the precompressed variants of an artifact whose raw

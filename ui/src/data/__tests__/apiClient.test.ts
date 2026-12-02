@@ -527,7 +527,16 @@ describe("ApiClient", () => {
       const url = (fetch as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
       expect(url).toBe("/aar/api/v1/operations?q=op&tag=TvT&tagExact=COOP&world=altis&world=stratis&player=Nosey&playerUid=76561190000000001&sort=name&dir=desc&limit=50&offset=100");
       expect(page.total).toBe(42);
+      expect(page.next).toBeNull();
       expect(page.recordings).toEqual([expect.objectContaining({ id: "7", missionName: "Op Paged", worldName: "altis" })]);
+    });
+
+    it("continues after a cursor and reads the next one", async () => {
+      mockPage([raw], { "X-Total-Count": "42", "X-Next-Cursor": "cursor-2" });
+      const page = await new ApiClient().getRecordingsPage({ limit: 1, after: "cursor-1" });
+      const url = (fetch as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
+      expect(url).toBe("/api/v1/operations?limit=1&after=cursor-1");
+      expect(page.next).toBe("cursor-2");
     });
 
     it("sends only the page when no filter is set", async () => {
@@ -541,7 +550,9 @@ describe("ApiClient", () => {
       mockPage([raw, raw], {});
       expect((await new ApiClient().getRecordingsPage({ limit: 10, offset: 5 })).total).toBe(7);
       mockPage([raw]);
-      expect((await new ApiClient().getRecordingsPage({ limit: 10, offset: 0 })).total).toBe(1);
+      const page = await new ApiClient().getRecordingsPage({ limit: 10 });
+      expect(page.total).toBe(1);
+      expect(page.next).toBeNull();
     });
 
     it("redirects to login on 401", async () => {
