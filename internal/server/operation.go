@@ -544,12 +544,15 @@ func (r *RepoOperation) streamSegments(ctx context.Context, where string, missio
 // isInvalidStorageName reports whether name is unsafe to use as a recording's
 // on-disk storage key. Names like "", ".", ".." or any containing a path
 // separator make filepath.Join(dataDir, name) resolve to the data directory
-// itself or its parent — catastrophic for os.RemoveAll. Such names must be
-// rejected before any file operation keyed on the filename.
+// itself or its parent — catastrophic for os.RemoveAll. Windows drops dots and
+// spaces from the end of a path element, so "..." names the data directory
+// there too. The upload staging area is no recording's either, in any case.
+// Such names must be rejected before any file operation keyed on the filename.
 func isInvalidStorageName(name string) bool {
-	return strings.TrimSpace(name) == "" ||
-		name == "." || name == ".." ||
-		strings.ContainsAny(name, `/\`)
+	trimmed := strings.TrimRight(name, ". ")
+	return strings.TrimSpace(name) == "" || trimmed == "" ||
+		strings.ContainsAny(name, `/\`) ||
+		strings.EqualFold(trimmed, uploadStagingDir)
 }
 
 // decodeFilename returns the URL-decoded form of name if it contains percent

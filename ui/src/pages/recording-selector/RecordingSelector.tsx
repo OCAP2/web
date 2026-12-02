@@ -10,7 +10,7 @@ import { useAuth } from "../../hooks/useAuth";
 import { useClickOutside } from "../../hooks/useClickOutside";
 import { LOCALES } from "../../i18n/i18n";
 import { LOCALE_LABELS } from "./constants";
-import { GlobeIcon, UsersIcon, CrosshairIcon, ChevronDownIcon, UploadIcon, SearchIcon, TagIcon, MapIcon, XIcon, GitHubIcon, ExternalLinkIcon, HeartIcon, AlertTriangleIcon, BookOpenIcon, ShieldCheckIcon } from "../../components/Icons";
+import { GlobeIcon, UsersIcon, CrosshairIcon, ChevronDownIcon, UploadIcon, SearchIcon, TagIcon, MapIcon, XIcon, GitHubIcon, ExternalLinkIcon, HeartIcon, AlertTriangleIcon, BookOpenIcon, ShieldCheckIcon, RefreshCwIcon } from "../../components/Icons";
 import { AuthBadge } from "../../components/AuthBadge";
 import { getMapColor, isRecordingReady, stripRecordingExtension } from "./helpers";
 import { StatPill, TagBadge, SortHeader } from "./components";
@@ -79,8 +79,8 @@ export function RecordingSelector(): JSX.Element {
   // recording added or deleted meanwhile neither repeats nor skips one.
   const [nextPage, setNextPage] = createSignal<string | null>(null);
   const [loadingMore, setLoadingMore] = createSignal(false);
-  // A failed next page stops loading more until the list is reloaded, rather
-  // than retrying on every render.
+  // A failed next page stops loading more, rather than retrying on every
+  // render, until the reader retries it or the list is reloaded.
   const [pageFailed, setPageFailed] = createSignal(false);
   // The search as sent to the server, once typing pauses.
   const [query, setQuery] = createSignal("");
@@ -138,9 +138,14 @@ export function RecordingSelector(): JSX.Element {
     });
   };
 
+  // Loads the page after the last one loaded, from the same cursor when it
+  // retries a page that failed.
   const loadMore = async () => {
     const generation = pageGeneration;
-    setLoadingMore(true);
+    batch(() => {
+      setLoadingMore(true);
+      setPageFailed(false);
+    });
     try {
       const page = await api.getRecordingsPage(pageQuery(nextPage()));
       if (generation === pageGeneration) {
@@ -679,6 +684,15 @@ export function RecordingSelector(): JSX.Element {
               </div>
               <Show when={loadingMore()}>
                 <div class={styles.loadingMore} data-testid="loading-more">{t("loading_more")}</div>
+              </Show>
+              <Show when={pageFailed()}>
+                <div class={styles.loadMoreFailed} role="alert" data-testid="load-more-failed">
+                  <AlertTriangleIcon />
+                  <span>{t("load_more_failed")}</span>
+                  <button type="button" class={styles.retryButton} onClick={() => void loadMore()}>
+                    <RefreshCwIcon /> {t("retry")}
+                  </button>
+                </div>
               </Show>
             </div>
 

@@ -339,6 +339,35 @@
   color: var(--text-dim);
 }
 
+.loadMoreFailed {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 12px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--accent-danger);
+}
+
+.retryButton {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: none;
+  background: color-mix(in srgb, var(--accent-danger) 10%, transparent);
+  color: var(--accent-danger);
+  font-size: var(--font-size-sm);
+  font-family: var(--font-mono);
+  cursor: pointer;
+}
+
+.retryButton:hover {
+  filter: brightness(1.1);
+}
+
 .searchIcon {
   position: absolute;
   left: 12px;

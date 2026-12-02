@@ -3,7 +3,6 @@ package ingestion
 import (
 	"bufio"
 	"compress/gzip"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -201,11 +200,7 @@ func writeMaskedJSON(path string) (tmpPath string, changed bool, err error) {
 		gz = gzip.NewWriter(tmp)
 		sink = gz
 	}
-	buffered := bufio.NewWriter(sink)
-	changed, err = maskJSONChat(src, buffered)
-	if err == nil && changed {
-		err = buffered.Flush()
-	}
+	changed, err = maskJSONChat(src, sink)
 	if err == nil && changed && gz != nil {
 		err = gz.Close()
 	}
@@ -225,100 +220,4 @@ func replaceFile(tmpPath, path string) error {
 		return err
 	}
 	return os.Rename(tmpPath, path)
-}
-
-// maskJSONChat copies a v1 recording from r to w with the passwords of #login
-// chat commands masked, and reports whether there were any. Every other value
-// is copied as it was read; only a changed chat event is re-encoded.
-func maskJSONChat(r io.Reader, w io.Writer) (bool, error) {
-	dec := json.NewDecoder(r)
-	out := &stickyWriter{w: w}
-	if err := expectDelim(dec, '{'); err != nil {
-		return false, err
-	}
-	out.write([]byte("{"))
-	changed := false
-	for i := 0; dec.More(); i++ {
-		key, err := dec.Token()
-		if err != nil {
-			return false, err
-		}
-		var value json.RawMessage
-		if err := dec.Decode(&value); err != nil {
-			return false, err
-		}
-		if key == "events" {
-			var masked bool
-			value, masked = maskChatEvents(value)
-			changed = changed || masked
-		}
-		if i > 0 {
-			out.write([]byte(","))
-		}
-		name, _ := json.Marshal(key) // a decoded key always encodes
-		out.write(append(name, ':'))
-		out.write(value)
-	}
-	if err := expectDelim(dec, '}'); err != nil {
-		return false, err
-	}
-	out.write([]byte("}"))
-	return changed, out.err
-}
-
-// maskChatEvents masks the message of each [frame, "chat", message, ...] event
-// in a v1 events array. Anything that is not such an array is left as it is.
-func maskChatEvents(raw json.RawMessage) (json.RawMessage, bool) {
-	var events []json.RawMessage
-	if json.Unmarshal(raw, &events) != nil {
-		return raw, false
-	}
-	changed := false
-	for i, event := range events {
-		var fields []json.RawMessage
-		var kind, message string
-		if json.Unmarshal(event, &fields) != nil || len(fields) < 3 ||
-			json.Unmarshal(fields[1], &kind) != nil || kind != "chat" ||
-			json.Unmarshal(fields[2], &message) != nil {
-			continue
-		}
-		masked := redact.LoginCommand(message)
-		if masked == message {
-			continue
-		}
-		// Values decoded from valid JSON encode again without error.
-		fields[2], _ = json.Marshal(masked)
-		events[i], _ = json.Marshal(fields)
-		changed = true
-	}
-	if !changed {
-		return raw, false
-	}
-	masked, _ := json.Marshal(events)
-	return masked, true
-}
-
-// expectDelim reads the next token and checks it is the delimiter want.
-func expectDelim(dec *json.Decoder, want json.Delim) error {
-	tok, err := dec.Token()
-	if err != nil {
-		return err
-	}
-	if delim, ok := tok.(json.Delim); !ok || delim != want {
-		return fmt.Errorf("expected %q, found %v", want, tok)
-	}
-	return nil
-}
-
-// stickyWriter keeps the first write error and skips every write after it, so
-// a sequence of writes is checked once at the end.
-type stickyWriter struct {
-	w   io.Writer
-	err error
-}
-
-func (s *stickyWriter) write(data []byte) {
-	if s.err == nil {
-		_, s.err = s.w.Write(data)
-	}
 }

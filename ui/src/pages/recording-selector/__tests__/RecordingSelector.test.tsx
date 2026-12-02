@@ -1858,7 +1858,7 @@ describe("RecordingSelector (server paging)", () => {
       ["recording-7", "recording-6", "recording-5", "recording-1"]);
   });
 
-  it("stops loading more after a failed page until the list reloads", async () => {
+  it("stops loading more after a failed page, and says so, until the list reloads", async () => {
     mockFetchWith(seven, {
       route: (url) => {
         if (url.pathname !== "/api/v1/operations") return undefined;
@@ -1870,9 +1870,60 @@ describe("RecordingSelector (server paging)", () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(recordingRows()).toHaveLength(3);
     expect(listRequests()).toHaveLength(2);
+    expect(screen.getByRole("alert").textContent).toContain("Could not load more recordings.");
 
     fireEvent.click(screen.getByRole("button", { name: "Name" }));
     await vi.waitFor(() => expect(listRequests()).toHaveLength(4));
+  });
+
+  it("retries a failed page from where the list stopped", async () => {
+    let failed = false;
+    let answerRetry: (() => void) | undefined;
+    mockFetchWith(seven, {
+      route: (url) => {
+        if (url.pathname !== "/api/v1/operations") return undefined;
+        if (!url.searchParams.has("after")) return Promise.resolve(smallPage(url));
+        if (!failed) {
+          failed = true;
+          return Promise.resolve(failedResponse());
+        }
+        if (!answerRetry) {
+          return new Promise<Response>((resolve) => { answerRetry = () => resolve(smallPage(url)); });
+        }
+        return Promise.resolve(smallPage(url));
+      },
+    });
+    renderPage();
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    expect(recordingRows()).toHaveLength(3);
+    const failedCursor = listRequests()[1].searchParams.get("after");
+    expect(failedCursor).not.toBeNull();
+
+    fireEvent.click(retry);
+    await vi.waitFor(() => expect(listRequests()).toHaveLength(3));
+    expect(listRequests()[2].searchParams.get("after")).toBe(failedCursor);
+    expect(screen.queryByTestId("load-more-failed")).toBeNull();
+    expect(screen.getByTestId("loading-more")).toBeDefined();
+
+    answerRetry!();
+    await vi.waitFor(() => expect(recordingRows()).toHaveLength(7));
+    expect(screen.getByText(/7 of 7 recordings/)).toBeDefined();
+    expect(screen.queryByTestId("load-more-failed")).toBeNull();
+  });
+
+  it("offers the retry again when it fails too", async () => {
+    mockFetchWith(seven, {
+      route: (url) => {
+        if (url.pathname !== "/api/v1/operations") return undefined;
+        return Promise.resolve(url.searchParams.has("after") ? failedResponse() : smallPage(url));
+      },
+    });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    await vi.waitFor(() => expect(listRequests()).toHaveLength(3));
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeDefined();
+    expect(recordingRows()).toHaveLength(3);
+    expect(listRequests()[2].searchParams.get("after")).toBe(listRequests()[1].searchParams.get("after"));
   });
 
   it("drops pages answered after the filters changed", async () => {

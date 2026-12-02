@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"hash/fnv"
 	"log/slog"
 	"path"
 	"strings"
@@ -25,13 +26,12 @@ type ChatRedactor struct {
 	dataDir string
 	redact  func(dataDir, filename string) (bool, error)
 
-	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	locks [64]sync.Mutex
 }
 
 // NewChatRedactor returns a redactor for the recordings in dataDir.
 func NewChatRedactor(repo *RepoOperation, dataDir string) *ChatRedactor {
-	return &ChatRedactor{repo: repo, dataDir: dataDir, redact: ingestion.RedactStoredChat, locks: map[string]*sync.Mutex{}}
+	return &ChatRedactor{repo: repo, dataDir: dataDir, redact: ingestion.RedactStoredChat}
 }
 
 // WithChatRedactor sets the redactor GetData runs before serving a recording.
@@ -43,21 +43,18 @@ func WithChatRedactor(redactor *ChatRedactor) HandlerOption {
 }
 
 // lock returns the lock of one recording, so concurrent requests mask its
-// files once and none is served while that happens.
+// files once and none is served while that happens. Recordings share a fixed
+// set of locks, so the names requests ask for cannot grow it.
 func (c *ChatRedactor) lock(filename string) *sync.Mutex {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	l := c.locks[filename]
-	if l == nil {
-		l = &sync.Mutex{}
-		c.locks[filename] = l
-	}
-	return l
+	hash := fnv.New32a()
+	hash.Write([]byte(filename))
+	return &c.locks[hash.Sum32()%uint32(len(c.locks))]
 }
 
 // Ensure masks the #login passwords in a recording's files unless it is
-// marked as done. A file without a database row is masked each time; there is
-// nowhere to mark it.
+// marked as done. A name no recording has is ErrNotFound, and nothing is read
+// or written by it: on a disk that ignores case it may be another spelling of
+// a stored recording, which a rewrite by that name would rename.
 func (c *ChatRedactor) Ensure(ctx context.Context, filename string) error {
 	l := c.lock(filename)
 	l.Lock()
@@ -66,6 +63,9 @@ func (c *ChatRedactor) Ensure(ctx context.Context, filename string) error {
 	revision, found, err := c.repo.ChatRedactionRevision(ctx, filename)
 	if err != nil {
 		return err
+	}
+	if !found {
+		return ErrNotFound
 	}
 	if revision >= CurrentChatRedactionRevision {
 		return nil
@@ -76,9 +76,6 @@ func (c *ChatRedactor) Ensure(ctx context.Context, filename string) error {
 	}
 	if changed {
 		slog.Info("masked #login passwords in a stored recording", "filename", filename)
-	}
-	if !found {
-		return nil
 	}
 	return c.repo.MarkChatRedacted(ctx, filename, CurrentChatRedactionRevision)
 }
@@ -103,22 +100,33 @@ func (c *ChatRedactor) Backfill(ctx context.Context) {
 
 // chatRecording returns the recording a data path belongs to when the file
 // can hold chat: a v1 JSON at the top level, or the manifest of a recording's
-// directory, with its precompressed sidecars. Chunks hold no chat.
+// directory, with its precompressed sidecars. Chunks hold no chat. Names are
+// matched as a disk may open them: in any case, and, at the end of a file
+// name, with the dots and spaces Windows drops.
 func chatRecording(urlPath string) (string, bool) {
 	dir, base := path.Split(strings.TrimPrefix(urlPath, "/"))
+	base = strings.TrimRight(base, ". ")
 	if dir == "" {
 		for _, ext := range []string{".json.gz", ".json"} {
-			if name, ok := strings.CutSuffix(base, ext); ok && name != "" {
+			if name, found := cutSuffixFold(base, ext); found && name != "" {
 				return name, true
 			}
 		}
 		return "", false
 	}
 	dir = strings.TrimSuffix(dir, "/")
-	if !strings.Contains(dir, "/") && strings.HasPrefix(base, "manifest.") {
+	if !strings.Contains(dir, "/") && len(base) >= len("manifest.") && strings.EqualFold(base[:len("manifest.")], "manifest.") {
 		return dir, true
 	}
 	return "", false
+}
+
+// cutSuffixFold is strings.CutSuffix ignoring the case of an ASCII suffix.
+func cutSuffixFold(s, suffix string) (string, bool) {
+	if len(s) < len(suffix) || !strings.EqualFold(s[len(s)-len(suffix):], suffix) {
+		return s, false
+	}
+	return s[:len(s)-len(suffix)], true
 }
 
 // ChatRedactionRevision returns the chat redaction revision of the recording

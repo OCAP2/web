@@ -426,26 +426,3 @@ func TestReplaceFile(t *testing.T) {
 	require.NoError(t, os.WriteFile(tmp, []byte("x"), 0o600))
 	assert.Error(t, replaceFile(tmp, filepath.Join(dir, "no-such-dir", "target")), "rename into a missing directory")
 }
-
-func TestMaskJSONChatMalformed(t *testing.T) {
-	for name, input := range map[string]string{
-		"empty":            ``,
-		"not an object":    `[1]`,
-		"bad key":          `{1:2}`,
-		"bad value":        `{"a" 1}`,
-		"unterminated":     `{"a":1`,
-		"trailing garbage": `{"a":1]`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			_, err := maskJSONChat(strings.NewReader(input), io.Discard)
-			assert.Error(t, err)
-		})
-	}
-
-	changed, err := maskJSONChat(strings.NewReader(`{"events":{"not":"an array"}}`), io.Discard)
-	require.NoError(t, err)
-	assert.False(t, changed)
-
-	_, err = maskJSONChat(strings.NewReader(`{"a":1}`), &failingTemp{})
-	assert.ErrorContains(t, err, "disk full")
-}

@@ -3639,6 +3639,7 @@ export const translations: Record<string, Record<Locale, string>> = {
 
   // ─── Recording list paging ───
   loading_more: { en: "Loading more...", ru: "Загрузка...", de: "Weitere werden geladen...", cs: "Načítání dalších...", it: "Caricamento...", fr: "Chargement...", fi: "Ladataan lisää...", uk: "Завантаження..." },
+  load_more_failed: { en: "Could not load more recordings.", ru: "Не удалось загрузить остальные записи.", de: "Weitere Aufnahmen konnten nicht geladen werden.", cs: "Další záznamy se nepodařilo načíst.", it: "Impossibile caricare altre registrazioni.", fr: "Impossible de charger plus d'enregistrements.", fi: "Lisää tallenteita ei voitu ladata.", uk: "Не вдалося завантажити решту записів." },
 
   // ─── Player search and profiles ───
   players_title: { en: "Players", ru: "Игроки", de: "Spieler", cs: "Hráči", it: "Giocatori", fr: "Joueurs", fi: "Pelaajat", uk: "Гравці" },

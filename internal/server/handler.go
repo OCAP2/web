@@ -436,7 +436,7 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 	// directories. Mirror the cleanup performed by migration v11.
 	filename = decodeFilename(filename)
 
-	if isInvalidStorageName(filename) {
+	if isInvalidStorageName(filename) || inUploadStaging(h.setting.Data, filename) {
 		http.Error(w, "Invalid filename", http.StatusBadRequest)
 		return
 	}
@@ -512,8 +512,16 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 	}
 	isGzipped := header[0] == 0x1f && header[1] == 0x8b
 
-	finalPath := filepath.Join(h.setting.Data, filename+".json.gz")
-	tmpPath := finalPath + ".tmp"
+	// The upload is staged in a directory of its own that the data route never
+	// serves: until it is masked below it may hold a #login password. Only the
+	// masked file is published, by a rename over the recording.
+	stageDir, err := makeUploadStage(h.setting.Data)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	defer os.RemoveAll(stageDir)
+	tmpPath := filepath.Join(stageDir, "recording.json.gz")
 	tmpFile, err := createUploadFile(tmpPath)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -534,7 +542,6 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 		return gw.Close()
 	}()
 	if writeErr != nil {
-		os.Remove(tmpPath)
 		http.Error(w, writeErr.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -543,7 +550,6 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 	// recording stays marked as checked until its row is written below, or
 	// for good if that fails, and is served without a check in between.
 	if _, err := redactUpload(tmpPath); err != nil {
-		os.Remove(tmpPath)
 		status := http.StatusInternalServerError
 		if errors.Is(err, ingestion.ErrUnreadableRecording) {
 			status = http.StatusBadRequest
@@ -552,8 +558,7 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := renameUploadFile(tmpPath, finalPath); err != nil {
-		os.Remove(tmpPath)
+	if err := renameUploadFile(tmpPath, filepath.Join(h.setting.Data, filename+".json.gz")); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -604,12 +609,23 @@ func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// An upload waits in the staging area until it is checked, and a file is
+	// served only by the name it is stored under: no other name gets past the
+	// checks that go by name.
+	if inUploadStaging(h.setting.Data, relativePath) || !namedAsStored(h.setting.Data, relativePath) {
+		http.NotFound(w, r)
+		return
+	}
 	absolutePath := filepath.Join(h.setting.Data, relativePath)
 
 	// A recording stored before chat was masked may still hold a #login
-	// password; mask it before any of its chat leaves the server.
+	// password; mask it before any of its chat leaves the server. A file that
+	// can hold chat and belongs to no recording is not served.
 	if name, ok := chatRecording(relativePath); ok && h.chatRedactor != nil {
-		if err := h.chatRedactor.Ensure(r.Context(), name); err != nil {
+		if err := h.chatRedactor.Ensure(r.Context(), name); errors.Is(err, ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		} else if err != nil {
 			slog.Error("not serving a recording that could not be checked for #login passwords", "filename", name, "error", err)
 			http.Error(w, "recording temporarily unavailable", http.StatusServiceUnavailable)
 			return
@@ -895,6 +911,10 @@ func paramPathFromRequest(r *http.Request, param string) (string, error) {
 	urlPath, err := url.PathUnescape(r.PathValue(param))
 	if err != nil {
 		return "", fmt.Errorf("path unescape: %w", err)
+	}
+	// Windows also splits a path at a backslash, which no stored name has.
+	if strings.ContainsRune(urlPath, '\\') {
+		return "", ErrInvalidPath
 	}
 
 	// Use path.Clean (not filepath.Clean) for URL paths - URLs always use forward slashes

@@ -52,14 +52,20 @@ before this rule are masked in place before the server first serves any of
 them, and swept once at startup: the v2 manifest and each precompressed sidecar
 that differs from it, since a sidecar can be requested by name, and the v1 JSON
 under both `.json.gz` and `.json`. JSON chat is matched as decoded, since a
-writer may spell letters as `\u` escapes. `chat_redaction_revision` marks a
-recording once every one of these files is clean; a JSON the server cannot
-read is not marked and not served. A sidecar is removed before its artifact is
-replaced, so a failure part way leaves none of the old bytes. An upload is
-masked before it is published, because a replaced recording keeps its mark
-until the new row is written, and an upload that is not a JSON object is
-refused. Conversion carries chat into v1 protobuf as JSON in the event
-message, masked too, and playback masks again. The v1 JSON chat entry is `[frame, "chat",
+writer may spell letters as `\u` escapes, and the JSON is read as a stream:
+only one event is held at a time, so a long position history costs no memory.
+`chat_redaction_revision` marks a recording once every one of these files is
+clean; a JSON the server cannot read is not marked and not served, and neither
+is a file that can hold chat but belongs to no recording. A sidecar is removed
+before its artifact is replaced, so a failure part way leaves none of the old
+bytes. An upload is staged in a directory of its own under
+`.upload-staging/`, which `/data/` never serves and no recording may be named
+after, and masked there before it is published by a rename, because a replaced
+recording keeps its mark until the new row is written. An upload that is not a
+JSON object is refused. `/data/` serves a file only by the name it is stored
+under: no backslash, and on Windows no other case, trailing dot or space, 8.3
+short name or stream suffix. Conversion carries chat into v1 protobuf as JSON
+in the event message, masked too, and playback masks again. The v1 JSON chat entry is `[frame, "chat",
 message, fromName, channel]`; copies written earlier end at the message.
 
 Each accepted mission gets one unique storage key, used for its database row,

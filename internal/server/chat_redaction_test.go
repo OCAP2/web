@@ -5,11 +5,15 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -37,6 +41,17 @@ func TestChatRecording(t *testing.T) {
 		"/.json":                   "",
 		"/rec.pb":                  "",
 		"/rec/snapshot_manifest.x": "",
+		"/rec.JSON.GZ":             "rec",
+		"/Rec.Json":                "Rec",
+		"/rec/MANIFEST.PB.ZST":     "rec",
+		"/rec/Manifest.pb":         "rec",
+		"/rec/manifes":             "",
+		"/x":                       "",
+		"/rec.json.gz.":            "rec",
+		"/rec.json . ":             "rec",
+		"/rec./manifest.pb":        "rec.",
+		"/rec/manifest. ":          "",
+		"/.json.":                  "",
 	} {
 		name, ok := chatRecording(urlPath)
 		assert.Equal(t, want, name, urlPath)
@@ -101,11 +116,23 @@ func TestChatRedactorEnsure(t *testing.T) {
 		assert.Equal(t, []string{"rec"}, *calls)
 	})
 
-	t.Run("a file without a row is masked every time", func(t *testing.T) {
-		c, calls := recordingRedactor(t, newPlayersRepo(t), false, nil)
-		require.NoError(t, c.Ensure(ctx, "orphan"))
-		require.NoError(t, c.Ensure(ctx, "orphan"))
-		assert.Equal(t, []string{"orphan", "orphan"}, *calls)
+	t.Run("a name no recording has is neither read nor written", func(t *testing.T) {
+		repo := newPlayersRepo(t)
+		storePlayerOp(t, repo, "rec", "Rec", "altis", "2026-01-01")
+		c, calls := recordingRedactor(t, repo, false, nil)
+		assert.ErrorIs(t, c.Ensure(ctx, "orphan"), ErrNotFound)
+		assert.ErrorIs(t, c.Ensure(ctx, "REC"), ErrNotFound, "another spelling of a recording is none")
+		assert.Empty(t, *calls)
+	})
+
+	t.Run("recordings share a fixed set of locks", func(t *testing.T) {
+		c, _ := recordingRedactor(t, newPlayersRepo(t), false, nil)
+		assert.Same(t, c.lock("rec"), c.lock("rec"))
+		seen := map[*sync.Mutex]bool{}
+		for i := range 1000 {
+			seen[c.lock(fmt.Sprintf("name-%d", i))] = true
+		}
+		assert.LessOrEqual(t, len(seen), len(c.locks))
 	})
 
 	t.Run("a failed mask is not marked", func(t *testing.T) {
@@ -263,6 +290,12 @@ func (s *redactionServer) get(path, encoding string) *httptest.ResponseRecorder 
 // upload posts a recording the way the addon does.
 func (s *redactionServer) upload(t *testing.T, filename string, content []byte) *httptest.ResponseRecorder {
 	t.Helper()
+	return s.serve(s.uploadRequest(t, filename, content))
+}
+
+// uploadRequest is the request the addon uploads a recording with.
+func (s *redactionServer) uploadRequest(t *testing.T, filename string, content []byte) *http.Request {
+	t.Helper()
 	body := new(bytes.Buffer)
 	form := multipart.NewWriter(body)
 	for field, value := range map[string]string{
@@ -278,9 +311,27 @@ func (s *redactionServer) upload(t *testing.T, filename string, content []byte) 
 	require.NoError(t, form.Close())
 	req := httptest.NewRequest(http.MethodPost, "/ocap/api/v1/operations/add", body)
 	req.Header.Set("Content-Type", form.FormDataContentType())
+	return req
+}
+
+func (s *redactionServer) serve(req *http.Request) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
 	s.srv.Mux.ServeHTTP(rec, req)
 	return rec
+}
+
+// leaks reports whether a response carries the password, however its body is
+// compressed.
+func leaks(t *testing.T, rec *httptest.ResponseRecorder) bool {
+	t.Helper()
+	body := responseBody(t, rec)
+	switch {
+	case bytes.HasPrefix(body, []byte{0x1f, 0x8b}):
+		body = decodeGzip(t, body)
+	case bytes.HasPrefix(body, []byte{0x28, 0xb5, 0x2f, 0xfd}):
+		body = decodeZstd(t, body)
+	}
+	return bytes.Contains(body, []byte(leakedPassword))
 }
 
 // body returns a response's payload, decoded from its content coding.
@@ -330,8 +381,23 @@ func TestStoredPasswordsNeverLeaveTheServer(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, CurrentChatRedactionRevision, revision)
 
+	storePlayerOp(t, s.repo, "broken", "Broken", "altis", "2026-01-01")
 	assert.Equal(t, http.StatusServiceUnavailable, s.get("/ocap/data/broken/manifest.pb", "").Code,
 		"a recording that cannot be checked is not served")
+
+	t.Run("files of no recording", func(t *testing.T) {
+		storeLeakyRecording(t, s.dataDir, "orphan")
+		before, err := os.ReadFile(filepath.Join(s.dataDir, "orphan.json.gz"))
+		require.NoError(t, err)
+		for _, name := range []string{"orphan.json.gz", "orphan/manifest.pb", "orphan/manifest.pb.zst"} {
+			rec := s.get("/ocap/data/"+name, "")
+			assert.Equal(t, http.StatusNotFound, rec.Code, name)
+			assert.False(t, leaks(t, rec), name)
+		}
+		after, err := os.ReadFile(filepath.Join(s.dataDir, "orphan.json.gz"))
+		require.NoError(t, err)
+		assert.Equal(t, before, after, "a request never writes by a name no recording has")
+	})
 
 	t.Run("a command spelled with JSON escapes", func(t *testing.T) {
 		escaped := `{"events":[[2,"chat","#\u006c\u006f\u0067\u0069\u006e ` + leakedPassword + `","Nosey","Global"]]}`
@@ -443,6 +509,9 @@ func TestReplacingUploadIsMaskedBeforeItIsPublished(t *testing.T) {
 		leftovers, err := filepath.Glob(filepath.Join(s.dataDir, "*.tmp*"))
 		require.NoError(t, err)
 		assert.Empty(t, leftovers)
+		staged, err := os.ReadDir(filepath.Join(s.dataDir, uploadStagingDir))
+		require.NoError(t, err)
+		assert.Empty(t, staged, "the refused upload is not left staged")
 	})
 
 	t.Run("masking fails", func(t *testing.T) {
@@ -452,5 +521,122 @@ func TestReplacingUploadIsMaskedBeforeItIsPublished(t *testing.T) {
 		redactUpload = func(string) (bool, error) { return false, errors.New("disk full") }
 		assert.Equal(t, http.StatusInternalServerError, s.upload(t, "failed", []byte(leakyJSON)).Code)
 		assert.NoFileExists(t, filepath.Join(s.dataDir, "failed.json.gz"))
+	})
+
+	t.Run("the staging file cannot be created", func(t *testing.T) {
+		s := newRedactionServer(t)
+		orig := createUploadFile
+		t.Cleanup(func() { createUploadFile = orig })
+		createUploadFile = func(string) (uploadTempFile, error) { return nil, errors.New("no space for the upload") }
+		assert.Equal(t, http.StatusInternalServerError, s.upload(t, "uncreated", []byte(leakyJSON)).Code)
+		staged, err := os.ReadDir(filepath.Join(s.dataDir, uploadStagingDir))
+		require.NoError(t, err)
+		assert.Empty(t, staged, "the upload's staging directory is removed")
+	})
+}
+
+// An upload waits in a staging directory of its own until it is masked. While
+// it waits, no viewer can fetch it, by its path or by any other name the disk
+// resolves to it, and another upload of the same recording waits apart.
+func TestStagedUploadIsNeverServed(t *testing.T) {
+	s := newRedactionServer(t)
+	staged := make(chan string, 2)
+	release := make(chan struct{})
+	orig := redactUpload
+	t.Cleanup(func() { redactUpload = orig })
+	redactUpload = func(file string) (bool, error) {
+		staged <- file
+		<-release
+		return orig(file)
+	}
+
+	codes := make(chan int, 2)
+	for range 2 {
+		req := s.uploadRequest(t, "pending", []byte(leakyJSON))
+		go func() { codes <- s.serve(req).Code }()
+	}
+	waiting := []string{<-staged, <-staged}
+	assert.NotEqual(t, filepath.Dir(waiting[0]), filepath.Dir(waiting[1]), "each upload is staged apart")
+
+	for _, file := range waiting {
+		data, err := os.ReadFile(file)
+		require.NoError(t, err)
+		require.Contains(t, string(decodeGzip(t, data)), leakedPassword, "the staged upload is not masked yet")
+
+		rel, err := filepath.Rel(s.dataDir, file)
+		require.NoError(t, err)
+		rel = filepath.ToSlash(rel)
+		inside := strings.TrimPrefix(rel, uploadStagingDir)
+		for _, target := range []string{
+			rel,
+			path.Dir(rel),
+			uploadStagingDir,
+			path.Dir(rel) + "/RECORDING.JSON.GZ",
+			strings.ToUpper(uploadStagingDir) + inside,
+			uploadStagingDir + "." + inside,
+			uploadStagingDir + "%20" + inside,
+			uploadStagingDir + "::$INDEX_ALLOCATION" + inside,
+			strings.ReplaceAll(rel, "/", "%5C"),
+			uploadStagingDir + "%2F" + strings.TrimPrefix(inside, "/"),
+		} {
+			for _, encoding := range []string{"", "gzip"} {
+				rec := s.get("/ocap/data/"+target, encoding)
+				assert.Equal(t, http.StatusNotFound, rec.Code, target)
+				assert.False(t, leaks(t, rec), target)
+			}
+		}
+		listing := s.get("/ocap/data/", "")
+		assert.NotContains(t, listing.Body.String(), path.Base(path.Dir(rel)), "no listing names an upload")
+	}
+
+	close(release)
+	assert.Equal(t, http.StatusOK, <-codes)
+	assert.Equal(t, http.StatusOK, <-codes)
+	left, err := os.ReadDir(filepath.Join(s.dataDir, uploadStagingDir))
+	require.NoError(t, err)
+	assert.Empty(t, left, "published uploads leave nothing staged")
+	rec := s.get("/ocap/data/pending.json.gz", "")
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.False(t, leaks(t, rec), "only the masked upload is published")
+}
+
+// A stored recording is served only by the names it is stored under, or by a
+// name the chat check recognises as its own. Any other name the disk resolves
+// to it (another case, dots or spaces after it, a stream after a colon, a
+// backslash) is refused before its chat could leave unmasked. Each name is
+// asked for first, while the files still hold the password.
+func TestStoredRecordingIsNotServedByAnotherName(t *testing.T) {
+	for _, alias := range []string{
+		"leaky.JSON.GZ", "LEAKY.json.gz", "Leaky.Json", "leaky.json.gz.", "leaky.json.gz%20", "leaky.json.gz::$DATA",
+		"leaky/MANIFEST.PB", "leaky/manifest.pb.", "leaky/manifest.pb%20", "leaky/manifest.pb::$DATA", "LEAKY/manifest.pb",
+		"leaky./manifest.pb", "leaky/MANIFEST.PB.ZST", "leaky/manifest.pb.zst.", "leaky/manifest.pb.zst%20",
+		"leaky%5Cmanifest.pb",
+	} {
+		for _, encoding := range []string{"", "gzip, zstd"} {
+			s := newRedactionServer(t)
+			storeLeakyRecording(t, s.dataDir, "leaky")
+			storePlayerOp(t, s.repo, "leaky", "Leaky", "altis", "2026-01-01")
+			rec := s.get("/ocap/data/"+alias, encoding)
+			assert.False(t, leaks(t, rec), "%s with Accept-Encoding %q answered %d", alias, encoding, rec.Code)
+
+			for _, name := range []string{"leaky.json.gz", "leaky/manifest.pb", "leaky/manifest.pb.zst"} {
+				rec := s.get("/ocap/data/"+name, "")
+				require.Equal(t, http.StatusOK, rec.Code, "%s after %s", name, alias)
+				assert.False(t, leaks(t, rec), name)
+			}
+		}
+	}
+
+	t.Run("a recording whose name ends in a dot", func(t *testing.T) {
+		// Windows stores its directory without the dot; it is still served,
+		// masked, by the name it was given.
+		s := newRedactionServer(t)
+		storeLeakyRecording(t, s.dataDir, "Trail.")
+		storePlayerOp(t, s.repo, "Trail.", "Trail", "altis", "2026-01-01")
+		for _, name := range []string{"Trail./manifest.pb", "Trail..json.gz"} {
+			rec := s.get("/ocap/data/"+name, "")
+			require.Equal(t, http.StatusOK, rec.Code, name)
+			assert.False(t, leaks(t, rec), name)
+		}
 	})
 }
