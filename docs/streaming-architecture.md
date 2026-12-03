@@ -54,11 +54,18 @@ that differs from it, since a sidecar can be requested by name, and the v1 JSON
 under both `.json.gz` and `.json`. JSON chat is matched as decoded, since a
 writer may spell letters as `\u` escapes, and the JSON is read as a stream:
 only one event is held at a time, so a long position history costs no memory.
-`chat_redaction_revision` marks a recording once every one of these files is
-clean; a JSON the server cannot read is not marked and not served, and neither
-is a file that can hold chat but belongs to no recording. A sidecar is removed
-before its artifact is replaced, so a failure part way leaves none of the old
-bytes. An upload is staged in a directory of its own under
+The manifest with its sidecars, the `.json.gz` and the `.json` are each checked
+and served on their own: a part the server cannot vouch for is not served, and
+keeps only itself from being served, so a damaged copy in one format leaves the
+other playable. That covers a JSON it cannot read, a manifest of no schema it
+writes, and a sidecar left without its manifest, as a partial restore can leave
+one. `chat_redaction_revision` marks a recording once all three are clean. No
+file that can hold chat is served if it belongs to no recording or no check
+reads it: a `manifest.*` file other than the manifest and its sidecars, or a
+file under the temporary name it was written under, which a crash from before
+masking may have left. Only the manifest's own sidecars stand in for a file
+that is asked for. A sidecar is removed before its artifact is replaced, so a
+failure part way leaves none of the old bytes. An upload is staged in a directory of its own under
 `.upload-staging/`, which `/data/` never serves and no recording may be named
 after, and masked there before it is published by a rename, because a replaced
 recording keeps its mark until the new row is written. An upload that is not a

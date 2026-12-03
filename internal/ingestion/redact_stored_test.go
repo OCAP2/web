@@ -73,6 +73,19 @@ func readGzipFile(t *testing.T, path string) string {
 	return string(data)
 }
 
+// redactAll checks every part of a recording, as the server does, and joins
+// what failed.
+func redactAll(dataDir, filename string) (bool, error) {
+	changed := false
+	var errs []error
+	for part := range NumChatParts {
+		partChanged, err := RedactStoredChat(dataDir, filename, part)
+		changed = changed || partChanged
+		errs = append(errs, err)
+	}
+	return changed, errors.Join(errs...)
+}
+
 func readManifestFile(t *testing.T, path string) *pbv2.Manifest {
 	t.Helper()
 	data, err := os.ReadFile(path)
@@ -88,7 +101,7 @@ func TestRedactStoredChatMasksV2ManifestAndCopy(t *testing.T) {
 	require.FileExists(t, manifestPath+".gz", "the fixture has a sidecar to replace")
 	writeGzip(t, filepath.Join(dir, "rec.json.gz"), storedV1JSON)
 
-	changed, err := RedactStoredChat(dir, "rec")
+	changed, err := redactAll(dir, "rec")
 	require.NoError(t, err)
 	assert.True(t, changed)
 
@@ -107,7 +120,7 @@ func TestRedactStoredChatMasksV2ManifestAndCopy(t *testing.T) {
 	assert.Contains(t, copyJSON, `"entities":[{"id":1,"name":"Nosey"}]`)
 	assert.True(t, strings.HasPrefix(copyJSON, `{"worldName":"altis","missionName":"Stored chat",`), "keys keep their order")
 
-	changed, err = RedactStoredChat(dir, "rec")
+	changed, err = redactAll(dir, "rec")
 	require.NoError(t, err)
 	assert.False(t, changed, "a masked recording has nothing left to change")
 }
@@ -116,7 +129,7 @@ func TestRedactStoredChatJSONEncodings(t *testing.T) {
 	t.Run("plain JSON", func(t *testing.T) {
 		dir := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "rec.json"), []byte(storedV1JSON), 0o644))
-		changed, err := RedactStoredChat(dir, "rec")
+		changed, err := redactAll(dir, "rec")
 		require.NoError(t, err)
 		assert.True(t, changed)
 		data, err := os.ReadFile(filepath.Join(dir, "rec.json"))
@@ -128,7 +141,7 @@ func TestRedactStoredChatJSONEncodings(t *testing.T) {
 	t.Run("plain JSON under a .json.gz name stays plain", func(t *testing.T) {
 		dir := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "rec.json.gz"), []byte(storedV1JSON), 0o644))
-		changed, err := RedactStoredChat(dir, "rec")
+		changed, err := redactAll(dir, "rec")
 		require.NoError(t, err)
 		assert.True(t, changed)
 		data, err := os.ReadFile(filepath.Join(dir, "rec.json.gz"))
@@ -143,7 +156,7 @@ func TestRedactStoredChatJSONEncodings(t *testing.T) {
 		writeGzip(t, path, `{"missionName":"Login practice","events":[[1,"chat","#login"]]}`)
 		before, err := os.ReadFile(path)
 		require.NoError(t, err)
-		changed, err := RedactStoredChat(dir, "rec")
+		changed, err := redactAll(dir, "rec")
 		require.NoError(t, err)
 		assert.False(t, changed)
 		after, err := os.ReadFile(path)
@@ -157,7 +170,7 @@ func TestRedactStoredChatJSONEncodings(t *testing.T) {
 	t.Run("never mentions login", func(t *testing.T) {
 		dir := t.TempDir()
 		writeGzip(t, filepath.Join(dir, "rec.json.gz"), `{"events":[[1,"chat","moving up"]]}`)
-		changed, err := RedactStoredChat(dir, "rec")
+		changed, err := redactAll(dir, "rec")
 		require.NoError(t, err)
 		assert.False(t, changed)
 	})
@@ -167,7 +180,7 @@ func TestRedactStoredChatJSONEncodings(t *testing.T) {
 		path := filepath.Join(dir, "rec.json.gz")
 		writeGzip(t, path, `{"events":[[2,"chat","\u0023\u006C\u006f\u0067\u0069\u006e synthetic-\u0070assword","Nosey","Global"]]}`)
 		require.NotContains(t, strings.ToLower(readGzipFile(t, path)), "login", "the raw text never spells the command")
-		changed, err := RedactStoredChat(dir, "rec")
+		changed, err := redactAll(dir, "rec")
 		require.NoError(t, err)
 		assert.True(t, changed)
 		masked := readGzipFile(t, path)
@@ -179,7 +192,7 @@ func TestRedactStoredChatJSONEncodings(t *testing.T) {
 		dir := t.TempDir()
 		writeGzip(t, filepath.Join(dir, "rec.json.gz"), storedV1JSON)
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "rec.json"), []byte(storedV1JSON), 0o644))
-		changed, err := RedactStoredChat(dir, "rec")
+		changed, err := redactAll(dir, "rec")
 		require.NoError(t, err)
 		assert.True(t, changed)
 		assert.NotContains(t, readGzipFile(t, filepath.Join(dir, "rec.json.gz")), storedPassword)
@@ -191,13 +204,13 @@ func TestRedactStoredChatJSONEncodings(t *testing.T) {
 	t.Run("a file that is not a JSON recording is not passed as clean", func(t *testing.T) {
 		dir := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "rec.json"), []byte("not json"), 0o644))
-		_, err := RedactStoredChat(dir, "rec")
+		_, err := redactAll(dir, "rec")
 		assert.ErrorIs(t, err, ErrUnreadableRecording)
 		assert.ErrorContains(t, err, "rec.json")
 	})
 
 	t.Run("no files", func(t *testing.T) {
-		changed, err := RedactStoredChat(t.TempDir(), "missing")
+		changed, err := redactAll(t.TempDir(), "missing")
 		require.NoError(t, err)
 		assert.False(t, changed)
 	})
@@ -208,7 +221,7 @@ func TestRedactStoredChatManifestCases(t *testing.T) {
 		dir := t.TempDir()
 		require.NoError(t, os.MkdirAll(filepath.Join(dir, "rec"), 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "rec", "manifest.pb"), []byte{0x08, 0x01}, 0o644))
-		changed, err := RedactStoredChat(dir, "rec")
+		changed, err := redactAll(dir, "rec")
 		require.NoError(t, err)
 		assert.False(t, changed)
 	})
@@ -218,7 +231,7 @@ func TestRedactStoredChatManifestCases(t *testing.T) {
 		m := storedV2Manifest()
 		m.Events = m.Events[1:]
 		writeStoredManifest(t, dir, m)
-		changed, err := RedactStoredChat(dir, "rec")
+		changed, err := redactAll(dir, "rec")
 		require.NoError(t, err)
 		assert.False(t, changed)
 	})
@@ -226,16 +239,31 @@ func TestRedactStoredChatManifestCases(t *testing.T) {
 	t.Run("unreadable manifest", func(t *testing.T) {
 		dir := t.TempDir()
 		require.NoError(t, os.MkdirAll(filepath.Join(dir, "rec", "manifest.pb"), 0o755))
-		_, err := RedactStoredChat(dir, "rec")
-		assert.ErrorContains(t, err, "v2 manifest")
+		_, err := redactAll(dir, "rec")
+		assert.ErrorContains(t, err, "rec/manifest.pb")
 	})
 
 	t.Run("corrupt manifest", func(t *testing.T) {
 		dir := t.TempDir()
 		require.NoError(t, os.MkdirAll(filepath.Join(dir, "rec"), 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "rec", "manifest.pb"), []byte{0x08, 0x02, 0xff}, 0o644))
-		_, err := RedactStoredChat(dir, "rec")
-		assert.ErrorContains(t, err, "v2 manifest")
+		_, err := redactAll(dir, "rec")
+		assert.ErrorContains(t, err, "rec/manifest.pb")
+	})
+
+	t.Run("a manifest of no known schema is not passed as clean", func(t *testing.T) {
+		for name, data := range map[string][]byte{
+			"no version":       {0x12, 0x05, '#', 'l', 'o', 'g', 'i'},
+			"a later version":  {0x08, 0x03},
+			"damaged up front": {0xff, 0xff, 0xff},
+		} {
+			dir := t.TempDir()
+			require.NoError(t, os.MkdirAll(filepath.Join(dir, "rec"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "rec", "manifest.pb"), data, 0o644))
+			changed, err := RedactStoredChat(dir, "rec", ChatManifest)
+			assert.ErrorIs(t, err, errUnknownManifest, name)
+			assert.False(t, changed, name)
+		}
 	})
 
 	t.Run("marshal failure", func(t *testing.T) {
@@ -244,7 +272,7 @@ func TestRedactStoredChatManifestCases(t *testing.T) {
 		orig := marshalStoredManifest
 		t.Cleanup(func() { marshalStoredManifest = orig })
 		marshalStoredManifest = func(proto.Message) ([]byte, error) { return nil, errors.New("marshal failed") }
-		_, err := RedactStoredChat(dir, "rec")
+		_, err := redactAll(dir, "rec")
 		assert.ErrorContains(t, err, "marshal failed")
 	})
 
@@ -254,18 +282,83 @@ func TestRedactStoredChatManifestCases(t *testing.T) {
 		orig := replaceStoredArtifact
 		t.Cleanup(func() { replaceStoredArtifact = orig })
 		replaceStoredArtifact = func(string, []byte) error { return errors.New("replace failed") }
-		_, err := RedactStoredChat(dir, "rec")
+		_, err := redactAll(dir, "rec")
 		assert.ErrorContains(t, err, "replace failed")
 	})
 
-	t.Run("JSON failure after the manifest changed", func(t *testing.T) {
+	t.Run("each part is checked on its own", func(t *testing.T) {
 		dir := t.TempDir()
-		writeStoredManifest(t, dir, storedV2Manifest())
+		manifestPath := writeStoredManifest(t, dir, storedV2Manifest())
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "rec.json.gz"), []byte("\x1f\x8bnot gzip"), 0o644))
-		changed, err := RedactStoredChat(dir, "rec")
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "rec.json"), []byte(storedV1JSON), 0o644))
+
+		changed, err := RedactStoredChat(dir, "rec", ChatJSONGzip)
 		assert.ErrorContains(t, err, "rec.json.gz")
 		assert.ErrorIs(t, err, ErrUnreadableRecording)
-		assert.True(t, changed, "the manifest was masked before the JSON failed")
+		assert.False(t, changed)
+
+		changed, err = RedactStoredChat(dir, "rec", ChatManifest)
+		require.NoError(t, err, "a damaged copy does not fail the manifest")
+		assert.True(t, changed)
+		assert.Equal(t, "#login ********", readManifestFile(t, manifestPath).Events[0].GetChat().Message)
+
+		changed, err = RedactStoredChat(dir, "rec", ChatJSON)
+		require.NoError(t, err, "nor the other name of the JSON")
+		assert.True(t, changed)
+		data, err := os.ReadFile(filepath.Join(dir, "rec.json"))
+		require.NoError(t, err)
+		assert.NotContains(t, string(data), storedPassword)
+	})
+
+	t.Run("no such part", func(t *testing.T) {
+		_, err := RedactStoredChat(t.TempDir(), "rec", NumChatParts)
+		assert.ErrorContains(t, err, "no chat part")
+	})
+}
+
+// A sidecar asked for by name is served as it is, so one the manifest does not
+// vouch for is never passed as clean.
+func TestRedactStoredChatChecksSidecarsWithoutAManifest(t *testing.T) {
+	leakySidecar := func(t *testing.T) []byte {
+		t.Helper()
+		data, err := proto.Marshal(storedV2Manifest())
+		require.NoError(t, err)
+		return data
+	}
+
+	for _, encoding := range storage.PrecompressEncodings {
+		t.Run(encoding+" sidecar left without its manifest", func(t *testing.T) {
+			dir := t.TempDir()
+			path := writeStoredManifest(t, dir, storedV2Manifest())
+			require.FileExists(t, path+storage.PrecompressSuffix[encoding])
+			for _, other := range storage.PrecompressEncodings {
+				if other != encoding {
+					require.NoError(t, os.Remove(path+storage.PrecompressSuffix[other]))
+				}
+			}
+			require.NoError(t, os.Remove(path))
+
+			changed, err := RedactStoredChat(dir, "rec", ChatManifest)
+			assert.ErrorContains(t, err, "manifest.pb"+storage.PrecompressSuffix[encoding]+" may hold chat with no manifest")
+			assert.False(t, changed)
+			assert.FileExists(t, path+storage.PrecompressSuffix[encoding], "nothing is deleted on a guess")
+		})
+	}
+
+	t.Run("the sidecars of a converted manifest are checked too", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "rec", "manifest.pb")
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte{0x08, 0x01}, 0o644))
+		writeGzip(t, path+".gz", string(leakySidecar(t)))
+
+		changed, err := RedactStoredChat(dir, "rec", ChatManifest)
+		require.NoError(t, err)
+		assert.True(t, changed)
+		assert.NoFileExists(t, path+".gz", "a manifest this small carries none")
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0x08, 0x01}, data, "the converted manifest itself is left alone")
 	})
 }
 
@@ -291,14 +384,14 @@ func TestRedactStoredChatRewritesStaleSidecars(t *testing.T) {
 	t.Run("a sidecar of the unmasked manifest is written again", func(t *testing.T) {
 		dir, data := leakySidecar(t)
 		path := filepath.Join(dir, "rec", "manifest.pb")
-		changed, err := RedactStoredChat(dir, "rec")
+		changed, err := redactAll(dir, "rec")
 		require.NoError(t, err)
 		assert.True(t, changed)
 		match, err := storage.SidecarsMatch(path, data)
 		require.NoError(t, err)
 		assert.True(t, match)
 
-		changed, err = RedactStoredChat(dir, "rec")
+		changed, err = redactAll(dir, "rec")
 		require.NoError(t, err)
 		assert.False(t, changed, "matching sidecars are left alone")
 	})
@@ -308,7 +401,7 @@ func TestRedactStoredChatRewritesStaleSidecars(t *testing.T) {
 		orig := rewriteStoredSidecars
 		t.Cleanup(func() { rewriteStoredSidecars = orig })
 		rewriteStoredSidecars = func(string, []byte) error { return errors.New("sidecar write failed") }
-		_, err := RedactStoredChat(dir, "rec")
+		_, err := redactAll(dir, "rec")
 		assert.ErrorContains(t, err, "sidecar write failed")
 	})
 
@@ -319,8 +412,8 @@ func TestRedactStoredChatRewritesStaleSidecars(t *testing.T) {
 		path := writeStoredManifest(t, dir, m)
 		require.NoError(t, os.Remove(path+".zst"))
 		require.NoError(t, os.MkdirAll(path+".zst", 0o755))
-		_, err := RedactStoredChat(dir, "rec")
-		assert.ErrorContains(t, err, "v2 manifest")
+		_, err := redactAll(dir, "rec")
+		assert.ErrorContains(t, err, "rec/manifest.pb")
 	})
 }
 

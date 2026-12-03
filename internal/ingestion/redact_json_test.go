@@ -302,7 +302,7 @@ func TestRedactStoredChatStreamsLargeRecordings(t *testing.T) {
 		before, err := os.ReadFile(path)
 		require.NoError(t, err)
 		var changed bool
-		alloc := allocatedBy(func() { changed, err = RedactStoredChat(filepath.Dir(path), "large") })
+		alloc := allocatedBy(func() { changed, err = RedactStoredChat(filepath.Dir(path), "large", ChatJSONGzip) })
 		require.NoError(t, err)
 		assert.False(t, changed)
 		assert.Less(t, alloc, uint64(boundedAlloc), "allocated %d bytes", alloc)
@@ -315,7 +315,7 @@ func TestRedactStoredChatStreamsLargeRecordings(t *testing.T) {
 		path := write(t, `"#login synthetic-password"`)
 		var changed bool
 		var err error
-		alloc := allocatedBy(func() { changed, err = RedactStoredChat(filepath.Dir(path), "large") })
+		alloc := allocatedBy(func() { changed, err = RedactStoredChat(filepath.Dir(path), "large", ChatJSONGzip) })
 		require.NoError(t, err)
 		assert.True(t, changed)
 		assert.Less(t, alloc, uint64(boundedAlloc), "allocated %d bytes", alloc)

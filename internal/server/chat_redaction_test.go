@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -28,34 +29,84 @@ import (
 
 const leakedPassword = "synthetic-password"
 
-func TestChatRecording(t *testing.T) {
-	for urlPath, want := range map[string]string{
-		"/rec.json.gz":             "rec",
-		"/rec.json":                "rec",
-		"/rec/manifest.pb":         "rec",
-		"/rec/manifest.pb.zst":     "rec",
-		"/rec/manifest.json":       "rec",
-		"/rec/chunks/0000.pb":      "",
-		"/rec/players/1.pb":        "",
-		"/a/b/manifest.pb":         "",
-		"/.json":                   "",
-		"/rec.pb":                  "",
-		"/rec/snapshot_manifest.x": "",
-		"/rec.JSON.GZ":             "rec",
-		"/Rec.Json":                "Rec",
-		"/rec/MANIFEST.PB.ZST":     "rec",
-		"/rec/Manifest.pb":         "rec",
-		"/rec/manifes":             "",
-		"/x":                       "",
-		"/rec.json.gz.":            "rec",
-		"/rec.json . ":             "rec",
-		"/rec./manifest.pb":        "rec.",
-		"/rec/manifest. ":          "",
-		"/.json.":                  "",
+func TestChatFileAt(t *testing.T) {
+	manifest := chatFile{recording: "rec", part: ingestion.ChatManifest, checked: true, sidecars: true}
+	sidecar := chatFile{recording: "rec", part: ingestion.ChatManifest, checked: true}
+	unchecked := chatFile{recording: "rec", part: ingestion.ChatManifest}
+	jsonGzip := chatFile{recording: "rec", part: ingestion.ChatJSONGzip, checked: true}
+	json := chatFile{recording: "rec", part: ingestion.ChatJSON, checked: true}
+	for urlPath, want := range map[string]chatFile{
+		"/rec.json.gz":             jsonGzip,
+		"/rec.json":                json,
+		"/rec/manifest.pb":         manifest,
+		"/rec/manifest.pb.zst":     sidecar,
+		"/rec/manifest.pb.gz":      sidecar,
+		"/rec/manifest.json":       unchecked,
+		"/rec/manifest.pb.bak":     unchecked,
+		"/rec/manifest.pb.gz.zst":  unchecked,
+		"/rec/chunks/0000.pb":      {},
+		"/rec/players/1.pb":        {},
+		"/a/b/manifest.pb":         {},
+		"/.json":                   {},
+		"/rec.pb":                  {},
+		"/rec/snapshot_manifest.x": {},
+		"/rec/.manifest.pb.tmp1":   {},
+		"/rec.JSON.GZ":             jsonGzip,
+		"/Rec.Json":                {recording: "Rec", part: ingestion.ChatJSON, checked: true},
+		"/rec/MANIFEST.PB.ZST":     sidecar,
+		"/rec/Manifest.pb":         manifest,
+		"/rec/manifes":             {},
+		"/x":                       {},
+		"/rec.json.gz.":            jsonGzip,
+		"/rec.json . ":             json,
+		"/rec./manifest.pb":        {recording: "rec.", part: ingestion.ChatManifest, checked: true, sidecars: true},
+		"/rec/manifest.pb. ":       manifest,
+		"/rec/manifest. ":          {},
+		"/.json.":                  {},
 	} {
-		name, ok := chatRecording(urlPath)
-		assert.Equal(t, want, name, urlPath)
-		assert.Equal(t, want != "", ok, urlPath)
+		file, ok := chatFileAt(urlPath)
+		assert.Equal(t, want, file, urlPath)
+		assert.Equal(t, want != chatFile{}, ok, urlPath)
+	}
+}
+
+// The names the server writes a file under before renaming it into place are
+// never served, and no name a stored file has is taken for one.
+func TestIsTemporaryFile(t *testing.T) {
+	dir := t.TempDir()
+	for _, pattern := range []string{".stream-*", ".stream-json-*", ".rec.json.gz.tmp*", ".manifest.pb.zst.tmp*", ".0001.pb.tmp*"} {
+		f, err := os.CreateTemp(dir, pattern)
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+		assert.True(t, isTemporaryFile(filepath.Base(f.Name())), "%s from %s", filepath.Base(f.Name()), pattern)
+	}
+	for name, want := range map[string]bool{
+		"rec.json.gz.tmp":      true,
+		"REC.JSON.GZ.TMP":      true,
+		".STREAM-123":          true,
+		".stream-123. ":        true,
+		".rec.json.gz.tmp42.":  true,
+		"rec.json.gz":          false,
+		"rec.json":             false,
+		"manifest.pb":          false,
+		"manifest.pb.zst":      false,
+		"0001.pb":              false,
+		".stream-":             false,
+		".stream-json-":        false,
+		".stream-abc":          false,
+		".stream-12_20260101":  false,
+		".tmp123":              false,
+		"rec.tmp123":           false,
+		".rec.json.gz.tmp":     true,
+		".manifest.pb.tmp":     false,
+		".rec.json.gz.tmp1x":   false,
+		".hidden.json.gz":      false,
+		"rec.tmp":              false,
+		"rec.json.gz.tmp.json": false,
+		"":                     false,
+		"/":                    false,
+	} {
+		assert.Equal(t, want, isTemporaryFile(name), name)
 	}
 }
 
@@ -92,16 +143,25 @@ func TestChatRedactionRepo(t *testing.T) {
 	assert.Error(t, err)
 }
 
-// recordingRedactor counts the recordings it is asked to mask.
+// recordingRedactor counts the parts of recordings it is asked to mask.
 func recordingRedactor(t *testing.T, repo *RepoOperation, changed bool, err error) (*ChatRedactor, *[]string) {
 	t.Helper()
 	var calls []string
 	c := NewChatRedactor(repo, t.TempDir())
-	c.redact = func(_ string, filename string) (bool, error) {
-		calls = append(calls, filename)
+	c.redact = func(_ string, filename string, part ingestion.ChatPart) (bool, error) {
+		calls = append(calls, fmt.Sprintf("%s:%d", filename, part))
 		return changed, err
 	}
 	return c, &calls
+}
+
+// everyPart lists the calls a check of one recording makes.
+func everyPart(filename string) []string {
+	var calls []string
+	for part := range ingestion.NumChatParts {
+		calls = append(calls, fmt.Sprintf("%s:%d", filename, part))
+	}
+	return calls
 }
 
 func TestChatRedactorEnsure(t *testing.T) {
@@ -111,17 +171,37 @@ func TestChatRedactorEnsure(t *testing.T) {
 		repo := newPlayersRepo(t)
 		storePlayerOp(t, repo, "rec", "Rec", "altis", "2026-01-01")
 		c, calls := recordingRedactor(t, repo, true, nil)
-		require.NoError(t, c.Ensure(ctx, "rec"))
-		require.NoError(t, c.Ensure(ctx, "rec"))
-		assert.Equal(t, []string{"rec"}, *calls)
+		require.NoError(t, c.Ensure(ctx, "rec", ingestion.ChatManifest))
+		require.NoError(t, c.Ensure(ctx, "rec", ingestion.ChatJSONGzip))
+		assert.Equal(t, everyPart("rec"), *calls, "every part is checked once")
+	})
+
+	t.Run("a part that cannot be checked keeps only itself from being served", func(t *testing.T) {
+		repo := newPlayersRepo(t)
+		storePlayerOp(t, repo, "rec", "Rec", "altis", "2026-01-01")
+		c, calls := recordingRedactor(t, repo, false, nil)
+		c.redact = func(_ string, filename string, part ingestion.ChatPart) (bool, error) {
+			*calls = append(*calls, fmt.Sprintf("%s:%d", filename, part))
+			if part == ingestion.ChatJSONGzip {
+				return false, errors.New("truncated copy")
+			}
+			return part == ingestion.ChatManifest, nil
+		}
+		assert.NoError(t, c.Ensure(ctx, "rec", ingestion.ChatManifest))
+		assert.NoError(t, c.Ensure(ctx, "rec", ingestion.ChatJSON))
+		assert.ErrorContains(t, c.Ensure(ctx, "rec", ingestion.ChatJSONGzip), "truncated copy")
+		assert.Len(t, *calls, 3*int(ingestion.NumChatParts), "a recording not marked is checked again")
+		revision, _, err := repo.ChatRedactionRevision(ctx, "rec")
+		require.NoError(t, err)
+		assert.Zero(t, revision, "it is not marked while a part is not clean")
 	})
 
 	t.Run("a name no recording has is neither read nor written", func(t *testing.T) {
 		repo := newPlayersRepo(t)
 		storePlayerOp(t, repo, "rec", "Rec", "altis", "2026-01-01")
 		c, calls := recordingRedactor(t, repo, false, nil)
-		assert.ErrorIs(t, c.Ensure(ctx, "orphan"), ErrNotFound)
-		assert.ErrorIs(t, c.Ensure(ctx, "REC"), ErrNotFound, "another spelling of a recording is none")
+		assert.ErrorIs(t, c.Ensure(ctx, "orphan", ingestion.ChatManifest), ErrNotFound)
+		assert.ErrorIs(t, c.Ensure(ctx, "REC", ingestion.ChatJSON), ErrNotFound, "another spelling of a recording is none")
 		assert.Empty(t, *calls)
 	})
 
@@ -139,7 +219,7 @@ func TestChatRedactorEnsure(t *testing.T) {
 		repo := newPlayersRepo(t)
 		storePlayerOp(t, repo, "rec", "Rec", "altis", "2026-01-01")
 		c, _ := recordingRedactor(t, repo, false, errors.New("disk failed"))
-		assert.ErrorContains(t, c.Ensure(ctx, "rec"), "disk failed")
+		assert.ErrorContains(t, c.Ensure(ctx, "rec", ingestion.ChatManifest), "disk failed")
 		revision, _, err := repo.ChatRedactionRevision(ctx, "rec")
 		require.NoError(t, err)
 		assert.Zero(t, revision)
@@ -149,7 +229,7 @@ func TestChatRedactorEnsure(t *testing.T) {
 		repo := newPlayersRepo(t)
 		c, calls := recordingRedactor(t, repo, false, nil)
 		require.NoError(t, repo.Close())
-		assert.Error(t, c.Ensure(ctx, "rec"))
+		assert.Error(t, c.Ensure(ctx, "rec", ingestion.ChatManifest))
 		assert.Empty(t, *calls, "nothing is masked or served on a guess")
 	})
 }
@@ -160,15 +240,15 @@ func TestChatRedactorBackfill(t *testing.T) {
 		storePlayerOp(t, repo, "first", "First", "altis", "2026-01-01")
 		storePlayerOp(t, repo, "second", "Second", "altis", "2026-01-02")
 		c, calls := recordingRedactor(t, repo, false, nil)
-		c.redact = func(_ string, filename string) (bool, error) {
-			*calls = append(*calls, filename)
-			if filename == "first" {
+		c.redact = func(_ string, filename string, part ingestion.ChatPart) (bool, error) {
+			*calls = append(*calls, fmt.Sprintf("%s:%d", filename, part))
+			if filename == "first" && part == ingestion.ChatJSON {
 				return false, errors.New("unreadable")
 			}
 			return false, nil
 		}
 		c.Backfill(t.Context())
-		assert.Equal(t, []string{"first", "second"}, *calls)
+		assert.Equal(t, append(everyPart("first"), everyPart("second")...), *calls)
 		ops, err := repo.SelectChatRedactionBackfill(t.Context())
 		require.NoError(t, err)
 		require.Len(t, ops, 1, "the failed one is left for the next start")
@@ -181,13 +261,13 @@ func TestChatRedactorBackfill(t *testing.T) {
 		storePlayerOp(t, repo, "second", "Second", "altis", "2026-01-02")
 		ctx, cancel := context.WithCancel(t.Context())
 		c, calls := recordingRedactor(t, repo, false, nil)
-		c.redact = func(_ string, filename string) (bool, error) {
-			*calls = append(*calls, filename)
+		c.redact = func(_ string, filename string, part ingestion.ChatPart) (bool, error) {
+			*calls = append(*calls, fmt.Sprintf("%s:%d", filename, part))
 			cancel()
 			return false, nil
 		}
 		c.Backfill(ctx)
-		assert.Equal(t, []string{"first"}, *calls)
+		assert.Equal(t, everyPart("first"), *calls)
 	})
 
 	t.Run("select failure", func(t *testing.T) {
@@ -431,9 +511,9 @@ func TestStaleSidecarAfterAFailedMaskIsNotServed(t *testing.T) {
 	storePlayerOp(t, s.repo, "half", "Half", "altis", "2026-01-01")
 
 	failed := false
-	s.redactor.redact = func(dataDir, filename string) (bool, error) {
-		if failed {
-			return ingestion.RedactStoredChat(dataDir, filename)
+	s.redactor.redact = func(dataDir, filename string, part ingestion.ChatPart) (bool, error) {
+		if failed || part != ingestion.ChatManifest {
+			return ingestion.RedactStoredChat(dataDir, filename, part)
 		}
 		failed = true
 		masked := leakyManifest()
@@ -459,6 +539,218 @@ func TestStaleSidecarAfterAFailedMaskIsNotServed(t *testing.T) {
 			data = decodeGzip(t, data)
 		}
 		assert.Equal(t, "#login ********", manifestChat(t, data), path)
+	}
+}
+
+// truncatedLeakyGzip is a v1 copy cut off part way, as an interrupted copy or
+// a full disk leaves one: its password can still be read from it, but it
+// cannot be read through, so it cannot be checked.
+func truncatedLeakyGzip(t *testing.T) []byte {
+	t.Helper()
+	full := gzipBytes(t, `{"worldName":"altis","events":[[2,"chat","#login `+leakedPassword+`","Nosey","Global"]`+
+		strings.Repeat(`,[3,"chat","moving up","Nosey","Side"]`, 5000)+`]}`)
+	cut := full[:len(full)/2]
+	zr, err := gzip.NewReader(bytes.NewReader(cut))
+	require.NoError(t, err)
+	prefix, err := io.ReadAll(zr)
+	require.Error(t, err, "the copy cannot be read through")
+	require.Contains(t, string(prefix), leakedPassword, "but its password can be read")
+	return cut
+}
+
+// damagedLeakyManifest is a native manifest whose last field was cut off part
+// way: its password can still be read from it, but it does not decode.
+func damagedLeakyManifest(t *testing.T) []byte {
+	t.Helper()
+	data, err := proto.Marshal(leakyManifest())
+	require.NoError(t, err)
+	damaged := append(data, 0x7a, 0x64, 0x00, 0x00) // field 15: 100 bytes, of which 2 are there
+	require.Contains(t, string(damaged), leakedPassword)
+	require.Error(t, proto.Unmarshal(damaged, &pbv2.Manifest{}))
+	return damaged
+}
+
+// requireUnmarked checks a recording is still to be checked again.
+func requireUnmarked(t *testing.T, s *redactionServer, filename string) {
+	t.Helper()
+	revision, found, err := s.repo.ChatRedactionRevision(t.Context(), filename)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Zero(t, revision, "a recording with a part that is not clean is not marked")
+}
+
+var everyEncoding = []string{"", "gzip", "zstd", "gzip, zstd"}
+
+// A part of a recording that cannot be checked is not served, and does not
+// keep the others from being served: a damaged legacy copy leaves the native
+// recording playable, a damaged native manifest leaves the legacy copy
+// playable, and the .json and .json.gz names of a v1 JSON stand apart.
+func TestADamagedPartKeepsOnlyItselfFromBeingServed(t *testing.T) {
+	t.Run("a damaged legacy copy beside a native recording", func(t *testing.T) {
+		s := newRedactionServer(t)
+		storeLeakyRecording(t, s.dataDir, "native")
+		require.NoError(t, os.WriteFile(filepath.Join(s.dataDir, "native.json.gz"), truncatedLeakyGzip(t), 0o644))
+		storePlayerOp(t, s.repo, "native", "Native", "altis", "2026-01-01")
+
+		for _, encoding := range everyEncoding {
+			rec := s.get("/ocap/data/native.json.gz", encoding)
+			assert.Equal(t, http.StatusServiceUnavailable, rec.Code, encoding)
+			assert.NotContains(t, rec.Body.String(), leakedPassword, encoding)
+
+			rec = s.get("/ocap/data/native/manifest.pb", encoding)
+			require.Equal(t, http.StatusOK, rec.Code, encoding)
+			assert.Equal(t, "#login ********", manifestChat(t, responseBody(t, rec)), encoding)
+		}
+		rec := s.get("/ocap/data/native/manifest.pb.zst", "")
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "#login ********", manifestChat(t, decodeZstd(t, rec.Body.Bytes())), "a sidecar asked for by name")
+		requireUnmarked(t, s, "native")
+	})
+
+	t.Run("a damaged native manifest beside a legacy copy", func(t *testing.T) {
+		s := newRedactionServer(t)
+		storeLeakyRecording(t, s.dataDir, "legacy")
+		require.NoError(t, os.WriteFile(filepath.Join(s.dataDir, "legacy", "manifest.pb"), damagedLeakyManifest(t), 0o644))
+		storePlayerOp(t, s.repo, "legacy", "Legacy", "altis", "2026-01-01")
+
+		for _, encoding := range everyEncoding {
+			for _, name := range []string{"legacy/manifest.pb", "legacy/manifest.pb.gz", "legacy/manifest.pb.zst"} {
+				rec := s.get("/ocap/data/"+name, encoding)
+				assert.Equal(t, http.StatusServiceUnavailable, rec.Code, "%s with Accept-Encoding %q", name, encoding)
+				assert.NotContains(t, rec.Body.String(), leakedPassword, name)
+			}
+
+			rec := s.get("/ocap/data/legacy.json.gz", encoding)
+			require.Equal(t, http.StatusOK, rec.Code, encoding)
+			body := string(responseBody(t, rec))
+			assert.NotContains(t, body, leakedPassword, encoding)
+			assert.Contains(t, body, `"#login ********"`, encoding)
+		}
+		requireUnmarked(t, s, "legacy")
+	})
+
+	t.Run("the two names of a v1 JSON", func(t *testing.T) {
+		s := newRedactionServer(t)
+		require.NoError(t, os.WriteFile(filepath.Join(s.dataDir, "both.json"), []byte(leakyJSON), 0o644))
+		gzipped := filepath.Join(s.dataDir, "both.json.gz")
+		require.NoError(t, os.WriteFile(gzipped, truncatedLeakyGzip(t), 0o644))
+		// Newer than the .json, even once that is rewritten, as a sidecar of it
+		// would have to be.
+		later := time.Now().Add(time.Hour)
+		require.NoError(t, os.Chtimes(gzipped, later, later))
+		storePlayerOp(t, s.repo, "both", "Both", "altis", "2026-01-01")
+
+		for _, encoding := range everyEncoding {
+			rec := s.get("/ocap/data/both.json.gz", encoding)
+			assert.Equal(t, http.StatusServiceUnavailable, rec.Code, encoding)
+			assert.NotContains(t, rec.Body.String(), leakedPassword, encoding)
+
+			rec = s.get("/ocap/data/both.json", encoding)
+			require.Equal(t, http.StatusOK, rec.Code, encoding)
+			assert.Empty(t, rec.Header().Get("Content-Encoding"), "the .json.gz is not served in place of the .json")
+			assert.NotContains(t, rec.Body.String(), leakedPassword, encoding)
+			assert.Contains(t, rec.Body.String(), `"#login ********"`, encoding)
+		}
+		requireUnmarked(t, s, "both")
+	})
+}
+
+// A precompressed manifest left without its manifest, as a partial restore
+// can leave one, holds chat nothing can check it against: it is served neither
+// by name nor as a coding of the manifest, and is left on disk, while the
+// recording's legacy copy is still served.
+func TestSidecarWithoutItsManifestIsNotServed(t *testing.T) {
+	for _, encoding := range storage.PrecompressEncodings {
+		t.Run(encoding, func(t *testing.T) {
+			s := newRedactionServer(t)
+			storeLeakyRecording(t, s.dataDir, "restored")
+			manifest := filepath.Join(s.dataDir, "restored", "manifest.pb")
+			sidecar := manifest + storage.PrecompressSuffix[encoding]
+			for _, other := range storage.PrecompressEncodings {
+				if other != encoding {
+					require.NoError(t, os.Remove(manifest+storage.PrecompressSuffix[other]))
+				}
+			}
+			require.NoError(t, os.Remove(manifest))
+			storePlayerOp(t, s.repo, "restored", "Restored", "altis", "2026-01-01")
+
+			for _, accept := range []string{"", encoding} {
+				for _, name := range []string{"restored/manifest.pb" + storage.PrecompressSuffix[encoding], "restored/manifest.pb"} {
+					rec := s.get("/ocap/data/"+name, accept)
+					assert.Equal(t, http.StatusServiceUnavailable, rec.Code, "%s with Accept-Encoding %q", name, accept)
+					assert.False(t, leaks(t, rec), name)
+				}
+			}
+			rec := s.get("/ocap/data/restored.json.gz", "")
+			require.Equal(t, http.StatusOK, rec.Code, "the legacy copy is checked on its own")
+			assert.False(t, leaks(t, rec))
+			assert.FileExists(t, sidecar, "nothing is deleted on a guess")
+			requireUnmarked(t, s, "restored")
+		})
+	}
+}
+
+// Copies of a recording's chat that no check reads are not served: a
+// manifest.* file other than the manifest and its sidecars, and a file under
+// the temporary name it was written under, which a crash from before chat was
+// masked may have left with a password in it.
+func TestCopiesNoCheckReadsAreNotServed(t *testing.T) {
+	s := newRedactionServer(t)
+	storeLeakyRecording(t, s.dataDir, "leaky")
+	storePlayerOp(t, s.repo, "leaky", "Leaky", "altis", "2026-01-01")
+	recDir := filepath.Join(s.dataDir, "leaky")
+	manifestData, err := proto.Marshal(leakyManifest())
+	require.NoError(t, err)
+	zstdManifest, err := os.ReadFile(filepath.Join(recDir, "manifest.pb.zst"))
+	require.NoError(t, err)
+	jsonGzip := gzipBytes(t, leakyJSON)
+
+	// Newer than anything the check writes, as a sidecar would have to be.
+	later := time.Now().Add(time.Hour)
+	var names []string
+	plant := func(path string, data []byte) {
+		require.NoError(t, os.WriteFile(path, data, 0o644))
+		require.NoError(t, os.Chtimes(path, later, later))
+		rel, err := filepath.Rel(s.dataDir, path)
+		require.NoError(t, err)
+		names = append(names, filepath.ToSlash(rel))
+	}
+	// Each under the name its writer gives it.
+	for _, temp := range []struct {
+		dir, pattern string
+		data         []byte
+	}{
+		{s.dataDir, ".stream-json-*", jsonGzip},         // ingestion's v1 copy
+		{recDir, ".stream-*", manifestData},             // ingestion's manifest
+		{s.dataDir, ".leaky.json.gz.tmp*", jsonGzip},    // a masked JSON
+		{recDir, ".manifest.pb.zst.tmp*", zstdManifest}, // a sidecar
+	} {
+		f, err := os.CreateTemp(temp.dir, temp.pattern)
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+		plant(f.Name(), temp.data)
+	}
+	plant(filepath.Join(s.dataDir, "leaky.json.gz.tmp"), jsonGzip) // an upload before uploads were staged apart
+	plant(filepath.Join(recDir, "manifest.json"), []byte(leakyJSON))
+	plant(filepath.Join(recDir, "manifest.pb.bak"), manifestData)
+	plant(filepath.Join(recDir, "manifest.pb.gz.zst"), zstdManifest)
+
+	for _, name := range names {
+		for _, encoding := range []string{"", "gzip, zstd"} {
+			rec := s.get("/ocap/data/"+name, encoding)
+			assert.Equal(t, http.StatusNotFound, rec.Code, name)
+			assert.False(t, leaks(t, rec), name)
+		}
+	}
+
+	rec := s.get("/ocap/data/leaky/manifest.pb.gz", "zstd")
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Empty(t, rec.Header().Get("Content-Encoding"), "a sidecar asked for by name has none of its own")
+	assert.False(t, leaks(t, rec))
+	for _, name := range []string{"leaky.json.gz", "leaky/manifest.pb", "leaky/manifest.pb.zst"} {
+		rec := s.get("/ocap/data/"+name, "")
+		require.Equal(t, http.StatusOK, rec.Code, name)
+		assert.False(t, leaks(t, rec), name)
 	}
 }
 

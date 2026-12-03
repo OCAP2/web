@@ -609,10 +609,12 @@ func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	// An upload waits in the staging area until it is checked, and a file is
-	// served only by the name it is stored under: no other name gets past the
-	// checks that go by name.
-	if inUploadStaging(h.setting.Data, relativePath) || !namedAsStored(h.setting.Data, relativePath) {
+	// An upload waits in the staging area until it is checked, a file being
+	// written is not served under its temporary name, and a file is served
+	// only by the name it is stored under: no other name gets past the checks
+	// that go by name.
+	if inUploadStaging(h.setting.Data, relativePath) || isTemporaryFile(path.Base(relativePath)) ||
+		!namedAsStored(h.setting.Data, relativePath) {
 		http.NotFound(w, r)
 		return
 	}
@@ -620,16 +622,27 @@ func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {
 
 	// A recording stored before chat was masked may still hold a #login
 	// password; mask it before any of its chat leaves the server. A file that
-	// can hold chat and belongs to no recording is not served.
-	if name, ok := chatRecording(relativePath); ok && h.chatRedactor != nil {
-		if err := h.chatRedactor.Ensure(r.Context(), name); errors.Is(err, ErrNotFound) {
+	// can hold chat is served once the check of its part has read it and found
+	// it clean: neither a file of no recording nor one no check reads is
+	// served, and a part that cannot be checked keeps only itself from being
+	// served. Only the manifest's own sidecars may stand in for it.
+	sidecars := true
+	if file, ok := chatFileAt(relativePath); ok {
+		if !file.checked {
 			http.NotFound(w, r)
 			return
-		} else if err != nil {
-			slog.Error("not serving a recording that could not be checked for #login passwords", "filename", name, "error", err)
-			http.Error(w, "recording temporarily unavailable", http.StatusServiceUnavailable)
-			return
 		}
+		if h.chatRedactor != nil {
+			if err := h.chatRedactor.Ensure(r.Context(), file.recording, file.part); errors.Is(err, ErrNotFound) {
+				http.NotFound(w, r)
+				return
+			} else if err != nil {
+				slog.Error("not serving a recording file that could not be checked for #login passwords", "filename", file.recording, "error", err)
+				http.Error(w, "recording temporarily unavailable", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		sidecars = file.sidecars
 	}
 
 	// For .json.gz files, check if the content is actually gzipped
@@ -669,7 +682,7 @@ func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {
 	// Accept-Encoding, so caches have to key on it whichever one answers.
 	w.Header().Add("Vary", "Accept-Encoding")
 	contentType := dataContentType(relativePath)
-	if servePrecompressed(w, r, absolutePath, contentType) {
+	if sidecars && servePrecompressed(w, r, absolutePath, contentType) {
 		return
 	}
 	if contentType != "" {

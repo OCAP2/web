@@ -36,46 +36,102 @@ type storedTemp interface {
 	Name() string
 }
 
-// RedactStoredChat masks the password of #login chat commands in every file of
-// a recording the server can serve with chat in it, stored before ingestion
-// masked them: the native v2 manifest and each of its precompressed sidecars,
-// and both names a v1 JSON can have, whether the copy of a v2 recording or an
-// upload. It reports whether a file changed, and fails unless every one of
-// them is known to be clean. Each file is replaced by a rename, so a request
-// reads the old bytes or the new ones.
+// A ChatPart is one form of a recording, served under names of its own, that
+// can hold chat. Each part is checked on its own and served once it is clean,
+// so a damaged copy in one form does not keep the other from playing.
+type ChatPart int
+
+const (
+	// ChatManifest is the manifest in the recording's directory, with its
+	// precompressed sidecars.
+	ChatManifest ChatPart = iota
+	// ChatJSONGzip is the v1 JSON named <recording>.json.gz, gzipped or plain:
+	// the copy of a v2 recording, or an upload.
+	ChatJSONGzip
+	// ChatJSON is the v1 JSON named <recording>.json.
+	ChatJSON
+	// NumChatParts is the number of parts.
+	NumChatParts
+)
+
+// errUnknownManifest is a manifest of no schema this server writes, such as
+// one damaged before its version: nothing about its chat is known.
+var errUnknownManifest = errors.New("not a manifest of a known schema")
+
+// RedactStoredChat masks the password of #login chat commands in one part of
+// a recording stored before ingestion masked them. It reports whether a file
+// changed, and fails unless the part is known to be clean; a part with no file
+// is. A file is replaced by a rename, so a request reads the old bytes or the
+// new ones.
 //
 // Chunks hold no chat, and a converted v1 manifest holds none from before
 // conversion carried chat, which masks it on the way since.
-func RedactStoredChat(dataDir, filename string) (bool, error) {
-	changed, err := redactManifestChat(filepath.Join(dataDir, filename, "manifest.pb"))
-	if err != nil {
-		return false, fmt.Errorf("mask chat in the v2 manifest: %w", err)
+func RedactStoredChat(dataDir, filename string, part ChatPart) (bool, error) {
+	var name string
+	var redactPart func(string) (bool, error)
+	switch part {
+	case ChatManifest:
+		name, redactPart = filepath.Join(filename, "manifest.pb"), redactManifestChat
+	case ChatJSONGzip:
+		name, redactPart = filename+".json.gz", redactStoredJSON
+	case ChatJSON:
+		name, redactPart = filename+".json", redactStoredJSON
+	default:
+		return false, fmt.Errorf("no chat part %d", part)
 	}
-	for _, name := range []string{filename + ".json.gz", filename + ".json"} {
-		jsonChanged, err := redactStoredJSON(filepath.Join(dataDir, name))
-		if err != nil {
-			return changed, fmt.Errorf("mask chat in %s: %w", name, err)
-		}
-		changed = changed || jsonChanged
+	changed, err := redactPart(filepath.Join(dataDir, name))
+	if err != nil {
+		return false, fmt.Errorf("mask chat in %s: %w", filepath.ToSlash(name), err)
 	}
 	return changed, nil
 }
 
-// redactManifestChat masks chat passwords in a native v2 manifest.
+// redactManifestChat masks chat passwords in a recording's manifest, and
+// makes sure each precompressed sidecar of it decodes to the manifest: a
+// sidecar can be asked for by name, so one from before masking, or one a
+// replacement left half done, is written again. A sidecar with no manifest to
+// check it against fails, and so does a manifest of no known schema.
 func redactManifestChat(path string) (bool, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
+		return false, sidecarsWithoutManifest(path)
 	}
 	if err != nil {
 		return false, err
 	}
-	if storage.ManifestVersion(data) < 2 {
-		return false, nil
+	switch storage.ManifestVersion(data) {
+	case uint64(storage.SchemaVersionV1):
+		// Converted: its chat was masked on the way, if it carried any.
+	case uint64(storage.SchemaVersionV2):
+		masked, changed, err := maskManifestChat(data)
+		if err != nil {
+			return false, err
+		}
+		if changed {
+			if err := replaceStoredArtifact(path, masked); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+	default:
+		return false, errUnknownManifest
 	}
+	match, err := storage.SidecarsMatch(path, data)
+	if err != nil || match {
+		return false, err
+	}
+	if err := rewriteStoredSidecars(path, data); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// maskManifestChat masks the chat passwords in an encoded v2 manifest, and
+// reports whether any was there.
+func maskManifestChat(data []byte) ([]byte, bool, error) {
 	var manifest pbv2.Manifest
 	if err := proto.Unmarshal(data, &manifest); err != nil {
-		return false, err
+		return nil, false, err
 	}
 	changed := false
 	for _, event := range manifest.Events {
@@ -87,26 +143,27 @@ func redactManifestChat(path string) (bool, error) {
 		}
 	}
 	if !changed {
-		// The manifest is clean, but a sidecar can be asked for by name: one
-		// from before, or from a replacement that failed halfway, is written
-		// again from it.
-		match, err := storage.SidecarsMatch(path, data)
-		if err != nil || match {
-			return false, err
-		}
-		if err := rewriteStoredSidecars(path, data); err != nil {
-			return false, err
-		}
-		return true, nil
+		return data, false, nil
 	}
 	masked, err := marshalStoredManifest(&manifest)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
-	if err := replaceStoredArtifact(path, masked); err != nil {
-		return false, err
+	return masked, true, nil
+}
+
+// sidecarsWithoutManifest fails if a precompressed sidecar of a missing
+// manifest is there, as one a partial restore left behind would be: it can be
+// asked for by name, and with no manifest there is nothing to check it
+// against or write it again from.
+func sidecarsWithoutManifest(path string) error {
+	for _, encoding := range storage.PrecompressEncodings {
+		sidecar := path + storage.PrecompressSuffix[encoding]
+		if _, err := os.Lstat(sidecar); !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%s may hold chat with no manifest to check it against", filepath.Base(sidecar))
+		}
 	}
-	return true, nil
+	return nil
 }
 
 // redactStoredJSON masks chat passwords in a v1 JSON recording if there is one
