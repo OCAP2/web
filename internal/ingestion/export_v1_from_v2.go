@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/OCAP2/extension/v5/pkg/core"
+	"github.com/OCAP2/web/internal/redact"
 	pbv1 "github.com/OCAP2/web/pkg/schemas/protobuf/v1"
 	pbv2 "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
 	"google.golang.org/protobuf/proto"
@@ -222,7 +223,8 @@ func appendV2Event(s *Session, e *pbv2.Event) {
 	case *pbv2.Event_Chat:
 		c := ev.Chat
 		id := uint(c.SoldierId)
-		s.events = append(s.events, eventRecord{eventType: "chat", frame: frame, chat: &core.ChatEvent{CaptureFrame: frame, SoldierID: &id, Channel: c.Channel, FromName: c.FromName, Message: c.Message, PlayerUID: c.PlayerUid}})
+		// Recordings saved before ingestion masked #login still hold the password.
+		s.events = append(s.events, eventRecord{eventType: "chat", frame: frame, chat: &core.ChatEvent{CaptureFrame: frame, SoldierID: &id, Channel: c.Channel, FromName: c.FromName, Message: redact.LoginCommand(c.Message), PlayerUID: c.PlayerUid}})
 	case *pbv2.Event_General:
 		g := ev.General
 		var extra map[string]any

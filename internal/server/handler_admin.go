@@ -221,8 +221,9 @@ func (h *Handler) DeleteOperation(c ContextNoBody) (any, error) {
 // Missing paths are not errors; failures are logged and ignored (best-effort).
 func removeRecordingArtifacts(dataDir, filename string) {
 	// Defense in depth: never let an empty/"."/".."/separator filename turn the
-	// RemoveAll below into a wipe of the entire data directory.
-	if isInvalidStorageName(filename) {
+	// RemoveAll below into a wipe of the entire data directory, or of the
+	// uploads waiting in its staging area.
+	if isInvalidStorageName(filename) || inUploadStaging(dataDir, filename) {
 		slog.Warn("refusing to remove recording artifacts for invalid filename", "filename", filename)
 		return
 	}

@@ -27,12 +27,12 @@ describe("SidePanel", () => {
       </TestProviders>
     ));
 
-    for (const label of ["Units", "Events", "ORBAT", "Comms", "Stats", "FPS"]) {
+    for (const label of ["Units", "Events", "Chat", "ORBAT", "Comms", "Stats", "FPS"]) {
       expect(screen.getByText(label)).toBeTruthy();
     }
   });
 
-  // Six tabs share a panel fixed at 420px, so a long translation can be
+  // Seven tabs share one panel, so on a narrow screen a long translation can be
   // truncated to fit. The tooltip is the only place the full name survives, and
   // it is what stops a clipped tab from becoming an unidentifiable icon.
   it("gives every tab a title carrying its full label", () => {
@@ -47,7 +47,7 @@ describe("SidePanel", () => {
       </TestProviders>
     ));
 
-    for (const label of ["Units", "Events", "ORBAT", "Comms", "Stats", "FPS"]) {
+    for (const label of ["Units", "Events", "Chat", "ORBAT", "Comms", "Stats", "FPS"]) {
       expect(screen.getByTitle(label)).toBeTruthy();
     }
   });
@@ -160,6 +160,24 @@ describe("SidePanel", () => {
     expect(screen.getByText("No events to display")).toBeTruthy();
     // UnitsTab side tabs should no longer be rendered
     expect(screen.queryByText("BLUFOR")).toBeNull();
+  });
+
+  it("shows the chat tab", () => {
+    const { engine, renderer } = createTestEngine();
+    engine.loadRecording(makeManifest([unitDef()], [
+      { type: "chat", frameNum: 0, channel: "Side", fromName: "Soldier", message: "radio check" },
+    ]));
+
+    const [activeTab, setActiveTab] = createSignal("units");
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <SidePanel activeTab={activeTab} onTabChange={setActiveTab} />
+      </TestProviders>
+    ));
+
+    fireEvent.click(screen.getByText("Chat"));
+    expect(activeTab()).toBe("chat");
+    expect(screen.getByText("radio check")).toBeTruthy();
   });
 
   it("lists a Zeus module event with its recorded English name", () => {

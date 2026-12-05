@@ -873,14 +873,19 @@ func TestRemoveRecordingArtifacts(t *testing.T) {
 	})
 
 	t.Run("refuses unsafe filenames and leaves data dir intact", func(t *testing.T) {
-		for _, name := range []string{"", ".", "..", "/"} {
+		for _, name := range []string{"", ".", "..", "/", "...", uploadStagingDir, ".UPLOAD-STAGING", uploadStagingDir + "."} {
 			dataDir := t.TempDir()
 			canary := filepath.Join(dataDir, "canary.txt")
 			require.NoError(t, os.WriteFile(canary, []byte("keep"), 0644))
+			stage, err := makeUploadStage(dataDir)
+			require.NoError(t, err)
+			staged := filepath.Join(stage, "recording.json.gz")
+			require.NoError(t, os.WriteFile(staged, []byte("in flight"), 0644))
 
 			removeRecordingArtifacts(dataDir, name)
 
 			assert.FileExists(t, canary, "data dir must survive removeRecordingArtifacts(%q)", name)
+			assert.FileExists(t, staged, "staged uploads must survive removeRecordingArtifacts(%q)", name)
 			assert.DirExists(t, dataDir)
 		}
 	})

@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -249,4 +250,109 @@ func TestWriteSidecars_CompressFailureAborts(t *testing.T) {
 
 	// The stale sidecars are untouched: the abort happens before any write.
 	assert.DirExists(t, filepath.Join(dir))
+}
+
+// Replacing an artifact rewrites the sidecars too, so a stale compressed copy
+// of the old bytes can never answer in place of the new ones.
+func TestReplaceArtifact(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "manifest.pb")
+	require.NoError(t, WriteArtifact(path, compressiblePayload()))
+
+	replacement := bytes.Repeat([]byte("masked manifest bytes "), 4096)
+	require.NoError(t, ReplaceArtifact(path, replacement))
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, replacement, raw)
+	assert.Equal(t, replacement, readGzip(t, path+".gz"))
+
+	assert.Error(t, ReplaceArtifact(filepath.Join(dir, "missing", "manifest.pb"), replacement))
+}
+
+// A replacement that fails after the raw file changed leaves no sidecar of the
+// old bytes behind, since one can be requested by name.
+func TestReplaceArtifactNeverLeavesOldSidecars(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "manifest.pb")
+	require.NoError(t, WriteArtifact(path, compressiblePayload()))
+	require.FileExists(t, path+".zst")
+
+	orig := precompressZstdEncoder
+	t.Cleanup(func() { precompressZstdEncoder = orig })
+	precompressZstdEncoder = func() (*zstd.Encoder, error) { return nil, errors.New("zstd unavailable") }
+
+	replacement := bytes.Repeat([]byte("masked manifest bytes "), 4096)
+	require.ErrorContains(t, ReplaceArtifact(path, replacement), "zstd unavailable")
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, replacement, raw)
+	assert.NoFileExists(t, path+".zst")
+	assert.NoFileExists(t, path+".gz")
+
+	t.Run("a sidecar that cannot be removed stops the replacement", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "manifest.pb")
+		require.NoError(t, os.WriteFile(path, []byte("old"), 0o644))
+		require.NoError(t, os.MkdirAll(filepath.Join(path+".zst", "busy"), 0o755))
+		assert.Error(t, ReplaceArtifact(path, replacement))
+		raw, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.Equal(t, "old", string(raw), "the raw file is left as it was")
+	})
+}
+
+func TestSidecarsMatch(t *testing.T) {
+	data := compressiblePayload()
+	write := func(t *testing.T) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "manifest.pb")
+		require.NoError(t, WriteArtifact(path, data))
+		return path
+	}
+
+	t.Run("sidecars of the same bytes match", func(t *testing.T) {
+		ok, err := SidecarsMatch(write(t), data)
+		require.NoError(t, err)
+		assert.True(t, ok)
+	})
+	t.Run("no sidecars match", func(t *testing.T) {
+		ok, err := SidecarsMatch(filepath.Join(t.TempDir(), "manifest.pb"), data)
+		require.NoError(t, err)
+		assert.True(t, ok)
+	})
+	t.Run("sidecars of other bytes do not", func(t *testing.T) {
+		path := write(t)
+		ok, err := SidecarsMatch(path, append([]byte("changed "), data...))
+		require.NoError(t, err)
+		assert.False(t, ok)
+	})
+	for _, suffix := range []string{".zst", ".gz"} {
+		t.Run("an undecodable "+suffix+" does not match", func(t *testing.T) {
+			path := write(t)
+			require.NoError(t, os.WriteFile(path+suffix, []byte("not compressed"), 0o644))
+			ok, err := SidecarsMatch(path, data)
+			require.NoError(t, err)
+			assert.False(t, ok)
+		})
+	}
+	t.Run("a truncated gzip sidecar does not match", func(t *testing.T) {
+		path := write(t)
+		require.NoError(t, os.Remove(path+".zst"))
+		encoded, err := os.ReadFile(path + ".gz")
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path+".gz", encoded[:len(encoded)/2], 0o644))
+		ok, err := SidecarsMatch(path, data)
+		require.NoError(t, err)
+		assert.False(t, ok)
+	})
+	t.Run("an unreadable sidecar is an error", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "manifest.pb")
+		require.NoError(t, os.MkdirAll(path+".zst", 0o755))
+		_, err := SidecarsMatch(path, data)
+		assert.Error(t, err)
+	})
+}
+
+func TestManifestVersion(t *testing.T) {
+	assert.Equal(t, uint64(2), ManifestVersion([]byte{0x08, 0x02}))
+	assert.Equal(t, uint64(0), ManifestVersion(nil))
 }

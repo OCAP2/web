@@ -1,4 +1,14 @@
-import type { Recording, WorldConfig, WorldInfo } from "./types";
+import type {
+  PlayerMission,
+  PlayerProfile,
+  PlayerRef,
+  PlayerSummary,
+  Recording,
+  RecordingPage,
+  RecordingsSummary,
+  WorldConfig,
+  WorldInfo,
+} from "./types";
 import type { ToolSet, HealthCheck, MapInfo, JobInfo } from "../pages/map-manager/types";
 
 // ─── Response types for endpoints not covered in types.ts ───
@@ -151,6 +161,13 @@ function mapRecording(raw: RawRecording): Recording {
   };
 }
 
+type RawPlayerMission = Omit<PlayerMission, "operationId"> & { operationId: number };
+
+interface RawPlayerProfile extends Omit<PlayerProfile, "recordings" | "aliases"> {
+  aliases?: string[];
+  recordings: RawPlayerMission[];
+}
+
 // ─── Query filter parameters for recordings endpoint ───
 
 export interface RecordingFilters {
@@ -158,6 +175,34 @@ export interface RecordingFilters {
   name?: string;
   newer?: string;
   older?: string;
+}
+
+export type RecordingSort = "date" | "name" | "duration";
+
+/** One page of the recording list, filtered and sorted on the server. */
+export interface RecordingQuery {
+  /** Mission name, world name or world display name contains. */
+  q?: string;
+  /** Tag contains. */
+  tag?: string;
+  /** Tag equals, in the same case: what a tag chip selects. */
+  tagExact?: string;
+  /** Recorded on one of these worlds. */
+  worlds?: string[];
+  /** Recordings a player of this in-game name took part in. */
+  player?: string;
+  /** Recordings the player with this Steam UID took part in. */
+  playerUid?: string;
+  sort?: RecordingSort;
+  dir?: "asc" | "desc";
+  limit: number;
+  /** Matches to skip. */
+  offset?: number;
+  /**
+   * The `next` of the page before: continues right behind its last
+   * recording, however the list changed since.
+   */
+  after?: string;
 }
 
 // ─── API Client ───
@@ -219,6 +264,75 @@ export class ApiClient {
     const url = `${this.baseUrl}/api/v1/operations${qs ? `?${qs}` : ""}`;
     const data = await this.fetchJson<RawRecording[]>(url);
     return data.map(mapRecording);
+  }
+
+  /**
+   * Fetch one page of the recording list.
+   * GET {baseUrl}/api/v1/operations?limit=&after=&...
+   */
+  async getRecordingsPage(query: RecordingQuery): Promise<RecordingPage> {
+    const params = new URLSearchParams();
+    if (query.q) params.set("q", query.q);
+    if (query.tag) params.set("tag", query.tag);
+    if (query.tagExact) params.set("tagExact", query.tagExact);
+    for (const world of query.worlds ?? []) params.append("world", world);
+    if (query.player) params.set("player", query.player);
+    if (query.playerUid) params.set("playerUid", query.playerUid);
+    if (query.sort) params.set("sort", query.sort);
+    if (query.dir) params.set("dir", query.dir);
+    params.set("limit", String(query.limit));
+    if (query.offset !== undefined) params.set("offset", String(query.offset));
+    if (query.after) params.set("after", query.after);
+
+    const response = await this.fetchViewer(`${this.baseUrl}/api/v1/operations?${params}`);
+    const recordings = ((await response.json()) as RawRecording[]).map(mapRecording);
+    // A server without paging answers with every recording, no total and no
+    // next page.
+    const total = Number(response.headers?.get("X-Total-Count") ?? NaN);
+    return {
+      recordings,
+      total: Number.isFinite(total) ? total : (query.offset ?? 0) + recordings.length,
+      next: response.headers?.get("X-Next-Cursor") || null,
+    };
+  }
+
+  /**
+   * Fetch the totals and filter options of every stored recording.
+   * GET {baseUrl}/api/v1/operations/summary
+   */
+  async getRecordingsSummary(): Promise<RecordingsSummary> {
+    const raw = await this.fetchJson<Partial<RecordingsSummary>>(`${this.baseUrl}/api/v1/operations/summary`);
+    return {
+      total: raw.total ?? 0,
+      worlds: raw.worlds ?? [],
+      tags: raw.tags ?? [],
+      maxPlayers: raw.maxPlayers ?? 0,
+      totalKills: raw.totalKills ?? 0,
+    };
+  }
+
+  /**
+   * Find players by in-game name or exact Steam UID, most active first.
+   * GET {baseUrl}/api/v1/players?q=&limit=
+   */
+  async searchPlayers(query: string, limit: number): Promise<PlayerSummary[]> {
+    const params = new URLSearchParams({ q: query, limit: String(limit) });
+    return this.fetchJson<PlayerSummary[]>(`${this.baseUrl}/api/v1/players?${params}`);
+  }
+
+  /**
+   * Fetch a player's record across every indexed recording, by Steam UID when
+   * the player has one, otherwise by in-game name.
+   * GET {baseUrl}/api/v1/players/profile?uid= or ?name=
+   */
+  async getPlayerProfile(player: PlayerRef): Promise<PlayerProfile> {
+    const params = new URLSearchParams(player.uid ? { uid: player.uid } : { name: player.name ?? "" });
+    const raw = await this.fetchJson<RawPlayerProfile>(`${this.baseUrl}/api/v1/players/profile?${params}`);
+    return {
+      ...raw,
+      aliases: raw.aliases ?? [],
+      recordings: raw.recordings.map((r) => ({ ...r, operationId: String(r.operationId) })),
+    };
   }
 
   /**
@@ -670,8 +784,14 @@ export class ApiClient {
    * graceful login bounce rather than a thrown error.
    */
   private async fetchJson<T>(url: string): Promise<T> {
+    const response = await this.fetchViewer(url);
+    return response.json() as Promise<T>;
+  }
+
+  /** The viewer-flow GET behind fetchJson, for callers that read headers. */
+  private async fetchViewer(url: string): Promise<Response> {
     try {
-      return await this.requestJson<T>(url, { cache: "no-store" });
+      return await this.request(url, { cache: "no-store" });
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         redirectToLogin();

@@ -28,7 +28,7 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 		m.AddonVersion = p.Mission.AddonVersion
 	}
 	for _, s := range p.Soldiers {
-		m.Entities = append(m.Entities, EntityDef{ID: s.Id, Type: "unit", Name: s.Name, Side: v2Side(s.Side), Group: s.GroupName, Role: s.Role, StartFrame: s.StartFrame, EndFrame: s.EndFrame, IsPlayer: s.IsPlayer})
+		m.Entities = append(m.Entities, EntityDef{ID: s.Id, Type: "unit", Name: s.Name, Side: v2Side(s.Side), Group: s.GroupName, Role: s.Role, StartFrame: s.StartFrame, EndFrame: s.EndFrame, IsPlayer: s.IsPlayer, PlayerUID: s.PlayerUid})
 	}
 	for _, v := range p.Vehicles {
 		m.Entities = append(m.Entities, EntityDef{ID: v.Id, Type: "vehicle", Name: v.Name, VehicleClass: v.VehicleClass, StartFrame: v.StartFrame, EndFrame: v.EndFrame})
@@ -70,13 +70,15 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 			evt.ObjectType = g.ObjectType
 			evt.UnitName = g.UnitName
 			var extra struct {
-				Side     string
-				Position []float32
+				Side      string
+				Position  []float32
+				PlayerUID string `json:"playerUid"`
 			}
 			json.Unmarshal(g.ExtraDataJson, &extra)
 			if evt.Side == "" {
 				evt.Side = extra.Side
 			}
+			evt.PlayerUID = extra.PlayerUID
 			if len(extra.Position) >= 2 {
 				evt.PosX = extra.Position[0]
 				evt.PosY = extra.Position[1]

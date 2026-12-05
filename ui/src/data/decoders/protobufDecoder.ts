@@ -285,6 +285,23 @@ export function convertEvent(pb: PbEvent): EventDef | null {
     case "terminalHackStarted":
     case "terminalHackCanceled":
       return { frameNum, type, unitName: pb.message };
+    case "chat": {
+      // Conversion carries the fields as JSON. Recordings converted before it
+      // did hold only the channel and are skipped.
+      try {
+        const payload = JSON.parse(pb.message) as { message?: unknown; fromName?: unknown; channel?: unknown } | null;
+        if (!payload || typeof payload.message !== "string") return null;
+        return {
+          frameNum,
+          type,
+          message: payload.message,
+          fromName: typeof payload.fromName === "string" ? payload.fromName : "",
+          channel: typeof payload.channel === "string" ? payload.channel : "",
+        };
+      } catch {
+        return null;
+      }
+    }
     default:
       return null;
   }

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/OCAP2/extension/v5/pkg/core"
+	"github.com/OCAP2/web/internal/redact"
 )
 
 // soldierRecord tracks a soldier and their accumulated states/events.
@@ -461,8 +462,10 @@ func (s *Session) HandleGeneralEvent(evt core.GeneralEvent) {
 	s.trackFrame(evt.CaptureFrame)
 }
 
-// HandleChatEvent stores a chat event.
+// HandleChatEvent stores a chat event. The password in a #login command is
+// masked first, so it never reaches a recording.
 func (s *Session) HandleChatEvent(evt core.ChatEvent) {
+	evt.Message = redact.LoginCommand(evt.Message)
 	s.events = append(s.events, eventRecord{
 		eventType: "chat",
 		frame:     evt.CaptureFrame,
@@ -972,7 +975,7 @@ func (s *Session) eventsToV1() []any {
 				}
 			} else if e.chat != nil {
 				events = append(events, []any{
-					e.chat.CaptureFrame, "chat", e.chat.Message,
+					e.chat.CaptureFrame, "chat", e.chat.Message, e.chat.FromName, e.chat.Channel,
 				})
 			}
 		}

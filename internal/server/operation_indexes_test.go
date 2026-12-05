@@ -17,7 +17,7 @@ func TestMigrationV16OperationsIndexes(t *testing.T) {
 	repo, err := NewRepoOperation(path)
 	require.NoError(t, err)
 	_, err = repo.db.Exec(`
-		DELETE FROM version WHERE db = 16;
+		DELETE FROM version WHERE db >= 16;
 		DROP INDEX idx_operations_date;
 		DROP INDEX idx_operations_conversion_status_id;
 		WITH RECURSIVE ids(id) AS (
@@ -44,7 +44,7 @@ func TestMigrationV16OperationsIndexes(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, repo.Close()) })
 	require.NoError(t, repo.db.QueryRow("SELECT MAX(db) FROM version").Scan(&count))
-	require.Equal(t, 16, count)
+	require.Equal(t, 19, count)
 	_, err = repo.db.Exec("ANALYZE")
 	require.NoError(t, err)
 

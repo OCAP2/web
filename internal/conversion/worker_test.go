@@ -26,6 +26,7 @@ type mockRepo struct {
 	chunkCount    map[int64]int
 	byStatus      map[string][]server.Operation
 	stats         map[int64][3]string // playerCount, killCount, sideComposition
+	players       map[int64][]server.OperationPlayer
 }
 
 func newMockRepo() *mockRepo {
@@ -38,6 +39,7 @@ func newMockRepo() *mockRepo {
 		chunkCount:    make(map[int64]int),
 		byStatus:      make(map[string][]server.Operation),
 		stats:         make(map[int64][3]string),
+		players:       make(map[int64][]server.OperationPlayer),
 	}
 }
 
@@ -83,6 +85,15 @@ func (m *mockRepo) UpdateOperationStats(ctx context.Context, id int64, playerCou
 }
 
 func (m *mockRepo) SelectStatsBackfill(ctx context.Context) ([]server.Operation, error) {
+	return nil, nil
+}
+
+func (m *mockRepo) ReplaceOperationPlayers(ctx context.Context, id int64, players []server.OperationPlayer) error {
+	m.players[id] = players
+	return nil
+}
+
+func (m *mockRepo) SelectPlayerIndexBackfill(ctx context.Context) ([]server.Operation, error) {
 	return nil, nil
 }
 
@@ -420,6 +431,7 @@ type errorMockRepo struct {
 	updateDurationErr        error
 	updateChunkCountErr      error
 	updateOperationStatsErr  error
+	replacePlayersErr        error
 	statsBackfill            []server.Operation
 	failStatusUpdateOnID     int64  // only fail for this ID
 	failStatusUpdateAfter    string // only fail when setting this status
@@ -501,6 +513,14 @@ func (m *errorMockRepo) UpdateOperationStats(ctx context.Context, id int64, play
 
 func (m *errorMockRepo) SelectStatsBackfill(ctx context.Context) ([]server.Operation, error) {
 	return m.statsBackfill, nil
+}
+
+func (m *errorMockRepo) ReplaceOperationPlayers(ctx context.Context, id int64, players []server.OperationPlayer) error {
+	return m.replacePlayersErr
+}
+
+func (m *errorMockRepo) SelectPlayerIndexBackfill(ctx context.Context) ([]server.Operation, error) {
+	return nil, nil
 }
 
 func (m *errorMockRepo) ResetConversionStatus(ctx context.Context, fromStatus, toStatus string) (int64, error) {
