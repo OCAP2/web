@@ -1,7 +1,7 @@
 package testkit
 
 // Bump this when case inputs or expected behavior change.
-const fixtureVersion = "ocap-local-v7"
+const fixtureVersion = "ocap-local-v8"
 
 type testStep struct {
 	target string
@@ -53,7 +53,7 @@ var cases = []testCase{
 	{"playback-delivery", "Negotiated recording artifacts and UI compatibility with stored formats", []testStep{
 		{"./internal/server", []string{"TestIntegration_ConversionAndStaticServing", "TestIntegration_PrecompressedArtifactServing", "TestStoredPasswordsNeverLeaveTheServer", "TestStaleSidecarAfterAFailedMaskIsNotServed", "TestReplacingUploadIsMaskedBeforeItIsPublished", "TestStagedUploadIsNeverServed", "TestStoredRecordingIsNotServedByAnotherName", "TestADamagedPartKeepsOnlyItselfFromBeingServed", "TestSidecarWithoutItsManifestIsNotServed", "TestCopiesNoCheckReadsAreNotServed"}},
 		{"./internal/storage", []string{"TestWriteArtifact_RemovesStaleSidecarsWhenPayloadShrinks", "TestReplaceArtifactNeverLeavesOldSidecars", "TestConvertKeepsChat"}},
-		{"./internal/ingestion", []string{"TestExportV2AsV1JSONMatchesSessionConversion", "TestExportV2AsV1JSONErrorsAndCancellation", "TestRedactStoredChatMasksV2ManifestAndCopy", "TestRedactStoredChatRewritesStaleSidecars", "TestRedactStoredChatStreamsLargeRecordings", "TestMaskJSONChatRefusesWhatIsNotJSON", "TestRedactStoredChatChecksSidecarsWithoutAManifest"}},
+		{"./internal/ingestion", []string{"TestExportV2AsV1JSONMatchesSessionConversion", "TestExportV2AsV1JSONErrorsAndCancellation", "TestRedactStoredChatMasksV2ManifestAndCopy", "TestRedactStoredChatRewritesStaleSidecars", "TestRedactStoredChatStreamsLargeRecordings", "TestMaskJSONChatRefusesWhatIsNotJSON", "TestRedactStoredChatChecksSidecarsWithoutAManifest", "TestRedactJSONFileReadsToTheEnd"}},
 		{"ui", []string{
 			"src/data/decoders/__tests__/streamingV2Compatibility.test.ts",
 			"src/data/decoders/__tests__/protobufDecoder.test.ts",
@@ -61,6 +61,8 @@ var cases = []testCase{
 			"src/pages/recording-playback/__tests__/snapshotReplay.integration.test.ts",
 			"src/pages/recording-playback/__tests__/convertedCombat.integration.test.ts",
 			"src/pages/recording-playback/__tests__/convertedChat.integration.test.ts",
+			"src/pages/recording-playback/__tests__/loadRecording.test.ts",
+			"src/pages/recording-playback/__tests__/protobufFallback.integration.test.ts",
 			"src/pages/recording-playback/__tests__/transmissionSidecars.integration.test.tsx",
 			"src/playback/__tests__/wholeMissionAnalysis.test.ts",
 		}},

@@ -435,6 +435,58 @@ func (f *failingTemp) Write(p []byte) (int, error) {
 func (f *failingTemp) Close() error { return f.closeErr }
 func (f *failingTemp) Name() string { return "synthetic-temp" }
 
+// A recording counts as checked only once its file is read to the end: a gzip
+// stream cut short or damaged after the recording's last brace, or anything
+// but whitespace after the recording, leaves it unchecked and the file as it
+// was.
+func TestRedactJSONFileReadsToTheEnd(t *testing.T) {
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	_, err := gz.Write([]byte(storedV1JSON + "\n"))
+	require.NoError(t, err)
+	require.NoError(t, gz.Close())
+	whole := buf.Bytes()
+	wrongChecksum := bytes.Clone(whole)
+	wrongChecksum[len(wrongChecksum)-8] ^= 0xff
+
+	for name, tc := range map[string]struct {
+		data []byte
+		err  error // nil for the syntax error of what follows the recording
+	}{
+		"a gzip stream without its trailer":    {whole[:len(whole)-8], io.ErrUnexpectedEOF},
+		"a gzip stream cut inside its trailer": {whole[:len(whole)-3], io.ErrUnexpectedEOF},
+		"a gzip stream with a wrong checksum":  {wrongChecksum, gzip.ErrChecksum},
+		"bytes after the gzip stream":          {append(bytes.Clone(whole), "#login "+storedPassword...), gzip.ErrHeader},
+		"JSON after the recording":             {[]byte(`{"events":[]}` + "\n" + storedV1JSON), nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "rec.json.gz")
+			require.NoError(t, os.WriteFile(path, tc.data, 0o644))
+			_, err := RedactJSONFile(path)
+			assert.ErrorIs(t, err, ErrUnreadableRecording)
+			if tc.err != nil {
+				assert.ErrorIs(t, err, tc.err)
+			} else {
+				assert.ErrorContains(t, err, "after the recording")
+			}
+			after, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.Equal(t, tc.data, after, "the file is left as it was")
+		})
+	}
+
+	t.Run("whitespace after the recording is kept", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "rec.json.gz")
+		require.NoError(t, os.WriteFile(path, whole, 0o644))
+		changed, err := RedactJSONFile(path)
+		require.NoError(t, err)
+		assert.True(t, changed)
+		masked := readGzipFile(t, path)
+		assert.NotContains(t, masked, storedPassword)
+		assert.True(t, strings.HasSuffix(masked, "]}\n"), "the masked file ends as the original did")
+	})
+}
+
 func TestRedactStoredChatJSONFailures(t *testing.T) {
 	withTemp := func(t *testing.T, temp storedTemp, err error) {
 		orig := createStoredTemp

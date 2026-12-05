@@ -1,9 +1,8 @@
-import type { Recording, WorldConfig } from "../../data/types";
+import type { Manifest, Recording, WorldConfig } from "../../data/types";
 import type { ApiClient } from "../../data/apiClient";
 import { JsonDecoder } from "../../data/decoders/jsonDecoder";
 import { ProtobufDecoder } from "../../data/decoders/protobufDecoder";
 import { ProtobufDecoderV2 } from "../../data/decoders/protobufDecoderV2";
-import type { DecoderStrategy } from "../../data/decoders/decoder.interface";
 import { ChunkManager } from "../../data/chunkManager";
 import type { PlaybackEngine } from "../../playback/engine";
 import type { MarkerManager } from "../../playback/markerManager";
@@ -32,20 +31,11 @@ export async function loadRecording(
   engine.setWorldConfig(world);
 
   const filename = rec.filename ?? String(rec.id);
-  let decoder: DecoderStrategy;
-  let manifest;
-
+  let manifest: Manifest;
   if (rec.storageFormat === "protobuf") {
-    const version = rec.schemaVersion ?? 1;
-    decoder = version >= 2 ? new ProtobufDecoderV2() : new ProtobufDecoder();
-    const chunkMgr = new ChunkManager(decoder, api);
-    manifest = await chunkMgr.loadManifest(filename);
-    await chunkMgr.loadChunk(0);
-    engine.loadRecording(manifest, chunkMgr);
+    manifest = await loadProtobuf(api, engine, filename, rec.schemaVersion ?? 1);
   } else {
-    decoder = new JsonDecoder();
-    const buffer = await api.getRecordingData(filename);
-    manifest = decoder.decodeManifest(buffer);
+    manifest = await fetchJson(api, filename);
     engine.loadRecording(manifest);
   }
 
@@ -62,4 +52,45 @@ export async function loadRecording(
     extensionVersion: manifest.extensionVersion,
     addonVersion: manifest.addonVersion,
   };
+}
+
+/** Fetches and decodes a recording's v1 JSON. */
+async function fetchJson(api: ApiClient, filename: string): Promise<Manifest> {
+  return new JsonDecoder().decodeManifest(await api.getRecordingData(filename));
+}
+
+/**
+ * Loads a protobuf recording, its chunks on demand. The server checks each
+ * format of a recording for #login passwords and serves it on its own, holding
+ * back one it cannot check. A protobuf that does not load plays from the v1
+ * JSON instead: the source a converted recording keeps, or the copy of a
+ * streamed one, which the server exports on request when there is none. When
+ * that fails too, the protobuf's error stands.
+ */
+async function loadProtobuf(
+  api: ApiClient,
+  engine: PlaybackEngine,
+  filename: string,
+  schemaVersion: number,
+): Promise<Manifest> {
+  const decoder = schemaVersion >= 2 ? new ProtobufDecoderV2() : new ProtobufDecoder();
+  const chunkMgr = new ChunkManager(decoder, api);
+  let manifest: Manifest;
+  try {
+    manifest = await chunkMgr.loadManifest(filename);
+    await chunkMgr.loadChunk(0);
+  } catch (err) {
+    let copy: Manifest;
+    try {
+      copy = await fetchJson(api, filename);
+    } catch (copyErr) {
+      console.warn(`The JSON of recording "${filename}" did not load either:`, copyErr);
+      throw err;
+    }
+    console.warn(`Playing recording "${filename}" from its JSON; its protobuf did not load:`, err);
+    engine.loadRecording(copy);
+    return copy;
+  }
+  engine.loadRecording(manifest, chunkMgr);
+  return manifest;
 }

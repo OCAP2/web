@@ -29,6 +29,7 @@ func TestMaskJSONChatCopiesCleanRecordingsAsTheyAre(t *testing.T) {
 		"events of every other kind":        `{"events":[1,"chat",{"chat":"#login x"},[],[1],[1,"chat"],[1,"chat",7],[1,"killed","#login x"],[1,"chat","#login"],[1,"chat","moving up"]]}`,
 		"chat keyed deeper than events":     `{"entities":[{"events":[[1,"chat","#login nested"]]}]}`,
 		"a chat event spelled with escapes": `{"events":[[1,"\u0063hat","no command \u0021"]]}`,
+		"whitespace after the recording":    "{\"events\":[]} \t\r\n\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.True(t, json.Valid([]byte(input)), "the fixture is JSON")
@@ -51,11 +52,11 @@ func TestMaskJSONChatMasksOnlyTheChatThatNeedsIt(t *testing.T) {
 	input := `{"worldName":"altis", "events": [ [1,"connected","Nosey"], ` +
 		`[ 2 , "chat" , "#login synthetic-password" , "Nosey" , "Global" ],` +
 		`[3,"\u0063hat","\u0023LOGIN\u00a0synthetic-password"],[4,"chat","moving up"]],` +
-		`"\u0065vents":[[5,"chat","  #login synthetic-password"]],"entities":[{"id":1}]}`
+		`"\u0065vents":[[5,"chat","  #login synthetic-password"]],"entities":[{"id":1}]}` + "\r\n"
 	want := `{"worldName":"altis", "events": [ [1,"connected","Nosey"], ` +
 		`[2,"chat","#login ********","Nosey","Global"],` +
 		`[3,"\u0063hat","#LOGIN ********"],[4,"chat","moving up"]],` +
-		`"\u0065vents":[[5,"chat","#login ********"]],"entities":[{"id":1}]}`
+		`"\u0065vents":[[5,"chat","#login ********"]],"entities":[{"id":1}]}` + "\r\n"
 
 	var out bytes.Buffer
 	changed, err := maskJSONChat(strings.NewReader(input), &out)
@@ -109,6 +110,9 @@ func TestMaskJSONChatRefusesWhatIsNotJSON(t *testing.T) {
 		// The input ends right after a value, a comma, a decimal point or an
 		// exponent's sign.
 		`{"a":"x"`, `{"a":true`, `{"a":1,`, `{"a":["x"`, `{"a":1.`, `{"a":1e+`, `{"events":[1,`,
+		// Something other than whitespace after the recording, which would be
+		// served unread.
+		`{}{}`, `{} x`, `{}]`, `{"events":[]},`, "{}\x00", "{}\n" + `{"events":[[1,"chat","#login x"]]}`,
 	} {
 		require.False(t, json.Valid([]byte(input)), "encoding/json refuses %q", input)
 		_, err := maskJSONChat(strings.NewReader(input), io.Discard)
@@ -143,6 +147,13 @@ func TestMaskJSONChatRefusesWhatIsNotJSON(t *testing.T) {
 		_, err := maskJSONChat(broken, io.Discard)
 		assert.ErrorContains(t, err, "bad sector")
 	})
+
+	// The input is read to its end, where a gzip reader checks its trailer.
+	t.Run("a read error after the recording", func(t *testing.T) {
+		broken := io.MultiReader(strings.NewReader("{}\n"), iotestErrReader{errors.New("bad sector")})
+		_, err := maskJSONChat(broken, io.Discard)
+		assert.ErrorContains(t, err, "bad sector")
+	})
 }
 
 type iotestErrReader struct{ err error }
@@ -161,6 +172,13 @@ func TestMaskJSONChatWriteFailures(t *testing.T) {
 		_, err := maskJSONChat(big, &failingTemp{})
 		assert.ErrorContains(t, err, "disk full")
 		assert.Positive(t, big.Len(), "the rest is left unread")
+	})
+
+	t.Run("in the whitespace after the recording, without reading on", func(t *testing.T) {
+		after := strings.NewReader(`{"a":1}` + strings.Repeat(" ", 4*jsonChunk))
+		_, err := maskJSONChat(after, &failingTemp{})
+		assert.ErrorContains(t, err, "disk full")
+		assert.Positive(t, after.Len(), "the rest is left unread")
 	})
 
 	t.Run("writing an event again", func(t *testing.T) {

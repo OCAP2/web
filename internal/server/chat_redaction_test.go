@@ -789,21 +789,60 @@ func TestReplacingUploadIsMaskedBeforeItIsPublished(t *testing.T) {
 		assert.NotContains(t, string(decodeGzip(t, stored)), leakedPassword, "the file on disk was never unmasked")
 	})
 
-	t.Run("an upload that is not a JSON recording is refused", func(t *testing.T) {
-		s := newRedactionServer(t)
-		require.NoError(t, os.WriteFile(filepath.Join(s.dataDir, "kept.json.gz"), gzipBytes(t, `{"events":[]}`), 0o644))
-		rec := s.upload(t, "kept", []byte("#login "+leakedPassword))
-		assert.Equal(t, http.StatusBadRequest, rec.Code)
-		assert.NotContains(t, rec.Body.String(), leakedPassword)
-		stored, err := os.ReadFile(filepath.Join(s.dataDir, "kept.json.gz"))
-		require.NoError(t, err)
-		assert.Equal(t, `{"events":[]}`, string(decodeGzip(t, stored)), "the recording it would replace is kept")
-		leftovers, err := filepath.Glob(filepath.Join(s.dataDir, "*.tmp*"))
-		require.NoError(t, err)
-		assert.Empty(t, leftovers)
-		staged, err := os.ReadDir(filepath.Join(s.dataDir, uploadStagingDir))
-		require.NoError(t, err)
-		assert.Empty(t, staged, "the refused upload is not left staged")
+	// An upload is read to its end before it is published: a gzip stream
+	// whose trailer is missing or wrong is refused like one cut inside the
+	// recording, and so is anything after the recording.
+	t.Run("an upload that is not one whole JSON recording is refused", func(t *testing.T) {
+		whole := gzipBytes(t, leakyJSON+"\n")
+		wrongChecksum := bytes.Clone(whole)
+		wrongChecksum[len(wrongChecksum)-8] ^= 0xff
+		for name, upload := range map[string][]byte{
+			"not JSON":                            []byte("#login " + leakedPassword),
+			"a gzip stream without its trailer":   whole[:len(whole)-8],
+			"a gzip stream with a wrong checksum": wrongChecksum,
+			"bytes after the gzip stream":         append(bytes.Clone(whole), "#login "+leakedPassword...),
+			"JSON after the recording":            []byte(`{"events":[]}` + "\n" + leakyJSON),
+		} {
+			t.Run(name, func(t *testing.T) {
+				s := newRedactionServer(t)
+				kept := gzipBytes(t, `{"events":[]}`)
+				require.NoError(t, os.WriteFile(filepath.Join(s.dataDir, "kept.json.gz"), kept, 0o644))
+				storePlayerOp(t, s.repo, "kept", "Kept", "altis", "2026-01-01")
+
+				rec := s.upload(t, "kept", upload)
+				assert.Equal(t, http.StatusBadRequest, rec.Code)
+				assert.NotContains(t, rec.Body.String(), leakedPassword)
+				stored, err := os.ReadFile(filepath.Join(s.dataDir, "kept.json.gz"))
+				require.NoError(t, err)
+				assert.Equal(t, kept, stored, "the recording it would replace is kept")
+				op, err := s.repo.GetByFilename(t.Context(), "kept")
+				require.NoError(t, err)
+				assert.Equal(t, "Kept", op.MissionName, "and so is its row")
+				leftovers, err := filepath.Glob(filepath.Join(s.dataDir, "*.tmp*"))
+				require.NoError(t, err)
+				assert.Empty(t, leftovers)
+				staged, err := os.ReadDir(filepath.Join(s.dataDir, uploadStagingDir))
+				require.NoError(t, err)
+				assert.Empty(t, staged, "the refused upload is not left staged")
+			})
+		}
+	})
+
+	t.Run("whitespace after the recording is accepted", func(t *testing.T) {
+		for name, upload := range map[string][]byte{
+			"gzipped": gzipBytes(t, leakyJSON+"\r\n"),
+			"plain":   []byte(leakyJSON + "\n\n"),
+		} {
+			t.Run(name, func(t *testing.T) {
+				s := newRedactionServer(t)
+				require.Equal(t, http.StatusOK, s.upload(t, "spaced", upload).Code)
+				stored, err := os.ReadFile(filepath.Join(s.dataDir, "spaced.json.gz"))
+				require.NoError(t, err)
+				published := string(decodeGzip(t, stored))
+				assert.NotContains(t, published, leakedPassword)
+				assert.Contains(t, published, `"#login ********"`)
+			})
+		}
 	})
 
 	t.Run("masking fails", func(t *testing.T) {

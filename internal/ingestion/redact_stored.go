@@ -25,8 +25,9 @@ var (
 	replaceStoredFile     = replaceFile
 )
 
-// ErrUnreadableRecording is returned for a v1 recording that is not a JSON
-// object, or not gzipped JSON, so its chat cannot be checked.
+// ErrUnreadableRecording is returned for a v1 recording that is not one JSON
+// object, plain or gzipped, whole to the end of its file: its chat cannot be
+// checked.
 var ErrUnreadableRecording = errors.New("not a readable JSON recording")
 
 // storedTemp is the temporary file a rewritten JSON recording is written to.
@@ -181,8 +182,9 @@ func redactStoredJSON(path string) (bool, error) {
 // recording, gzipped or plain, and reports whether it changed. Messages are
 // matched as decoded: a JSON writer may spell any letter as a \u escape, so
 // the raw text proves nothing. A clean file is only read, and a changed one
-// replaced by a rename. A file that is not a JSON object is
-// ErrUnreadableRecording: nothing about its chat is known.
+// replaced by a rename. A file that is not one JSON object, with nothing but
+// whitespace after it and its gzip stream whole, is ErrUnreadableRecording:
+// nothing about its chat is known, and nothing reading it can trust it.
 func RedactJSONFile(path string) (bool, error) {
 	needed, err := jsonNeedsMasking(path)
 	if err != nil || !needed {

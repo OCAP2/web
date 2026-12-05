@@ -57,10 +57,15 @@ only one event is held at a time, so a long position history costs no memory.
 The manifest with its sidecars, the `.json.gz` and the `.json` are each checked
 and served on their own: a part the server cannot vouch for is not served, and
 keeps only itself from being served, so a damaged copy in one format leaves the
-other playable. That covers a JSON it cannot read, a manifest of no schema it
-writes, and a sidecar left without its manifest, as a partial restore can leave
-one. `chat_redaction_revision` marks a recording once all three are clean. No
-file that can hold chat is served if it belongs to no recording or no check
+other playable. The player opens a protobuf recording whose manifest or first
+chunk does not load from its v1 JSON instead: the copy, the source a
+conversion keeps, or the conversion the server makes on request. That covers a
+JSON it cannot read to the end, a manifest of no schema it writes, and a
+sidecar left without its manifest, as a partial restore can leave one. A JSON
+is read when it is one JSON object with nothing after it but whitespace, and
+its gzip stream, if it has one, ends with a matching trailer.
+`chat_redaction_revision` marks a recording once all three are clean. No file
+that can hold chat is served if it belongs to no recording or no check
 reads it: a `manifest.*` file other than the manifest and its sidecars, or a
 file under the temporary name it was written under, which a crash from before
 masking may have left. Only the manifest's own sidecars stand in for a file
@@ -68,8 +73,9 @@ that is asked for. A sidecar is removed before its artifact is replaced, so a
 failure part way leaves none of the old bytes. An upload is staged in a directory of its own under
 `.upload-staging/`, which `/data/` never serves and no recording may be named
 after, and masked there before it is published by a rename, because a replaced
-recording keeps its mark until the new row is written. An upload that is not a
-JSON object is refused. `/data/` serves a file only by the name it is stored
+recording keeps its mark until the new row is written. An upload the check
+cannot read to the end is refused with 400, and the recording it would replace
+is left as it was. `/data/` serves a file only by the name it is stored
 under: no backslash, and on Windows no other case, trailing dot or space, 8.3
 short name or stream suffix. Conversion carries chat into v1 protobuf as JSON
 in the event message, masked too, and playback masks again. The v1 JSON chat entry is `[frame, "chat",

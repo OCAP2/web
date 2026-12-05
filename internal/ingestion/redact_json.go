@@ -26,14 +26,21 @@ var errJSONTooDeep = errors.New("JSON nested too deeply")
 // byte is checked as JSON and passed on as it was read, and only the element
 // of the top-level events array being read is held, so a position history of
 // any length passes through in a few buffers. A chat event that changed is the
-// only value encoded again. Anything after the recording's object is dropped.
-// With w io.Discard nothing is kept for it.
+// only value encoded again. With w io.Discard nothing is kept for it.
+//
+// Only whitespace may follow the recording's object, as in encoding/json, and
+// r is read to its end: a gzip reader under it checks its trailer only there,
+// so a file cut short or damaged after its last brace fails like one damaged
+// before it.
 func maskJSONChat(r io.Reader, w io.Writer) (bool, error) {
 	s := &jsonStream{in: bufio.NewReaderSize(r, 64<<10)}
 	if w != io.Discard {
 		s.w = w
 	}
 	changed, err := s.recording()
+	if err == nil {
+		err = s.end()
+	}
 	if err == nil {
 		s.flush()
 		err = s.err
@@ -65,6 +72,26 @@ func (s *jsonStream) recording() (bool, error) {
 		return false, syntaxError(c, "the object a recording is")
 	}
 	return s.object(1)
+}
+
+// end reads what follows the recording up to the end of the input, which may
+// only be whitespace, and passes it on. It stops at a failed write, as take
+// does.
+func (s *jsonStream) end() error {
+	for s.err == nil {
+		c, err := s.in.ReadByte()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+			return syntaxError(c, "the end of the input after the recording")
+		}
+		s.keep(c)
+	}
+	return s.err
 }
 
 // object reads the rest of an object at depth, its brace already read. Depth

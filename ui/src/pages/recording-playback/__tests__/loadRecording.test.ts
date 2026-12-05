@@ -1,7 +1,7 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { loadRecording } from "../loadRecording";
 import type { Recording, WorldConfig, Manifest } from "../../../data/types";
-import type { ApiClient } from "../../../data/apiClient";
+import { ApiError, type ApiClient } from "../../../data/apiClient";
 import type { PlaybackEngine } from "../../../playback/engine";
 import type { MarkerManager } from "../../../playback/markerManager";
 import { ChunkManager } from "../../../data/chunkManager";
@@ -344,6 +344,76 @@ describe("loadRecording", () => {
         extensionVersion: "2.0.0",
         addonVersion: "3.0.0",
       });
+    });
+  });
+
+  // ─── Protobuf that does not load ───
+
+  describe("protobuf that does not load", () => {
+    const heldBack = new ApiError(
+      "GET /data/test-recording/manifest.pb failed: 503 Service Unavailable — recording temporarily unavailable",
+      503,
+      "Service Unavailable",
+      "recording temporarily unavailable",
+    );
+    const protobuf = makeRecording({ storageFormat: "protobuf", schemaVersion: 2 });
+    let warn: ReturnType<typeof vi.spyOn>;
+
+    beforeEach(() => {
+      warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    });
+    afterEach(() => {
+      warn.mockRestore();
+    });
+
+    it("plays the recording from its JSON when the manifest is held back", async () => {
+      const json = makeManifest({ extensionVersion: "json", addonVersion: "json" });
+      mockChunkMgr.loadManifest.mockRejectedValueOnce(heldBack);
+      mockJsonDecoder.decodeManifest.mockReturnValueOnce(json);
+
+      const result = await loadRecording(api, engine, markerManager, protobuf);
+
+      expect(api.getRecordingData).toHaveBeenCalledWith("test-recording");
+      expect(mockChunkMgr.loadChunk).not.toHaveBeenCalled();
+      expect(vi.mocked(engine.loadRecording).mock.calls).toEqual([[json]]);
+      expect(vi.mocked(markerManager.loadMarkers).mock.calls[0][0]).toBe(json.markers);
+      expect(result).toMatchObject({ recordingFilename: "test-recording", extensionVersion: "json", addonVersion: "json" });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('"test-recording"'), heldBack);
+    });
+
+    it("plays the recording from its JSON when the first chunk does not load", async () => {
+      const json = makeManifest({ missionName: "From JSON" });
+      mockChunkMgr.loadManifest.mockResolvedValueOnce(makeManifest());
+      mockChunkMgr.loadChunk.mockRejectedValueOnce(new Error("chunk 0 failed"));
+      mockJsonDecoder.decodeManifest.mockReturnValueOnce(json);
+
+      await loadRecording(api, engine, markerManager, protobuf);
+
+      expect(mockChunkMgr.loadChunk).toHaveBeenCalledWith(0);
+      expect(vi.mocked(engine.loadRecording).mock.calls).toEqual([[json]]);
+    });
+
+    it("fails with the protobuf's error when the JSON does not load either", async () => {
+      const missing = new ApiError("GET /data/test-recording.json.gz failed: 404 Not Found", 404, "Not Found");
+      mockChunkMgr.loadManifest.mockRejectedValueOnce(heldBack);
+      vi.mocked(api.getRecordingData).mockRejectedValueOnce(missing);
+
+      await expect(loadRecording(api, engine, markerManager, protobuf)).rejects.toBe(heldBack);
+
+      expect(engine.loadRecording).not.toHaveBeenCalled();
+      expect(markerManager.loadMarkers).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('"test-recording"'), missing);
+    });
+
+    it("fails with the protobuf's error when the JSON does not decode", async () => {
+      mockChunkMgr.loadManifest.mockRejectedValueOnce(heldBack);
+      mockJsonDecoder.decodeManifest.mockImplementationOnce(() => {
+        throw new SyntaxError("Unexpected end of JSON input");
+      });
+
+      await expect(loadRecording(api, engine, markerManager, protobuf)).rejects.toBe(heldBack);
+
+      expect(engine.loadRecording).not.toHaveBeenCalled();
     });
   });
 
