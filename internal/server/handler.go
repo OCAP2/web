@@ -615,13 +615,18 @@ func (h *Handler) publishUpload(ctx context.Context, staged string, op *Operatio
 		return err
 	}
 	// The protobuf directory of a previous conversion goes, and conversion,
-	// if enabled, rebuilds it; so does a plain .json, which the player would
-	// fall back to.
-	for _, stale := range []string{op.Filename, op.Filename + ".json"} {
-		path := filepath.Join(h.setting.Data, stale)
-		if err := removeStaleUpload(path); err != nil {
-			slog.Warn("failed to remove a file of the replaced recording", "path", path, "error", err)
-		}
+	// if enabled, rebuilds it; so does a plain .json of this recording, which
+	// the player would fall back to. Only a directory is removed at <filename>
+	// and only a regular file at <filename>.json, because a separate recording
+	// may be keyed "<filename>.json" (with its protobuf directory at that path)
+	// or "<filename>" may end in ".json" beside a neighbor's plain .json file.
+	pbDir := filepath.Join(h.setting.Data, op.Filename)
+	if err := removeStaleUploadDir(pbDir); err != nil {
+		slog.Warn("failed to remove a directory of the replaced recording", "path", pbDir, "error", err)
+	}
+	plainJSON := filepath.Join(h.setting.Data, op.Filename+".json")
+	if err := removeStaleUploadFile(plainJSON); err != nil {
+		slog.Warn("failed to remove a file of the replaced recording", "path", plainJSON, "error", err)
 	}
 	return nil
 }
@@ -911,10 +916,11 @@ type uploadTempFile interface {
 }
 
 var (
-	createUploadFile  = func(p string) (uploadTempFile, error) { return os.Create(p) }
-	redactUpload      = ingestion.RedactJSONFile
-	renameUploadFile  = os.Rename
-	removeStaleUpload = os.RemoveAll
+	createUploadFile      = func(p string) (uploadTempFile, error) { return os.Create(p) }
+	redactUpload          = ingestion.RedactJSONFile
+	renameUploadFile      = os.Rename
+	removeStaleUploadDir  = removeRecordingDir
+	removeStaleUploadFile = removeRecordingFile
 )
 
 func (h *Handler) GetAmmo(w http.ResponseWriter, r *http.Request) {

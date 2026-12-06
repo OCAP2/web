@@ -1,7 +1,7 @@
 package testkit
 
 // Bump this when case inputs or expected behavior change.
-const fixtureVersion = "ocap-local-v10"
+const fixtureVersion = "ocap-local-v11"
 
 type testStep struct {
 	target string
@@ -21,7 +21,7 @@ var cases = []testCase{
 		{"./internal/server", []string{"TestMigrationV16OperationsIndexes", "TestScanRejectsPartialResultsAfterIterationError"}},
 	}},
 	{"legacy-upload", "Recording replacement, failure without a row, and legacy playback", []testStep{
-		{"./internal/server", []string{"TestIntegration_UploadSameFilenameReplaces", "TestIntegration_FailedReuploadPreservesExisting", "TestIntegration_UploadWriteFailureLeavesNoRow", "TestIntegration_ServeLegacyRawJSONAsGz", "TestUploadIsPublishedAfterACheckRewritingTheRecordingItReplaces", "TestRecordingFilesChangeOnlyUnderTheCheckLock"}},
+		{"./internal/server", []string{"TestIntegration_UploadSameFilenameReplaces", "TestIntegration_FailedReuploadPreservesExisting", "TestIntegration_UploadWriteFailureLeavesNoRow", "TestIntegration_ServeLegacyRawJSONAsGz", "TestUploadIsPublishedAfterACheckRewritingTheRecordingItReplaces", "TestRecordingFilesChangeOnlyUnderTheCheckLock", "TestUploadCleanupPreservesNeighboringRecordings"}},
 	}},
 	{"route-access", "Registered recording routes grant viewer reads, deny admin writes, and expose paging to other origins", []testStep{
 		{"./internal/server", []string{"TestRecordingRouteAccess", "TestStoreOperation_WrongSecret", "TestHandleStream_WrongSecret", "TestRecordingListPagingHeadersAreExposedCrossOrigin"}},

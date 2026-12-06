@@ -87,8 +87,10 @@ is left as it was. A check holds its recording's lock from reading a file to
 renaming the masked copy into place, and publishing an upload, deleting a
 recording and removing a stream segment hold it too, so that copy never lands
 on the files that replaced or removed the ones it read. Publishing an upload
-removes the replaced recording's plain `.json` and protobuf directory, as
-deleting a recording does. `/data/` serves a file only by the name it is stored
+removes the replaced recording's plain `.json` file and protobuf directory, as
+deleting a recording does, removing only a regular file at `.json` and only a
+directory at the protobuf path so a neighboring recording keyed with a `.json`
+suffix is never touched. `/data/` serves a file only by the name it is stored
 under: no backslash, and on Windows no other case, trailing dot or space, 8.3
 short name or stream suffix. Conversion carries chat into v1 protobuf as JSON
 in the event message, masked too, and playback masks again. The v1 JSON chat entry is `[frame, "chat",

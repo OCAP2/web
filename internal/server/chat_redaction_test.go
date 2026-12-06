@@ -1229,3 +1229,101 @@ func TestRecordingFilesChangeOnlyUnderTheCheckLock(t *testing.T) {
 		assert.NoFileExists(t, filepath.Join(s.dataDir, "segment.json.gz"))
 	})
 }
+
+// Uploading a recording removes a stale plain .json file and protobuf directory
+// belonging to that recording, but leaves a neighboring recording's protobuf
+// directory (e.g. a separate recording keyed "debrief.json") or plain .json
+// file intact.
+func TestUploadCleanupPreservesNeighboringRecordings(t *testing.T) {
+	t.Run("removes stale plain json and protobuf directory of replaced recording", func(t *testing.T) {
+		s := newRedactionServer(t)
+		storeLeakyRecording(t, s.dataDir, "debrief")
+		stalePlain := filepath.Join(s.dataDir, "debrief.json")
+		require.NoError(t, os.WriteFile(stalePlain, []byte(`{"missionName":"Old plain","events":[]}`), 0o644))
+		storePlayerOp(t, s.repo, "debrief", "Old", "altis", "2026-01-01")
+
+		rec := s.get("/ocap/data/debrief.json", "")
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.Contains(t, rec.Body.String(), "Old plain")
+		rec = s.get("/ocap/data/debrief/manifest.pb", "")
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		upload := s.upload(t, "debrief", []byte(`{"missionName":"Fresh upload","events":[]}`))
+		require.Equal(t, http.StatusOK, upload.Code)
+
+		assert.NoFileExists(t, stalePlain)
+		assert.NoDirExists(t, filepath.Join(s.dataDir, "debrief"))
+		assert.Equal(t, http.StatusNotFound, s.get("/ocap/data/debrief.json", "").Code)
+		assert.Equal(t, http.StatusNotFound, s.get("/ocap/data/debrief/manifest.pb", "").Code)
+		got := s.get("/ocap/data/debrief.json.gz", "")
+		require.Equal(t, http.StatusOK, got.Code)
+		assert.Contains(t, string(responseBody(t, got)), "Fresh upload")
+	})
+
+	t.Run("preserves neighboring recording directory keyed with .json suffix", func(t *testing.T) {
+		s := newRedactionServer(t)
+		// Upload filename "debrief.json.json" normalizes to key "debrief.json".
+		require.Equal(t, http.StatusOK, s.upload(t, "debrief.json", []byte(`{"missionName":"Neighbor","events":[]}`)).Code)
+		neighborDir := filepath.Join(s.dataDir, "debrief.json")
+		require.NoError(t, os.MkdirAll(filepath.Join(neighborDir, "chunks"), 0o755))
+		manifestBytes, err := proto.Marshal(&pbv2.Manifest{
+			Version:    uint32(storage.SchemaVersionV2),
+			FrameCount: 10,
+			Soldiers:   []*pbv2.SoldierDef{{Id: 1, Name: "Neighbor Soldier"}},
+		})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(neighborDir, "manifest.pb"), manifestBytes, 0o644))
+		chunkBytes := []byte("synthetic-chunk")
+		require.NoError(t, os.WriteFile(filepath.Join(neighborDir, "chunks", "0000.pb"), chunkBytes, 0o644))
+
+		// Neighbor manifest and chunk are served before uploading "debrief".
+		beforeManifest := s.get("/ocap/data/debrief.json/manifest.pb", "")
+		require.Equal(t, http.StatusOK, beforeManifest.Code)
+		assert.Equal(t, manifestBytes, beforeManifest.Body.Bytes())
+		beforeChunk := s.get("/ocap/data/debrief.json/chunks/0000.pb", "")
+		require.Equal(t, http.StatusOK, beforeChunk.Code)
+		assert.Equal(t, chunkBytes, beforeChunk.Body.Bytes())
+
+		// Upload "debrief"; its stale plain .json path collides with the
+		// neighbor's protobuf directory and must leave that directory untouched.
+		require.Equal(t, http.StatusOK, s.upload(t, "debrief", []byte(`{"missionName":"Uploaded Debrief","events":[]}`)).Code)
+
+		afterManifest := s.get("/ocap/data/debrief.json/manifest.pb", "")
+		require.Equal(t, http.StatusOK, afterManifest.Code, "neighboring recording manifest must survive upload")
+		assert.Equal(t, manifestBytes, afterManifest.Body.Bytes())
+		afterChunk := s.get("/ocap/data/debrief.json/chunks/0000.pb", "")
+		require.Equal(t, http.StatusOK, afterChunk.Code, "neighboring recording chunk must survive upload")
+		assert.Equal(t, chunkBytes, afterChunk.Body.Bytes())
+
+		gotDebrief := s.get("/ocap/data/debrief.json.gz", "")
+		require.Equal(t, http.StatusOK, gotDebrief.Code)
+		assert.Contains(t, string(responseBody(t, gotDebrief)), "Uploaded Debrief")
+
+		_, err = s.repo.GetByFilename(t.Context(), "debrief.json")
+		assert.NoError(t, err)
+		_, err = s.repo.GetByFilename(t.Context(), "debrief")
+		assert.NoError(t, err)
+	})
+
+	t.Run("preserves neighboring plain json file when uploading recording keyed with .json suffix", func(t *testing.T) {
+		s := newRedactionServer(t)
+		neighborPlain := filepath.Join(s.dataDir, "debrief.json")
+		require.NoError(t, os.WriteFile(neighborPlain, []byte(`{"missionName":"Neighbor Plain","events":[]}`), 0o644))
+		storePlayerOp(t, s.repo, "debrief", "Neighbor Plain", "altis", "2026-01-01")
+
+		before := s.get("/ocap/data/debrief.json", "")
+		require.Equal(t, http.StatusOK, before.Code)
+		assert.Contains(t, before.Body.String(), "Neighbor Plain")
+
+		// Uploading "debrief.json" must not treat the neighbor's plain .json
+		// file as its own stale protobuf directory.
+		require.Equal(t, http.StatusOK, s.upload(t, "debrief.json", []byte(`{"missionName":"DotJSON Upload","events":[]}`)).Code)
+
+		after := s.get("/ocap/data/debrief.json", "")
+		require.Equal(t, http.StatusOK, after.Code, "neighboring plain .json must survive upload")
+		assert.Contains(t, after.Body.String(), "Neighbor Plain")
+		got := s.get("/ocap/data/debrief.json.json.gz", "")
+		require.Equal(t, http.StatusOK, got.Code)
+		assert.Contains(t, string(responseBody(t, got)), "DotJSON Upload")
+	})
+}

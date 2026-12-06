@@ -34,7 +34,7 @@ For a diagnostic goroutine-leak profile after three synthetic reconnect-and-disc
 | Case | Evidence |
 | --- | --- |
 | `filename-migration` | Legacy filename repair, collisions, interrupted scans, and additive SQLite indexes |
-| `legacy-upload` | Repeated filename replacement, failed reload leaves the prior recording available, legacy raw JSON playback, and uploads, deletions and stream removals that wait for a check rewriting the same recording |
+| `legacy-upload` | Repeated filename replacement, failed reload leaves the prior recording available, legacy raw JSON playback, uploads, deletions and stream removals that wait for a check rewriting the same recording, and upload cleanup that removes stale plain `.json` files without touching neighboring recording directories |
 | `route-access` | Prefixed viewer access to stored JSON and v2-generated downloads, protected admin mutations, producer credential rejection, and the recording list's paging headers exposed to other origins |
 | `steam-boundary` | Fake OpenID verifier and loopback profile API, denied allowlist access and provider errors |
 | `stream-recovery` | Loopback reconnect, repeated starts, partial replacement, durable end, repeated discard, and fake-clock tests for reservation timeouts and a failed keepalive write |

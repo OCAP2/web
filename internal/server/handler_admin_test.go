@@ -875,6 +875,31 @@ func TestRemoveRecordingArtifacts(t *testing.T) {
 		assert.NoDirExists(t, pbDir)
 	})
 
+	t.Run("preserves neighboring recording directory and plain file", func(t *testing.T) {
+		dataDir := t.TempDir()
+		// A neighboring recording keyed "debrief.json" has an empty directory
+		// at debrief.json/; deleting "debrief" must not remove it.
+		neighborDir := filepath.Join(dataDir, "debrief.json")
+		require.NoError(t, os.MkdirAll(neighborDir, 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(dataDir, "debrief.json.gz"), []byte("data"), 0644))
+
+		removeRecordingArtifacts(dataDir, "debrief")
+
+		assert.NoFileExists(t, filepath.Join(dataDir, "debrief.json.gz"))
+		assert.DirExists(t, neighborDir)
+
+		// Conversely, deleting a recording keyed "other.json" must not remove
+		// a plain regular file at other.json belonging to recording "other".
+		neighborFile := filepath.Join(dataDir, "other.json")
+		require.NoError(t, os.WriteFile(neighborFile, []byte(`{"events":[]}`), 0644))
+		require.NoError(t, os.WriteFile(filepath.Join(dataDir, "other.json.json.gz"), []byte("data"), 0644))
+
+		removeRecordingArtifacts(dataDir, "other.json")
+
+		assert.NoFileExists(t, filepath.Join(dataDir, "other.json.json.gz"))
+		assert.FileExists(t, neighborFile)
+	})
+
 	t.Run("refuses unsafe filenames and leaves data dir intact", func(t *testing.T) {
 		for _, name := range []string{"", ".", "..", "/", "...", uploadStagingDir, ".UPLOAD-STAGING", uploadStagingDir + "."} {
 			dataDir := t.TempDir()

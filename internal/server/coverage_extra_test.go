@@ -340,11 +340,19 @@ func TestHandler_ExtraBranches(t *testing.T) {
 	// Failing to remove what is left of a replaced recording must not fail the
 	// upload.
 	stale := filepath.Join(dataDir, "upload_test")
-	originalRemove := removeStaleUpload
-	t.Cleanup(func() { removeStaleUpload = originalRemove })
-	var removed []string
-	removeStaleUpload = func(path string) error {
-		removed = append(removed, path)
+	originalRemoveDir := removeStaleUploadDir
+	originalRemoveFile := removeStaleUploadFile
+	t.Cleanup(func() {
+		removeStaleUploadDir = originalRemoveDir
+		removeStaleUploadFile = originalRemoveFile
+	})
+	var removedDirs, removedFiles []string
+	removeStaleUploadDir = func(path string) error {
+		removedDirs = append(removedDirs, path)
+		return os.ErrPermission
+	}
+	removeStaleUploadFile = func(path string) error {
+		removedFiles = append(removedFiles, path)
 		return os.ErrPermission
 	}
 
@@ -365,7 +373,8 @@ func TestHandler_ExtraBranches(t *testing.T) {
 	reqU.Header.Set("Content-Type", mw.FormDataContentType())
 	recU := httptest.NewRecorder()
 	s.Mux.ServeHTTP(recU, reqU)
-	assert.Equal(t, []string{stale, stale + ".json"}, removed)
+	assert.Equal(t, []string{stale}, removedDirs)
+	assert.Equal(t, []string{stale + ".json"}, removedFiles)
 	assert.Equal(t, http.StatusOK, recU.Code)
 }
 

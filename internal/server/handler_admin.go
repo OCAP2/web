@@ -2,7 +2,9 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -176,7 +178,7 @@ func (h *Handler) RetryConversion(c ContextNoBody) (RetryResponse, error) {
 
 	// Remove partial protobuf output
 	pbDir := filepath.Join(h.setting.Data, op.Filename)
-	os.RemoveAll(pbDir)
+	_ = removeRecordingDir(pbDir)
 
 	// Reset to pending so the conversion worker picks it up
 	if err := h.repoOperation.UpdateConversionStatus(ctx, id, ConversionStatusPending); err != nil {
@@ -233,13 +235,47 @@ func removeRecordingArtifacts(dataDir, filename string) {
 
 	for _, name := range []string{filename + ".json.gz", filename + ".json"} {
 		path := filepath.Join(dataDir, name)
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		if err := removeRecordingFile(path); err != nil {
 			slog.Warn("failed to remove file", "path", path, "error", err)
 		}
 	}
 
 	pbDir := filepath.Join(dataDir, filename)
-	if err := os.RemoveAll(pbDir); err != nil {
+	if err := removeRecordingDir(pbDir); err != nil {
 		slog.Warn("failed to remove directory", "path", pbDir, "error", err)
 	}
+}
+
+// removeRecordingFile removes path only when it resolves to a regular file, so
+// cleaning up a recording's JSON file cannot delete a separate recording's
+// protobuf directory keyed "<filename>.json" or "<filename>.json.gz".
+func removeRecordingFile(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return nil
+	}
+	return os.Remove(path)
+}
+
+// removeRecordingDir removes path only when it is a directory, so cleaning up
+// a recording keyed "<name>.json" or "<name>.json.gz" cannot delete a
+// neighboring recording's JSON file at that path.
+func removeRecordingDir(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if !info.IsDir() {
+		return nil
+	}
+	return os.RemoveAll(path)
 }
