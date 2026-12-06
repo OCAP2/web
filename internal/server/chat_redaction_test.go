@@ -1316,11 +1316,19 @@ func TestUploadCleanupPreservesNeighboringRecordings(t *testing.T) {
 		assert.Contains(t, before.Body.String(), "Neighbor Plain")
 
 		// Uploading "debrief.json" must not treat the neighbor's plain .json
-		// file as its own stale protobuf directory.
+		// file as its own stale protobuf directory, and converting the upload
+		// must also refuse to replace that file.
 		require.Equal(t, http.StatusOK, s.upload(t, "debrief.json", []byte(`{"missionName":"DotJSON Upload","events":[]}`)).Code)
 
+		err := storage.NewProtobufEngine(s.dataDir).Convert(
+			t.Context(),
+			filepath.Join(s.dataDir, "debrief.json.json.gz"),
+			filepath.Join(s.dataDir, "debrief.json"),
+		)
+		assert.ErrorContains(t, err, "not a directory")
+
 		after := s.get("/ocap/data/debrief.json", "")
-		require.Equal(t, http.StatusOK, after.Code, "neighboring plain .json must survive upload")
+		require.Equal(t, http.StatusOK, after.Code, "neighboring plain .json must survive upload and conversion")
 		assert.Contains(t, after.Body.String(), "Neighbor Plain")
 		got := s.get("/ocap/data/debrief.json.json.gz", "")
 		require.Equal(t, http.StatusOK, got.Code)

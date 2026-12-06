@@ -4,7 +4,9 @@ package conversion
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -93,11 +95,13 @@ func (w *Worker) cleanupInterrupted(ctx context.Context) {
 			if m, err := w.engine.GetManifest(ctx, op.Filename); err == nil && m.Version >= 2 {
 				continue
 			}
-			// Remove partial output directory
+			// Remove partial output directory only when outputPath is actually
+			// a directory; a non-directory at that path may be a neighboring
+			// recording's plain .json file.
 			outputPath := filepath.Join(w.dataDir, op.Filename)
-			if err := os.RemoveAll(outputPath); err != nil && !os.IsNotExist(err) {
+			if removed, err := removeOutputDir(outputPath); err != nil {
 				slog.Warn("failed to remove partial conversion", "path", outputPath, "error", err)
-			} else if err == nil {
+			} else if removed {
 				slog.Info("removed partial conversion", "path", outputPath)
 			}
 		}
@@ -116,6 +120,24 @@ func (w *Worker) cleanupInterrupted(ctx context.Context) {
 			slog.Info("reset failed conversions for retry", "count", count)
 		}
 	}
+}
+
+// removeOutputDir removes path only when it is a directory, returning whether
+// a directory existed at path and any error stating or removing it. Missing
+// paths and non-directories (such as a neighboring recording's plain .json
+// file) are left untouched.
+func removeOutputDir(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !info.IsDir() {
+		return false, nil
+	}
+	return true, os.RemoveAll(path)
 }
 
 // Start begins the background conversion loop

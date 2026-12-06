@@ -90,7 +90,13 @@ on the files that replaced or removed the ones it read. Publishing an upload
 removes the replaced recording's plain `.json` file and protobuf directory, as
 deleting a recording does, removing only a regular file at `.json` and only a
 directory at the protobuf path so a neighboring recording keyed with a `.json`
-suffix is never touched. `/data/` serves a file only by the name it is stored
+suffix is never touched. Conversion and interrupted-conversion cleanup enforce
+the same directory-only guard on the protobuf output path: if a regular file
+already sits there, conversion refuses rather than replacing it and the upload
+remains playable as JSON. Server-side JSON manifest streaming for stats and
+player indexing reads `.json.gz` first and falls back to an intact plain `.json`
+(ignoring directories) before falling back to a converted v1 protobuf manifest,
+preserving Steam UIDs when only the plain `.json` is readable. `/data/` serves a file only by the name it is stored
 under: no backslash, and on Windows no other case, trailing dot or space, 8.3
 short name or stream suffix. Conversion carries chat into v1 protobuf as JSON
 in the event message, masked too, and playback masks again. The v1 JSON chat entry is `[frame, "chat",

@@ -1,7 +1,7 @@
 package testkit
 
 // Bump this when case inputs or expected behavior change.
-const fixtureVersion = "ocap-local-v11"
+const fixtureVersion = "ocap-local-v12"
 
 type testStep struct {
 	target string
@@ -47,12 +47,12 @@ var cases = []testCase{
 		}},
 	}},
 	{"conversion-recovery", "Clean interrupted conversions without resetting stream-owned recordings", []testStep{
-		{"./internal/conversion", []string{"TestWorker_CleanupInterrupted", "TestWorker_CleanupInterrupted_RetryFailed", "TestWorker_CleanupInterrupted_LeavesStreaming", "TestConvertOperation_UpdateStorageFormatError", "TestNativeV2SurvivesLegacyConversionAndStatsBackfill"}},
+		{"./internal/conversion", []string{"TestWorker_CleanupInterrupted", "TestWorker_CleanupInterrupted_RetryFailed", "TestWorker_CleanupInterrupted_LeavesStreaming", "TestConvertOperation_UpdateStorageFormatError", "TestNativeV2SurvivesLegacyConversionAndStatsBackfill", "TestUploadWithConverterPreservesNeighboringPlainJSON", "TestBackfillPlayerIndexFallsBackToPlainJSONForSteamUIDs"}},
 		{"./internal/server", []string{"TestRetryConversion", "TestRetryConversion_NotFailed", "TestHandlerAdmin_RetryV2AndDeleteLocked", "TestStalePlayerIndexJobWritesNothing", "TestDeleteRemovesTheRecordingAndItsIndexTogether"}},
 	}},
 	{"playback-delivery", "Negotiated recording artifacts and UI compatibility with stored formats", []testStep{
 		{"./internal/server", []string{"TestIntegration_ConversionAndStaticServing", "TestIntegration_PrecompressedArtifactServing", "TestStoredPasswordsNeverLeaveTheServer", "TestStaleSidecarAfterAFailedMaskIsNotServed", "TestReplacingUploadIsMaskedBeforeItIsPublished", "TestStagedUploadIsNeverServed", "TestStoredRecordingIsNotServedByAnotherName", "TestADamagedPartKeepsOnlyItselfFromBeingServed", "TestSidecarWithoutItsManifestIsNotServed", "TestCopiesNoCheckReadsAreNotServed", "TestFilesStoredUnderAnotherSpellingAreNotServed", "TestSidecarWrittenAfterTheCheckIsServedOnlyIfItMatches"}},
-		{"./internal/storage", []string{"TestWriteArtifact_RemovesStaleSidecarsWhenPayloadShrinks", "TestReplaceArtifactNeverLeavesOldSidecars", "TestConvertKeepsChat", "TestDecodesTo"}},
+		{"./internal/storage", []string{"TestWriteArtifact_RemovesStaleSidecarsWhenPayloadShrinks", "TestReplaceArtifactNeverLeavesOldSidecars", "TestConvertKeepsChat", "TestDecodesTo", "TestJSONEngineFallsBackFromBrokenGzipToPlainJSON"}},
 		{"./internal/ingestion", []string{"TestExportV2AsV1JSONMatchesSessionConversion", "TestExportV2AsV1JSONErrorsAndCancellation", "TestRedactStoredChatMasksV2ManifestAndCopy", "TestRedactStoredChatRewritesStaleSidecars", "TestRedactStoredChatStreamsLargeRecordings", "TestMaskJSONChatRefusesWhatIsNotJSON", "TestRedactStoredChatChecksSidecarsWithoutAManifest", "TestRedactJSONFileReadsToTheEnd"}},
 		{"ui", []string{
 			"src/data/decoders/__tests__/streamingV2Compatibility.test.ts",

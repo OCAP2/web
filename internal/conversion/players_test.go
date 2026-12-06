@@ -391,3 +391,53 @@ func TestBackfillPlayerIndex(t *testing.T) {
 		assert.Empty(t, repo.players)
 	})
 }
+
+// When a converted v1 recording has a broken .json.gz alongside an intact
+// plain .json, player backfill must read the plain .json (which carries Steam
+// UIDs) before falling back to the converted v1 protobuf (which lacks them).
+func TestBackfillPlayerIndexFallsBackToPlainJSONForSteamUIDs(t *testing.T) {
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	require.NoError(t, os.MkdirAll(dataDir, 0o755))
+
+	repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+
+	// Create a valid converted v1 protobuf manifest (no Steam UIDs), then
+	// truncate the .json.gz and place an intact plain .json beside it.
+	writeRecording(t, dataDir, "split", uidRecording)
+	w := NewWorker(repo, Config{DataDir: dataDir})
+	gzPath := filepath.Join(dataDir, "split.json.gz")
+	require.NoError(t, w.engine.Convert(t.Context(), gzPath, filepath.Join(dataDir, "split")))
+	rawGz, err := os.ReadFile(gzPath)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(gzPath, rawGz[:len(rawGz)/2], 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "split.json"), []byte(uidRecording), 0o644))
+
+	op := &server.Operation{
+		WorldName: "altis", MissionName: "Split fallback", Filename: "split",
+		Date: "2026-01-01", StorageFormat: "protobuf", ConversionStatus: server.ConversionStatusCompleted,
+	}
+	require.NoError(t, repo.Store(t.Context(), op))
+
+	w.BackfillStats(t.Context())
+
+	profile, err := repo.GetPlayerProfile(t.Context(), "76561190000000001", "")
+	require.NoError(t, err)
+	assert.Equal(t, "76561190000000001", profile.UID)
+	assert.Equal(t, "Nosey", profile.Name)
+	assert.Equal(t, 1, profile.Missions)
+	assert.Equal(t, 1, profile.Kills)
+
+	nomad, err := repo.GetPlayerProfile(t.Context(), "76561190000000002", "")
+	require.NoError(t, err)
+	assert.Equal(t, "76561190000000002", nomad.UID)
+	assert.Equal(t, "Nomad", nomad.Name)
+	assert.Equal(t, 1, nomad.Missions)
+	assert.Equal(t, 1, nomad.Deaths)
+
+	// No name-only split profile should exist for Nosey.
+	_, err = repo.GetPlayerProfile(t.Context(), "", "Nosey")
+	assert.ErrorIs(t, err, server.ErrNotFound)
+}

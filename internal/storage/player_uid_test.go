@@ -110,6 +110,40 @@ func TestStreamManifestFailures(t *testing.T) {
 	assert.EqualError(t, err, "synthetic open failure")
 }
 
+func TestJSONEngineFallsBackFromBrokenGzipToPlainJSON(t *testing.T) {
+	dir := t.TempDir()
+	engine := NewJSONEngine(dir)
+
+	// Write a truncated .json.gz alongside an intact plain .json.
+	writeJSONRecording(t, dir, "fallback", uidRecording, true)
+	gzPath := filepath.Join(dir, "fallback.json.gz")
+	rawGz, err := os.ReadFile(gzPath)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(gzPath, rawGz[:len(rawGz)/2], 0o644))
+	writeJSONRecording(t, dir, "fallback", uidRecording, false)
+
+	streamed, err := engine.StreamManifest(context.Background(), "fallback")
+	require.NoError(t, err)
+	assertUIDManifest(t, streamed)
+
+	loaded, err := engine.GetManifest(context.Background(), "fallback")
+	require.NoError(t, err)
+	assertUIDManifest(t, loaded)
+
+	// When both .json.gz and .json are unreadable, the .json.gz error stands.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "bothbad.json.gz"), []byte("not gzip"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "bothbad.json"), []byte("{bad"), 0o644))
+	_, err = engine.StreamManifest(context.Background(), "bothbad")
+	assert.Error(t, err)
+	_, err = engine.GetManifest(context.Background(), "bothbad")
+	assert.Error(t, err)
+
+	// A neighboring recording directory at <filename>.json is ignored.
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "dirneighbor.json"), 0o755))
+	_, err = engine.StreamManifest(context.Background(), "dirneighbor")
+	assert.EqualError(t, err, "recording not found: dirneighbor")
+}
+
 func TestV2ManifestCarriesPlayerUIDs(t *testing.T) {
 	connected, err := json.Marshal(map[string]any{"playerUid": "76561190000000002"})
 	require.NoError(t, err)

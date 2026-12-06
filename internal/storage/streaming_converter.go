@@ -2,7 +2,9 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 
@@ -23,6 +25,7 @@ type chunkBucket interface {
 
 var (
 	scMkdirAll             = os.MkdirAll
+	scRemoveAll            = os.RemoveAll
 	scNewChunkBucket       = func(dir string) (chunkBucket, error) { return NewChunkBucket(dir) }
 	scProtoMarshal         = proto.Marshal
 	scWriteArtifact        = WriteArtifact
@@ -58,9 +61,17 @@ func (sc *Converter) Convert(ctx context.Context, jsonPath, outputPath string) e
 	// directory. Otherwise a re-conversion (e.g. a re-uploaded recording that
 	// reuses a filename, or a retried failed conversion) merges new chunks into
 	// the stale directory, leaving orphaned high-index chunks that corrupt
-	// playback. outputPath is the `<filename>/` directory, distinct from the
-	// `<filename>.json.gz` source, so the input is never touched.
-	if err := os.RemoveAll(outputPath); err != nil {
+	// playback. Refuse to touch an existing non-directory at outputPath: a
+	// recording keyed "<name>.json" shares that path with a neighboring
+	// recording's plain ".json" file.
+	if info, err := os.Lstat(outputPath); err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("clean output directory: %s exists and is not a directory", outputPath)
+		}
+		if err := scRemoveAll(outputPath); err != nil {
+			return fmt.Errorf("clean output directory: %w", err)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("clean output directory: %w", err)
 	}
 

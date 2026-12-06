@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // JSONEngine reads legacy gzipped JSON recordings
@@ -66,12 +67,28 @@ func (e *JSONEngine) GetManifest(ctx context.Context, filename string) (*Manifes
 // holding a single entity or event in memory rather than the whole recording.
 // The player index reads v1 recordings this way, converted ones included:
 // their JSON has the Steam UIDs that the v1 protobuf manifest lacks.
+// It tries <filename>.json.gz first and falls back to <filename>.json when
+// the gzipped copy is missing or unreadable, matching playback order.
 func (e *JSONEngine) StreamManifest(ctx context.Context, filename string) (*Manifest, error) {
-	// The reader detects gzip from the content.
-	path, _ := e.jsonPath(filename)
-	if path == "" {
+	paths := e.jsonPaths(filename)
+	if len(paths) == 0 {
 		return nil, fmt.Errorf("recording not found: %s", filename)
 	}
+	var firstErr error
+	for _, path := range paths {
+		manifest, err := streamManifestFile(path)
+		if err == nil {
+			return manifest, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	return nil, firstErr
+}
+
+func streamManifestFile(path string) (*Manifest, error) {
+	// The reader detects gzip from the content.
 	reader, err := OpenStreamingJSONReader(path)
 	if err != nil {
 		return nil, err
@@ -120,29 +137,44 @@ func entityDefFromJSON(em map[string]interface{}) EntityDef {
 	return def
 }
 
-// jsonPath finds a recording's JSON, gzipped first; it is empty when there is
-// none.
-func (e *JSONEngine) jsonPath(filename string) (path string, gzipped bool) {
-	path = filepath.Join(e.dataDir, filename+".json.gz")
-	if _, err := os.Stat(path); err == nil {
-		return path, true
+// jsonPaths returns existing regular-file JSON candidates for filename,
+// gzipped first and plain second. Directories (such as a separate recording
+// keyed "<filename>.json") are ignored.
+func (e *JSONEngine) jsonPaths(filename string) []string {
+	var paths []string
+	for _, ext := range []string{".json.gz", ".json"} {
+		path := filepath.Join(e.dataDir, filename+ext)
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+			paths = append(paths, path)
+		}
 	}
-	path = filepath.Join(e.dataDir, filename+".json")
-	if _, err := os.Stat(path); err == nil {
-		return path, false
-	}
-	return "", false
+	return paths
 }
 
 func (e *JSONEngine) loadJSON(filename string) (map[string]interface{}, error) {
-	path, gzipped := e.jsonPath(filename)
-	if path == "" {
+	paths := e.jsonPaths(filename)
+	if len(paths) == 0 {
 		return nil, fmt.Errorf("recording not found: %s", filename)
 	}
-	if gzipped {
-		return e.loadGzipJSON(path)
+	var firstErr error
+	for _, path := range paths {
+		var (
+			data map[string]interface{}
+			err  error
+		)
+		if strings.HasSuffix(path, ".json.gz") {
+			data, err = e.loadGzipJSON(path)
+		} else {
+			data, err = e.loadPlainJSON(path)
+		}
+		if err == nil {
+			return data, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
 	}
-	return e.loadPlainJSON(path)
+	return nil, firstErr
 }
 
 func (e *JSONEngine) loadGzipJSON(path string) (map[string]interface{}, error) {
