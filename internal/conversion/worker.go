@@ -215,6 +215,9 @@ func (w *Worker) convertOperation(ctx context.Context, op server.Operation) erro
 
 	// Run conversion using the storage engine
 	if err := w.engine.Convert(ctx, jsonPath, outputPath); err != nil {
+		if errors.Is(err, storage.ErrOutputNotDirectory) {
+			return w.keepAsJSON(ctx, op, err)
+		}
 		return fmt.Errorf("conversion failed: %w", err)
 	}
 
@@ -253,6 +256,29 @@ func (w *Worker) convertOperation(ctx context.Context, op server.Operation) erro
 	}
 
 	slog.Info("conversion completed", "operation_id", op.ID, "filename", op.Filename)
+	return nil
+}
+
+// keepAsJSON finishes an operation whose conversion was refused because a
+// neighboring recording's regular file holds its protobuf output path.
+// Conversion is optional: the recording list only launches completed rows, so
+// a JSON copy that reads to the end is listed as completed, as with conversion
+// switched off. Only a copy that cannot be read leaves the operation failed.
+func (w *Worker) keepAsJSON(ctx context.Context, op server.Operation, refused error) error {
+	manifest, err := storage.NewJSONEngine(w.dataDir).StreamManifest(ctx, op.Filename)
+	if err != nil {
+		return fmt.Errorf("conversion refused (%w) and JSON copy unreadable: %w", refused, err)
+	}
+	slog.Warn("conversion refused, recording kept as JSON", "operation_id", op.ID, "filename", op.Filename, "reason", refused)
+	if err := w.repo.UpdateStorageFormat(ctx, op.ID, "json"); err != nil {
+		return fmt.Errorf("update storage format: %w", err)
+	}
+	if err := w.storeStats(ctx, op.ID, manifest); err != nil {
+		slog.Warn("failed to store stats for JSON recording", "operation_id", op.ID, "error", err)
+	}
+	if err := w.repo.UpdateConversionStatus(ctx, op.ID, server.ConversionStatusCompleted); err != nil {
+		return fmt.Errorf("update status to completed: %w", err)
+	}
 	return nil
 }
 
@@ -514,7 +540,12 @@ func (w *Worker) ComputeStatsFor(ctx context.Context, id int64, filename string)
 	if err != nil {
 		return fmt.Errorf("read manifest for stats: %w", err)
 	}
+	return w.storeStats(ctx, id, manifest)
+}
 
+// storeStats stores the dashboard stats and the player index derived from
+// manifest.
+func (w *Worker) storeStats(ctx context.Context, id int64, manifest *storage.Manifest) error {
 	playerCount, killCount, playerKillCount, sides := computeStats(manifest)
 	if err := w.repo.UpdateOperationStats(ctx, id, playerCount, killCount, playerKillCount, sides); err != nil {
 		return fmt.Errorf("store stats: %w", err)

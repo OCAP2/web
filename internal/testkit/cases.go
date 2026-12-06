@@ -1,7 +1,7 @@
 package testkit
 
 // Bump this when case inputs or expected behavior change.
-const fixtureVersion = "ocap-local-v12"
+const fixtureVersion = "ocap-local-v13"
 
 type testStep struct {
 	target string
@@ -47,7 +47,7 @@ var cases = []testCase{
 		}},
 	}},
 	{"conversion-recovery", "Clean interrupted conversions without resetting stream-owned recordings", []testStep{
-		{"./internal/conversion", []string{"TestWorker_CleanupInterrupted", "TestWorker_CleanupInterrupted_RetryFailed", "TestWorker_CleanupInterrupted_LeavesStreaming", "TestConvertOperation_UpdateStorageFormatError", "TestNativeV2SurvivesLegacyConversionAndStatsBackfill", "TestUploadWithConverterPreservesNeighboringPlainJSON", "TestBackfillPlayerIndexFallsBackToPlainJSONForSteamUIDs"}},
+		{"./internal/conversion", []string{"TestWorker_CleanupInterrupted", "TestWorker_CleanupInterrupted_RetryFailed", "TestWorker_CleanupInterrupted_LeavesStreaming", "TestConvertOperation_UpdateStorageFormatError", "TestNativeV2SurvivesLegacyConversionAndStatsBackfill", "TestUploadWithConverterPreservesNeighboringPlainJSON", "TestConvertOperation_RefusedOutputPathKeepsReadableJSON", "TestBackfillPlayerIndexFallsBackToPlainJSONForSteamUIDs"}},
 		{"./internal/server", []string{"TestRetryConversion", "TestRetryConversion_NotFailed", "TestHandlerAdmin_RetryV2AndDeleteLocked", "TestStalePlayerIndexJobWritesNothing", "TestDeleteRemovesTheRecordingAndItsIndexTogether"}},
 	}},
 	{"playback-delivery", "Negotiated recording artifacts and UI compatibility with stored formats", []testStep{

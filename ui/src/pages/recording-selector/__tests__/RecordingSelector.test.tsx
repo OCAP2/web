@@ -574,6 +574,31 @@ describe("RecordingSelector", () => {
     expect(within(launchButton).getByText(/Converting/)).toBeDefined();
   });
 
+  it("launches an upload kept as JSON after its conversion was refused", async () => {
+    // The server lists an upload whose protobuf output path held a neighboring
+    // recording's plain .json as a completed JSON recording, not as failed.
+    mockFetchWith([
+      {
+        id: "11",
+        worldName: "Altis",
+        missionName: "DotJSON Upload",
+        missionDuration: 60,
+        date: "2026-01-01",
+        storageFormat: "json",
+        conversionStatus: "completed",
+      },
+    ]);
+
+    const { findByTestId } = renderPage();
+    fireEvent.click(await findByTestId("recording-11"));
+    const launchButton = await findByTestId("launch-button");
+    expect((launchButton as HTMLButtonElement).disabled).toBe(false);
+
+    fireEvent.click(launchButton);
+    const loadingScreen = await findByTestId("loading-screen");
+    expect(within(loadingScreen).getByText(/DotJSON Upload/)).toBeDefined();
+  });
+
   // ── Sorting ──
 
   it("sorts by name when Name header is clicked", async () => {

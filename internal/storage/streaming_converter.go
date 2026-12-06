@@ -16,6 +16,11 @@ import (
 // DefaultChunkSize is the default number of frames per chunk (~5 minutes at 1 frame/second)
 const DefaultChunkSize = 300
 
+// ErrOutputNotDirectory reports that Convert left something other than a
+// directory at its output path untouched, such as a neighboring recording's
+// plain ".json" file. Nothing was written, so the JSON source still plays.
+var ErrOutputNotDirectory = errors.New("output path exists and is not a directory")
+
 type chunkBucket interface {
 	Write(chunkIdx uint32, state *pbv1.EntityState) error
 	Flush() error
@@ -66,7 +71,7 @@ func (sc *Converter) Convert(ctx context.Context, jsonPath, outputPath string) e
 	// recording's plain ".json" file.
 	if info, err := os.Lstat(outputPath); err == nil {
 		if !info.IsDir() {
-			return fmt.Errorf("clean output directory: %s exists and is not a directory", outputPath)
+			return fmt.Errorf("clean output directory: %s: %w", outputPath, ErrOutputNotDirectory)
 		}
 		if err := scRemoveAll(outputPath); err != nil {
 			return fmt.Errorf("clean output directory: %w", err)

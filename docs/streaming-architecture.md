@@ -92,8 +92,11 @@ deleting a recording does, removing only a regular file at `.json` and only a
 directory at the protobuf path so a neighboring recording keyed with a `.json`
 suffix is never touched. Conversion and interrupted-conversion cleanup enforce
 the same directory-only guard on the protobuf output path: if a regular file
-already sits there, conversion refuses rather than replacing it and the upload
-remains playable as JSON. Server-side JSON manifest streaming for stats and
+already sits there, conversion refuses rather than replacing it. If the upload's
+own JSON reads to the end, the recording stays `json`, its stats and players are
+read from that JSON, and it is marked `completed` so the recording list launches
+it as it does with conversion switched off; only an unreadable copy is marked
+`failed`. Server-side JSON manifest streaming for stats and
 player indexing reads `.json.gz` first and falls back to an intact plain `.json`
 (ignoring directories) before falling back to a converted v1 protobuf manifest,
 preserving Steam UIDs when only the plain `.json` is readable. `/data/` serves a file only by the name it is stored
