@@ -269,9 +269,11 @@ func TestDeleteOperation_WithFiles(t *testing.T) {
 	}
 	require.NoError(t, repo.Store(tctx, op))
 
-	// Create the json.gz file and protobuf dir
+	// Create the json.gz file, a plain .json and the protobuf dir
 	jsonGzPath := filepath.Join(dataDir, "test_file.json.gz")
 	require.NoError(t, os.WriteFile(jsonGzPath, []byte("fake"), 0644))
+	plainPath := filepath.Join(dataDir, "test_file.json")
+	require.NoError(t, os.WriteFile(plainPath, []byte("fake"), 0644))
 	pbDir := filepath.Join(dataDir, "test_file")
 	require.NoError(t, os.MkdirAll(pbDir, 0755))
 	require.NoError(t, os.WriteFile(filepath.Join(pbDir, "manifest.pb"), []byte("fake"), 0644))
@@ -293,6 +295,7 @@ func TestDeleteOperation_WithFiles(t *testing.T) {
 	// Verify files were deleted
 	_, err = os.Stat(jsonGzPath)
 	assert.True(t, os.IsNotExist(err))
+	assert.NoFileExists(t, plainPath)
 	_, err = os.Stat(pbDir)
 	assert.True(t, os.IsNotExist(err))
 }

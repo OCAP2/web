@@ -474,7 +474,8 @@ func uploadJSONRecording(t *testing.T, hdlr *Handler, filename, missionName stri
 // TestIntegration_UploadSameFilenameReplaces verifies that re-uploading a
 // recording with an existing filename replaces the old one instead of creating
 // a duplicate row that shares (and corrupts) the same on-disk files. It also
-// asserts the stale protobuf directory from a prior conversion is removed.
+// asserts the stale protobuf directory from a prior conversion is removed, and
+// a plain .json of the old recording, which the player would fall back to.
 func TestIntegration_UploadSameFilenameReplaces(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "test.db")
@@ -501,6 +502,8 @@ func TestIntegration_UploadSameFilenameReplaces(t *testing.T) {
 	require.NoError(t, os.MkdirAll(chunksDir, 0755))
 	staleChunk := filepath.Join(chunksDir, "0099.pb")
 	require.NoError(t, os.WriteFile(staleChunk, []byte("stale"), 0644))
+	stalePlain := filepath.Join(dataDir, filename+".json")
+	require.NoError(t, os.WriteFile(stalePlain, []byte(`{"missionName":"First"}`), 0644))
 
 	// Second upload with the SAME filename.
 	require.Equal(t, http.StatusOK, uploadJSONRecording(t, hdlr, filename, "Second").Code)
@@ -514,6 +517,8 @@ func TestIntegration_UploadSameFilenameReplaces(t *testing.T) {
 	// The stale protobuf directory must have been removed by the replacement.
 	_, err = os.Stat(staleChunk)
 	assert.True(t, os.IsNotExist(err), "stale protobuf chunk must be removed on replace")
+	assert.NoFileExists(t, stalePlain, "the old recording's plain .json must be removed on replace")
+	assert.FileExists(t, filepath.Join(dataDir, filename+".json.gz"))
 }
 
 // TestIntegration_FailedReuploadPreservesExisting verifies that a re-upload

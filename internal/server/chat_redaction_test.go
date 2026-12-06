@@ -13,6 +13,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -30,17 +32,20 @@ import (
 const leakedPassword = "synthetic-password"
 
 func TestChatFileAt(t *testing.T) {
-	manifest := chatFile{recording: "rec", part: ingestion.ChatManifest, checked: true, sidecars: true}
-	sidecar := chatFile{recording: "rec", part: ingestion.ChatManifest, checked: true}
+	manifest := chatFile{recording: "rec", part: ingestion.ChatManifest, checked: true}
 	unchecked := chatFile{recording: "rec", part: ingestion.ChatManifest}
 	jsonGzip := chatFile{recording: "rec", part: ingestion.ChatJSONGzip, checked: true}
 	json := chatFile{recording: "rec", part: ingestion.ChatJSON, checked: true}
+	// Another spelling of a checked name is recognised, but not checked: on a
+	// disk that tells names apart it is another file.
+	uncheckedJSONGzip := chatFile{recording: "rec", part: ingestion.ChatJSONGzip}
+	uncheckedJSON := chatFile{recording: "rec", part: ingestion.ChatJSON}
 	for urlPath, want := range map[string]chatFile{
 		"/rec.json.gz":             jsonGzip,
 		"/rec.json":                json,
 		"/rec/manifest.pb":         manifest,
-		"/rec/manifest.pb.zst":     sidecar,
-		"/rec/manifest.pb.gz":      sidecar,
+		"/rec/manifest.pb.zst":     {recording: "rec", part: ingestion.ChatManifest, checked: true, encoding: storage.EncodingZstd},
+		"/rec/manifest.pb.gz":      {recording: "rec", part: ingestion.ChatManifest, checked: true, encoding: storage.EncodingGzip},
 		"/rec/manifest.json":       unchecked,
 		"/rec/manifest.pb.bak":     unchecked,
 		"/rec/manifest.pb.gz.zst":  unchecked,
@@ -51,16 +56,19 @@ func TestChatFileAt(t *testing.T) {
 		"/rec.pb":                  {},
 		"/rec/snapshot_manifest.x": {},
 		"/rec/.manifest.pb.tmp1":   {},
-		"/rec.JSON.GZ":             jsonGzip,
-		"/Rec.Json":                {recording: "Rec", part: ingestion.ChatJSON, checked: true},
-		"/rec/MANIFEST.PB.ZST":     sidecar,
-		"/rec/Manifest.pb":         manifest,
+		"/rec.JSON.GZ":             uncheckedJSONGzip,
+		"/rec.json.GZ":             uncheckedJSONGzip,
+		"/Rec.Json":                {recording: "Rec", part: ingestion.ChatJSON},
+		"/rec/MANIFEST.PB.ZST":     unchecked,
+		"/rec/Manifest.pb":         unchecked,
 		"/rec/manifes":             {},
 		"/x":                       {},
-		"/rec.json.gz.":            jsonGzip,
-		"/rec.json . ":             json,
-		"/rec./manifest.pb":        {recording: "rec.", part: ingestion.ChatManifest, checked: true, sidecars: true},
-		"/rec/manifest.pb. ":       manifest,
+		"/rec.json.gz.":            uncheckedJSONGzip,
+		"/rec.json . ":             uncheckedJSON,
+		"/rec./manifest.pb":        {recording: "rec.", part: ingestion.ChatManifest, checked: true},
+		"/rec..json":               {recording: "rec.", part: ingestion.ChatJSON, checked: true},
+		"/rec/manifest.pb. ":       unchecked,
+		"/rec/manifest.pb.zst.":    unchecked,
 		"/rec/manifest. ":          {},
 		"/.json.":                  {},
 	} {
@@ -999,5 +1007,225 @@ func TestStoredRecordingIsNotServedByAnotherName(t *testing.T) {
 			require.Equal(t, http.StatusOK, rec.Code, name)
 			assert.False(t, leaks(t, rec), name)
 		}
+	})
+}
+
+// A restored recording whose files are stored under other spellings of their
+// names, which a disk that tells names apart keeps as other files, is not
+// served by those names: the check opens a recording's files by their own
+// names only, and would find nothing there to check.
+func TestFilesStoredUnderAnotherSpellingAreNotServed(t *testing.T) {
+	s := newRedactionServer(t)
+	manifest, err := proto.Marshal(leakyManifest())
+	require.NoError(t, err)
+	stored := map[string][]byte{
+		"restored.JSON.GZ":        gzipBytes(t, leakyJSON),
+		"restored.Json":           []byte(leakyJSON),
+		"restored/MANIFEST.PB":    manifest,
+		"restored/Manifest.pb.gz": gzipBytes(t, string(manifest)),
+	}
+	if runtime.GOOS != "windows" {
+		// Windows drops these from the end of a name; elsewhere they make
+		// other files.
+		stored["restored.json.gz."] = gzipBytes(t, leakyJSON)
+		stored["restored.json "] = []byte(leakyJSON)
+		stored["restored/manifest.pb. "] = manifest
+	}
+	require.NoError(t, os.MkdirAll(filepath.Join(s.dataDir, "restored"), 0o755))
+	for name, data := range stored {
+		require.NoError(t, os.WriteFile(filepath.Join(s.dataDir, filepath.FromSlash(name)), data, 0o644))
+	}
+	storePlayerOp(t, s.repo, "restored", "Restored", "altis", "2026-01-01")
+
+	for name := range stored {
+		for _, encoding := range []string{"", "gzip, zstd"} {
+			rec := s.get("/ocap/data/"+strings.ReplaceAll(name, " ", "%20"), encoding)
+			assert.Equal(t, http.StatusNotFound, rec.Code, "%q with Accept-Encoding %q", name, encoding)
+			assert.False(t, leaks(t, rec), name)
+		}
+	}
+	for name, data := range stored {
+		kept, err := os.ReadFile(filepath.Join(s.dataDir, filepath.FromSlash(name)))
+		require.NoError(t, err)
+		assert.Equal(t, data, kept, "nothing is checked or written by %q", name)
+	}
+	requireUnmarked(t, s, "restored")
+}
+
+// A precompress run against a live server reads a manifest and writes its
+// sidecars in separate steps. One that read the manifest before the check
+// masked it writes sidecars of the old bytes after the check has marked the
+// recording, and newer than the manifest. They are never served: a sidecar is
+// served only while it decodes to the manifest beside it.
+func TestSidecarWrittenAfterTheCheckIsServedOnlyIfItMatches(t *testing.T) {
+	s := newRedactionServer(t)
+	storeLeakyRecording(t, s.dataDir, "late")
+	storePlayerOp(t, s.repo, "late", "Late", "altis", "2026-01-01")
+	manifest := filepath.Join(s.dataDir, "late", "manifest.pb")
+	read, err := os.ReadFile(manifest) // what the run read, before the check
+	require.NoError(t, err)
+
+	rec := s.get("/ocap/data/late/manifest.pb", "zstd")
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "zstd", rec.Header().Get("Content-Encoding"), "the check wrote the sidecars again")
+	require.Equal(t, "#login ********", manifestChat(t, responseBody(t, rec)))
+	revision, _, err := s.repo.ChatRedactionRevision(t.Context(), "late")
+	require.NoError(t, err)
+	require.Equal(t, CurrentChatRedactionRevision, revision, "and marked the recording")
+
+	// The run finishes after the check: sidecars of the bytes it read.
+	require.NoError(t, storage.WriteSidecars(manifest, read))
+	later := time.Now().Add(time.Hour)
+	for _, encoding := range storage.PrecompressEncodings {
+		require.NoError(t, os.Chtimes(manifest+storage.PrecompressSuffix[encoding], later, later))
+	}
+
+	for _, accept := range []string{"zstd", "gzip", "gzip, zstd", ""} {
+		rec := s.get("/ocap/data/late/manifest.pb", accept)
+		require.Equal(t, http.StatusOK, rec.Code, accept)
+		assert.Empty(t, rec.Header().Get("Content-Encoding"), "the manifest itself is served for %q", accept)
+		assert.Equal(t, "#login ********", manifestChat(t, rec.Body.Bytes()), accept)
+	}
+	for _, encoding := range storage.PrecompressEncodings {
+		name := "late/manifest.pb" + storage.PrecompressSuffix[encoding]
+		for _, accept := range []string{"", encoding} {
+			rec := s.get("/ocap/data/"+name, accept)
+			assert.Equal(t, http.StatusNotFound, rec.Code, name)
+			assert.False(t, leaks(t, rec), name)
+		}
+	}
+
+	// Sidecars written again from the manifest are served again.
+	masked, err := os.ReadFile(manifest)
+	require.NoError(t, err)
+	require.NoError(t, storage.WriteSidecars(manifest, masked))
+	for range 2 {
+		rec = s.get("/ocap/data/late/manifest.pb", "zstd")
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "zstd", rec.Header().Get("Content-Encoding"))
+		assert.Equal(t, "#login ********", manifestChat(t, responseBody(t, rec)))
+	}
+	rec = s.get("/ocap/data/late/manifest.pb.gz", "")
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Empty(t, rec.Header().Get("Content-Encoding"), "a sidecar asked for by name has none of its own")
+	assert.Equal(t, "#login ********", manifestChat(t, decodeGzip(t, rec.Body.Bytes())))
+}
+
+// A check may be rewriting a file of the recording an upload replaces when
+// the upload arrives: it has read the old file and written a masked copy that
+// it is about to rename into place. The upload is published only once that
+// rename is done, so the copy lands under the upload rather than over it.
+func TestUploadIsPublishedAfterACheckRewritingTheRecordingItReplaces(t *testing.T) {
+	s := newRedactionServer(t)
+	target := filepath.Join(s.dataDir, "swap.json.gz")
+	require.NoError(t, os.WriteFile(target, gzipBytes(t, leakyJSON), 0o644))
+	storePlayerOp(t, s.repo, "swap", "Old", "altis", "2026-01-01")
+
+	maskedOld := gzipBytes(t, strings.Replace(leakyJSON, leakedPassword, "********", 1))
+	copied, release := make(chan struct{}), make(chan struct{})
+	s.redactor.redact = func(dataDir, filename string, part ingestion.ChatPart) (bool, error) {
+		if part != ingestion.ChatJSONGzip {
+			return ingestion.RedactStoredChat(dataDir, filename, part)
+		}
+		// As RedactJSONFile rewrites the file: a masked copy beside it,
+		// renamed over it.
+		copyPath := filepath.Join(dataDir, ".swap.json.gz.tmp1")
+		if err := os.WriteFile(copyPath, maskedOld, 0o644); err != nil {
+			return false, err
+		}
+		close(copied)
+		<-release
+		return true, os.Rename(copyPath, filepath.Join(dataDir, filename+".json.gz"))
+	}
+	checked := make(chan struct{})
+	go func() {
+		s.redactor.Backfill(context.Background())
+		close(checked)
+	}()
+	<-copied
+
+	published := make(chan struct{})
+	orig := renameUploadFile
+	t.Cleanup(func() { renameUploadFile = orig })
+	renameUploadFile = func(from, to string) error {
+		close(published)
+		return orig(from, to)
+	}
+	req := s.uploadRequest(t, "swap", []byte(`{"worldName":"altis","events":[[3,"chat","fresh orders","Nosey","Side"]]}`))
+	uploaded := make(chan int)
+	go func() { uploaded <- s.serve(req).Code }()
+	select {
+	case <-published:
+		t.Error("the upload was published while a check was rewriting the file it replaces")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	close(release)
+	assert.Equal(t, http.StatusOK, <-uploaded)
+	<-checked
+	stored, err := os.ReadFile(target)
+	require.NoError(t, err)
+	assert.Contains(t, string(decodeGzip(t, stored)), "fresh orders", "the upload is the recording stored")
+	op, err := s.repo.GetByFilename(t.Context(), "swap")
+	require.NoError(t, err)
+	assert.Equal(t, "Synthetic upload", op.MissionName, "and its row the one written")
+}
+
+// Whatever replaces or removes a recording's files holds the lock a check of
+// the recording holds while it rewrites them.
+func TestRecordingFilesChangeOnlyUnderTheCheckLock(t *testing.T) {
+	s := newRedactionServer(t)
+	held := func(filename string) bool {
+		l := s.redactor.lock(filename)
+		if l.TryLock() {
+			l.Unlock()
+			return false
+		}
+		return true
+	}
+	removal := func(t *testing.T, filename string) *bool {
+		t.Helper()
+		locked := new(bool)
+		t.Cleanup(func() { repoTestHooks.afterIndexDeleted = nil })
+		repoTestHooks.afterIndexDeleted = func() { *locked = held(filename) }
+		return locked
+	}
+
+	t.Run("publishing an upload", func(t *testing.T) {
+		orig := renameUploadFile
+		t.Cleanup(func() { renameUploadFile = orig })
+		locked := false
+		renameUploadFile = func(from, to string) error {
+			locked = held("pinned")
+			return orig(from, to)
+		}
+		require.Equal(t, http.StatusOK, s.upload(t, "pinned", []byte(leakyJSON)).Code)
+		assert.True(t, locked)
+		assert.False(t, held("pinned"), "and lets it go")
+	})
+
+	t.Run("deleting a recording", func(t *testing.T) {
+		op, err := s.repo.GetByFilename(t.Context(), "pinned")
+		require.NoError(t, err)
+		admin, err := NewJWTManager(redactionSecret, time.Hour).Create("synthetic-admin", WithRole("admin"))
+		require.NoError(t, err)
+		locked := removal(t, "pinned")
+		req := httptest.NewRequest(http.MethodDelete, "/ocap/api/v1/operations/"+strconv.FormatInt(op.ID, 10), nil)
+		req.Header.Set("Authorization", "Bearer "+admin)
+		require.Equal(t, http.StatusNoContent, s.serve(req).Code)
+		assert.True(t, *locked)
+		assert.False(t, held("pinned"), "and lets it go")
+		assert.NoFileExists(t, filepath.Join(s.dataDir, "pinned.json.gz"))
+	})
+
+	t.Run("removing a stream segment", func(t *testing.T) {
+		id := storePlayerOp(t, s.repo, "segment", "Segment", "altis", "2026-01-01")
+		require.NoError(t, os.WriteFile(filepath.Join(s.dataDir, "segment.json.gz"), gzipBytes(t, `{"events":[]}`), 0o644))
+		h := &Handler{repoOperation: s.repo, chatRedactor: s.redactor, setting: Setting{Data: s.dataDir}}
+		locked := removal(t, "segment")
+		require.NoError(t, h.removeStreamOperation(t.Context(), id, "segment"))
+		assert.True(t, *locked)
+		assert.False(t, held("segment"), "and lets it go")
+		assert.NoFileExists(t, filepath.Join(s.dataDir, "segment.json.gz"))
 	})
 }

@@ -139,6 +139,65 @@ func SidecarsMatch(path string, data []byte) (bool, error) {
 	return true, nil
 }
 
+// DecodesTo reports whether a sidecar in one of PrecompressEncodings decodes
+// to exactly the bytes data holds. Both are read through in step, so neither
+// is held in memory. A sidecar that does not decode does not match, and the
+// error says why.
+func DecodesTo(encoding string, sidecar, data io.Reader) (bool, error) {
+	var decoded io.Reader
+	switch encoding {
+	case EncodingZstd:
+		dec, _ := zstd.NewReader(sidecar, zstd.WithDecoderConcurrency(1)) // fails only on invalid options
+		defer dec.Close()
+		decoded = dec
+	case EncodingGzip:
+		zr, err := gzip.NewReader(sidecar)
+		if err != nil {
+			return false, err
+		}
+		decoded = zr
+	default:
+		return false, fmt.Errorf("unknown encoding %q", encoding)
+	}
+	return sameBytes(decoded, data)
+}
+
+// sameBytes reports whether two readers hold the same bytes.
+func sameBytes(a, b io.Reader) (bool, error) {
+	bufA, bufB := make([]byte, 32<<10), make([]byte, 32<<10)
+	for {
+		na, errA := fill(a, bufA)
+		nb, errB := fill(b, bufB)
+		if err := errors.Join(errA, errB); err != nil {
+			return false, err
+		}
+		if !bytes.Equal(bufA[:na], bufB[:nb]) {
+			return false, nil
+		}
+		if na < len(bufA) {
+			return true, nil // both ended here
+		}
+	}
+}
+
+// fill reads into buf until it is full or r ends, and returns how much it
+// read. Only io.EOF ends r: a decoder cut short fails with an error of its
+// own, even after the last byte it decodes.
+func fill(r io.Reader, buf []byte) (int, error) {
+	n := 0
+	for n < len(buf) {
+		m, err := r.Read(buf[n:])
+		n += m
+		if err == io.EOF {
+			return n, nil
+		}
+		if err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
 // decompress decodes a sidecar written with one of PrecompressEncodings.
 func decompress(encoding string, data []byte) ([]byte, error) {
 	if encoding == EncodingZstd {

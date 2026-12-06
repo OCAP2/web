@@ -367,6 +367,98 @@ func TestStalePlayerIndexJobWritesNothing(t *testing.T) {
 	})
 }
 
+// A recording is deleted together with its player index and marker blacklist,
+// or not at all.
+func TestDeleteRemovesTheRecordingAndItsIndexTogether(t *testing.T) {
+	ctx := t.Context()
+	nosey := []OperationPlayer{{UID: "76561190000000001", Name: "Nosey", OtherNames: []string{"Raven"}}}
+	count := func(t *testing.T, repo *RepoOperation, table string, id int64) int {
+		t.Helper()
+		var n int
+		require.NoError(t, repo.db.QueryRow(`SELECT COUNT(*) FROM `+table+` WHERE operation_id = ?`, id).Scan(&n))
+		return n
+	}
+
+	t.Run("a recording that cannot be deleted keeps its index", func(t *testing.T) {
+		repo := newPlayersRepo(t)
+		id := storePlayerOp(t, repo, "kept", "Kept", "altis", "2026-01-01")
+		require.NoError(t, repo.ReplaceOperationPlayers(ctx, id, nosey))
+		mustExec(t, repo.db, `INSERT INTO marker_blacklist (operation_id, player_entity_id) VALUES (`+itoa(id)+`, 7)`)
+		mustExec(t, repo.db, `CREATE TRIGGER fail BEFORE DELETE ON operations BEGIN SELECT RAISE(ABORT, 'recording delete failed'); END`)
+
+		assert.ErrorContains(t, repo.Delete(ctx, id), "recording delete failed")
+		found, err := repo.SearchPlayers(ctx, "raven", 10)
+		require.NoError(t, err)
+		require.Len(t, found, 1, "the player is still found by a name from the recording")
+		profile, err := repo.GetPlayerProfile(ctx, "76561190000000001", "")
+		require.NoError(t, err)
+		assert.Equal(t, 1, profile.Missions)
+		var revision int
+		require.NoError(t, repo.db.QueryRow(`SELECT player_index_revision FROM operations WHERE id = ?`, id).Scan(&revision))
+		assert.Equal(t, CurrentPlayerIndexRevision, revision, "and the recording is still marked indexed")
+		assert.Equal(t, 1, count(t, repo, "marker_blacklist", id))
+	})
+
+	t.Run("an index job cannot write while the recording is deleted", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "players.db")
+		repo, err := NewRepoOperation(path)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = repo.Close() })
+		// The job's own connection gives up at once where the database is
+		// held for writing, instead of waiting for the delete to commit.
+		job, err := NewRepoOperation(path + "?_busy_timeout=0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = job.Close() })
+
+		survivor := storePlayerOp(t, repo, "survivor", "Survivor", "altis", "2026-01-01")
+		require.NoError(t, repo.ReplaceOperationPlayers(ctx, survivor, []OperationPlayer{{UID: "76561190000000001", Name: "Nosey"}}))
+		deleted := storePlayerOp(t, repo, "deleted", "Deleted", "altis", "2026-01-02")
+		require.NoError(t, repo.ReplaceOperationPlayers(ctx, deleted, nosey))
+		mustExec(t, repo.db, `INSERT INTO marker_blacklist (operation_id, player_entity_id) VALUES (`+itoa(deleted)+`, 7)`)
+
+		// A job that read the recording before it was deleted writes its
+		// players once the index is gone, and before the row is.
+		var during error
+		t.Cleanup(func() { repoTestHooks.afterIndexDeleted = nil })
+		repoTestHooks.afterIndexDeleted = func() { during = job.ReplaceOperationPlayers(ctx, deleted, nosey) }
+		require.NoError(t, repo.Delete(ctx, deleted))
+		assert.ErrorContains(t, during, "database is locked", "the job cannot write while the recording is deleted")
+		assert.ErrorIs(t, job.ReplaceOperationPlayers(ctx, deleted, nosey), ErrNotFound, "nor after")
+
+		found, err := repo.SearchPlayers(ctx, "raven", 10)
+		require.NoError(t, err)
+		assert.Empty(t, found, "a name from the deleted recording finds no one")
+		for _, table := range []string{"operation_players", "operation_player_names", "marker_blacklist"} {
+			assert.Zero(t, count(t, repo, table, deleted), table)
+		}
+		profile, err := repo.GetPlayerProfile(ctx, "76561190000000001", "")
+		require.NoError(t, err)
+		assert.Equal(t, 1, profile.Missions, "the player keeps the recording that is left")
+	})
+
+	t.Run("a failure to begin removes nothing", func(t *testing.T) {
+		repo := newPlayersRepo(t)
+		id := storePlayerOp(t, repo, "kept", "Kept", "altis", "2026-01-01")
+		orig := dbBegin
+		t.Cleanup(func() { dbBegin = orig })
+		dbBegin = func(*sql.DB) (*sql.Tx, error) { return nil, errors.New("begin failed") }
+		assert.ErrorContains(t, repo.Delete(ctx, id), "begin failed")
+		dbBegin = orig
+		_, err := repo.GetByID(ctx, itoa(id))
+		assert.NoError(t, err)
+	})
+
+	t.Run("a blacklist that cannot be cleared keeps the recording", func(t *testing.T) {
+		repo := newPlayersRepo(t)
+		id := storePlayerOp(t, repo, "kept", "Kept", "altis", "2026-01-01")
+		mustExec(t, repo.db, `INSERT INTO marker_blacklist (operation_id, player_entity_id) VALUES (`+itoa(id)+`, 7)`)
+		mustExec(t, repo.db, `CREATE TRIGGER fail BEFORE DELETE ON marker_blacklist BEGIN SELECT RAISE(ABORT, 'blacklist delete failed'); END`)
+		assert.ErrorContains(t, repo.Delete(ctx, id), "blacklist delete failed")
+		_, err := repo.GetByID(ctx, itoa(id))
+		assert.NoError(t, err)
+	})
+}
+
 // The recording search matches in any case in every script, as the list did
 // when it filtered in the browser, before counting and paging.
 func TestRecordingSearchFoldsEveryScript(t *testing.T) {

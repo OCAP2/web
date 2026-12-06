@@ -85,6 +85,7 @@ type Handler struct {
 	statsComputer     StatsComputer       // optional, set when conversion is disabled
 	playerIndexer     PlayerIndexer       // optional, nil leaves streamed recordings to the backfill
 	chatRedactor      *ChatRedactor       // masks #login passwords in stored files before serving them
+	manifestSidecars  manifestSidecars    // which manifest sidecars decode to their manifest
 	staticFS          fs.FS               // optional, nil disables static file serving
 	maptoolMgr        *maptool.JobManager // optional, nil if maptool disabled
 	maptoolCfg        *maptoolConfig      // optional, nil if maptool disabled
@@ -568,21 +569,9 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := renameUploadFile(tmpPath, filepath.Join(h.setting.Data, filename+".json.gz")); err != nil {
+	if err = h.publishUpload(ctx, tmpPath, &op); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
-	}
-
-	if err = h.repoOperation.StoreReplacingByFilename(ctx, &op); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	// Drop the stale protobuf directory from any previous conversion of this
-	// filename; conversion, if enabled, rebuilds it.
-	pbDir := filepath.Join(h.setting.Data, filename)
-	if err := removeStaleUploadDir(pbDir); err != nil {
-		slog.Warn("failed to remove stale protobuf directory", "path", pbDir, "error", err)
 	}
 
 	// Trigger conversion immediately if enabled (async, non-blocking).
@@ -613,6 +602,30 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+// publishUpload moves a masked upload over the recording it replaces, writes
+// its row and removes what is left of the old recording. It holds the
+// recording's lock, so a check rewriting one of the old recording's files
+// finishes first and cannot rename its copy over the upload.
+func (h *Handler) publishUpload(ctx context.Context, staged string, op *Operation) error {
+	defer h.holdRecording(op.Filename)()
+	if err := renameUploadFile(staged, filepath.Join(h.setting.Data, op.Filename+".json.gz")); err != nil {
+		return err
+	}
+	if err := h.repoOperation.StoreReplacingByFilename(ctx, op); err != nil {
+		return err
+	}
+	// The protobuf directory of a previous conversion goes, and conversion,
+	// if enabled, rebuilds it; so does a plain .json, which the player would
+	// fall back to.
+	for _, stale := range []string{op.Filename, op.Filename + ".json"} {
+		path := filepath.Join(h.setting.Data, stale)
+		if err := removeStaleUpload(path); err != nil {
+			slog.Warn("failed to remove a file of the replaced recording", "path", path, "error", err)
+		}
+	}
+	return nil
+}
+
 func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {
 	relativePath, err := paramPathFromRequest(r, "path")
 	if err != nil {
@@ -635,7 +648,8 @@ func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {
 	// can hold chat is served once the check of its part has read it and found
 	// it clean: neither a file of no recording nor one no check reads is
 	// served, and a part that cannot be checked keeps only itself from being
-	// served. Only the manifest's own sidecars may stand in for it.
+	// served. Only the manifest's own sidecars may stand in for it, and only
+	// while they decode to it.
 	sidecars := true
 	if file, ok := chatFileAt(relativePath); ok {
 		if !file.checked {
@@ -652,7 +666,11 @@ func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		sidecars = file.sidecars
+		if file.part == ingestion.ChatManifest {
+			h.serveManifest(w, r, absolutePath, file.encoding)
+			return
+		}
+		sidecars = false
 	}
 
 	// For .json.gz files, check if the content is actually gzipped
@@ -893,10 +911,10 @@ type uploadTempFile interface {
 }
 
 var (
-	createUploadFile     = func(p string) (uploadTempFile, error) { return os.Create(p) }
-	redactUpload         = ingestion.RedactJSONFile
-	renameUploadFile     = os.Rename
-	removeStaleUploadDir = os.RemoveAll
+	createUploadFile  = func(p string) (uploadTempFile, error) { return os.Create(p) }
+	redactUpload      = ingestion.RedactJSONFile
+	renameUploadFile  = os.Rename
+	removeStaleUpload = os.RemoveAll
 )
 
 func (h *Handler) GetAmmo(w http.ResponseWriter, r *http.Request) {

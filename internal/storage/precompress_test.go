@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/iotest"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
@@ -349,6 +350,71 @@ func TestSidecarsMatch(t *testing.T) {
 		require.NoError(t, os.MkdirAll(path+".zst", 0o755))
 		_, err := SidecarsMatch(path, data)
 		assert.Error(t, err)
+	})
+}
+
+func TestDecodesTo(t *testing.T) {
+	data := compressiblePayload()
+	encoded := map[string][]byte{}
+	for _, encoding := range PrecompressEncodings {
+		var err error
+		encoded[encoding], err = compress(encoding, data)
+		require.NoError(t, err)
+	}
+	decodesTo := func(encoding string, sidecar, data []byte) (bool, error) {
+		return DecodesTo(encoding, bytes.NewReader(sidecar), bytes.NewReader(data))
+	}
+
+	for _, encoding := range PrecompressEncodings {
+		t.Run(encoding, func(t *testing.T) {
+			sidecar := encoded[encoding]
+			ok, err := decodesTo(encoding, sidecar, data)
+			require.NoError(t, err)
+			assert.True(t, ok, "a sidecar of the same bytes")
+
+			for name, other := range map[string][]byte{
+				"other bytes of the same length": append([]byte("X"), data[1:]...),
+				"more bytes":                     append(bytes.Clone(data), '!'),
+				"fewer bytes":                    data[:len(data)-1],
+				"a part of them":                 data[:1000],
+			} {
+				ok, err := decodesTo(encoding, sidecar, other)
+				require.NoError(t, err, name)
+				assert.False(t, ok, name)
+			}
+
+			ok, err = decodesTo(encoding, sidecar[:len(sidecar)/2], data)
+			assert.Error(t, err, "a sidecar cut short")
+			assert.False(t, ok)
+			ok, err = decodesTo(encoding, []byte("not compressed"), data)
+			assert.Error(t, err)
+			assert.False(t, ok)
+		})
+	}
+
+	t.Run("a gzip sidecar without its trailer", func(t *testing.T) {
+		// It decodes to every byte, but it is not whole.
+		sidecar := encoded[EncodingGzip]
+		ok, err := decodesTo(EncodingGzip, sidecar[:len(sidecar)-8], data)
+		assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		assert.False(t, ok)
+	})
+	t.Run("an empty payload", func(t *testing.T) {
+		sidecar, err := compress(EncodingGzip, nil)
+		require.NoError(t, err)
+		ok, err := decodesTo(EncodingGzip, sidecar, nil)
+		require.NoError(t, err)
+		assert.True(t, ok)
+	})
+	t.Run("data that cannot be read", func(t *testing.T) {
+		ok, err := DecodesTo(EncodingZstd, bytes.NewReader(encoded[EncodingZstd]), iotest.ErrReader(errors.New("disk gone")))
+		assert.ErrorContains(t, err, "disk gone")
+		assert.False(t, ok)
+	})
+	t.Run("an unknown encoding", func(t *testing.T) {
+		ok, err := decodesTo("br", data, data)
+		assert.ErrorContains(t, err, `unknown encoding "br"`)
+		assert.False(t, ok)
 	})
 }
 

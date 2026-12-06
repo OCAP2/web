@@ -53,6 +53,25 @@ func (c *ChatRedactor) lock(filename string) *sync.Mutex {
 	return &c.locks[hash.Sum32()%uint32(len(c.locks))]
 }
 
+// hold takes the lock of one recording and returns its release. A check
+// holds it from reading a file to renaming its masked copy into place, so
+// whatever replaces or removes the recording's files holds it too: otherwise
+// that copy of the old file could land on top of the new one.
+func (c *ChatRedactor) hold(filename string) func() {
+	l := c.lock(filename)
+	l.Lock()
+	return l.Unlock
+}
+
+// holdRecording takes the lock the chat check holds on a recording's files,
+// and returns its release; see ChatRedactor.hold.
+func (h *Handler) holdRecording(filename string) func() {
+	if h.chatRedactor == nil {
+		return func() {}
+	}
+	return h.chatRedactor.hold(filename)
+}
+
 // Ensure masks the #login passwords in a recording's files unless it is
 // marked as done, and returns nil when the given part of it is clean and can
 // be served. Every part is checked, and the recording marked once all are
@@ -73,9 +92,7 @@ func (c *ChatRedactor) Ensure(ctx context.Context, filename string, part ingesti
 // not.
 func (c *ChatRedactor) check(ctx context.Context, filename string) ([ingestion.NumChatParts]error, error) {
 	var failed [ingestion.NumChatParts]error
-	l := c.lock(filename)
-	l.Lock()
-	defer l.Unlock()
+	defer c.hold(filename)()
 
 	revision, found, err := c.repo.ChatRedactionRevision(ctx, filename)
 	if err != nil {
@@ -125,8 +142,8 @@ func (c *ChatRedactor) Backfill(ctx context.Context) {
 type chatFile struct {
 	recording string             // the recording it belongs to
 	part      ingestion.ChatPart // the part of the recording it is
-	checked   bool               // whether the check of its part reads it
-	sidecars  bool               // whether its precompressed sidecars are checked with it
+	checked   bool               // whether it is a file the check of its part reads, by the name it reads it by
+	encoding  string             // the coding of a precompressed sidecar of the manifest
 }
 
 // chatFileAt returns what a data path is when the file can hold chat: a v1
@@ -134,45 +151,44 @@ type chatFile struct {
 // Chunks hold no chat. Of the manifest files, the check reads the manifest and
 // its precompressed sidecars, and no other; and only the manifest's own
 // sidecars are checked with it, as the .json.gz beside a .json is another
-// part. Names are matched as a disk may open them: in any case, and, at the
-// end of a file name, with the dots and spaces Windows drops.
+// part. Names are recognised as a disk may open them: in any case, and, at the
+// end of a file name, with the dots and spaces Windows drops. But a file is
+// checked only by the very name the check opens: where a disk tells names
+// apart, another spelling is another file, which no check reads.
 func chatFileAt(urlPath string) (chatFile, bool) {
 	dir, base := path.Split(strings.TrimPrefix(urlPath, "/"))
-	base = strings.TrimRight(base, ". ")
+	trimmed := strings.TrimRight(base, ". ")
 	if dir == "" {
 		for _, v1 := range []struct {
 			ext  string
 			part ingestion.ChatPart
 		}{{".json.gz", ingestion.ChatJSONGzip}, {".json", ingestion.ChatJSON}} {
-			if name, found := cutSuffixFold(base, v1.ext); found && name != "" {
-				return chatFile{recording: name, part: v1.part, checked: true}, true
+			if name, found := cutSuffixFold(trimmed, v1.ext); found && name != "" {
+				return chatFile{recording: name, part: v1.part, checked: base == name+v1.ext}, true
 			}
 		}
 		return chatFile{}, false
 	}
 	dir = strings.TrimSuffix(dir, "/")
-	if strings.Contains(dir, "/") || len(base) < len("manifest.") || !strings.EqualFold(base[:len("manifest.")], "manifest.") {
+	if strings.Contains(dir, "/") || len(trimmed) < len("manifest.") || !strings.EqualFold(trimmed[:len("manifest.")], "manifest.") {
 		return chatFile{}, false
 	}
-	file := chatFile{recording: dir, part: ingestion.ChatManifest}
-	for _, checked := range checkedManifestFiles {
-		if strings.EqualFold(base, checked) {
-			file.checked = true
-			file.sidecars = checked == "manifest.pb"
-		}
-	}
-	return file, true
+	encoding, checked := manifestFiles[base]
+	return chatFile{recording: dir, part: ingestion.ChatManifest, checked: checked, encoding: encoding}, true
 }
 
-// checkedManifestFiles are the files of a recording's directory the check of
-// its manifest reads.
-var checkedManifestFiles = func() []string {
-	names := []string{"manifest.pb"}
+// manifestFiles are the files of a recording's directory the check of its
+// manifest reads, by the coding each holds the manifest in.
+var manifestFiles = func() map[string]string {
+	files := map[string]string{manifestName: ""}
 	for _, encoding := range storage.PrecompressEncodings {
-		names = append(names, "manifest.pb"+storage.PrecompressSuffix[encoding])
+		files[manifestName+storage.PrecompressSuffix[encoding]] = encoding
 	}
-	return names
+	return files
 }()
+
+// manifestName is the name of a recording's manifest in its directory.
+const manifestName = "manifest.pb"
 
 // isTemporaryFile reports whether a data file's name is one the server writes
 // a file under before renaming it into place. One a crash left behind may be

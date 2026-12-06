@@ -204,12 +204,14 @@ func (h *Handler) DeleteOperation(c ContextNoBody) (any, error) {
 		return nil, fuego.NotFoundError{Err: err, Detail: "recording not found"}
 	}
 
-	// Delete DB record first
+	// Delete DB record first, then clean up files (best-effort, don't fail
+	// the request), under the recording's lock: a check rewriting one of its
+	// files finishes first, and cannot put its copy back after the removal.
+	release := h.holdRecording(op.Filename)
+	defer release()
 	if err := h.repoOperation.Delete(ctx, id); err != nil {
 		return nil, err
 	}
-
-	// Clean up files (best-effort, don't fail the request)
 	removeRecordingArtifacts(h.setting.Data, op.Filename)
 
 	c.SetStatus(http.StatusNoContent)
@@ -217,8 +219,9 @@ func (h *Handler) DeleteOperation(c ContextNoBody) (any, error) {
 }
 
 // removeRecordingArtifacts removes a recording's on-disk data: the
-// `<filename>.json.gz` source file and the `<filename>/` protobuf directory.
-// Missing paths are not errors; failures are logged and ignored (best-effort).
+// `<filename>.json.gz` source file, a plain `<filename>.json` and the
+// `<filename>/` protobuf directory. Missing paths are not errors; failures are
+// logged and ignored (best-effort).
 func removeRecordingArtifacts(dataDir, filename string) {
 	// Defense in depth: never let an empty/"."/".."/separator filename turn the
 	// RemoveAll below into a wipe of the entire data directory, or of the
@@ -228,9 +231,11 @@ func removeRecordingArtifacts(dataDir, filename string) {
 		return
 	}
 
-	jsonGzPath := filepath.Join(dataDir, filename+".json.gz")
-	if err := os.Remove(jsonGzPath); err != nil && !os.IsNotExist(err) {
-		slog.Warn("failed to remove file", "path", jsonGzPath, "error", err)
+	for _, name := range []string{filename + ".json.gz", filename + ".json"} {
+		path := filepath.Join(dataDir, name)
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			slog.Warn("failed to remove file", "path", path, "error", err)
+		}
 	}
 
 	pbDir := filepath.Join(dataDir, filename)

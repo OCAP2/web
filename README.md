@@ -514,7 +514,9 @@ Notes:
 - It is idempotent — a second run reports everything as current. A sidecar older than its artifact
   is treated as stale and rebuilt.
 - Safe to run against a live server, and no restart is needed afterwards: the server looks for
-  sidecars per request.
+  sidecars per request. A manifest's sidecar is served only while it decodes to the manifest, so
+  one written from bytes the server has since changed, such as a manifest it masked a `#login`
+  password in during the run, is not served; `--force` writes it again.
 - It compresses every artifact at a high level, so it is CPU- and I/O-heavy on a large library.
   Use `--dry-run` first to see the scale, and prefer off-peak.
 

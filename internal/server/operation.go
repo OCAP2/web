@@ -190,6 +190,12 @@ var (
 	dbBegin = func(db *sql.DB) (*sql.Tx, error) { return db.Begin() }
 )
 
+// repoTestHooks are points inside the repository's transactions where tests
+// act, which no caller outside it can reach.
+var repoTestHooks struct {
+	afterIndexDeleted func() // in Delete, once the player index is gone and before the row goes
+}
+
 // NewRepoOperationWithDataDir opens the operation repository and runs migrations,
 // including filesystem migrations that rename mission data files/directories
 // under dataDir. If dataDir is empty, filesystem migrations are skipped.
@@ -1048,20 +1054,34 @@ func (r *RepoOperation) ResetConversionStatus(ctx context.Context, fromStatus, t
 	return result.RowsAffected()
 }
 
-// Delete removes an operation record and its player index rows from the database.
+// Delete removes an operation record with its player index and marker
+// blacklist rows, in one transaction, as StoreReplacingByFilename does: when
+// any of it fails, nothing is removed, and an index job cannot write between
+// the index and the row going, which would leave its players searchable.
 func (r *RepoOperation) Delete(ctx context.Context, id int64) error {
-	if err := deletePlayerIndex(ctx, r.db, `= ?`, id); err != nil {
-		return err
-	}
-	result, err := r.db.ExecContext(ctx, `DELETE FROM operations WHERE id = ?`, id)
+	tx, err := dbBegin(r.db)
 	if err != nil {
 		return err
 	}
-	rows, _ := result.RowsAffected()
-	if rows == 0 {
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM marker_blacklist WHERE operation_id = ?`, id); err != nil {
+		return err
+	}
+	if err := deletePlayerIndex(ctx, tx, `= ?`, id); err != nil {
+		return err
+	}
+	if hook := repoTestHooks.afterIndexDeleted; hook != nil {
+		hook()
+	}
+	result, err := tx.ExecContext(ctx, `DELETE FROM operations WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if rows, _ := result.RowsAffected(); rows == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return tx.Commit()
 }
 
 // UpdateOperation updates the editable metadata fields of an operation.
