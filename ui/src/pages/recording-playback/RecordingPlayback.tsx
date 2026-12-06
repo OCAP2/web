@@ -137,6 +137,21 @@ export function RecordingPlayback(): JSX.Element {
     setFocusDraft(null);
   };
 
+  // Whether playback is held in the focus range (not editing, not full timeline)
+  const focusConstrained = () =>
+    !editingFocus() && !showFullTimeline() && !!focusRange();
+
+  // Moves playback to any frame, for a shared link or a chat message. A frame
+  // outside the saved focus implies FULL mode, restored before seeking so the
+  // focus effect cannot move playback back into the range.
+  const seekAnywhere = (frame: number) => {
+    const range = focusRange();
+    if (range && focusConstrained() && (frame < range.inFrame || frame > range.outFrame)) {
+      setShowFullTimeline(true);
+    }
+    engine.seekTo(frame);
+  };
+
   onMount(() => {
     registerShortcuts(engine);
     setFocusShortcutCallbacks({
@@ -185,15 +200,7 @@ export function RecordingPlayback(): JSX.Element {
         const link = readDeepLink();
         if (link.tab) setActivePanelTab(link.tab);
         if (link.side) setActiveSide(link.side);
-        if (link.frame !== undefined) {
-          const focus = focusRange();
-          if (focus && (link.frame < focus.inFrame || link.frame > focus.outFrame)) {
-            // A shared position outside the saved focus implies FULL mode.
-            // Restore that before seeking so the focus effect cannot move it.
-            setShowFullTimeline(true);
-          }
-          engine.seekTo(link.frame);
-        }
+        if (link.frame !== undefined) seekAnywhere(link.frame);
         if (link.unit !== undefined && engine.entityManager.getEntity(link.unit)) {
           engine.followEntity(link.unit);
         }
@@ -256,9 +263,6 @@ export function RecordingPlayback(): JSX.Element {
   });
 
   // Clamp playback to focus range when constrained (not editing, not full timeline)
-  const focusConstrained = () =>
-    !editingFocus() && !showFullTimeline() && !!focusRange();
-
   createEffect(() => {
     if (!focusConstrained()) return;
     const frame = engine.currentFrame();
@@ -331,6 +335,7 @@ export function RecordingPlayback(): JSX.Element {
             markerCounts={markerCounts}
             isAdmin={authenticated}
             onToggleBlacklist={toggleBlacklist}
+            onSeek={seekAnywhere}
           />
         </Show>
         <BottomBar

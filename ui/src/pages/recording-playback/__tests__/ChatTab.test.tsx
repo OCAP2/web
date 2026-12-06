@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { render, screen, cleanup, fireEvent } from "@solidjs/testing-library";
 import { ChatTab, channelColor } from "../components/ChatTab";
 import type { EventDef } from "../../../data/types";
@@ -21,12 +21,12 @@ const messages: EventDef[] = [
   chat(40, "Zeus", "custom", "Custom radio"),
 ];
 
-function renderChat(events: EventDef[]) {
+function renderChat(events: EventDef[], onSeek?: (frame: number) => void) {
   const { engine, renderer } = createTestEngine();
   engine.loadRecording(makeManifest([unitDef()], events, 99));
   render(() => (
     <TestProviders engine={engine} renderer={renderer}>
-      <ChatTab />
+      <ChatTab onSeek={onSeek} />
     </TestProviders>
   ));
   return engine;
@@ -108,6 +108,16 @@ describe("ChatTab", () => {
     const row = screen.getAllByTestId(/^chat-row-/).find((r) => r.textContent?.includes("contact north"))!;
     fireEvent.click(row);
     expect(engine.currentFrame()).toBe(10);
+  });
+
+  it("moves playback with the page's seek when it has one", () => {
+    const onSeek = vi.fn();
+    const engine = renderChat(messages, onSeek);
+    engine.seekTo(99);
+    const row = screen.getAllByTestId(/^chat-row-/).find((r) => r.textContent?.includes("contact north"))!;
+    fireEvent.click(row);
+    expect(onSeek).toHaveBeenCalledWith(10);
+    expect(engine.currentFrame()).toBe(99);
   });
 
   it("shows a channel badge only for messages with a channel", () => {

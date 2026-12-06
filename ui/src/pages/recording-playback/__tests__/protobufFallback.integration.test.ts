@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiClient, ApiError } from "../../../data/apiClient";
+import { ApiClient, ApiError, setAuthToken } from "../../../data/apiClient";
 import type { Recording } from "../../../data/types";
 import { PlaybackEngine } from "../../../playback/engine";
 import { ChatEvent } from "../../../playback/events/chatEvent";
@@ -11,6 +11,7 @@ const engines: PlaybackEngine[] = [];
 afterEach(() => {
   for (const engine of engines) engine.dispose();
   engines.length = 0;
+  setAuthToken(null);
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -40,7 +41,7 @@ const streamed: Recording = {
 
 /** Answers fetch as the server's data route would, by path; anything else is not found. */
 function serveData(files: Record<string, () => Response>) {
-  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
     const respond = files[String(input)];
     return respond ? respond() : new Response("404 page not found\n", { status: 404, statusText: "Not Found" });
   });
@@ -81,13 +82,43 @@ describe("a protobuf recording whose manifest the server holds back", () => {
     expect(chat.map((event) => [event.frameNum, event.message])).toEqual([[3, "#login ********"], [4, "moving up"]]);
   });
 
+  it("plays from its plain .json, as a viewer, when its .json.gz is held back too", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    setAuthToken("synthetic-viewer-token");
+    const fetchMock = serveData({
+      "/ocap/data/held-back/manifest.pb": heldBack,
+      "/ocap/data/held-back.json.gz": heldBack,
+      "/ocap/data/held-back.json": () => new Response(recordingJson, { headers: { "Content-Type": "application/json" } }),
+    });
+
+    const engine = await open(new ApiClient("/ocap"));
+
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+      "/ocap/data/held-back/manifest.pb",
+      "/ocap/data/held-back.json.gz",
+      "/ocap/data/held-back.json",
+    ]);
+    expect(fetchMock.mock.calls[2][1]?.headers).toEqual({ Authorization: "Bearer synthetic-viewer-token" });
+    expect(engine.endFrame()).toBe(9);
+    const chat = engine.eventManager.getAll().filter((event): event is ChatEvent => event instanceof ChatEvent);
+    expect(chat.map((event) => [event.frameNum, event.message])).toEqual([[3, "#login ********"], [4, "moving up"]]);
+  });
+
   it("fails with the manifest's error when its JSON does not load either", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
-    serveData({ "/ocap/data/held-back/manifest.pb": heldBack });
+    const fetchMock = serveData({
+      "/ocap/data/held-back/manifest.pb": heldBack,
+      "/ocap/data/held-back.json.gz": heldBack,
+    });
 
     const failure = open(new ApiClient("/ocap"));
 
     await expect(failure).rejects.toBeInstanceOf(ApiError);
     await expect(failure).rejects.toMatchObject({ status: 503, detail: "recording temporarily unavailable\n" });
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+      "/ocap/data/held-back/manifest.pb",
+      "/ocap/data/held-back.json.gz",
+      "/ocap/data/held-back.json",
+    ]);
   });
 });

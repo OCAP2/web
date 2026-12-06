@@ -175,6 +175,18 @@ describe("ApiClient", () => {
     });
   });
 
+  describe("getRecordingPlainData", () => {
+    it("fetches a recording's uncompressed JSON by its own name", async () => {
+      mockFetchBuffer(new Uint8Array([5, 6]).buffer);
+
+      const client = new ApiClient("/aar/");
+      const result = await client.getRecordingPlainData("mission with spaces");
+
+      expect(fetch).toHaveBeenCalledWith("/aar/data/mission%20with%20spaces.json", expect.anything());
+      expect(new Uint8Array(result)).toEqual(new Uint8Array([5, 6]));
+    });
+  });
+
   // ─── getCustomize ───
 
   describe("getCustomize", () => {

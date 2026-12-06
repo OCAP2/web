@@ -201,8 +201,8 @@ func NewHandler(
 	viewer := fuego.Group(g, "")
 	fuego.Use(viewer, hdlr.requireViewer)
 	fuego.Get(viewer, "/api/v1/operations", hdlr.GetOperations, fuego.OptionTags("Recordings"),
-		fuego.OptionResponseHeader("X-Total-Count", "Recordings matching the filter, ignoring limit, offset and after"),
-		fuego.OptionResponseHeader("X-Next-Cursor", "The after of the next page; absent on the last"))
+		fuego.OptionResponseHeader(totalCountHeader, "Recordings matching the filter, ignoring limit, offset and after"),
+		fuego.OptionResponseHeader(nextCursorHeader, "The after of the next page; absent on the last"))
 	fuego.Get(viewer, "/api/v1/operations/summary", hdlr.GetOperationsSummary, fuego.OptionTags("Recordings"))
 	fuego.Get(viewer, "/api/v1/operations/{id}", hdlr.GetOperation, fuego.OptionTags("Recordings"))
 	fuego.Get(viewer, "/api/v1/operations/{id}/marker-blacklist", hdlr.GetMarkerBlacklist, fuego.OptionTags("Recordings"))
@@ -263,10 +263,19 @@ func NewHandler(
 	}
 }
 
+// The recording list's paging headers.
+const (
+	totalCountHeader = "X-Total-Count"
+	nextCursorHeader = "X-Next-Cursor"
+)
+
 // newCORSMiddleware returns a CORS middleware. When allowedOrigins is empty,
 // all origins are permitted via the wildcard (*). When specific origins are
 // listed, Vary: Origin is always set (so caches key on it) and the
-// Allow-Origin header is only set for matching origins.
+// Allow-Origin header is only set for matching origins. A script on another
+// origin reads only the safelisted response headers unless more are exposed,
+// so the paging headers are: without them it would take the recording list's
+// first page for the whole list.
 func newCORSMiddleware(allowedOrigins []string) func(http.Handler) http.Handler {
 	originSet := make(map[string]struct{}, len(allowedOrigins))
 	for _, o := range allowedOrigins {
@@ -288,6 +297,7 @@ func newCORSMiddleware(allowedOrigins []string) func(http.Handler) http.Handler 
 			}
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+			w.Header().Set("Access-Control-Expose-Headers", totalCountHeader+", "+nextCursorHeader)
 			w.Header().Set("Access-Control-Max-Age", "86400")
 			if r.Method == http.MethodOptions && r.Header.Get("Origin") != "" {
 				w.WriteHeader(http.StatusNoContent)
@@ -339,9 +349,9 @@ func (h *Handler) GetOperations(c fuego.Context[any, Filter]) ([]Operation, erro
 	if total < 0 {
 		total = len(ops)
 	}
-	c.SetHeader("X-Total-Count", strconv.Itoa(total))
+	c.SetHeader(totalCountHeader, strconv.Itoa(total))
 	if next := filter.NextCursor(ops); next != "" {
-		c.SetHeader("X-Next-Cursor", next)
+		c.SetHeader(nextCursorHeader, next)
 	}
 
 	return ops, nil

@@ -653,6 +653,36 @@ func TestADamagedPartKeepsOnlyItselfFromBeingServed(t *testing.T) {
 		}
 		requireUnmarked(t, s, "both")
 	})
+
+	// What the player falls back to when neither of the others loads.
+	t.Run("a plain .json beside a damaged manifest and .json.gz", func(t *testing.T) {
+		s := newRedactionServer(t)
+		storeLeakyRecording(t, s.dataDir, "plain")
+		require.NoError(t, os.WriteFile(filepath.Join(s.dataDir, "plain", "manifest.pb"), damagedLeakyManifest(t), 0o644))
+		gzipped := filepath.Join(s.dataDir, "plain.json.gz")
+		require.NoError(t, os.WriteFile(gzipped, truncatedLeakyGzip(t), 0o644))
+		later := time.Now().Add(time.Hour)
+		require.NoError(t, os.Chtimes(gzipped, later, later))
+		require.NoError(t, os.WriteFile(filepath.Join(s.dataDir, "plain.json"), []byte(leakyJSON), 0o644))
+		storePlayerOp(t, s.repo, "plain", "Plain", "altis", "2026-01-01")
+
+		for _, encoding := range everyEncoding {
+			for _, name := range []string{"plain/manifest.pb", "plain.json.gz"} {
+				rec := s.get("/ocap/data/"+name, encoding)
+				assert.Equal(t, http.StatusServiceUnavailable, rec.Code, "%s with Accept-Encoding %q", name, encoding)
+				assert.NotContains(t, rec.Body.String(), leakedPassword, name)
+			}
+
+			rec := s.get("/ocap/data/plain.json", encoding)
+			require.Equal(t, http.StatusOK, rec.Code, encoding)
+			assert.Empty(t, rec.Header().Get("Content-Encoding"), encoding)
+			assert.NotContains(t, rec.Body.String(), leakedPassword, encoding)
+			assert.Contains(t, rec.Body.String(), `"#login ********"`, encoding)
+		}
+		anonymous := s.serve(httptest.NewRequest(http.MethodGet, "/ocap/data/plain.json", nil))
+		assert.Equal(t, http.StatusUnauthorized, anonymous.Code, "the plain .json is a viewer route too")
+		requireUnmarked(t, s, "plain")
+	})
 }
 
 // A precompressed manifest left without its manifest, as a partial restore

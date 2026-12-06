@@ -86,7 +86,8 @@ export function RecordingSelector(): JSX.Element {
   const [query, setQuery] = createSignal("");
   const [playerMatches, setPlayerMatches] = createSignal<PlayerSummary[]>([]);
   const [suggestionsOpen, setSuggestionsOpen] = createSignal(false);
-  // Responses to an older filter are dropped.
+  // The list a page request belongs to. A response to an older filter is
+  // dropped and changes nothing, its loading state included.
   let pageGeneration = 0;
 
   const refreshSummary = async () => {
@@ -126,6 +127,9 @@ export function RecordingSelector(): JSX.Element {
     const generation = ++pageGeneration;
     batch(() => {
       setLoading(true);
+      // A next page still out belongs to the list being replaced, and must not
+      // hold up the new list's.
+      setLoadingMore(false);
       setPageFailed(false);
     });
     const page = await api.getRecordingsPage(pageQuery(null)).catch(() => ({ recordings: [], total: 0, next: null }));
@@ -146,25 +150,23 @@ export function RecordingSelector(): JSX.Element {
       setLoadingMore(true);
       setPageFailed(false);
     });
-    try {
-      const page = await api.getRecordingsPage(pageQuery(nextPage()));
-      if (generation === pageGeneration) {
-        batch(() => {
-          // A recording whose date was edited can move behind the cursor and
-          // come again; it is listed once.
-          setRecordings((loaded) => {
-            const seen = new Set(loaded.map((rec) => rec.id));
-            return [...loaded, ...page.recordings.filter((rec) => !seen.has(rec.id))];
-          });
-          setTotal(page.total);
-          setNextPage(page.next);
+    const page = await api.getRecordingsPage(pageQuery(nextPage())).catch(() => null);
+    if (generation !== pageGeneration) return;
+    batch(() => {
+      if (page) {
+        // A recording whose date was edited can move behind the cursor and
+        // come again; it is listed once.
+        setRecordings((loaded) => {
+          const seen = new Set(loaded.map((rec) => rec.id));
+          return [...loaded, ...page.recordings.filter((rec) => !seen.has(rec.id))];
         });
+        setTotal(page.total);
+        setNextPage(page.next);
+      } else {
+        setPageFailed(true);
       }
-    } catch {
-      if (generation === pageGeneration) setPageFailed(true);
-    } finally {
       setLoadingMore(false);
-    }
+    });
   };
 
   // Reload from the first page whenever the filters, the order or the auth
@@ -173,8 +175,12 @@ export function RecordingSelector(): JSX.Element {
     void loadFirstPage();
   }));
 
-  // Suggest players matching the search.
+  // Suggest players matching the search. Only the last request's answer is
+  // shown: one made earlier for the same text, a failure included, can arrive
+  // after it.
+  let playerSearch = 0;
   createEffect(on(query, (q) => {
+    const request = ++playerSearch;
     if (q.length < MIN_PLAYER_QUERY) {
       setPlayerMatches([]);
       return;
@@ -182,7 +188,7 @@ export function RecordingSelector(): JSX.Element {
     void api.searchPlayers(q, PLAYER_SUGGESTIONS)
       .catch(() => [])
       .then((players) => {
-        if (query() === q) setPlayerMatches(players);
+        if (request === playerSearch) setPlayerMatches(players);
       });
   }));
 

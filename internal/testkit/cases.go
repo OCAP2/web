@@ -1,7 +1,7 @@
 package testkit
 
 // Bump this when case inputs or expected behavior change.
-const fixtureVersion = "ocap-local-v8"
+const fixtureVersion = "ocap-local-v9"
 
 type testStep struct {
 	target string
@@ -23,8 +23,8 @@ var cases = []testCase{
 	{"legacy-upload", "Recording replacement, failure without a row, and legacy playback", []testStep{
 		{"./internal/server", []string{"TestIntegration_UploadSameFilenameReplaces", "TestIntegration_FailedReuploadPreservesExisting", "TestIntegration_UploadWriteFailureLeavesNoRow", "TestIntegration_ServeLegacyRawJSONAsGz"}},
 	}},
-	{"route-access", "Registered recording routes grant viewer reads and deny admin writes", []testStep{
-		{"./internal/server", []string{"TestRecordingRouteAccess", "TestStoreOperation_WrongSecret", "TestHandleStream_WrongSecret"}},
+	{"route-access", "Registered recording routes grant viewer reads, deny admin writes, and expose paging to other origins", []testStep{
+		{"./internal/server", []string{"TestRecordingRouteAccess", "TestStoreOperation_WrongSecret", "TestHandleStream_WrongSecret", "TestRecordingListPagingHeadersAreExposedCrossOrigin"}},
 	}},
 	{"steam-boundary", "Verified identity, denied allowlist access, and optional profile failures", []testStep{
 		{"./internal/server", []string{"TestSteamCallback_MissingNonce", "TestSteamCallback_VerifyError", "TestSteamCallback_AllowlistMode_DeniedUser", "TestSteamCallback_AllowlistMode_DBErrorRedirectsToSteamError", "TestSteamCallback_AllowlistMode_AdminBypass", "TestSteamCallback_SteamAPIError", "TestSteamCallback_WithSteamAPIKey"}},

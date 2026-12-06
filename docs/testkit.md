@@ -35,11 +35,11 @@ For a diagnostic goroutine-leak profile after three synthetic reconnect-and-disc
 | --- | --- |
 | `filename-migration` | Legacy filename repair, collisions, interrupted scans, and additive SQLite indexes |
 | `legacy-upload` | Repeated filename replacement, failed reload leaves the prior recording available, and legacy raw JSON playback |
-| `route-access` | Prefixed viewer access to stored JSON and v2-generated downloads, protected admin mutations, and producer credential rejection |
+| `route-access` | Prefixed viewer access to stored JSON and v2-generated downloads, protected admin mutations, producer credential rejection, and the recording list's paging headers exposed to other origins |
 | `steam-boundary` | Fake OpenID verifier and loopback profile API, denied allowlist access and provider errors |
 | `stream-recovery` | Loopback reconnect, repeated starts, partial replacement, durable end, repeated discard, and fake-clock tests for reservation timeouts and a failed keepalive write |
 | `conversion-recovery` | Temporary conversion artifacts, status failures, admin retry, and player index jobs that finish after their recording was deleted or replaced |
-| `playback-delivery` | Synthetic artifact serving and decoding, v2 to v1 export, lazy sidecar replay and Gear exports, event-time factions, bounded chunk traversal, converted chat, and #login passwords masked in stored files, their sidecars and uploads before any is served, with a large recording checked in bounded memory, each format checked and served on its own and a held-back protobuf played from its JSON, an upload with a broken gzip ending or data after the recording refused, and no staged upload, orphaned sidecar, leftover temporary copy or other name of a file served |
+| `playback-delivery` | Synthetic artifact serving and decoding, v2 to v1 export, lazy sidecar replay and Gear exports, event-time factions, bounded chunk traversal, converted chat, and #login passwords masked in stored files, their sidecars and uploads before any is served, with a large recording checked in bounded memory, each format checked and served on its own and a held-back protobuf played from its `.json.gz` or plain `.json`, an upload with a broken gzip ending or data after the recording refused, and no staged upload, orphaned sidecar, leftover temporary copy or other name of a file served |
 | `map-boundary` | Synthetic ZIP and job lifecycle, authenticated SSE, stubbed CDN fallback |
 | `startup` | Fake dependencies for startup, failure and shutdown wiring |
 

@@ -26,6 +26,8 @@ export interface SidePanelProps {
   markerCounts?: Accessor<Map<number, number>>;
   isAdmin?: Accessor<boolean>;
   onToggleBlacklist?: (playerEntityId: number) => void;
+  /** Moves playback to a frame, outside the focus range too. */
+  onSeek?: (frame: number) => void;
 }
 
 export function SidePanel(props: SidePanelProps): JSX.Element {
@@ -79,7 +81,7 @@ export function SidePanel(props: SidePanelProps): JSX.Element {
           <EventsTab />
         </Match>
         <Match when={props.activeTab() === "chat"}>
-          <ChatTab />
+          <ChatTab onSeek={props.onSeek} />
         </Match>
         <Match when={props.activeTab() === "orbat"}>
           <OrbatTab />

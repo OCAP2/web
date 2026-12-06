@@ -57,14 +57,16 @@ only one event is held at a time, so a long position history costs no memory.
 The manifest with its sidecars, the `.json.gz` and the `.json` are each checked
 and served on their own: a part the server cannot vouch for is not served, and
 keeps only itself from being served, so a damaged copy in one format leaves the
-other playable. The player opens a protobuf recording whose manifest or first
-chunk does not load from its v1 JSON instead: the copy, the source a
-conversion keeps, or the conversion the server makes on request. That covers a
-JSON it cannot read to the end, a manifest of no schema it writes, and a
-sidecar left without its manifest, as a partial restore can leave one. A JSON
-is read when it is one JSON object with nothing after it but whitespace, and
-its gzip stream, if it has one, ends with a matching trailer.
-`chat_redaction_revision` marks a recording once all three are clean. No file
+other playable. That covers a JSON it cannot read to the end, a manifest of no
+schema it writes, and a sidecar left without its manifest, as a partial restore
+can leave one. A JSON is read when it is one JSON object with nothing after it
+but whitespace, and its gzip stream, if it has one, ends with a matching
+trailer. The player opens a protobuf recording whose manifest or first chunk
+does not load from its v1 JSON instead: the copy, the source a conversion
+keeps, or the conversion the server makes on request. It reads a v1 JSON from
+the `.json.gz`, and from the `.json` when that does not load, the order the
+server reads them in. `chat_redaction_revision` marks a recording once all
+three parts are clean. No file
 that can hold chat is served if it belongs to no recording or no check
 reads it: a `manifest.*` file other than the manifest and its sidecars, or a
 file under the temporary name it was written under, which a crash from before

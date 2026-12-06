@@ -8,7 +8,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/OCAP2/extension/v5/pkg/core"
@@ -408,4 +410,82 @@ func TestPlayerAndSummaryRouteAccess(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, get("/ocap/api/v1/players/profile?name=nobody", viewer).Code)
 	assert.Equal(t, http.StatusBadRequest, get("/ocap/api/v1/players/profile", viewer).Code)
 	assert.Equal(t, http.StatusBadRequest, get("/ocap/api/v1/operations?sort=players", viewer).Code)
+}
+
+// A script on another origin reads only the response headers CORS exposes to
+// it: without the paging headers it would take the recording list's first page
+// for the whole list.
+func TestRecordingListPagingHeadersAreExposedCrossOrigin(t *testing.T) {
+	const origin = "https://replay.example.com"
+	for _, tc := range []struct {
+		name    string
+		allowed []string
+		want    string
+	}{
+		{"an allowed origin", []string{origin}, origin},
+		{"any origin", nil, "*"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			repo, err := NewRepoOperation(filepath.Join(dir, "operations.db"))
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+			storePlayerOp(t, repo, "first", "First", "altis", "2026-01-01")
+			storePlayerOp(t, repo, "second", "Second", "altis", "2026-01-02")
+
+			require.NoError(t, os.MkdirAll(filepath.Join(dir, "markers"), 0o755))
+			require.NoError(t, os.MkdirAll(filepath.Join(dir, "ammo"), 0o755))
+			repoMarker, err := NewRepoMarker(filepath.Join(dir, "markers"))
+			require.NoError(t, err)
+			repoAmmo, err := NewRepoAmmo(filepath.Join(dir, "ammo"))
+			require.NoError(t, err)
+			setting := Setting{
+				PrefixURL: "/ocap", Secret: "synthetic-test-secret", Data: dir,
+				Auth: Auth{Mode: "password", SessionTTL: time.Hour},
+				CORS: CORSConfig{AllowedOrigins: tc.allowed},
+			}
+			srv := fuego.NewServer(fuego.WithoutStartupMessages(), fuego.WithoutAutoGroupTags(), fuego.WithSecurity(OpenAPISecuritySchemes))
+			// The server always serves the SPA, whose catch-all route answers
+			// the preflight of a method no API route takes.
+			NewHandler(srv, repo, repoMarker, repoAmmo, setting,
+				WithStaticFS(fstest.MapFS{"index.html": {Data: []byte("<!doctype html>")}}))
+			viewer, err := NewJWTManager(setting.Secret, setting.Auth.SessionTTL).Create("synthetic-viewer", WithRole("viewer"))
+			require.NoError(t, err)
+
+			// The browser first asks whether it may send the viewer's token.
+			req := httptest.NewRequest(http.MethodOptions, "/ocap/api/v1/operations?limit=1", nil)
+			req.Header.Set("Origin", origin)
+			req.Header.Set("Access-Control-Request-Method", http.MethodGet)
+			req.Header.Set("Access-Control-Request-Headers", "authorization")
+			rec := httptest.NewRecorder()
+			srv.Mux.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusNoContent, rec.Code)
+			assert.Equal(t, tc.want, rec.Header().Get("Access-Control-Allow-Origin"))
+			assert.Contains(t, headerList(rec.Header(), "Access-Control-Allow-Headers"), "Authorization")
+
+			req = httptest.NewRequest(http.MethodGet, "/ocap/api/v1/operations?limit=1", nil)
+			req.Header.Set("Origin", origin)
+			req.Header.Set("Authorization", "Bearer "+viewer)
+			rec = httptest.NewRecorder()
+			srv.Mux.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code)
+			assert.Equal(t, tc.want, rec.Header().Get("Access-Control-Allow-Origin"))
+			assert.Equal(t, "2", rec.Header().Get("X-Total-Count"))
+			assert.NotEmpty(t, rec.Header().Get("X-Next-Cursor"))
+			assert.Subset(t, headerList(rec.Header(), "Access-Control-Expose-Headers"), []string{"X-Total-Count", "X-Next-Cursor"})
+		})
+	}
+}
+
+// headerList returns the names a list header carries, in canonical form.
+func headerList(h http.Header, name string) []string {
+	var names []string
+	for _, value := range h.Values(name) {
+		for item := range strings.SplitSeq(value, ",") {
+			if item = strings.TrimSpace(item); item != "" {
+				names = append(names, http.CanonicalHeaderKey(item))
+			}
+		}
+	}
+	return names
 }

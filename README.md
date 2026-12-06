@@ -238,7 +238,7 @@ All responses include CORS headers so external services and web apps can fetch f
 |---------|---------|-------------|---------|
 | `cors.allowedOrigins` | `OCAP_CORS_ALLOWEDORIGINS` | Origins allowed to make cross-origin requests. Empty list permits all origins (`*`). Comma-separated in env var. | `[]` (all origins) |
 
-When `allowedOrigins` is empty the server responds with `Access-Control-Allow-Origin: *`, which is appropriate for public read APIs. Restrict to specific origins if you want to limit which external sites can call admin endpoints:
+When `allowedOrigins` is empty the server responds with `Access-Control-Allow-Origin: *`, which is appropriate for public read APIs. Responses expose the recording list's `X-Total-Count` and `X-Next-Cursor` headers, so a page on an allowed origin can read them and page through the list. Restrict to specific origins if you want to limit which external sites can call admin endpoints:
 
 ```json
 "cors": {

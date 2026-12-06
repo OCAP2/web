@@ -98,10 +98,22 @@ function makeRecording(overrides: Partial<Recording> = {}): Recording {
   };
 }
 
+/** What the server answers for a .json.gz it could not check. */
+const gzipHeldBack = new ApiError(
+  "GET /data/test-recording.json.gz failed: 503 Service Unavailable — recording temporarily unavailable",
+  503,
+  "Service Unavailable",
+  "recording temporarily unavailable",
+);
+
+/** Most recordings have no plain .json. */
+const noPlainJson = new ApiError("GET /data/test-recording.json failed: 404 Not Found", 404, "Not Found");
+
 function makeMockApi(worldConfig: WorldConfig, recordingData?: ArrayBuffer): ApiClient {
   return {
     getWorldConfig: vi.fn().mockResolvedValue(worldConfig),
     getRecordingData: vi.fn().mockResolvedValue(recordingData ?? new ArrayBuffer(0)),
+    getRecordingPlainData: vi.fn().mockRejectedValue(noPlainJson),
   } as unknown as ApiClient;
 }
 
@@ -150,6 +162,7 @@ describe("loadRecording", () => {
 
       expect(api.getWorldConfig).toHaveBeenCalledWith("Altis");
       expect(api.getRecordingData).toHaveBeenCalledWith("test-recording");
+      expect(api.getRecordingPlainData).not.toHaveBeenCalled();
     });
 
     it("creates a JsonDecoder and decodes the manifest", async () => {
@@ -265,6 +278,61 @@ describe("loadRecording", () => {
 
       expect(JsonDecoder).toHaveBeenCalledOnce();
       expect(api.getRecordingData).toHaveBeenCalled();
+    });
+
+    describe("when the .json.gz does not load", () => {
+      const json = makeRecording({ storageFormat: "json" });
+      let warn: ReturnType<typeof vi.spyOn>;
+
+      beforeEach(() => {
+        warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      });
+      afterEach(() => {
+        warn.mockRestore();
+      });
+
+      it("plays the plain .json", async () => {
+        const plain = new Uint8Array([7]).buffer;
+        const manifest = makeManifest({ missionName: "From .json" });
+        vi.mocked(api.getRecordingData).mockRejectedValueOnce(gzipHeldBack);
+        vi.mocked(api.getRecordingPlainData).mockResolvedValueOnce(plain);
+        mockJsonDecoder.decodeManifest.mockReturnValueOnce(manifest);
+
+        await loadRecording(api, engine, markerManager, json);
+
+        expect(api.getRecordingPlainData).toHaveBeenCalledWith("test-recording");
+        expect(mockJsonDecoder.decodeManifest.mock.calls).toEqual([[plain]]);
+        expect(vi.mocked(engine.loadRecording).mock.calls).toEqual([[manifest]]);
+        expect(vi.mocked(markerManager.loadMarkers).mock.calls[0][0]).toBe(manifest.markers);
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('"test-recording" from its .json'), gzipHeldBack);
+      });
+
+      it("plays the plain .json when the .json.gz does not decode", async () => {
+        const broken = new SyntaxError("Unexpected end of JSON input");
+        const manifest = makeManifest({ missionName: "From .json" });
+        vi.mocked(api.getRecordingPlainData).mockResolvedValueOnce(new ArrayBuffer(1));
+        mockJsonDecoder.decodeManifest
+          .mockImplementationOnce(() => {
+            throw broken;
+          })
+          .mockReturnValueOnce(manifest);
+
+        await loadRecording(api, engine, markerManager, json);
+
+        expect(vi.mocked(engine.loadRecording).mock.calls).toEqual([[manifest]]);
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('"test-recording"'), broken);
+      });
+
+      it("fails with the .json.gz's error when the plain .json does not load either", async () => {
+        vi.mocked(api.getRecordingData).mockRejectedValueOnce(gzipHeldBack);
+
+        await expect(loadRecording(api, engine, markerManager, json)).rejects.toBe(gzipHeldBack);
+
+        expect(api.getRecordingPlainData).toHaveBeenCalledWith("test-recording");
+        expect(engine.loadRecording).not.toHaveBeenCalled();
+        expect(markerManager.loadMarkers).not.toHaveBeenCalled();
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('"test-recording"'), noPlainJson);
+      });
     });
   });
 
@@ -393,6 +461,22 @@ describe("loadRecording", () => {
       expect(vi.mocked(engine.loadRecording).mock.calls).toEqual([[json]]);
     });
 
+    it("plays the recording from its plain .json when the .json.gz is held back too", async () => {
+      const plain = new Uint8Array([7]).buffer;
+      const json = makeManifest({ missionName: "From .json" });
+      mockChunkMgr.loadManifest.mockRejectedValueOnce(heldBack);
+      vi.mocked(api.getRecordingData).mockRejectedValueOnce(gzipHeldBack);
+      vi.mocked(api.getRecordingPlainData).mockResolvedValueOnce(plain);
+      mockJsonDecoder.decodeManifest.mockReturnValueOnce(json);
+
+      await loadRecording(api, engine, markerManager, protobuf);
+
+      expect(api.getRecordingPlainData).toHaveBeenCalledWith("test-recording");
+      expect(mockJsonDecoder.decodeManifest.mock.calls).toEqual([[plain]]);
+      expect(vi.mocked(engine.loadRecording).mock.calls).toEqual([[json]]);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("its protobuf did not load"), heldBack);
+    });
+
     it("fails with the protobuf's error when the JSON does not load either", async () => {
       const missing = new ApiError("GET /data/test-recording.json.gz failed: 404 Not Found", 404, "Not Found");
       mockChunkMgr.loadManifest.mockRejectedValueOnce(heldBack);
@@ -400,9 +484,11 @@ describe("loadRecording", () => {
 
       await expect(loadRecording(api, engine, markerManager, protobuf)).rejects.toBe(heldBack);
 
+      expect(api.getRecordingPlainData).toHaveBeenCalledWith("test-recording");
       expect(engine.loadRecording).not.toHaveBeenCalled();
       expect(markerManager.loadMarkers).not.toHaveBeenCalled();
       expect(warn).toHaveBeenCalledWith(expect.stringContaining('"test-recording"'), missing);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('"test-recording"'), noPlainJson);
     });
 
     it("fails with the protobuf's error when the JSON does not decode", async () => {

@@ -36,6 +36,21 @@ export function killDeathRatio(kills: number, deaths: number): string {
 }
 
 /**
+ * Tracks the last request made for each key. Starting one returns whether it
+ * is still the last for its key, so the answer to an earlier request, which
+ * can arrive after a later one's, is dropped.
+ */
+function lastRequests(): (key: string) => () => boolean {
+  const last = new Map<string, number>();
+  let made = 0;
+  return (key) => {
+    const request = ++made;
+    last.set(key, request);
+    return () => last.get(key) === request;
+  };
+}
+
+/**
  * Player search and profiles across every indexed recording. The selected
  * player lives in the `uid` query parameter, or `name` for a player recorded
  * without a Steam UID, so a profile can be linked.
@@ -49,9 +64,13 @@ export function PlayersPage(): JSX.Element {
   const [search, setSearch] = createSignal("");
   const [query, setQuery] = createSignal("");
   // Results and profiles are kept per query and per player, so a response
-  // that arrives after the user moved on only fills its own entry.
+  // that arrives after the user moved on only fills its own entry. Each entry
+  // takes the answer to the last request made for it: going back to a player
+  // asks again, and the earlier answer can arrive last.
   const [results, setResults] = createSignal<Record<string, PlayerSummary[]>>({});
   const [profiles, setProfiles] = createSignal<Record<string, ProfileState>>({});
+  const searchRequest = lastRequests();
+  const profileRequest = lastRequests();
   const [worldNames, setWorldNames] = createSignal(new Map<string, string>());
 
   const param = (value: string | string[] | undefined): string | undefined => (typeof value === "string" ? value : undefined);
@@ -71,19 +90,21 @@ export function PlayersPage(): JSX.Element {
   });
 
   createEffect(on(query, (q) => {
+    const current = searchRequest(q);
     void api.searchPlayers(q, PLAYER_RESULTS).catch(() => []).then((found) => {
-      setResults((r) => ({ ...r, [q]: found }));
+      if (current()) setResults((r) => ({ ...r, [q]: found }));
     });
   }));
 
   createEffect(on(selectedKey, (key) => {
     if (!key) return;
+    const current = profileRequest(key);
     setProfiles((p) => ({ ...p, [key]: { status: "loading" } }));
     void api.getPlayerProfile(selected()).then(
       (loaded): ProfileState => ({ status: "ready", profile: loaded }),
       (err): ProfileState => ({ status: err instanceof ApiError && err.status === 404 ? "missing" : "failed" }),
     ).then((state) => {
-      setProfiles((p) => ({ ...p, [key]: state }));
+      if (current()) setProfiles((p) => ({ ...p, [key]: state }));
     });
   }));
 

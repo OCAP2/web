@@ -25,14 +25,24 @@ export function channelColor(channel: string): string {
   return CHANNEL_COLORS[channel.trim().toLowerCase()] ?? OTHER_CHANNEL_COLOR;
 }
 
+export interface ChatTabProps {
+  /**
+   * Moves playback to a message's frame; without it the engine seeks there.
+   * The playback page leaves the focus range for a frame outside it, as a
+   * message before the range is: the list shows every one up to the playhead.
+   */
+  onSeek?: (frame: number) => void;
+}
+
 /**
  * Chat messages up to the current frame, newest first, filterable by channel
  * and text. Clicking a message moves playback to it. #login commands never
  * become chat events, so they are not listed.
  */
-export function ChatTab(): JSX.Element {
+export function ChatTab(props: ChatTabProps): JSX.Element {
   const engine = useEngine();
   const { t } = useI18n();
+  const seek = (frame: number) => (props.onSeek ? props.onSeek(frame) : engine.seekTo(frame));
   const [filterText, setFilterText] = createSignal("");
   const [channel, setChannel] = createSignal<string | null>(null);
 
@@ -124,7 +134,7 @@ export function ChatTab(): JSX.Element {
                   data-testid={`chat-row-${message.id}`}
                   class={`${styles.eventRow} ${styles.eventBorder}`}
                   style={{ "border-left-color": color }}
-                  onClick={() => engine.seekTo(message.frameNum)}
+                  onClick={() => seek(message.frameNum)}
                 >
                   <span class={styles.eventIcon} style={{ color }}>
                     <MessageSquareIcon size={16} />

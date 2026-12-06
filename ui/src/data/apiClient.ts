@@ -355,6 +355,16 @@ export class ApiClient {
   }
 
   /**
+   * Fetch a recording's v1 JSON stored uncompressed (static file). The server
+   * checks and serves it apart from the `.json.gz`.
+   * GET {baseUrl}/data/{filename}.json
+   */
+  async getRecordingPlainData(filename: string): Promise<ArrayBuffer> {
+    const url = `${this.baseUrl}/data/${encodeURIComponent(filename)}.json`;
+    return this.fetchBuffer(url);
+  }
+
+  /**
    * Fetch UI customization config.
    * GET {baseUrl}/api/v1/customize
    */

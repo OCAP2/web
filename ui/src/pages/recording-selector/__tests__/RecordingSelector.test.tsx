@@ -1968,6 +1968,56 @@ describe("RecordingSelector (server paging)", () => {
     expect(pending[7].url.searchParams.get("after")).not.toBeNull();
     expect(screen.queryByTestId("loading-more")).not.toBeNull();
   });
+
+  it.each([
+    { outcome: "arrives", failed: false },
+    { outcome: "fails", failed: true },
+  ])("pages a new list on while an older list's next page is still out, and ignores that page when it $outcome", async ({ failed }) => {
+    const pending: Array<{ url: URL; answer: (failed?: boolean) => void }> = [];
+    mockFetchWith(seven, {
+      route: (url) => {
+        if (url.pathname !== "/api/v1/operations") return undefined;
+        return new Promise<Response>((resolve) => {
+          pending.push({ url, answer: (fail) => resolve(fail ? failedResponse() : smallPage(url)) });
+        });
+      },
+    });
+    renderPage();
+
+    // The first page asks for the next one, which stays out.
+    await vi.waitFor(() => expect(pending).toHaveLength(1));
+    pending[0].answer();
+    await vi.waitFor(() => expect(pending).toHaveLength(2));
+    expect(pending[1].url.searchParams.get("after")).not.toBeNull();
+
+    // The search changes. Its first page arrives before the old next page
+    // and asks for its own next page.
+    fireEvent.input(screen.getByTestId("search-input"), { target: { value: "Op" } });
+    await vi.waitFor(() => expect(pending).toHaveLength(3));
+    expect(pending[2].url.searchParams.get("q")).toBe("Op");
+    expect(pending[2].url.searchParams.has("after")).toBe(false);
+    pending[2].answer();
+    await vi.waitFor(() => expect(pending).toHaveLength(4));
+    expect(pending[3].url.searchParams.get("q")).toBe("Op");
+    expect(pending[3].url.searchParams.get("after")).toBe(JSON.stringify(["2024-01-05", 5]));
+    expect(screen.getByTestId("loading-more")).toBeDefined();
+
+    // The old next page changes nothing: no rows, no failure, and the new
+    // list's own next page is still the only one out.
+    pending[1].answer(failed);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(recordingRows()).toHaveLength(3);
+    expect(screen.queryByTestId("load-more-failed")).toBeNull();
+    expect(screen.getByTestId("loading-more")).toBeDefined();
+    expect(pending).toHaveLength(4);
+
+    pending[3].answer();
+    await vi.waitFor(() => expect(pending).toHaveLength(5));
+    pending[4].answer();
+    await vi.waitFor(() => expect(recordingRows()).toHaveLength(7));
+    expect(screen.queryByTestId("loading-more")).toBeNull();
+    expect(screen.getByText(/7 of 7 recordings/)).toBeDefined();
+  });
 });
 
 // ─── Player search ───
@@ -2074,6 +2124,35 @@ describe("RecordingSelector (player search)", () => {
     answers[0](players);
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(screen.queryByTestId("player-suggestion-Nomad")).toBeNull();
+  });
+
+  it("keeps the suggestions of a search when an earlier one for the same text fails after them", async () => {
+    const answers: Array<{ q: string | null; answer: (found: PlayerSummary[] | null) => void }> = [];
+    mockFetchWith(mockRecordings, {
+      route: (url) => {
+        if (url.pathname !== "/api/v1/players") return undefined;
+        return new Promise<Response>((resolve) => answers.push({
+          q: url.searchParams.get("q"),
+          answer: (found) => resolve(found ? jsonResponse(found) : failedResponse()),
+        }));
+      },
+    });
+    renderPage();
+    await screen.findByTestId("recording-1");
+    const input = screen.getByTestId("search-input");
+    for (const [i, value] of ["no", "nos", "no"].entries()) {
+      fireEvent.input(input, { target: { value } });
+      await vi.waitFor(() => expect(answers).toHaveLength(i + 1));
+    }
+    expect(answers.map(({ q }) => q)).toEqual(["no", "nos", "no"]);
+
+    answers[2].answer(players);
+    await screen.findByTestId("player-suggestion-Nomad");
+    answers[0].answer(null);
+    answers[1].answer([players[0]]);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.getByTestId("player-suggestion-Nosey")).toBeDefined();
+    expect(screen.getByTestId("player-suggestion-Nomad")).toBeDefined();
   });
 
   it("clearing the filters drops a search still being typed", async () => {

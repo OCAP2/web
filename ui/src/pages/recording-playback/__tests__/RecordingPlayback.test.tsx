@@ -37,7 +37,8 @@ vi.mock("../useRenderBridge", () => ({
 // We need to import the component AFTER mocks are declared
 import { RecordingPlayback } from "../RecordingPlayback";
 import type { PlaybackEngine } from "../../../playback/engine";
-import { setLeftPanelVisible } from "../shortcuts";
+import type { EventDef } from "../../../data/types";
+import { setActivePanelTab, setLeftPanelVisible } from "../shortcuts";
 
 // ─── Helpers ───
 
@@ -1081,6 +1082,87 @@ describe("RecordingPlayback", () => {
         expect(screen.getByText("FOCUS")).toBeTruthy();
         expect(capturedEngine.currentFrame()).toBe(Math.max(20, Math.min(80, frame)));
       }
+    });
+  });
+
+  describe("chat messages with a saved focus range", () => {
+    let capturedEngine: PlaybackEngine;
+    const chat = (frameNum: number, message: string): EventDef =>
+      ({ type: "chat", frameNum, fromName: "Nosey", message, channel: "Side" });
+
+    beforeEach(() => {
+      vi.spyOn(ApiClient.prototype, "getRecording").mockResolvedValue({
+        id: "42", worldName: "Altis", missionName: "Op Alpha", missionDuration: 100,
+        filename: "test-42", date: "2024-01-15", storageFormat: "json",
+        focusStart: 20, focusEnd: 80,
+      });
+      vi.spyOn(ApiClient.prototype, "getMarkerBlacklist").mockResolvedValue([]);
+      mockLoadRecording.mockImplementation(async (_api, engine: PlaybackEngine) => {
+        capturedEngine = engine;
+        engine.loadRecording(makeManifest([], [chat(10, "before the focus"), chat(50, "inside the focus")], 100));
+        return {
+          worldConfig: { worldName: "Altis", worldSize: 30720, maxZoom: 6, minZoom: 0 },
+          missionName: "Op Alpha", recordingId: "42", recordingFilename: "test-42",
+        };
+      });
+    });
+    afterEach(() => setActivePanelTab("units"));
+
+    async function openChat(search = "") {
+      renderPlayback({ initialPath: `/recording/42/test-42?tab=chat${search}` });
+      await vi.waitFor(() => expect(screen.getByTestId("loading-screen").style.opacity).toBe("0"));
+    }
+
+    function clickMessage(text: string) {
+      fireEvent.click(screen.getAllByTestId(/^chat-row-/).find((row) => row.textContent?.includes(text))!);
+    }
+
+    it("reaches a message before the range by showing the full timeline", async () => {
+      await openChat();
+      expect(capturedEngine.currentFrame()).toBe(20);
+      expect(screen.getByText("FOCUS")).toBeTruthy();
+
+      clickMessage("before the focus");
+
+      expect(screen.getByText("FULL")).toBeTruthy();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(capturedEngine.currentFrame()).toBe(10);
+    });
+
+    it("stays in the range for a message inside it, and leaves it only for one outside", async () => {
+      await openChat("&t=60");
+      expect(capturedEngine.currentFrame()).toBe(60);
+
+      clickMessage("inside the focus");
+      expect(capturedEngine.currentFrame()).toBe(50);
+      expect(screen.getByText("FOCUS")).toBeTruthy();
+
+      clickMessage("before the focus");
+      expect(capturedEngine.currentFrame()).toBe(10);
+      expect(screen.getByText("FULL")).toBeTruthy();
+
+      // The full timeline stays shown for the next message, and the range
+      // takes playback back once it is chosen again.
+      clickMessage("before the focus");
+      expect(capturedEngine.currentFrame()).toBe(10);
+      fireEvent.click(screen.getByText("FULL"));
+      expect(screen.getByText("FOCUS")).toBeTruthy();
+      expect(capturedEngine.currentFrame()).toBe(20);
+    });
+
+    it("keeps the range for a message clicked while it is being edited", async () => {
+      setAuthToken("synthetic-admin-token");
+      vi.spyOn(ApiClient.prototype, "getMe").mockResolvedValue({ authenticated: true, role: "admin" });
+      await openChat("&t=60");
+      await vi.waitFor(() => expect(screen.getByText("Focus")).toBeTruthy());
+      fireEvent.click(screen.getByText("Focus").closest("button")!);
+
+      clickMessage("before the focus");
+      expect(capturedEngine.currentFrame()).toBe(10);
+
+      fireEvent.click(screen.getByText("Cancel").closest("button")!);
+      expect(screen.getByText("FOCUS")).toBeTruthy();
+      expect(capturedEngine.currentFrame()).toBe(20);
     });
   });
 

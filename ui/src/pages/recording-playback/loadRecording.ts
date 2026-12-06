@@ -54,9 +54,28 @@ export async function loadRecording(
   };
 }
 
-/** Fetches and decodes a recording's v1 JSON. */
+/**
+ * Fetches and decodes a recording's v1 JSON: the `.json.gz`, or the plain
+ * `.json` when that does not load, the order the server reads them in. The
+ * server checks each for #login passwords and serves it on its own, so a
+ * `.json` still plays when the `.json.gz` beside it is damaged or held back.
+ * When neither loads, the `.json.gz`'s error stands.
+ */
 async function fetchJson(api: ApiClient, filename: string): Promise<Manifest> {
-  return new JsonDecoder().decodeManifest(await api.getRecordingData(filename));
+  const decoder = new JsonDecoder();
+  try {
+    return decoder.decodeManifest(await api.getRecordingData(filename));
+  } catch (err) {
+    let manifest: Manifest;
+    try {
+      manifest = decoder.decodeManifest(await api.getRecordingPlainData(filename));
+    } catch (plainErr) {
+      console.warn(`The .json of recording "${filename}" did not load either:`, plainErr);
+      throw err;
+    }
+    console.warn(`Playing recording "${filename}" from its .json; its .json.gz did not load:`, err);
+    return manifest;
+  }
 }
 
 /**

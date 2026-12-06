@@ -216,6 +216,57 @@ describe("PlayersPage", () => {
     expect(await screen.findByTestId("player-failed")).toBeDefined();
   });
 
+  it("keeps a player's profile when an earlier request for them fails after it", async () => {
+    const answers: Array<{ url: URL; answer: (r: Response) => void }> = [];
+    mockServer({
+      route: (url) => (url.pathname === "/api/v1/players/profile"
+        ? new Promise<Response>((resolve) => answers.push({ url, answer: resolve }))
+        : undefined),
+    });
+    renderPage();
+    fireEvent.click(await screen.findByTestId("player-Nosey"));
+    await vi.waitFor(() => expect(answers).toHaveLength(1));
+    fireEvent.click(screen.getByTestId(`player-${VIPER_UID}`));
+    await vi.waitFor(() => expect(answers).toHaveLength(2));
+    fireEvent.click(screen.getByTestId("player-Nosey"));
+    await vi.waitFor(() => expect(answers).toHaveLength(3));
+    expect(answers.map(({ url }) => url.searchParams.toString())).toEqual(["name=Nosey", `uid=${VIPER_UID}`, "name=Nosey"]);
+
+    answers[2].answer(json(profile));
+    expect(within(await screen.findByTestId("player-profile")).getByRole("heading", { name: "Nosey" })).toBeDefined();
+    answers[0].answer(json({}, 500));
+    answers[1].answer(json(viperProfile));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByTestId("player-failed")).toBeNull();
+    expect(within(screen.getByTestId("player-profile")).getByRole("heading", { name: "Nosey" })).toBeDefined();
+  });
+
+  it("keeps a search's players when an earlier request for it fails after them", async () => {
+    const answers: Array<{ q: string | null; answer: (r: Response) => void }> = [];
+    mockServer({
+      route: (url) => (url.pathname === "/api/v1/players"
+        ? new Promise<Response>((resolve) => answers.push({ q: url.searchParams.get("q"), answer: resolve }))
+        : undefined),
+    });
+    renderPage();
+    const search = screen.getByTestId("players-search");
+    await vi.waitFor(() => expect(answers).toHaveLength(1));
+    fireEvent.input(search, { target: { value: "nos" } });
+    await vi.waitFor(() => expect(answers).toHaveLength(2), { timeout: PLAYER_SEARCH_DEBOUNCE_MS + 1000 });
+    fireEvent.input(search, { target: { value: "" } });
+    await vi.waitFor(() => expect(answers).toHaveLength(3), { timeout: PLAYER_SEARCH_DEBOUNCE_MS + 1000 });
+    expect(answers.map(({ q }) => q)).toEqual(["", "nos", ""]);
+
+    answers[2].answer(json(players));
+    expect(await screen.findByTestId("player-Nomad")).toBeDefined();
+    answers[0].answer(json({}, 500));
+    answers[1].answer(json([players[0]]));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByText("No players found")).toBeNull();
+    expect(screen.getByTestId("player-Nomad")).toBeDefined();
+    expect(screen.getByTestId(`player-${VIPER_UID}`)).toBeDefined();
+  });
+
   it("shows the profile as loading until it arrives", async () => {
     let answer: (r: Response) => void = () => {};
     mockServer({
