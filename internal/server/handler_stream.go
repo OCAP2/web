@@ -770,13 +770,15 @@ func (h *Handler) removeUnendedSegments(ctx context.Context, missionID string, e
 }
 
 // removeStreamOperation deletes a streamed operation row and its files. The
-// files go on a best-effort basis, as for a deleted operation.
+// files go on a best-effort basis, as for a deleted operation, and under the
+// recording's lock, as there.
 func (h *Handler) removeStreamOperation(ctx context.Context, id int64, filename string) error {
 	if hook := streamTestHooks.beforeRemove; hook != nil {
 		if err := hook(); err != nil {
 			return err
 		}
 	}
+	defer h.holdRecording(filename)()
 	if id > 0 {
 		if err := h.repoOperation.Delete(ctx, id); err != nil && !errors.Is(err, ErrNotFound) {
 			return err
@@ -1025,6 +1027,10 @@ func (h *Handler) finalizeSession(session *ingestion.Session, tag string, v2Outp
 	if err := h.repoOperation.UpdateOperationStats(ctx, op.ID,
 		stats.PlayerCount, stats.KillCount, stats.PlayerKillCount, sideComp); err != nil {
 		slog.Warn("stream: failed to update operation stats", "error", err)
+	}
+	// A v1 recording handed to conversion is indexed when it converts.
+	if hasV2 || h.conversionTrigger == nil {
+		h.indexPlayers(ctx, op.ID, op.Filename)
 	}
 
 	slog.Info("stream: finalized",

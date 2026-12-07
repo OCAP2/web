@@ -163,6 +163,18 @@ func (sr *StreamingJSONReader) Process(callbacks StreamingCallbacks) (StreamingM
 		}
 	}
 
+	if err := sr.expectToken('}'); err != nil {
+		return meta, fmt.Errorf("expected closing brace: %w", err)
+	}
+	// Drain to EOF so a truncated gzip trailer or trailing data fails instead
+	// of returning a partial manifest.
+	if tok, err := sr.decoder.Token(); err != io.EOF {
+		if err != nil {
+			return meta, fmt.Errorf("trailing data: %w", err)
+		}
+		return meta, fmt.Errorf("unexpected trailing token: %v", tok)
+	}
+
 	return meta, nil
 }
 

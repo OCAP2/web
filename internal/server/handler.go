@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/OCAP2/web/internal/ingestion"
 	"github.com/OCAP2/web/internal/maptool"
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/go-fuego/fuego"
@@ -67,6 +68,13 @@ type StatsComputer interface {
 	ComputeStatsFor(ctx context.Context, id int64, filename string) error
 }
 
+// PlayerIndexer indexes the players of one recording for player search and
+// profiles. Uploads are indexed with their stats or by conversion; this covers
+// streamed recordings, which neither touches.
+type PlayerIndexer interface {
+	IndexPlayersFor(ctx context.Context, id int64, filename string) error
+}
+
 type Handler struct {
 	repoOperation     *RepoOperation
 	repoMarker        *RepoMarker
@@ -75,6 +83,9 @@ type Handler struct {
 	jwt               *JWTManager
 	conversionTrigger ConversionTrigger   // optional, nil if conversion disabled
 	statsComputer     StatsComputer       // optional, set when conversion is disabled
+	playerIndexer     PlayerIndexer       // optional, nil leaves streamed recordings to the backfill
+	chatRedactor      *ChatRedactor       // masks #login passwords in stored files before serving them
+	manifestSidecars  manifestSidecars    // which manifest sidecars decode to their manifest
 	staticFS          fs.FS               // optional, nil disables static file serving
 	maptoolMgr        *maptool.JobManager // optional, nil if maptool disabled
 	maptoolCfg        *maptoolConfig      // optional, nil if maptool disabled
@@ -106,6 +117,14 @@ func WithConversionTrigger(trigger ConversionTrigger) HandlerOption {
 func WithStatsComputer(computer StatsComputer) HandlerOption {
 	return func(h *Handler) {
 		h.statsComputer = computer
+	}
+}
+
+// WithPlayerIndexer sets the indexer that adds streamed recordings to player
+// search and profiles once they are saved.
+func WithPlayerIndexer(indexer PlayerIndexer) HandlerOption {
+	return func(h *Handler) {
+		h.playerIndexer = indexer
 	}
 }
 
@@ -154,6 +173,9 @@ func NewHandler(
 	for _, opt := range opts {
 		opt(&hdlr)
 	}
+	if hdlr.chatRedactor == nil {
+		hdlr.chatRedactor = NewChatRedactor(repoOperation, setting.Data)
+	}
 
 	hdlr.jwt = NewJWTManager(setting.Secret, setting.Auth.SessionTTL)
 	hdlr.openIDCache = openid.NewSimpleDiscoveryCache()
@@ -179,10 +201,15 @@ func NewHandler(
 	// Viewer-gated endpoints (require valid JWT in non-public modes)
 	viewer := fuego.Group(g, "")
 	fuego.Use(viewer, hdlr.requireViewer)
-	fuego.Get(viewer, "/api/v1/operations", hdlr.GetOperations, fuego.OptionTags("Recordings"))
+	fuego.Get(viewer, "/api/v1/operations", hdlr.GetOperations, fuego.OptionTags("Recordings"),
+		fuego.OptionResponseHeader(totalCountHeader, "Recordings matching the filter, ignoring limit, offset and after"),
+		fuego.OptionResponseHeader(nextCursorHeader, "The after of the next page; absent on the last"))
+	fuego.Get(viewer, "/api/v1/operations/summary", hdlr.GetOperationsSummary, fuego.OptionTags("Recordings"))
 	fuego.Get(viewer, "/api/v1/operations/{id}", hdlr.GetOperation, fuego.OptionTags("Recordings"))
 	fuego.Get(viewer, "/api/v1/operations/{id}/marker-blacklist", hdlr.GetMarkerBlacklist, fuego.OptionTags("Recordings"))
 	fuego.Get(viewer, "/api/v1/worlds", hdlr.GetWorlds, fuego.OptionTags("Recordings"))
+	fuego.Get(viewer, "/api/v1/players", hdlr.SearchPlayers, fuego.OptionTags("Players"))
+	fuego.Get(viewer, "/api/v1/players/profile", hdlr.GetPlayerProfile, fuego.OptionTags("Players"))
 
 	// Assets (static file serving)
 	cacheMiddleware := hdlr.cacheControl(CacheDuration)
@@ -237,10 +264,19 @@ func NewHandler(
 	}
 }
 
+// The recording list's paging headers.
+const (
+	totalCountHeader = "X-Total-Count"
+	nextCursorHeader = "X-Next-Cursor"
+)
+
 // newCORSMiddleware returns a CORS middleware. When allowedOrigins is empty,
 // all origins are permitted via the wildcard (*). When specific origins are
 // listed, Vary: Origin is always set (so caches key on it) and the
-// Allow-Origin header is only set for matching origins.
+// Allow-Origin header is only set for matching origins. A script on another
+// origin reads only the safelisted response headers unless more are exposed,
+// so the paging headers are: without them it would take the recording list's
+// first page for the whole list.
 func newCORSMiddleware(allowedOrigins []string) func(http.Handler) http.Handler {
 	originSet := make(map[string]struct{}, len(allowedOrigins))
 	for _, o := range allowedOrigins {
@@ -262,6 +298,7 @@ func newCORSMiddleware(allowedOrigins []string) func(http.Handler) http.Handler 
 			}
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+			w.Header().Set("Access-Control-Expose-Headers", totalCountHeader+", "+nextCursorHeader)
 			w.Header().Set("Access-Control-Max-Age", "86400")
 			if r.Method == http.MethodOptions && r.Header.Get("Origin") != "" {
 				w.WriteHeader(http.StatusNoContent)
@@ -287,18 +324,35 @@ func (*Handler) cacheControl(duration time.Duration) func(http.Handler) http.Han
 	}
 }
 
+// GetOperations lists the recordings matching the query, one page of them when
+// limit is set. X-Total-Count carries the number of matches across all pages,
+// and X-Next-Cursor, on a full page, the after that continues behind it.
 func (h *Handler) GetOperations(c fuego.Context[any, Filter]) ([]Operation, error) {
 	ctx := c.Context()
-	filter := Filter{
-		Name:  c.QueryParam("name"),
-		Older: c.QueryParam("older"),
-		Newer: c.QueryParam("newer"),
-		Tag:   c.QueryParam("tag"),
+	filter, err := h.operationFilter(c)
+	if err != nil {
+		return nil, fuego.BadRequestError{Err: err, Detail: err.Error()}
 	}
 
+	total := -1
+	if filter.Limit > 0 {
+		if total, err = h.repoOperation.Count(ctx, filter); err != nil {
+			return nil, err
+		}
+	}
 	ops, err := h.repoOperation.Select(ctx, filter)
+	if errors.Is(err, ErrInvalidCursor) {
+		return nil, fuego.BadRequestError{Err: err, Detail: "after is not a cursor this server returned"}
+	}
 	if err != nil {
 		return nil, err
+	}
+	if total < 0 {
+		total = len(ops)
+	}
+	c.SetHeader(totalCountHeader, strconv.Itoa(total))
+	if next := filter.NextCursor(ops); next != "" {
+		c.SetHeader(nextCursorHeader, next)
 	}
 
 	return ops, nil
@@ -393,7 +447,7 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 	// directories. Mirror the cleanup performed by migration v11.
 	filename = decodeFilename(filename)
 
-	if isInvalidStorageName(filename) {
+	if isInvalidStorageName(filename) || inUploadStaging(h.setting.Data, filename) {
 		http.Error(w, "Invalid filename", http.StatusBadRequest)
 		return
 	}
@@ -469,8 +523,16 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 	}
 	isGzipped := header[0] == 0x1f && header[1] == 0x8b
 
-	finalPath := filepath.Join(h.setting.Data, filename+".json.gz")
-	tmpPath := finalPath + ".tmp"
+	// The upload is staged in a directory of its own that the data route never
+	// serves: until it is masked below it may hold a #login password. Only the
+	// masked file is published, by a rename over the recording.
+	stageDir, err := makeUploadStage(h.setting.Data)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	defer os.RemoveAll(stageDir)
+	tmpPath := filepath.Join(stageDir, "recording.json.gz")
 	tmpFile, err := createUploadFile(tmpPath)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -491,27 +553,25 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 		return gw.Close()
 	}()
 	if writeErr != nil {
-		os.Remove(tmpPath)
 		http.Error(w, writeErr.Error(), http.StatusInternalServerError)
 		return
 	}
 
-	if err := renameUploadFile(tmpPath, finalPath); err != nil {
-		os.Remove(tmpPath)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	// Mask #login passwords before the upload is published: a replaced
+	// recording stays marked as checked until its row is written below, or
+	// for good if that fails, and is served without a check in between.
+	if _, err := redactUpload(tmpPath); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, ingestion.ErrUnreadableRecording) {
+			status = http.StatusBadRequest
+		}
+		http.Error(w, err.Error(), status)
 		return
 	}
 
-	if err = h.repoOperation.StoreReplacingByFilename(ctx, &op); err != nil {
+	if err = h.publishUpload(ctx, tmpPath, &op); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
-	}
-
-	// Drop the stale protobuf directory from any previous conversion of this
-	// filename; conversion, if enabled, rebuilds it.
-	pbDir := filepath.Join(h.setting.Data, filename)
-	if err := removeStaleUploadDir(pbDir); err != nil {
-		slog.Warn("failed to remove stale protobuf directory", "path", pbDir, "error", err)
 	}
 
 	// Trigger conversion immediately if enabled (async, non-blocking).
@@ -542,13 +602,81 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+// publishUpload moves a masked upload over the recording it replaces, writes
+// its row and removes what is left of the old recording. It holds the
+// recording's lock, so a check rewriting one of the old recording's files
+// finishes first and cannot rename its copy over the upload.
+func (h *Handler) publishUpload(ctx context.Context, staged string, op *Operation) error {
+	defer h.holdRecording(op.Filename)()
+	if err := renameUploadFile(staged, filepath.Join(h.setting.Data, op.Filename+".json.gz")); err != nil {
+		return err
+	}
+	if err := h.repoOperation.StoreReplacingByFilename(ctx, op); err != nil {
+		return err
+	}
+	// The protobuf directory of a previous conversion goes, and conversion,
+	// if enabled, rebuilds it; so does a plain .json of this recording, which
+	// the player would fall back to. Only a directory is removed at <filename>
+	// and only a regular file at <filename>.json, because a separate recording
+	// may be keyed "<filename>.json" (with its protobuf directory at that path)
+	// or "<filename>" may end in ".json" beside a neighbor's plain .json file.
+	pbDir := filepath.Join(h.setting.Data, op.Filename)
+	if err := removeStaleUploadDir(pbDir); err != nil {
+		slog.Warn("failed to remove a directory of the replaced recording", "path", pbDir, "error", err)
+	}
+	plainJSON := filepath.Join(h.setting.Data, op.Filename+".json")
+	if err := removeStaleUploadFile(plainJSON); err != nil {
+		slog.Warn("failed to remove a file of the replaced recording", "path", plainJSON, "error", err)
+	}
+	return nil
+}
+
 func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {
 	relativePath, err := paramPathFromRequest(r, "path")
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
+	// An upload waits in the staging area until it is checked, a file being
+	// written is not served under its temporary name, and a file is served
+	// only by the name it is stored under: no other name gets past the checks
+	// that go by name.
+	if inUploadStaging(h.setting.Data, relativePath) || isTemporaryFile(path.Base(relativePath)) ||
+		!namedAsStored(h.setting.Data, relativePath) {
+		http.NotFound(w, r)
+		return
+	}
 	absolutePath := filepath.Join(h.setting.Data, relativePath)
+
+	// A recording stored before chat was masked may still hold a #login
+	// password; mask it before any of its chat leaves the server. A file that
+	// can hold chat is served once the check of its part has read it and found
+	// it clean: neither a file of no recording nor one no check reads is
+	// served, and a part that cannot be checked keeps only itself from being
+	// served. Only the manifest's own sidecars may stand in for it, and only
+	// while they decode to it.
+	sidecars := true
+	if file, ok := chatFileAt(relativePath); ok {
+		if !file.checked {
+			http.NotFound(w, r)
+			return
+		}
+		if h.chatRedactor != nil {
+			if err := h.chatRedactor.Ensure(r.Context(), file.recording, file.part); errors.Is(err, ErrNotFound) {
+				http.NotFound(w, r)
+				return
+			} else if err != nil {
+				slog.Error("not serving a recording file that could not be checked for #login passwords", "filename", file.recording, "error", err)
+				http.Error(w, "recording temporarily unavailable", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		if file.part == ingestion.ChatManifest {
+			h.serveManifest(w, r, absolutePath, file.encoding)
+			return
+		}
+		sidecars = false
+	}
 
 	// For .json.gz files, check if the content is actually gzipped
 	// before setting Content-Encoding. Legacy uploads may have stored
@@ -587,7 +715,7 @@ func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {
 	// Accept-Encoding, so caches have to key on it whichever one answers.
 	w.Header().Add("Vary", "Accept-Encoding")
 	contentType := dataContentType(relativePath)
-	if servePrecompressed(w, r, absolutePath, contentType) {
+	if sidecars && servePrecompressed(w, r, absolutePath, contentType) {
 		return
 	}
 	if contentType != "" {
@@ -788,9 +916,11 @@ type uploadTempFile interface {
 }
 
 var (
-	createUploadFile     = func(p string) (uploadTempFile, error) { return os.Create(p) }
-	renameUploadFile     = os.Rename
-	removeStaleUploadDir = os.RemoveAll
+	createUploadFile      = func(p string) (uploadTempFile, error) { return os.Create(p) }
+	redactUpload          = ingestion.RedactJSONFile
+	renameUploadFile      = os.Rename
+	removeStaleUploadDir  = removeRecordingDir
+	removeStaleUploadFile = removeRecordingFile
 )
 
 func (h *Handler) GetAmmo(w http.ResponseWriter, r *http.Request) {
@@ -828,6 +958,10 @@ func paramPathFromRequest(r *http.Request, param string) (string, error) {
 	urlPath, err := url.PathUnescape(r.PathValue(param))
 	if err != nil {
 		return "", fmt.Errorf("path unescape: %w", err)
+	}
+	// Windows also splits a path at a backslash, which no stored name has.
+	if strings.ContainsRune(urlPath, '\\') {
+		return "", ErrInvalidPath
 	}
 
 	// Use path.Clean (not filepath.Clean) for URL paths - URLs always use forward slashes

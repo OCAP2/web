@@ -421,6 +421,42 @@ func TestStreamingJSONReader_CloseNilCloser(t *testing.T) {
 	assert.NoError(t, reader.Close())
 }
 
+func TestStreamingJSONReader_TruncatedAndTrailing(t *testing.T) {
+	t.Run("missing or wrong closing delimiter", func(t *testing.T) {
+		reader := NewStreamingJSONReader(bytes.NewBufferString(`{"worldName":"altis"`))
+		_, err := reader.Process(StreamingCallbacks{})
+		assert.Error(t, err)
+
+		reader = NewStreamingJSONReader(bytes.NewBufferString(`{]`))
+		_, err = reader.Process(StreamingCallbacks{})
+		assert.ErrorContains(t, err, "expected closing brace")
+	})
+
+	t.Run("truncated gzip trailer", func(t *testing.T) {
+		var buf bytes.Buffer
+		gw := gzip.NewWriter(&buf)
+		_, err := gw.Write([]byte(`{"worldName":"altis","entities":[],"events":[]}`))
+		require.NoError(t, err)
+		require.NoError(t, gw.Close())
+
+		path := filepath.Join(t.TempDir(), "truncated.json.gz")
+		raw := buf.Bytes()
+		require.NoError(t, os.WriteFile(path, raw[:len(raw)-8], 0o644))
+
+		reader, err := OpenStreamingJSONReader(path)
+		require.NoError(t, err)
+		defer reader.Close()
+		_, err = reader.Process(StreamingCallbacks{})
+		assert.ErrorContains(t, err, "trailing data")
+	})
+
+	t.Run("trailing JSON token", func(t *testing.T) {
+		reader := NewStreamingJSONReader(bytes.NewBufferString(`{"worldName":"altis"} {}`))
+		_, err := reader.Process(StreamingCallbacks{})
+		assert.ErrorContains(t, err, "unexpected trailing token")
+	})
+}
+
 func makeTestJSON(t *testing.T) []byte {
 	t.Helper()
 	testData := map[string]interface{}{

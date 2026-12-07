@@ -26,6 +26,27 @@ describe("JsonDecoder.decodeManifest", () => {
     }]);
   });
 
+  it("decodes chat with and without its sender and channel", () => {
+    const manifest = decoder.decodeManifest(toBuffer({
+      worldName: "Altis",
+      missionName: "Chat",
+      endFrame: 100,
+      captureDelay: 1,
+      events: [
+        [1, "chat", "contact north", "Nosey", "Side"],
+        [2, "chat", "legacy copy"],
+        [3, "chat", "odd sender", 7, null],
+        [4, "chat", { not: "a message" }],
+      ],
+    }));
+
+    expect(manifest.events).toEqual([
+      { frameNum: 1, type: "chat", message: "contact north", fromName: "Nosey", channel: "Side" },
+      { frameNum: 2, type: "chat", message: "legacy copy", fromName: "", channel: "" },
+      { frameNum: 3, type: "chat", message: "odd sender", fromName: "", channel: "" },
+    ]);
+  });
+
   it("decodes additive server FPS events and rejects malformed samples", () => {
     const manifest = decoder.decodeManifest(toBuffer({
       worldName: "Altis",

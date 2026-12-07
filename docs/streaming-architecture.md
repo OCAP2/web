@@ -43,6 +43,68 @@ timeline. Older clients that omit the declaration keep their zero-based frames,
 legacy marker end sentinel and projectile trajectory field name. Unknown future
 message types are logged and skipped.
 
+A chat message that starts with `#login`, in any case, carries the server admin
+password. The addon masks it before sending, and the web masks it again on
+receipt for older addons: the command is kept and everything after it becomes
+`********`, a fixed mask that does not reveal the password's length. Both skip
+the same leading whitespace: Unicode White_Space and U+FEFF. Files stored
+before this rule are masked in place before the server first serves any of
+them, and swept once at startup: the v2 manifest and each precompressed sidecar
+that differs from it, since a sidecar can be requested by name, and the v1 JSON
+under both `.json.gz` and `.json`. JSON chat is matched as decoded, since a
+writer may spell letters as `\u` escapes, and the JSON is read as a stream:
+only one event is held at a time, so a long position history costs no memory.
+The manifest with its sidecars, the `.json.gz` and the `.json` are each checked
+and served on their own: a part the server cannot vouch for is not served, and
+keeps only itself from being served, so a damaged copy in one format leaves the
+other playable. That covers a JSON it cannot read to the end, a manifest of no
+schema it writes, and a sidecar left without its manifest, as a partial restore
+can leave one. A JSON is read when it is one JSON object with nothing after it
+but whitespace, and its gzip stream, if it has one, ends with a matching
+trailer. The player opens a protobuf recording whose manifest or first chunk
+does not load from its v1 JSON instead: the copy, the source a conversion
+keeps, or the conversion the server makes on request. It reads a v1 JSON from
+the `.json.gz`, and from the `.json` when that does not load, the order the
+server reads them in. `chat_redaction_revision` marks a recording once all
+three parts are clean. No file
+that can hold chat is served if it belongs to no recording or no check
+reads it: a `manifest.*` file other than the manifest and its sidecars, or a
+file under the temporary name it was written under, which a crash from before
+masking may have left. A file is served only by the very name the check
+opens it by: where a disk tells names apart, another spelling, such as `.JSON`
+or a dot after the name, is another file, which no check reads. Only the
+manifest's own sidecars stand in for a file that is asked for, and a sidecar,
+asked for by name or chosen by `Accept-Encoding`, is served only while it
+decodes to the manifest beside it: a `precompress` run that read the manifest
+before it was masked can write sidecars of the old bytes after the recording
+is marked. A sidecar is removed before its artifact is replaced, so a failure
+part way leaves none of the old bytes. An upload is staged in a directory of its own under
+`.upload-staging/`, which `/data/` never serves and no recording may be named
+after, and masked there before it is published by a rename, because a replaced
+recording keeps its mark until the new row is written. An upload the check
+cannot read to the end is refused with 400, and the recording it would replace
+is left as it was. A check holds its recording's lock from reading a file to
+renaming the masked copy into place, and publishing an upload, deleting a
+recording and removing a stream segment hold it too, so that copy never lands
+on the files that replaced or removed the ones it read. Publishing an upload
+removes the replaced recording's plain `.json` file and protobuf directory, as
+deleting a recording does, removing only a regular file at `.json` and only a
+directory at the protobuf path so a neighboring recording keyed with a `.json`
+suffix is never touched. Conversion and interrupted-conversion cleanup enforce
+the same directory-only guard on the protobuf output path: if a regular file
+already sits there, conversion refuses rather than replacing it. If the upload's
+own JSON reads to the end, the recording stays `json`, its stats and players are
+read from that JSON, and it is marked `completed` so the recording list launches
+it as it does with conversion switched off; only an unreadable copy is marked
+`failed`. Server-side JSON manifest streaming for stats and
+player indexing reads `.json.gz` first and falls back to an intact plain `.json`
+(ignoring directories) before falling back to a converted v1 protobuf manifest,
+preserving Steam UIDs when only the plain `.json` is readable. `/data/` serves a file only by the name it is stored
+under: no backslash, and on Windows no other case, trailing dot or space, 8.3
+short name or stream suffix. Conversion carries chat into v1 protobuf as JSON
+in the event message, masked too, and playback masks again. The v1 JSON chat entry is `[frame, "chat",
+message, fromName, channel]`; copies written earlier end at the message.
+
 Each accepted mission gets one unique storage key, used for its database row,
 v2 directory and v1 `.json.gz` copy. At mission end the web writes:
 

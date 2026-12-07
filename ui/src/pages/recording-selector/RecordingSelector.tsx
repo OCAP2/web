@@ -1,16 +1,16 @@
-import { createSignal, createMemo, createEffect, Show, For, onMount, onCleanup, batch } from "solid-js";
+import { createSignal, createMemo, createEffect, Show, For, onMount, onCleanup, batch, on } from "solid-js";
 import type { JSX } from "solid-js";
 import { useNavigate } from "@solidjs/router";
 import { createVirtualizer } from "@tanstack/solid-virtual";
-import type { Recording } from "../../data/types";
-import { ApiClient, type BuildInfo } from "../../data/apiClient";
+import type { PlayerSummary, Recording, RecordingsSummary } from "../../data/types";
+import { ApiClient, type BuildInfo, type RecordingQuery, type RecordingSort } from "../../data/apiClient";
 import { useI18n } from "../../hooks/useLocale";
 import { useCustomize } from "../../hooks/useCustomize";
 import { useAuth } from "../../hooks/useAuth";
 import { useClickOutside } from "../../hooks/useClickOutside";
 import { LOCALES } from "../../i18n/i18n";
 import { LOCALE_LABELS } from "./constants";
-import { GlobeIcon, UsersIcon, CrosshairIcon, ChevronDownIcon, UploadIcon, SearchIcon, TagIcon, MapIcon, XIcon, GitHubIcon, ExternalLinkIcon, HeartIcon, AlertTriangleIcon, BookOpenIcon, ShieldCheckIcon } from "../../components/Icons";
+import { GlobeIcon, UsersIcon, CrosshairIcon, ChevronDownIcon, UploadIcon, SearchIcon, TagIcon, MapIcon, XIcon, GitHubIcon, ExternalLinkIcon, HeartIcon, AlertTriangleIcon, BookOpenIcon, ShieldCheckIcon, RefreshCwIcon } from "../../components/Icons";
 import { AuthBadge } from "../../components/AuthBadge";
 import { getMapColor, isRecordingReady, stripRecordingExtension } from "./helpers";
 import { StatPill, TagBadge, SortHeader } from "./components";
@@ -18,7 +18,23 @@ import { RecordingRow } from "./RecordingRow";
 import { DetailSidebar } from "./DetailSidebar";
 import { EditModal, DeleteConfirm, UploadDialog } from "./dialogs";
 import { basePath } from "../../data/basePath";
+import { playerPath } from "../../data/players";
 import styles from "./RecordingSelector.module.css";
+
+// ─── Paging ───
+
+/** Recordings fetched per page. */
+export const PAGE_SIZE = 100;
+/** Fetch the next page once the list is scrolled this close to its end. */
+const LOAD_AHEAD = 20;
+/** Wait for typing to pause before searching on the server. */
+export const SEARCH_DEBOUNCE_MS = 250;
+/** Players suggested under the search box. */
+const PLAYER_SUGGESTIONS = 5;
+/** Shortest search that also looks for players. */
+const MIN_PLAYER_QUERY = 2;
+
+const EMPTY_SUMMARY: RecordingsSummary = { total: 0, worlds: [], tags: [], maxPlayers: 0, totalKills: 0 };
 
 // ─── Main Component ───
 
@@ -55,32 +71,139 @@ export function RecordingSelector(): JSX.Element {
   let searchRef: HTMLInputElement | undefined;
   let scrollRef: HTMLDivElement | undefined;
 
-  // Refetch recordings + worlds whenever the auth state changes (login,
-  // logout, initial getMe resolving). Tracking authenticated() ties the
-  // effect to the signal; the empty initial run still fires on mount.
+  // The list is paged on the server: `recordings` holds the pages loaded so
+  // far, `total` the matches across all pages and `summary` every recording.
+  const [summary, setSummary] = createSignal<RecordingsSummary>(EMPTY_SUMMARY);
+  const [total, setTotal] = createSignal(0);
+  // Where the next page starts: right behind the last recording loaded, so a
+  // recording added or deleted meanwhile neither repeats nor skips one.
+  const [nextPage, setNextPage] = createSignal<string | null>(null);
+  const [loadingMore, setLoadingMore] = createSignal(false);
+  // A failed next page stops loading more, rather than retrying on every
+  // render, until the reader retries it or the list is reloaded.
+  const [pageFailed, setPageFailed] = createSignal(false);
+  // The search as sent to the server, once typing pauses.
+  const [query, setQuery] = createSignal("");
+  const [playerMatches, setPlayerMatches] = createSignal<PlayerSummary[]>([]);
+  const [suggestionsOpen, setSuggestionsOpen] = createSignal(false);
+  // The list a page request belongs to. A response to an older filter is
+  // dropped and changes nothing, its loading state included.
+  let pageGeneration = 0;
+
+  const refreshSummary = async () => {
+    setSummary(await api.getRecordingsSummary().catch(() => EMPTY_SUMMARY));
+  };
+
+  // Refetch the header data whenever the auth state changes (login, logout,
+  // initial getMe resolving). Tracking authenticated() ties the effect to the
+  // signal; the empty initial run still fires on mount.
   createEffect(() => {
     void authenticated();
-    setLoading(true);
+    void refreshSummary();
     void Promise.all([
-      api.getRecordings(),
       api.getVersion().catch(() => null),
       api.getWorlds().catch(() => []),
-    ])
-      .then(([recs, info, worlds]) => {
-        setRecordings(recs.reverse());
-        if (info) setBuildInfo(info);
-        const lookup = new Map<string, string>();
-        for (const w of worlds) {
-          lookup.set(w.name, w.displayName);
-        }
-        setWorldNames(lookup);
-      })
-      .catch(() => {
-        setRecordings([]);
-        setWorldNames(new Map());
-      })
-      .finally(() => setLoading(false));
+    ]).then(([info, worlds]) => {
+      if (info) setBuildInfo(info);
+      const lookup = new Map<string, string>();
+      for (const w of worlds) {
+        lookup.set(w.name, w.displayName);
+      }
+      setWorldNames(lookup);
+    });
   });
+
+  const pageQuery = (after: string | null): RecordingQuery => ({
+    q: query() || undefined,
+    tagExact: tagFilter() ?? undefined,
+    worlds: [...mapFilter()],
+    sort: sortBy() as RecordingSort,
+    dir: sortDir() as "asc" | "desc",
+    limit: PAGE_SIZE,
+    after: after ?? undefined,
+  });
+
+  const loadFirstPage = async () => {
+    const generation = ++pageGeneration;
+    batch(() => {
+      setLoading(true);
+      // A next page still out belongs to the list being replaced, and must not
+      // hold up the new list's.
+      setLoadingMore(false);
+      setPageFailed(false);
+    });
+    const page = await api.getRecordingsPage(pageQuery(null)).catch(() => ({ recordings: [], total: 0, next: null }));
+    if (generation !== pageGeneration) return;
+    batch(() => {
+      setRecordings(page.recordings);
+      setTotal(page.total);
+      setNextPage(page.next);
+      setLoading(false);
+    });
+  };
+
+  // Loads the page after the last one loaded, from the same cursor when it
+  // retries a page that failed.
+  const loadMore = async () => {
+    const generation = pageGeneration;
+    batch(() => {
+      setLoadingMore(true);
+      setPageFailed(false);
+    });
+    const page = await api.getRecordingsPage(pageQuery(nextPage())).catch(() => null);
+    if (generation !== pageGeneration) return;
+    batch(() => {
+      if (page) {
+        // A recording whose date was edited can move behind the cursor and
+        // come again; it is listed once.
+        setRecordings((loaded) => {
+          const seen = new Set(loaded.map((rec) => rec.id));
+          return [...loaded, ...page.recordings.filter((rec) => !seen.has(rec.id))];
+        });
+        setTotal(page.total);
+        setNextPage(page.next);
+      } else {
+        setPageFailed(true);
+      }
+      setLoadingMore(false);
+    });
+  };
+
+  // Reload from the first page whenever the filters, the order or the auth
+  // state change.
+  createEffect(on([authenticated, query, tagFilter, mapFilter, sortBy, sortDir], () => {
+    void loadFirstPage();
+  }));
+
+  // Suggest players matching the search. Only the last request's answer is
+  // shown: one made earlier for the same text, a failure included, can arrive
+  // after it.
+  let playerSearch = 0;
+  createEffect(on(query, (q) => {
+    const request = ++playerSearch;
+    if (q.length < MIN_PLAYER_QUERY) {
+      setPlayerMatches([]);
+      return;
+    }
+    void api.searchPlayers(q, PLAYER_SUGGESTIONS)
+      .catch(() => [])
+      .then((players) => {
+        if (request === playerSearch) setPlayerMatches(players);
+      });
+  }));
+
+  let searchTimer: ReturnType<typeof setTimeout> | undefined;
+  const updateSearch = (value: string) => {
+    setSearch(value);
+    setSuggestionsOpen(true);
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => setQuery(value.trim()), SEARCH_DEBOUNCE_MS);
+  };
+  onCleanup(() => clearTimeout(searchTimer));
+
+  const openPlayer = (player: PlayerSummary) => {
+    navigate(playerPath(player));
+  };
 
   createEffect(() => {
     void authenticated();
@@ -98,6 +221,7 @@ export function RecordingSelector(): JSX.Element {
       setLangOpen(false);
       setEditingRec(null);
       setDeletingRec(null);
+      setSuggestionsOpen(false);
       searchRef!.blur();
     }
     if (e.key === "Enter" && selectedId()) {
@@ -106,7 +230,7 @@ export function RecordingSelector(): JSX.Element {
     }
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
-      const list = filtered();
+      const list = recordings();
       if (list.length === 0) return;
       const currentIdx = list.findIndex((o) => o.id === selectedId());
       let nextIdx: number;
@@ -133,19 +257,20 @@ export function RecordingSelector(): JSX.Element {
     }
   };
 
-  // Derived data
+  // Derived data, from the summary of every recording rather than the pages
+  // loaded so far.
   const uniqueMaps = createMemo(() => {
     const names = worldNames();
-    return [...new Set(recordings().map((o) => o.worldName))].sort((a, b) =>
+    return [...summary().worlds].sort((a, b) =>
       (names.get(a) ?? a).localeCompare(names.get(b) ?? b)
     );
   });
-  const uniqueTags = createMemo(() => ([...new Set(recordings().map((o) => o.tag).filter(Boolean))] as string[]).sort((a, b) => a.localeCompare(b)));
+  const uniqueTags = createMemo(() => [...summary().tags].sort((a, b) => a.localeCompare(b)));
 
-  const hasPlayerData = createMemo(() => recordings().some(r => (r.playerCount ?? 0) > 0));
-  const hasKillData = createMemo(() => recordings().some(r => (r.killCount ?? 0) > 0));
-  const maxPlayers = createMemo(() => Math.max(0, ...recordings().map(r => r.playerCount ?? 0)));
-  const totalKills = createMemo(() => recordings().reduce((s, r) => s + (r.killCount ?? 0), 0));
+  const maxPlayers = () => summary().maxPlayers;
+  const totalKills = () => summary().totalKills;
+  const hasPlayerData = () => maxPlayers() > 0;
+  const hasKillData = () => totalKills() > 0;
 
   const gridColumns = createMemo(() => {
     let cols = "1fr 130px 100px";
@@ -155,39 +280,22 @@ export function RecordingSelector(): JSX.Element {
     return cols;
   });
 
-  const filtered = createMemo(() => {
-    let result = [...recordings()];
-    const s = search().toLowerCase();
-    if (s) {
-      result = result.filter((r) =>
-        r.missionName.toLowerCase().includes(s) ||
-        r.worldName.toLowerCase().includes(s) ||
-        worldDisplayName(r.worldName).toLowerCase().includes(s)
-      );
-    }
-    const tf = tagFilter();
-    if (tf) result = result.filter((r) => r.tag === tf);
-    const mf = mapFilter();
-    if (mf.size > 0) result = result.filter((r) => mf.has(r.worldName));
-
-    const sb = sortBy();
-    const sd = sortDir();
-    result.sort((a, b) => {
-      let cmp: number;
-      if (sb === "date") cmp = new Date(a.date).getTime() - new Date(b.date).getTime();
-      else if (sb === "name") cmp = a.missionName.localeCompare(b.missionName);
-      else cmp = a.missionDuration - b.missionDuration;
-      return sd === "desc" ? -cmp : cmp;
-    });
-    return result;
-  });
-
   const virtualizer = createVirtualizer({
-    get count() { return filtered().length; },
+    get count() { return recordings().length; },
     getScrollElement: () => scrollRef ?? null,
     estimateSize: () => 61,
     overscan: 10,
     initialRect: { width: 0, height: 800 },
+  });
+
+  // Fetch the next page as the end of the loaded rows comes into view.
+  createEffect(() => {
+    const items = virtualizer.getVirtualItems();
+    const last = items[items.length - 1];
+    const loaded = recordings().length;
+    if (last && last.index >= loaded - LOAD_AHEAD && nextPage() !== null && !loading() && !loadingMore() && !pageFailed()) {
+      void loadMore();
+    }
   });
 
   const selectedRec = createMemo(() => {
@@ -198,9 +306,13 @@ export function RecordingSelector(): JSX.Element {
   const hasFilters = () => search() || tagFilter() || mapFilter().size > 0;
 
   const clearFilters = () => {
-    setSearch("");
-    setTagFilter(null);
-    setMapFilter(new Set<string>());
+    clearTimeout(searchTimer);
+    batch(() => {
+      setSearch("");
+      setQuery("");
+      setTagFilter(null);
+      setMapFilter(new Set<string>());
+    });
   };
 
   // Map filter dropdown helpers
@@ -238,8 +350,7 @@ export function RecordingSelector(): JSX.Element {
 
   // Admin handlers
   const refreshRecordings = async () => {
-    const recs = await api.getRecordings();
-    setRecordings(recs.reverse());
+    await Promise.all([loadFirstPage(), refreshSummary()]);
   };
 
   const handleEditSave = async (id: string, data: { missionName?: string; tag?: string; date?: string }) => {
@@ -312,7 +423,7 @@ export function RecordingSelector(): JSX.Element {
                   </Show>
                 </div>
                 <div class={styles.subtitle}>
-                  {customize().headerSubtitle || <>Operation Capture and Playback &middot; {recordings().length} {t("recordings")}</>}
+                  {customize().headerSubtitle || <>Operation Capture and Playback &middot; {summary().total} {t("recordings")}</>}
                 </div>
               </div>
             </div>
@@ -368,6 +479,14 @@ export function RecordingSelector(): JSX.Element {
 
               <div class={styles.adminArea}>
                 <AuthBadge />
+                <button
+                  class={styles.adminIconButton}
+                  data-testid="players-button"
+                  onClick={() => navigate("/players")}
+                  title={t("players_button")}
+                >
+                  <UsersIcon />
+                </button>
                 <Show when={isAdmin()}>
                   <button
                     class={styles.adminIconButton}
@@ -419,10 +538,34 @@ export function RecordingSelector(): JSX.Element {
                 type="text"
                 placeholder={t("search_placeholder")}
                 value={search()}
-                onInput={(e) => setSearch(e.currentTarget.value)}
+                onInput={(e) => updateSearch(e.currentTarget.value)}
+                onFocus={() => setSuggestionsOpen(true)}
+                onBlur={() => setSuggestionsOpen(false)}
                 class={styles.searchInput}
               />
               <kbd class={styles.searchKbd}>/</kbd>
+              <Show when={suggestionsOpen() && playerMatches().length > 0}>
+                <div class={styles.playerSuggestions} data-testid="player-suggestions">
+                  <div class={styles.playerSuggestionsTitle}>{t("players_title")}</div>
+                  <For each={playerMatches()}>
+                    {(player) => (
+                      <button
+                        class={styles.playerSuggestion}
+                        data-testid={`player-suggestion-${player.uid ?? player.name}`}
+                        // Keep the search focused so the click lands before blur closes the list.
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => openPlayer(player)}
+                      >
+                        <UsersIcon />
+                        <span class={styles.playerSuggestionName}>{player.name}</span>
+                        <span class={styles.playerSuggestionMeta}>
+                          {t("players_missions_count", { count: player.missions })}
+                        </span>
+                      </button>
+                    )}
+                  </For>
+                </div>
+              </Show>
             </div>
 
             {/* Tag filters */}
@@ -513,7 +656,7 @@ export function RecordingSelector(): JSX.Element {
                   {t("loading")}
                 </div>
               </Show>
-              <Show when={!loading() && filtered().length === 0}>
+              <Show when={!loading() && recordings().length === 0}>
                 <div class={styles.emptyState}>
                   <SearchIcon />
                   <span class={styles.emptyText}>{t("no_recordings_found")}</span>
@@ -523,7 +666,7 @@ export function RecordingSelector(): JSX.Element {
               <div class={styles.virtualContainer} style={{ height: `${virtualizer.getTotalSize()}px` }}>
                 <For each={virtualizer.getVirtualItems()}>
                   {(vItem) => {
-                    const rec = () => filtered()[vItem.index];
+                    const rec = () => recordings()[vItem.index];
                     return (
                       <Show when={rec()}>
                         {(o) => (
@@ -545,6 +688,18 @@ export function RecordingSelector(): JSX.Element {
                   }}
                 </For>
               </div>
+              <Show when={loadingMore()}>
+                <div class={styles.loadingMore} data-testid="loading-more">{t("loading_more")}</div>
+              </Show>
+              <Show when={pageFailed()}>
+                <div class={styles.loadMoreFailed} role="alert" data-testid="load-more-failed">
+                  <AlertTriangleIcon />
+                  <span>{t("load_more_failed")}</span>
+                  <button type="button" class={styles.retryButton} onClick={() => void loadMore()}>
+                    <RefreshCwIcon /> {t("retry")}
+                  </button>
+                </div>
+              </Show>
             </div>
 
             {/* Footer */}
@@ -577,7 +732,7 @@ export function RecordingSelector(): JSX.Element {
                 </span>
               </div>
               <span class={styles.footerCenter}>
-                {filtered().length} {t("of")} {recordings().length} {t("recordings")}
+                {total()} {t("of")} {summary().total} {t("recordings")}
               </span>
               <div class={styles.footerRight}>
                 <div class={styles.footerShortcut}>

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,8 +13,25 @@ import (
 	"path/filepath"
 	"strings"
 
-	_ "github.com/mattn/go-sqlite3"
+	"github.com/mattn/go-sqlite3"
 )
+
+// operationsDriver is SQLite with the functions the operations queries call.
+const operationsDriver = "sqlite3_ocap"
+
+func init() {
+	sql.Register(operationsDriver, &sqlite3.SQLiteDriver{
+		ConnectHook: func(conn *sqlite3.SQLiteConn) error {
+			return conn.RegisterFunc("ocap_fold", foldText, true)
+		},
+	})
+}
+
+// foldText lowercases text for the recording search, in every script: SQLite's
+// own lower() and LIKE fold ASCII only, so "évac" would miss "Évacuation".
+func foldText(text string) string {
+	return strings.ToLower(text)
+}
 
 // Conversion status constants for operations.
 const (
@@ -64,12 +82,99 @@ type Operation struct {
 	FocusEnd         *int64          `json:"focusEnd"`
 }
 
+// Filter selects, orders and pages recordings. Its zero value returns every
+// recording in id order, which is what clients that do not page rely on.
 type Filter struct {
-	Name  string `query:"name"`
-	Older string `query:"older"`
-	Newer string `query:"newer"`
-	Tag   string `query:"tag"`
+	Name      string   `query:"name" description:"Mission name contains"`
+	Older     string   `query:"older" description:"Recorded on or before this date (YYYY-MM-DD)"`
+	Newer     string   `query:"newer" description:"Recorded on or after this date (YYYY-MM-DD)"`
+	Tag       string   `query:"tag" description:"Tag contains"`
+	TagExact  string   `query:"tagExact" description:"Tag equals, in the same case"`
+	Query     string   `query:"q" description:"Mission name, world name or world display name contains"`
+	Worlds    []string `query:"world" description:"Recorded on one of these worlds; repeat or comma-separate"`
+	Player    string   `query:"player" description:"Recordings a player of this in-game name, any case, took part in"`
+	PlayerUID string   `query:"playerUid" description:"Recordings the player with this Steam UID took part in"`
+	Sort      string   `query:"sort" description:"date, name or duration; omitted keeps id order"`
+	Dir       string   `query:"dir" description:"asc (default) or desc"`
+	Limit     int      `query:"limit" description:"Page size, at most 500; omitted or 0 returns every match"`
+	Offset    int      `query:"offset" description:"Matches to skip before the page"`
+	After     string   `query:"after" description:"X-Next-Cursor of the previous page: continues right after its last recording, however the list changed since"`
+
+	// queryWorlds are the worlds whose display name contains Query. Display
+	// names live in the maps directory, not the database, so the handler
+	// resolves them.
+	queryWorlds []string
 }
+
+// operationSort is how one Filter.Sort value orders recordings, by an
+// expression of the row, and the id after it. Bound is the same expression of
+// a value a page cursor carries, so the next page starts where one ended.
+type operationSort struct {
+	column string
+	bound  string
+	value  func(Operation) any
+}
+
+// operationSorts maps a Filter.Sort value to its order. A date is a calendar
+// date or an RFC3339 time with an offset; julianday turns both into the
+// instant they name, so they sort by time, not as text. One it cannot read
+// sorts first, as NULL would, but compares equal to itself, so a cursor can
+// pass it.
+var operationSorts = map[string]operationSort{
+	"date": {
+		column: "COALESCE(julianday(date), -1e18)", bound: "COALESCE(julianday(?), -1e18)",
+		value: func(op Operation) any { return op.Date },
+	},
+	"name": {
+		column: "mission_name COLLATE NOCASE", bound: "?",
+		value: func(op Operation) any { return op.MissionName },
+	},
+	"duration": {
+		column: "mission_duration", bound: "?",
+		value: func(op Operation) any { return op.MissionDuration },
+	},
+}
+
+// ErrInvalidCursor is returned for an After that no page produced.
+var ErrInvalidCursor = errors.New("invalid page cursor")
+
+// pageCursor is the position after the last recording of a page: its sort
+// value and id.
+type pageCursor struct {
+	Value any   `json:"v"`
+	ID    int64 `json:"id"`
+}
+
+// NextCursor returns the cursor of the page after ops, a full page of filter,
+// or "" when ops is the last page.
+func (f Filter) NextCursor(ops []Operation) string {
+	if f.Limit <= 0 || len(ops) < f.Limit {
+		return ""
+	}
+	last := ops[len(ops)-1]
+	cursor := pageCursor{ID: last.ID}
+	if sort, ok := operationSorts[f.Sort]; ok {
+		cursor.Value = sort.value(last)
+	}
+	data, _ := json.Marshal(cursor) // strings, numbers and nil always encode
+	return base64.RawURLEncoding.EncodeToString(data)
+}
+
+// decodeCursor reads a cursor NextCursor returned.
+func decodeCursor(encoded string) (pageCursor, error) {
+	var cursor pageCursor
+	data, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err == nil {
+		err = json.Unmarshal(data, &cursor)
+	}
+	if err != nil {
+		return cursor, fmt.Errorf("%w: %w", ErrInvalidCursor, err)
+	}
+	return cursor, nil
+}
+
+// escapeLike escapes LIKE wildcards so user input matches literally under ESCAPE '\'.
+var escapeLike = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace
 
 type RepoOperation struct {
 	db      *sql.DB
@@ -85,11 +190,17 @@ var (
 	dbBegin = func(db *sql.DB) (*sql.Tx, error) { return db.Begin() }
 )
 
+// repoTestHooks are points inside the repository's transactions where tests
+// act, which no caller outside it can reach.
+var repoTestHooks struct {
+	afterIndexDeleted func() // in Delete, once the player index is gone and before the row goes
+}
+
 // NewRepoOperationWithDataDir opens the operation repository and runs migrations,
 // including filesystem migrations that rename mission data files/directories
 // under dataDir. If dataDir is empty, filesystem migrations are skipped.
 func NewRepoOperationWithDataDir(pathDB, dataDir string) (*RepoOperation, error) {
-	db, err := sqlOpen("sqlite3", pathDB)
+	db, err := sqlOpen(operationsDriver, pathDB)
 	if err != nil {
 		return nil, err
 	}
@@ -302,6 +413,73 @@ func (r *RepoOperation) migration() (err error) {
 		}
 	}
 
+	if version < 17 {
+		// The player index behind player search and profiles. A player is
+		// keyed by Steam UID when the recording has one and by lower-cased
+		// in-game name otherwise (see PlayerKey), with one row per recording;
+		// operation_player_names holds every name they used in it, the first
+		// being the row's name. player_index_revision makes the conversion
+		// worker index every completed recording once.
+		stmts := []string{
+			`CREATE TABLE IF NOT EXISTS operation_players (
+				operation_id INTEGER NOT NULL,
+				player_key TEXT NOT NULL,
+				player_uid TEXT NOT NULL DEFAULT '',
+				name_key TEXT NOT NULL,
+				name TEXT NOT NULL,
+				side TEXT NOT NULL DEFAULT '',
+				role TEXT NOT NULL DEFAULT '',
+				group_name TEXT NOT NULL DEFAULT '',
+				kills INTEGER NOT NULL DEFAULT 0,
+				vehicle_kills INTEGER NOT NULL DEFAULT 0,
+				team_kills INTEGER NOT NULL DEFAULT 0,
+				deaths INTEGER NOT NULL DEFAULT 0,
+				PRIMARY KEY (operation_id, player_key)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_operation_players_player_key ON operation_players(player_key)`,
+			`CREATE TABLE IF NOT EXISTS operation_player_names (
+				operation_id INTEGER NOT NULL,
+				player_key TEXT NOT NULL,
+				ordinal INTEGER NOT NULL,
+				name_key TEXT NOT NULL,
+				name TEXT NOT NULL,
+				PRIMARY KEY (operation_id, player_key, ordinal)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_operation_player_names_player_key ON operation_player_names(player_key)`,
+			`CREATE INDEX IF NOT EXISTS idx_operation_player_names_name_key ON operation_player_names(name_key)`,
+		}
+		if !r.hasColumn("operations", "player_index_revision") {
+			stmts = append(stmts, `ALTER TABLE operations ADD COLUMN player_index_revision INTEGER DEFAULT 0`)
+		}
+		if err = r.runMigration(17, stmts...); err != nil {
+			return err
+		}
+	}
+
+	if version < 18 {
+		// Saving a streamed recording kept the world name as the producer sent
+		// it, so a mixed-case name reached the summary but no world filter.
+		// Update lowercases it now, as Store always did; this fixes the rows
+		// saved before, as migration 10 did for older ones.
+		if err = r.runMigration(18,
+			`UPDATE operations SET world_name = LOWER(world_name) WHERE world_name != LOWER(world_name)`,
+		); err != nil {
+			return err
+		}
+	}
+
+	if version < 19 {
+		// chat_redaction_revision marks a recording whose files are known to
+		// hold no #login password; see ChatRedactor.
+		var stmts []string
+		if !r.hasColumn("operations", "chat_redaction_revision") {
+			stmts = append(stmts, `ALTER TABLE operations ADD COLUMN chat_redaction_revision INTEGER NOT NULL DEFAULT 0`)
+		}
+		if err = r.runMigration(19, stmts...); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
@@ -372,12 +550,15 @@ func (r *RepoOperation) streamSegments(ctx context.Context, where string, missio
 // isInvalidStorageName reports whether name is unsafe to use as a recording's
 // on-disk storage key. Names like "", ".", ".." or any containing a path
 // separator make filepath.Join(dataDir, name) resolve to the data directory
-// itself or its parent — catastrophic for os.RemoveAll. Such names must be
-// rejected before any file operation keyed on the filename.
+// itself or its parent — catastrophic for os.RemoveAll. Windows drops dots and
+// spaces from the end of a path element, so "..." names the data directory
+// there too. The upload staging area is no recording's either, in any case.
+// Such names must be rejected before any file operation keyed on the filename.
 func isInvalidStorageName(name string) bool {
-	return strings.TrimSpace(name) == "" ||
-		name == "." || name == ".." ||
-		strings.ContainsAny(name, `/\`)
+	trimmed := strings.TrimRight(name, ". ")
+	return strings.TrimSpace(name) == "" || trimmed == "" ||
+		strings.ContainsAny(name, `/\`) ||
+		strings.EqualFold(trimmed, uploadStagingDir)
 }
 
 // decodeFilename returns the URL-decoded form of name if it contains percent
@@ -621,6 +802,9 @@ func (r *RepoOperation) StoreReplacingByFilename(ctx context.Context, operation 
 		operation.Filename); err != nil {
 		return err
 	}
+	if err := deletePlayerIndex(ctx, tx, `IN (SELECT id FROM operations WHERE filename = ?)`, operation.Filename); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM operations WHERE filename = ?`, operation.Filename); err != nil {
 		return err
 	}
@@ -630,43 +814,115 @@ func (r *RepoOperation) StoreReplacingByFilename(ctx context.Context, operation 
 	return tx.Commit()
 }
 
+// Select returns the recordings matching filter, ordered and paged as it asks.
+// The caller validates Sort and Dir; an unknown Sort keeps id order. After
+// starts the page right behind the recording a cursor names, by its order
+// rather than a count, so recordings added or deleted meanwhile neither repeat
+// one nor skip one.
 func (r *RepoOperation) Select(ctx context.Context, filter Filter) ([]Operation, error) {
-	// Set defaults for date filters
-	older := filter.Older
-	if older == "" {
-		older = "9999-12-31"
+	where, args := filter.where()
+
+	order, after := "id ASC", "id > ?"
+	sort, sorted := operationSorts[filter.Sort]
+	if sorted {
+		dir, cmp := "ASC", ">"
+		if filter.Dir == "desc" {
+			dir, cmp = "DESC", "<"
+		}
+		order = sort.column + " " + dir + ", id " + dir
+		after = "(" + sort.column + ", id) " + cmp + " (" + sort.bound + ", ?)"
 	}
-	newer := filter.Newer
-	if newer == "" {
-		newer = "0000-01-01"
+	if filter.After != "" {
+		cursor, err := decodeCursor(filter.After)
+		if err != nil {
+			return nil, err
+		}
+		where += " AND " + after
+		if sorted {
+			args = append(args, cursor.Value)
+		}
+		args = append(args, cursor.ID)
 	}
 
-	query := `
-		SELECT
-			` + operationColumns + `
-		FROM
-			operations
-		WHERE
-			mission_name LIKE '%' || $1 || '%'
-			AND date <= $2
-			AND date >= $3
-			AND tag LIKE '%' || $4 || '%'
-		ORDER BY id ASC
-	`
-	rows, err := r.db.QueryContext(
-		ctx,
-		query,
-		filter.Name,
-		older,
-		newer,
-		filter.Tag,
-	)
+	query := `SELECT ` + operationColumns + ` FROM operations WHERE ` + where + ` ORDER BY ` + order
+	if filter.Limit > 0 {
+		query += ` LIMIT ? OFFSET ?`
+		args = append(args, filter.Limit, filter.Offset)
+	}
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
 	return r.scan(ctx, rows)
+}
+
+// Count returns how many recordings match filter, ignoring its page.
+func (r *RepoOperation) Count(ctx context.Context, filter Filter) (int, error) {
+	where, args := filter.where()
+	var n int
+	err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM operations WHERE `+where, args...).Scan(&n)
+	return n, err
+}
+
+// where builds the WHERE clause shared by Select and Count.
+func (f Filter) where() (string, []any) {
+	older := f.Older
+	if older == "" {
+		older = "9999-12-31"
+	}
+	newer := f.Newer
+	if newer == "" {
+		newer = "0000-01-01"
+	}
+
+	clauses := []string{
+		`mission_name LIKE '%' || ? || '%'`,
+		`date <= ?`,
+		`date >= ?`,
+		`tag LIKE '%' || ? || '%'`,
+	}
+	args := []any{f.Name, older, newer, f.Tag}
+
+	if f.Query != "" {
+		match := `instr(ocap_fold(mission_name), ?) > 0 OR instr(ocap_fold(world_name), ?) > 0`
+		q := foldText(f.Query)
+		args = append(args, q, q)
+		if len(f.queryWorlds) > 0 {
+			match += ` OR world_name IN (` + placeholders(len(f.queryWorlds)) + `)`
+			for _, w := range f.queryWorlds {
+				args = append(args, w)
+			}
+		}
+		clauses = append(clauses, `(`+match+`)`)
+	}
+	if len(f.Worlds) > 0 {
+		clauses = append(clauses, `world_name IN (`+placeholders(len(f.Worlds))+`)`)
+		for _, w := range f.Worlds {
+			args = append(args, strings.ToLower(w))
+		}
+	}
+	if f.TagExact != "" {
+		clauses = append(clauses, `tag = ?`)
+		args = append(args, f.TagExact)
+	}
+	if f.Player != "" {
+		clauses = append(clauses, `id IN (SELECT operation_id FROM operation_player_names WHERE name_key = ?)`)
+		args = append(args, NameKey(f.Player))
+	}
+	if f.PlayerUID != "" {
+		clauses = append(clauses, `id IN (SELECT operation_id FROM operation_players WHERE player_key = ?)`)
+		args = append(args, PlayerKey(f.PlayerUID, ""))
+	}
+
+	return strings.Join(clauses, " AND "), args
+}
+
+// placeholders returns n comma-separated SQL placeholders.
+func placeholders(n int) string {
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
 }
 
 func (*RepoOperation) scan(ctx context.Context, rows *sql.Rows) ([]Operation, error) {
@@ -798,17 +1054,34 @@ func (r *RepoOperation) ResetConversionStatus(ctx context.Context, fromStatus, t
 	return result.RowsAffected()
 }
 
-// Delete removes an operation record from the database.
+// Delete removes an operation record with its player index and marker
+// blacklist rows, in one transaction, as StoreReplacingByFilename does: when
+// any of it fails, nothing is removed, and an index job cannot write between
+// the index and the row going, which would leave its players searchable.
 func (r *RepoOperation) Delete(ctx context.Context, id int64) error {
-	result, err := r.db.ExecContext(ctx, `DELETE FROM operations WHERE id = ?`, id)
+	tx, err := dbBegin(r.db)
 	if err != nil {
 		return err
 	}
-	rows, _ := result.RowsAffected()
-	if rows == 0 {
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM marker_blacklist WHERE operation_id = ?`, id); err != nil {
+		return err
+	}
+	if err := deletePlayerIndex(ctx, tx, `= ?`, id); err != nil {
+		return err
+	}
+	if hook := repoTestHooks.afterIndexDeleted; hook != nil {
+		hook()
+	}
+	result, err := tx.ExecContext(ctx, `DELETE FROM operations WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if rows, _ := result.RowsAffected(); rows == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return tx.Commit()
 }
 
 // UpdateOperation updates the editable metadata fields of an operation.
@@ -902,6 +1175,7 @@ func unmarshalSideComposition(raw string) SideComposition {
 }
 
 // Update writes the streaming-finalize mutable fields for an existing operation.
+// The world name is lowercased, as Store does, so the world filter matches it.
 // Stats columns (player_count, kill_count, side_composition, player_kill_count)
 // are owned by UpdateStreamingMeta / UpdateOperationStats and not touched here.
 func (r *RepoOperation) Update(ctx context.Context, op *Operation) error {
@@ -911,7 +1185,7 @@ func (r *RepoOperation) Update(ctx context.Context, op *Operation) error {
 			date = ?, tag = ?, storage_format = ?, conversion_status = ?,
 			schema_version = ?, chunk_count = ?, focus_start = ?, focus_end = ?
 		WHERE id = ?`,
-		op.WorldName, op.MissionName, op.MissionDuration, op.Filename,
+		strings.ToLower(op.WorldName), op.MissionName, op.MissionDuration, op.Filename,
 		op.Date, op.Tag, op.StorageFormat, op.ConversionStatus,
 		op.SchemaVersion, op.ChunkCount, op.FocusStart, op.FocusEnd, op.ID)
 	return err

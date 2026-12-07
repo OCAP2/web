@@ -34,6 +34,9 @@ type Event struct {
 	ObjectType string  `json:"objectType,omitempty"`
 	UnitName   string  `json:"unitName,omitempty"`
 	Side       string  `json:"side,omitempty"`
+	// PlayerUID is the Steam UID of a connected or disconnected player, when
+	// the recording has one.
+	PlayerUID string `json:"playerUid,omitempty"`
 }
 
 // EntityDef defines an entity's metadata
@@ -49,6 +52,9 @@ type EntityDef struct {
 	IsPlayer     bool         `json:"isPlayer"`
 	VehicleClass string       `json:"vehicleClass,omitempty"`
 	FramesFired  []FiredFrame `json:"framesFired,omitempty"`
+	// PlayerUID is the Steam UID of a player unit. v1 JSON and v2 recordings
+	// carry it when the addon sent one; converted v1 protobuf has none.
+	PlayerUID string `json:"playerUid,omitempty"`
 }
 
 // FiredFrame represents a projectile fired at a specific frame

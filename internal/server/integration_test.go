@@ -474,7 +474,8 @@ func uploadJSONRecording(t *testing.T, hdlr *Handler, filename, missionName stri
 // TestIntegration_UploadSameFilenameReplaces verifies that re-uploading a
 // recording with an existing filename replaces the old one instead of creating
 // a duplicate row that shares (and corrupts) the same on-disk files. It also
-// asserts the stale protobuf directory from a prior conversion is removed.
+// asserts the stale protobuf directory from a prior conversion is removed, and
+// a plain .json of the old recording, which the player would fall back to.
 func TestIntegration_UploadSameFilenameReplaces(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "test.db")
@@ -501,6 +502,8 @@ func TestIntegration_UploadSameFilenameReplaces(t *testing.T) {
 	require.NoError(t, os.MkdirAll(chunksDir, 0755))
 	staleChunk := filepath.Join(chunksDir, "0099.pb")
 	require.NoError(t, os.WriteFile(staleChunk, []byte("stale"), 0644))
+	stalePlain := filepath.Join(dataDir, filename+".json")
+	require.NoError(t, os.WriteFile(stalePlain, []byte(`{"missionName":"First"}`), 0644))
 
 	// Second upload with the SAME filename.
 	require.Equal(t, http.StatusOK, uploadJSONRecording(t, hdlr, filename, "Second").Code)
@@ -514,6 +517,8 @@ func TestIntegration_UploadSameFilenameReplaces(t *testing.T) {
 	// The stale protobuf directory must have been removed by the replacement.
 	_, err = os.Stat(staleChunk)
 	assert.True(t, os.IsNotExist(err), "stale protobuf chunk must be removed on replace")
+	assert.NoFileExists(t, stalePlain, "the old recording's plain .json must be removed on replace")
+	assert.FileExists(t, filepath.Join(dataDir, filename+".json.gz"))
 }
 
 // TestIntegration_FailedReuploadPreservesExisting verifies that a re-upload
@@ -584,9 +589,9 @@ func TestIntegration_UploadWriteFailureLeavesNoRow(t *testing.T) {
 		setting:       Setting{Data: dataDir, Secret: "test-secret"},
 	}
 
-	// A directory where the upload's temp file belongs makes creating it fail
-	// on every OS, unlike permission bits.
-	require.NoError(t, os.Mkdir(filepath.Join(dataDir, "write_fail.json.gz.tmp"), 0755))
+	// A file where the upload staging area belongs makes creating it fail on
+	// every OS, unlike permission bits.
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, uploadStagingDir), nil, 0o644))
 
 	rec := uploadJSONRecording(t, hdlr, "write_fail", "Write Fail")
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
@@ -598,11 +603,12 @@ func TestIntegration_UploadWriteFailureLeavesNoRow(t *testing.T) {
 }
 
 // TestIntegration_UploadRejectsUnsafeFilename verifies that a filename which
-// would resolve to the data directory itself (e.g. empty or ".") is rejected,
-// rather than letting the stale-directory cleanup os.RemoveAll the whole data
-// dir. A marker file in the data dir must survive a rejected upload.
+// would resolve to the data directory itself (e.g. empty or ".") or to the
+// upload staging area is rejected, rather than letting the stale-directory
+// cleanup os.RemoveAll the whole data dir or the uploads staged in it. A
+// marker file in the data dir and a staged upload must survive.
 func TestIntegration_UploadRejectsUnsafeFilename(t *testing.T) {
-	for _, name := range []string{"", ".", "..", "/"} {
+	for _, name := range []string{"", ".", "..", "/", "...", ". .", uploadStagingDir, ".Upload-Staging.", uploadStagingDir + " "} {
 		t.Run("name="+name, func(t *testing.T) {
 			dir := t.TempDir()
 			dbPath := filepath.Join(dir, "test.db")
@@ -618,13 +624,19 @@ func TestIntegration_UploadRejectsUnsafeFilename(t *testing.T) {
 				setting:       Setting{Data: dataDir, Secret: "test-secret"},
 			}
 
-			// A pre-existing file in the data directory that must not be wiped.
+			// A pre-existing file in the data directory that must not be wiped,
+			// and an upload staged by another request.
 			canary := filepath.Join(dataDir, "canary.txt")
 			require.NoError(t, os.WriteFile(canary, []byte("keep"), 0644))
+			stage, err := makeUploadStage(dataDir)
+			require.NoError(t, err)
+			staged := filepath.Join(stage, "recording.json.gz")
+			require.NoError(t, os.WriteFile(staged, []byte("in flight"), 0644))
 
 			rec := uploadJSONRecording(t, hdlr, name, "Bad Name")
 			assert.Equal(t, http.StatusBadRequest, rec.Code)
 			assert.FileExists(t, canary, "data directory must survive a rejected upload")
+			assert.FileExists(t, staged, "the staging area must survive a rejected upload")
 		})
 	}
 }

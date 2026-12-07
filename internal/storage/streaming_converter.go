@@ -2,7 +2,9 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 
@@ -14,6 +16,11 @@ import (
 // DefaultChunkSize is the default number of frames per chunk (~5 minutes at 1 frame/second)
 const DefaultChunkSize = 300
 
+// ErrOutputNotDirectory reports that Convert left something other than a
+// directory at its output path untouched, such as a neighboring recording's
+// plain ".json" file. Nothing was written, so the JSON source still plays.
+var ErrOutputNotDirectory = errors.New("output path exists and is not a directory")
+
 type chunkBucket interface {
 	Write(chunkIdx uint32, state *pbv1.EntityState) error
 	Flush() error
@@ -23,6 +30,7 @@ type chunkBucket interface {
 
 var (
 	scMkdirAll             = os.MkdirAll
+	scRemoveAll            = os.RemoveAll
 	scNewChunkBucket       = func(dir string) (chunkBucket, error) { return NewChunkBucket(dir) }
 	scProtoMarshal         = proto.Marshal
 	scWriteArtifact        = WriteArtifact
@@ -58,9 +66,17 @@ func (sc *Converter) Convert(ctx context.Context, jsonPath, outputPath string) e
 	// directory. Otherwise a re-conversion (e.g. a re-uploaded recording that
 	// reuses a filename, or a retried failed conversion) merges new chunks into
 	// the stale directory, leaving orphaned high-index chunks that corrupt
-	// playback. outputPath is the `<filename>/` directory, distinct from the
-	// `<filename>.json.gz` source, so the input is never touched.
-	if err := os.RemoveAll(outputPath); err != nil {
+	// playback. Refuse to touch an existing non-directory at outputPath: a
+	// recording keyed "<name>.json" shares that path with a neighboring
+	// recording's plain ".json" file.
+	if info, err := os.Lstat(outputPath); err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("clean output directory: %s: %w", outputPath, ErrOutputNotDirectory)
+		}
+		if err := scRemoveAll(outputPath); err != nil {
+			return fmt.Errorf("clean output directory: %w", err)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("clean output directory: %w", err)
 	}
 

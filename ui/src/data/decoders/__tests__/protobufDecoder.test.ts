@@ -712,6 +712,30 @@ describe("ProtobufDecoder.decodeManifest", () => {
     }
   });
 
+  it("decodes converted chat from its JSON fields and skips what a conversion lost", () => {
+    const buffer = encodePb(PbManifest, {
+      version: 1,
+      worldName: "W",
+      missionName: "M",
+      endFrame: 100,
+      chunkSize: 100,
+      captureDelayMs: 1000,
+      chunkCount: 1,
+      events: [
+        { frameNum: 1, type: "chat", message: JSON.stringify({ message: "Moving up", fromName: "Nosey", channel: "Side" }) },
+        { frameNum: 2, type: "chat", message: JSON.stringify({ message: "contact", fromName: 7, channel: null }) },
+        { frameNum: 3, type: "chat", message: "Side" },
+        { frameNum: 4, type: "chat", message: "null" },
+        { frameNum: 5, type: "chat", message: JSON.stringify({ message: 5 }) },
+      ],
+    });
+
+    expect(decoder.decodeManifest(buffer).events).toEqual([
+      { frameNum: 1, type: "chat", message: "Moving up", fromName: "Nosey", channel: "Side" },
+      { frameNum: 2, type: "chat", message: "contact", fromName: "", channel: "" },
+    ]);
+  });
+
   it("filters out unknown event types", () => {
     const buffer = encodePb(PbManifest, {
       version: 1,

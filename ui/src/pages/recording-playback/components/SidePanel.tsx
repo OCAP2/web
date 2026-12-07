@@ -1,9 +1,10 @@
 import { Switch, Match, For, createEffect, onCleanup } from "solid-js";
 import type { Accessor, JSX } from "solid-js";
-import { UsersIcon, ActivityIcon, BarChartIcon, RadioIcon, SitemapIcon, GaugeIcon } from "../../../components/Icons";
+import { UsersIcon, ActivityIcon, BarChartIcon, RadioIcon, SitemapIcon, GaugeIcon, MessageSquareIcon } from "../../../components/Icons";
 import { useI18n } from "../../../hooks/useLocale";
 import { UnitsTab } from "./UnitsTab";
 import { EventsTab } from "./EventsTab";
+import { ChatTab } from "./ChatTab";
 import { StatsTab } from "./StatsTab";
 import { FpsTab } from "./FpsTab";
 import { CommsTab } from "./CommsTab";
@@ -25,6 +26,8 @@ export interface SidePanelProps {
   markerCounts?: Accessor<Map<number, number>>;
   isAdmin?: Accessor<boolean>;
   onToggleBlacklist?: (playerEntityId: number) => void;
+  /** Moves playback to a frame, outside the focus range too. */
+  onSeek?: (frame: number) => void;
 }
 
 export function SidePanel(props: SidePanelProps): JSX.Element {
@@ -33,6 +36,7 @@ export function SidePanel(props: SidePanelProps): JSX.Element {
   const tabs = [
     { id: "units" as const, labelKey: "units", Icon: UsersIcon },
     { id: "events" as const, labelKey: "events", Icon: ActivityIcon },
+    { id: "chat" as const, labelKey: "chat_messages", Icon: MessageSquareIcon },
     { id: "orbat" as const, labelKey: "orbat", Icon: SitemapIcon },
     { id: "comms" as const, labelKey: "comms", Icon: RadioIcon },
     { id: "stats" as const, labelKey: "stats", Icon: BarChartIcon },
@@ -75,6 +79,9 @@ export function SidePanel(props: SidePanelProps): JSX.Element {
         </Match>
         <Match when={props.activeTab() === "events"}>
           <EventsTab />
+        </Match>
+        <Match when={props.activeTab() === "chat"}>
+          <ChatTab onSeek={props.onSeek} />
         </Match>
         <Match when={props.activeTab() === "orbat"}>
           <OrbatTab />

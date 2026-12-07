@@ -250,6 +250,26 @@ func TestStreamingConverter_ExtraBranches(t *testing.T) {
 	err := sc.Convert(ctx, jp, testfs.InvalidPath(t))
 	assert.ErrorContains(t, err, "clean output directory")
 
+	// Refuses to overwrite an existing regular file at outputPath (e.g. a
+	// neighboring recording's plain .json file).
+	existingFile := filepath.Join(t.TempDir(), "neighbor.json")
+	require.NoError(t, os.WriteFile(existingFile, []byte(`{"keep":true}`), 0644))
+	err = sc.Convert(ctx, jp, existingFile)
+	assert.ErrorContains(t, err, "not a directory")
+	kept, readErr := os.ReadFile(existingFile)
+	require.NoError(t, readErr)
+	assert.Equal(t, `{"keep":true}`, string(kept))
+
+	// Error from scRemoveAll on an existing output directory.
+	existingDir := filepath.Join(t.TempDir(), "stale_dir")
+	require.NoError(t, os.MkdirAll(existingDir, 0755))
+	origRemoveAll := scRemoveAll
+	t.Cleanup(func() { scRemoveAll = origRemoveAll })
+	scRemoveAll = func(string) error { return errors.New("remove boom") }
+	err = sc.Convert(ctx, jp, existingDir)
+	assert.ErrorContains(t, err, "clean output directory: remove boom")
+	scRemoveAll = origRemoveAll
+
 	// 2. Invalid UTF-8 in entity state -> bucket.Write or assembleChunk marshal error?
 	// Invalid UTF-8 in MissionName -> manifest marshal error
 	badNameJSON := "{\"worldName\":\"altis\",\"missionName\":\"\\ufffd\",\"endFrame\":1,\"captureDelay\":1,\"entities\":[],\"events\":[]}"

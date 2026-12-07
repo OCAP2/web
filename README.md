@@ -238,7 +238,7 @@ All responses include CORS headers so external services and web apps can fetch f
 |---------|---------|-------------|---------|
 | `cors.allowedOrigins` | `OCAP_CORS_ALLOWEDORIGINS` | Origins allowed to make cross-origin requests. Empty list permits all origins (`*`). Comma-separated in env var. | `[]` (all origins) |
 
-When `allowedOrigins` is empty the server responds with `Access-Control-Allow-Origin: *`, which is appropriate for public read APIs. Restrict to specific origins if you want to limit which external sites can call admin endpoints:
+When `allowedOrigins` is empty the server responds with `Access-Control-Allow-Origin: *`, which is appropriate for public read APIs. Responses expose the recording list's `X-Total-Count` and `X-Next-Cursor` headers, so a page on an allowed origin can read them and page through the list. Restrict to specific origins if you want to limit which external sites can call admin endpoints:
 
 ```json
 "cors": {
@@ -265,6 +265,28 @@ Behind a reverse proxy every request comes from the proxy's address. To log the 
 
 - Recommended: keep `X-Forwarded-For`, let the proxy pass it on (Traefik: `forwardedHeaders.trustedIPs` with [Cloudflare's ranges](https://www.cloudflare.com/ips/)) and list both the proxy and Cloudflare's ranges in `trustedProxies`. Every hop appends its peer to the chain, so a client that bypasses Cloudflare ends up as the first untrusted entry and is logged as itself.
 - Simpler: `"remoteIPHeaders": ["CF-Connecting-IP"]` with only the proxy in `trustedProxies`. This header holds a single address that the proxy passes on unchecked, so let only Cloudflare reach the proxy (firewall), otherwise a client that bypasses Cloudflare can set it itself.
+
+## Recording List and Player Profiles
+
+The recording list is paged on the server. `GET /api/v1/operations` takes these optional query parameters, and its `X-Total-Count` header carries the number of matches across all pages. Without `limit` it returns every match in id order, as before. A full page also carries `X-Next-Cursor`: passed back as `after`, it continues right behind that page's last recording, so recordings added or deleted in between neither repeat one nor skip one.
+
+| Parameter | Description |
+|-----------|-------------|
+| `limit`, `after` | Page size (at most 500) and the `X-Next-Cursor` of the page before |
+| `offset` | Matches to skip, counted when the request runs |
+| `sort`, `dir` | `date` (by the instant, offsets of RFC3339 dates included), `name` or `duration`; `asc` (default) or `desc` |
+| `q` | Mission name, world name or installed world display name contains, in any case of any script |
+| `world` | Recorded on one of these worlds; repeat or comma-separate |
+| `player` | Recordings a player of this in-game name took part in |
+| `playerUid` | Recordings the player with this Steam UID took part in |
+| `tagExact` | Tag equals, in the same case, as a tag chip in the UI selects |
+| `name`, `tag`, `newer`, `older` | Mission name contains, tag contains, date range |
+
+`GET /api/v1/operations/summary` returns the totals and filter options of every recording. World names are stored in lower case, so each world it offers selects its recordings.
+
+Players are indexed per recording by Steam UID when the recording has one and by in-game name otherwise, so a player keeps one profile under every name they play as, including several names in one recording, which still counts once. The UID and every name come from the player's units, connections and Zeus slots, though a connection alone does not count as taking part. A unit recorded without a UID takes the one its name was seen with in the same recording. A player recorded without any UID has a separate profile by name. Converted recordings are indexed from their JSON source, because the v1 protobuf has no UIDs. The index is built when a recording is converted, streamed or uploaded, and recordings stored before it existed are indexed once at startup.
+
+`GET /api/v1/players?q=` searches players by any name they used or by exact Steam UID. `GET /api/v1/players/profile?uid=` returns one player's missions, kills, deaths, sides and other names across recordings; `?name=` finds a player recorded without a UID. The **Players** page in the UI, reached from the header or from player matches under the recording search, shows the same data.
 
 ## Large Recording Support
 
@@ -492,7 +514,9 @@ Notes:
 - It is idempotent — a second run reports everything as current. A sidecar older than its artifact
   is treated as stale and rebuilt.
 - Safe to run against a live server, and no restart is needed afterwards: the server looks for
-  sidecars per request.
+  sidecars per request. A manifest's sidecar is served only while it decodes to the manifest, so
+  one written from bytes the server has since changed, such as a manifest it masked a `#login`
+  password in during the run, is not served; `--force` writes it again.
 - It compresses every artifact at a high level, so it is CPU- and I/O-heavy on a large library.
   Use `--dry-run` first to see the scale, and prefer off-peak.
 

@@ -295,7 +295,7 @@ func TestParserV1_Parse_Events(t *testing.T) {
 		"events": []interface{}{
 			[]interface{}{8.0, "killed", 0.0, 1.0, "arifle_MX", 150.0},
 			[]interface{}{5.0, "hit", 0.0, 1.0, "pistol"},
-			[]interface{}{3.0, "chat", 0.0, 0.0, "Hello world"},
+			[]interface{}{3.0, "customEvent", 0.0, 0.0, "Hello world"},
 		},
 	}
 
@@ -319,7 +319,7 @@ func TestParserV1_Parse_Events(t *testing.T) {
 
 	// Chat event
 	evt = result.Events[2]
-	assert.Equal(t, "chat", evt.Type)
+	assert.Equal(t, "customEvent", evt.Type)
 	assert.Equal(t, "Hello world", evt.Message)
 }
 
@@ -716,7 +716,7 @@ func TestParserV1_parseEvent_EdgeCases(t *testing.T) {
 	t.Run("non-combat event with message at index 4", func(t *testing.T) {
 		evt := p.parseEvent([]interface{}{
 			100.0,
-			"chat",
+			"customEvent", // an unknown type takes the generic path
 			5.0,           // sourceId
 			10.0,          // targetId
 			"Hello world", // message (not weapon since type is not killed/hit)

@@ -199,6 +199,10 @@ func runApp(d appDeps) error {
 		},
 	)
 
+	// Streamed recordings reach player search through the indexer; uploads
+	// through conversion or the stats computer below.
+	handlerOpts = append(handlerOpts, server.WithPlayerIndexer(worker))
+
 	if setting.Conversion.Enabled {
 		// Pass worker to handler for event-driven conversion on upload
 		handlerOpts = append(handlerOpts, server.WithConversionTrigger(worker))
@@ -234,6 +238,12 @@ func runApp(d appDeps) error {
 		go jm.Start(ctx)
 		handlerOpts = append(handlerOpts, server.WithMapTool(jm, tools, setting.Maps))
 	}
+
+	// Recordings stored before chat was masked are masked before they are
+	// served, and swept once in the background.
+	chatRedactor := server.NewChatRedactor(operation, setting.Data)
+	handlerOpts = append(handlerOpts, server.WithChatRedactor(chatRedactor))
+	go chatRedactor.Backfill(ctx)
 
 	server.NewHandler(s, operation, marker, ammo, setting, handlerOpts...)
 

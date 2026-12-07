@@ -651,6 +651,12 @@ func TestParamPath(t *testing.T) {
 			wantPath:  "",
 			wantError: true,
 		},
+		{
+			name:      "backslash blocked, which Windows splits a path at",
+			param:     "rec%5Cmanifest.pb",
+			wantPath:  "",
+			wantError: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -2082,9 +2088,10 @@ func TestSpaFileServer_FallsBackToIndex(t *testing.T) {
 func TestStoreOperation_DataDirWriteFailure(t *testing.T) {
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
-	// A directory where the upload's temp file belongs makes creating it fail
-	// on every OS, unlike permission bits.
-	require.NoError(t, os.MkdirAll(filepath.Join(dataDir, "test_readonly.json.gz.tmp"), 0755))
+	// A file where the upload staging area belongs makes creating it fail on
+	// every OS, unlike permission bits.
+	require.NoError(t, os.MkdirAll(dataDir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, uploadStagingDir), nil, 0644))
 
 	pathDB := filepath.Join(dir, "test.db")
 	repo, err := NewRepoOperation(pathDB)

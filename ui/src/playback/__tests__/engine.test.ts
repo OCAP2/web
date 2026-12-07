@@ -521,6 +521,21 @@ describe("PlaybackEngine", () => {
       expect(engine.eventManager.getAll()).toHaveLength(2);
     });
 
+    it("masks the admin password in #login chat commands", () => {
+      engine.loadRecording(makeManifest({
+        events: [
+          { frameNum: 1, type: "chat", channel: "Global", fromName: "Nosey", message: " #LOGIN synthetic-password" },
+          { frameNum: 2, type: "chat", channel: "Side", fromName: "Nosey", message: "moving up" },
+        ],
+      }), makeMockChunkManager());
+
+      const chat = engine.eventManager.getAll();
+      expect(chat).toHaveLength(2);
+      expect(chat[0]).toMatchObject({ type: "chat", channel: "Global", fromName: "Nosey", message: "#LOGIN ********" });
+      expect(chat[1]).toMatchObject({ type: "chat", message: "moving up" });
+      expect(JSON.stringify(chat)).not.toContain("synthetic-password");
+    });
+
     it("uses stamped TFAR settings and skips tfarSettings as a timeline event", () => {
       const manifest = makeManifest({
         radioPropagation: {

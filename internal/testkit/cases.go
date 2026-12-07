@@ -1,7 +1,7 @@
 package testkit
 
 // Bump this when case inputs or expected behavior change.
-const fixtureVersion = "ocap-local-v5"
+const fixtureVersion = "ocap-local-v13"
 
 type testStep struct {
 	target string
@@ -21,10 +21,10 @@ var cases = []testCase{
 		{"./internal/server", []string{"TestMigrationV16OperationsIndexes", "TestScanRejectsPartialResultsAfterIterationError"}},
 	}},
 	{"legacy-upload", "Recording replacement, failure without a row, and legacy playback", []testStep{
-		{"./internal/server", []string{"TestIntegration_UploadSameFilenameReplaces", "TestIntegration_FailedReuploadPreservesExisting", "TestIntegration_UploadWriteFailureLeavesNoRow", "TestIntegration_ServeLegacyRawJSONAsGz"}},
+		{"./internal/server", []string{"TestIntegration_UploadSameFilenameReplaces", "TestIntegration_FailedReuploadPreservesExisting", "TestIntegration_UploadWriteFailureLeavesNoRow", "TestIntegration_ServeLegacyRawJSONAsGz", "TestUploadIsPublishedAfterACheckRewritingTheRecordingItReplaces", "TestRecordingFilesChangeOnlyUnderTheCheckLock", "TestUploadCleanupPreservesNeighboringRecordings"}},
 	}},
-	{"route-access", "Registered recording routes grant viewer reads and deny admin writes", []testStep{
-		{"./internal/server", []string{"TestRecordingRouteAccess", "TestStoreOperation_WrongSecret", "TestHandleStream_WrongSecret"}},
+	{"route-access", "Registered recording routes grant viewer reads, deny admin writes, and expose paging to other origins", []testStep{
+		{"./internal/server", []string{"TestRecordingRouteAccess", "TestStoreOperation_WrongSecret", "TestHandleStream_WrongSecret", "TestRecordingListPagingHeadersAreExposedCrossOrigin"}},
 	}},
 	{"steam-boundary", "Verified identity, denied allowlist access, and optional profile failures", []testStep{
 		{"./internal/server", []string{"TestSteamCallback_MissingNonce", "TestSteamCallback_VerifyError", "TestSteamCallback_AllowlistMode_DeniedUser", "TestSteamCallback_AllowlistMode_DBErrorRedirectsToSteamError", "TestSteamCallback_AllowlistMode_AdminBypass", "TestSteamCallback_SteamAPIError", "TestSteamCallback_WithSteamAPIKey"}},
@@ -47,19 +47,22 @@ var cases = []testCase{
 		}},
 	}},
 	{"conversion-recovery", "Clean interrupted conversions without resetting stream-owned recordings", []testStep{
-		{"./internal/conversion", []string{"TestWorker_CleanupInterrupted", "TestWorker_CleanupInterrupted_RetryFailed", "TestWorker_CleanupInterrupted_LeavesStreaming", "TestConvertOperation_UpdateStorageFormatError", "TestNativeV2SurvivesLegacyConversionAndStatsBackfill"}},
-		{"./internal/server", []string{"TestRetryConversion", "TestRetryConversion_NotFailed", "TestHandlerAdmin_RetryV2AndDeleteLocked"}},
+		{"./internal/conversion", []string{"TestWorker_CleanupInterrupted", "TestWorker_CleanupInterrupted_RetryFailed", "TestWorker_CleanupInterrupted_LeavesStreaming", "TestConvertOperation_UpdateStorageFormatError", "TestNativeV2SurvivesLegacyConversionAndStatsBackfill", "TestUploadWithConverterPreservesNeighboringPlainJSON", "TestConvertOperation_RefusedOutputPathKeepsReadableJSON", "TestBackfillPlayerIndexFallsBackToPlainJSONForSteamUIDs"}},
+		{"./internal/server", []string{"TestRetryConversion", "TestRetryConversion_NotFailed", "TestHandlerAdmin_RetryV2AndDeleteLocked", "TestStalePlayerIndexJobWritesNothing", "TestDeleteRemovesTheRecordingAndItsIndexTogether"}},
 	}},
 	{"playback-delivery", "Negotiated recording artifacts and UI compatibility with stored formats", []testStep{
-		{"./internal/server", []string{"TestIntegration_ConversionAndStaticServing", "TestIntegration_PrecompressedArtifactServing"}},
-		{"./internal/storage", []string{"TestWriteArtifact_RemovesStaleSidecarsWhenPayloadShrinks"}},
-		{"./internal/ingestion", []string{"TestExportV2AsV1JSONMatchesSessionConversion", "TestExportV2AsV1JSONErrorsAndCancellation"}},
+		{"./internal/server", []string{"TestIntegration_ConversionAndStaticServing", "TestIntegration_PrecompressedArtifactServing", "TestStoredPasswordsNeverLeaveTheServer", "TestStaleSidecarAfterAFailedMaskIsNotServed", "TestReplacingUploadIsMaskedBeforeItIsPublished", "TestStagedUploadIsNeverServed", "TestStoredRecordingIsNotServedByAnotherName", "TestADamagedPartKeepsOnlyItselfFromBeingServed", "TestSidecarWithoutItsManifestIsNotServed", "TestCopiesNoCheckReadsAreNotServed", "TestFilesStoredUnderAnotherSpellingAreNotServed", "TestSidecarWrittenAfterTheCheckIsServedOnlyIfItMatches"}},
+		{"./internal/storage", []string{"TestWriteArtifact_RemovesStaleSidecarsWhenPayloadShrinks", "TestReplaceArtifactNeverLeavesOldSidecars", "TestConvertKeepsChat", "TestDecodesTo", "TestJSONEngineFallsBackFromBrokenGzipToPlainJSON"}},
+		{"./internal/ingestion", []string{"TestExportV2AsV1JSONMatchesSessionConversion", "TestExportV2AsV1JSONErrorsAndCancellation", "TestRedactStoredChatMasksV2ManifestAndCopy", "TestRedactStoredChatRewritesStaleSidecars", "TestRedactStoredChatStreamsLargeRecordings", "TestMaskJSONChatRefusesWhatIsNotJSON", "TestRedactStoredChatChecksSidecarsWithoutAManifest", "TestRedactJSONFileReadsToTheEnd"}},
 		{"ui", []string{
 			"src/data/decoders/__tests__/streamingV2Compatibility.test.ts",
 			"src/data/decoders/__tests__/protobufDecoder.test.ts",
 			"src/data/__tests__/chunkManager.test.ts",
 			"src/pages/recording-playback/__tests__/snapshotReplay.integration.test.ts",
 			"src/pages/recording-playback/__tests__/convertedCombat.integration.test.ts",
+			"src/pages/recording-playback/__tests__/convertedChat.integration.test.ts",
+			"src/pages/recording-playback/__tests__/loadRecording.test.ts",
+			"src/pages/recording-playback/__tests__/protobufFallback.integration.test.ts",
 			"src/pages/recording-playback/__tests__/transmissionSidecars.integration.test.tsx",
 			"src/playback/__tests__/wholeMissionAnalysis.test.ts",
 		}},

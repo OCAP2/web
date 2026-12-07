@@ -4,10 +4,13 @@ package conversion
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/OCAP2/web/internal/server"
@@ -26,6 +29,8 @@ type OperationRepo interface {
 	UpdateSchemaVersion(ctx context.Context, id int64, version uint32) error
 	UpdateChunkCount(ctx context.Context, id int64, count int) error
 	UpdateOperationStats(ctx context.Context, id int64, playerCount, killCount, playerKillCount int, sideComposition server.SideComposition) error
+	ReplaceOperationPlayers(ctx context.Context, id int64, players []server.OperationPlayer) error
+	SelectPlayerIndexBackfill(ctx context.Context) ([]server.Operation, error)
 }
 
 // Worker handles background conversion of JSON recordings to protobuf format
@@ -90,11 +95,13 @@ func (w *Worker) cleanupInterrupted(ctx context.Context) {
 			if m, err := w.engine.GetManifest(ctx, op.Filename); err == nil && m.Version >= 2 {
 				continue
 			}
-			// Remove partial output directory
+			// Remove partial output directory only when outputPath is actually
+			// a directory; a non-directory at that path may be a neighboring
+			// recording's plain .json file.
 			outputPath := filepath.Join(w.dataDir, op.Filename)
-			if err := os.RemoveAll(outputPath); err != nil && !os.IsNotExist(err) {
+			if removed, err := removeOutputDir(outputPath); err != nil {
 				slog.Warn("failed to remove partial conversion", "path", outputPath, "error", err)
-			} else if err == nil {
+			} else if removed {
 				slog.Info("removed partial conversion", "path", outputPath)
 			}
 		}
@@ -113,6 +120,24 @@ func (w *Worker) cleanupInterrupted(ctx context.Context) {
 			slog.Info("reset failed conversions for retry", "count", count)
 		}
 	}
+}
+
+// removeOutputDir removes path only when it is a directory, returning whether
+// a directory existed at path and any error stating or removing it. Missing
+// paths and non-directories (such as a neighboring recording's plain .json
+// file) are left untouched.
+func removeOutputDir(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !info.IsDir() {
+		return false, nil
+	}
+	return true, os.RemoveAll(path)
 }
 
 // Start begins the background conversion loop
@@ -190,6 +215,9 @@ func (w *Worker) convertOperation(ctx context.Context, op server.Operation) erro
 
 	// Run conversion using the storage engine
 	if err := w.engine.Convert(ctx, jsonPath, outputPath); err != nil {
+		if errors.Is(err, storage.ErrOutputNotDirectory) {
+			return w.keepAsJSON(ctx, op, err)
+		}
 		return fmt.Errorf("conversion failed: %w", err)
 	}
 
@@ -212,6 +240,11 @@ func (w *Worker) convertOperation(ctx context.Context, op server.Operation) erro
 		if err := w.repo.UpdateOperationStats(ctx, op.ID, playerCount, killCount, playerKillCount, sides); err != nil {
 			slog.Warn("failed to update operation stats", "error", err)
 		}
+		// The v1 protobuf manifest has no Steam UIDs, so players are indexed
+		// from the JSON source instead.
+		if err := w.IndexPlayersFor(ctx, op.ID, op.Filename); err != nil {
+			slog.Warn("failed to index operation players", "error", err)
+		}
 	}
 
 	// Update database format
@@ -223,6 +256,29 @@ func (w *Worker) convertOperation(ctx context.Context, op server.Operation) erro
 	}
 
 	slog.Info("conversion completed", "operation_id", op.ID, "filename", op.Filename)
+	return nil
+}
+
+// keepAsJSON finishes an operation whose conversion was refused because a
+// neighboring recording's regular file holds its protobuf output path.
+// Conversion is optional: the recording list only launches completed rows, so
+// a JSON copy that reads to the end is listed as completed, as with conversion
+// switched off. Only a copy that cannot be read leaves the operation failed.
+func (w *Worker) keepAsJSON(ctx context.Context, op server.Operation, refused error) error {
+	manifest, err := storage.NewJSONEngine(w.dataDir).StreamManifest(ctx, op.Filename)
+	if err != nil {
+		return fmt.Errorf("conversion refused (%w) and JSON copy unreadable: %w", refused, err)
+	}
+	slog.Warn("conversion refused, recording kept as JSON", "operation_id", op.ID, "filename", op.Filename, "reason", refused)
+	if err := w.repo.UpdateStorageFormat(ctx, op.ID, "json"); err != nil {
+		return fmt.Errorf("update storage format: %w", err)
+	}
+	if err := w.storeStats(ctx, op.ID, manifest); err != nil {
+		slog.Warn("failed to store stats for JSON recording", "operation_id", op.ID, "error", err)
+	}
+	if err := w.repo.UpdateConversionStatus(ctx, op.ID, server.ConversionStatusCompleted); err != nil {
+		return fmt.Errorf("update status to completed: %w", err)
+	}
 	return nil
 }
 
@@ -323,36 +379,231 @@ func computeStats(manifest *storage.Manifest) (playerCount, killCount, playerKil
 	return
 }
 
-// ComputeStatsFor derives and stores the dashboard stats for one operation
-// without converting it.
-//
-// The stats are read out of the manifest and have nothing to do with the
-// protobuf format, so this deliberately works on an unconverted recording too:
-// the protobuf engine is tried first and a plain `.json.gz` falls back to the
-// JSON engine. That is what lets a deployment with conversion switched off still
-// show force composition and kill counts.
-func (w *Worker) ComputeStatsFor(ctx context.Context, id int64, filename string) error {
-	manifest, err := w.engine.GetManifest(ctx, filename)
-	if err != nil {
-		jsonEngine := storage.NewJSONEngine(w.dataDir)
-		manifest, err = jsonEngine.GetManifest(ctx, filename)
-		if err != nil {
-			return fmt.Errorf("read manifest for stats: %w", err)
+// computePlayers derives each player's part in a recording from its manifest.
+// A player is their Steam UID when the recording has one and their name
+// otherwise (see server.PlayerKey), one player across respawns; side, role and
+// group come from their first unit, and every other name they used is kept,
+// on a unit, a Zeus slot or a connection. Kills count like the playback stats tab:
+// a team kill is also a kill, a vehicle kill is not, and a suicide is a death
+// but no kill. Zeus operators take part on the VIRTUAL side.
+func computePlayers(manifest *storage.Manifest) []server.OperationPlayer {
+	var players []*server.OperationPlayer
+	byKey := make(map[string]*server.OperationPlayer)
+	player := func(uid, name, side, role, group string) *server.OperationPlayer {
+		key := server.PlayerKey(uid, name)
+		p := byKey[key]
+		if p == nil {
+			p = &server.OperationPlayer{UID: uid, Name: strings.TrimSpace(name), Side: side, Role: role, Group: group}
+			byKey[key] = p
+			players = append(players, p)
+		} else {
+			p.AddName(name)
+		}
+		return p
+	}
+
+	// Player units, connections and Zeus slots each may carry the Steam UID.
+	// A name seen with a single UID anywhere in the recording takes it, so a
+	// unit or Zeus slot recorded without one still joins its player. A name
+	// two UIDs share stays ambiguous and is kept by name.
+	uids := make(map[string]string)
+	ambiguous := make(map[string]bool)
+	learn := func(name, uid string) {
+		key, uid := server.NameKey(name), strings.TrimSpace(uid)
+		if key == "" || uid == "" {
+			return
+		}
+		if known, ok := uids[key]; ok && known != uid {
+			ambiguous[key] = true
+		}
+		uids[key] = uid
+	}
+	uidOf := func(name, uid string) string {
+		if uid = strings.TrimSpace(uid); uid != "" {
+			return uid
+		}
+		key := server.NameKey(name)
+		if ambiguous[key] {
+			return ""
+		}
+		return uids[key]
+	}
+
+	type zeusSlot struct{ name, uid string }
+	var zeus []zeusSlot
+	for _, ent := range manifest.Entities {
+		if ent.Type == "unit" && ent.IsPlayer {
+			learn(ent.Name, ent.PlayerUID)
+		}
+	}
+	for _, evt := range manifest.Events {
+		switch evt.Type {
+		case "connected", "disconnected":
+			learn(evt.Message, evt.PlayerUID)
+		case "zeusEntity":
+			var payload struct {
+				Name      string `json:"name"`
+				PlayerUID string `json:"playerUid"`
+			}
+			if json.Unmarshal([]byte(evt.Message), &payload) == nil && server.NameKey(payload.Name) != "" {
+				learn(payload.Name, payload.PlayerUID)
+				zeus = append(zeus, zeusSlot{payload.Name, payload.PlayerUID})
+			}
 		}
 	}
 
+	owner := make(map[uint32]*server.OperationPlayer) // player unit id -> player
+	unitSide := make(map[uint32]string)
+	vehicles := make(map[uint32]bool)
+	for _, ent := range manifest.Entities {
+		if ent.Type != "unit" {
+			vehicles[ent.ID] = true
+			continue
+		}
+		unitSide[ent.ID] = ent.Side
+		if ent.IsPlayer && server.NameKey(ent.Name) != "" {
+			owner[ent.ID] = player(uidOf(ent.Name, ent.PlayerUID), ent.Name, ent.Side, ent.Role, ent.Group)
+		}
+	}
+	for _, slot := range zeus {
+		player(uidOf(slot.name, slot.uid), slot.name, "VIRTUAL", "Zeus", "")
+	}
+	// A connection can carry another name of a player who took part. It adds
+	// that name, but takes no part on its own: a connection alone is an
+	// observer, or someone who left before taking a slot.
+	for _, evt := range manifest.Events {
+		if evt.Type == "connected" || evt.Type == "disconnected" {
+			if p := byKey[server.PlayerKey(uidOf(evt.Message, evt.PlayerUID), evt.Message)]; p != nil {
+				p.AddName(evt.Message)
+			}
+		}
+	}
+
+	for _, evt := range manifest.Events {
+		switch evt.Type {
+		case "killed":
+			if victim := owner[evt.TargetID]; victim != nil {
+				victim.Deaths++
+			}
+			killer := owner[evt.SourceID]
+			if killer == nil || evt.SourceID == evt.TargetID {
+				continue
+			}
+			if vehicles[evt.TargetID] {
+				killer.VehicleKills++
+			} else if victimSide, ok := unitSide[evt.TargetID]; ok {
+				killer.Kills++
+				if victimSide != "" && victimSide == unitSide[evt.SourceID] {
+					killer.TeamKills++
+				}
+			}
+		}
+	}
+
+	result := make([]server.OperationPlayer, len(players))
+	for i, p := range players {
+		result[i] = *p
+	}
+	return result
+}
+
+// readManifest reads an operation's manifest for stats and the player index.
+// A native v2 manifest has everything. A v1 recording is streamed from its
+// JSON whenever that is still there, converted or not: the converted v1
+// protobuf manifest has no Steam UIDs, and streaming keeps a large recording
+// out of memory. Without the JSON the v1 protobuf manifest still serves, with
+// players identified by name.
+func (w *Worker) readManifest(ctx context.Context, filename string) (*storage.Manifest, error) {
+	manifest, err := w.engine.GetManifest(ctx, filename)
+	if err == nil && manifest.Version >= 2 {
+		return manifest, nil
+	}
+	streamed, jsonErr := storage.NewJSONEngine(w.dataDir).StreamManifest(ctx, filename)
+	if jsonErr == nil {
+		return streamed, nil
+	}
+	if err != nil {
+		return nil, jsonErr
+	}
+	return manifest, nil
+}
+
+// ComputeStatsFor derives and stores the dashboard stats and the player index
+// for one operation without converting it.
+//
+// Both are read out of the manifest and have nothing to do with the protobuf
+// format, so this deliberately works on an unconverted recording too. That is
+// what lets a deployment with conversion switched off still show force
+// composition, kill counts and player profiles.
+func (w *Worker) ComputeStatsFor(ctx context.Context, id int64, filename string) error {
+	manifest, err := w.readManifest(ctx, filename)
+	if err != nil {
+		return fmt.Errorf("read manifest for stats: %w", err)
+	}
+	return w.storeStats(ctx, id, manifest)
+}
+
+// storeStats stores the dashboard stats and the player index derived from
+// manifest.
+func (w *Worker) storeStats(ctx context.Context, id int64, manifest *storage.Manifest) error {
 	playerCount, killCount, playerKillCount, sides := computeStats(manifest)
 	if err := w.repo.UpdateOperationStats(ctx, id, playerCount, killCount, playerKillCount, sides); err != nil {
 		return fmt.Errorf("store stats: %w", err)
 	}
+	if err := w.repo.ReplaceOperationPlayers(ctx, id, computePlayers(manifest)); err != nil {
+		return fmt.Errorf("index players: %w", err)
+	}
 	return nil
 }
 
-// BackfillStats populates stats for completed operations that don't have them
-// yet. Exported because it has to run whether or not conversion is enabled --
-// with conversion off it is the only thing that ever fills in stats for
-// recordings uploaded before the fix that added the upload-time path.
+// IndexPlayersFor indexes the players of one operation for player search and
+// profiles.
+func (w *Worker) IndexPlayersFor(ctx context.Context, id int64, filename string) error {
+	manifest, err := w.readManifest(ctx, filename)
+	if err != nil {
+		return fmt.Errorf("read manifest for players: %w", err)
+	}
+	if err := w.repo.ReplaceOperationPlayers(ctx, id, computePlayers(manifest)); err != nil {
+		return fmt.Errorf("index players: %w", err)
+	}
+	return nil
+}
+
+// backfillPlayerIndex indexes the players of completed operations stored
+// before the player index existed or by an older revision of it.
+func (w *Worker) backfillPlayerIndex(ctx context.Context) {
+	ops, err := w.repo.SelectPlayerIndexBackfill(ctx)
+	if err != nil {
+		slog.Error("failed to select operations for player index backfill", "error", err)
+		return
+	}
+	indexed := 0
+	for _, op := range ops {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := w.IndexPlayersFor(ctx, op.ID, op.Filename); err != nil {
+			slog.Debug("skipping player index backfill", "operation_id", op.ID, "error", err)
+			continue
+		}
+		indexed++
+	}
+	if indexed > 0 {
+		slog.Info("player index backfill completed", "indexed", indexed, "total", len(ops))
+	}
+}
+
+// BackfillStats populates stats and the player index for completed operations
+// that don't have them yet. Exported because it has to run whether or not
+// conversion is enabled -- with conversion off it is the only thing that ever
+// fills in stats for recordings uploaded before the fix that added the
+// upload-time path. Stats go first: computing them indexes players too.
 func (w *Worker) BackfillStats(ctx context.Context) {
+	w.backfillStats(ctx)
+	w.backfillPlayerIndex(ctx)
+}
+
+func (w *Worker) backfillStats(ctx context.Context) {
 	ops, err := w.repo.SelectStatsBackfill(ctx)
 	if err != nil {
 		slog.Error("failed to select operations for stats backfill", "error", err)

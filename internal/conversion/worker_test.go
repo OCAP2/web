@@ -1,9 +1,15 @@
 package conversion
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,7 +19,9 @@ import (
 	"github.com/OCAP2/web/internal/server"
 	"github.com/OCAP2/web/internal/storage"
 	"github.com/OCAP2/web/internal/testfs"
+	"github.com/go-fuego/fuego"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // mockRepo implements OperationRepo for testing
@@ -26,6 +34,7 @@ type mockRepo struct {
 	chunkCount    map[int64]int
 	byStatus      map[string][]server.Operation
 	stats         map[int64][3]string // playerCount, killCount, sideComposition
+	players       map[int64][]server.OperationPlayer
 }
 
 func newMockRepo() *mockRepo {
@@ -38,6 +47,7 @@ func newMockRepo() *mockRepo {
 		chunkCount:    make(map[int64]int),
 		byStatus:      make(map[string][]server.Operation),
 		stats:         make(map[int64][3]string),
+		players:       make(map[int64][]server.OperationPlayer),
 	}
 }
 
@@ -83,6 +93,15 @@ func (m *mockRepo) UpdateOperationStats(ctx context.Context, id int64, playerCou
 }
 
 func (m *mockRepo) SelectStatsBackfill(ctx context.Context) ([]server.Operation, error) {
+	return nil, nil
+}
+
+func (m *mockRepo) ReplaceOperationPlayers(ctx context.Context, id int64, players []server.OperationPlayer) error {
+	m.players[id] = players
+	return nil
+}
+
+func (m *mockRepo) SelectPlayerIndexBackfill(ctx context.Context) ([]server.Operation, error) {
 	return nil, nil
 }
 
@@ -420,6 +439,7 @@ type errorMockRepo struct {
 	updateDurationErr        error
 	updateChunkCountErr      error
 	updateOperationStatsErr  error
+	replacePlayersErr        error
 	statsBackfill            []server.Operation
 	failStatusUpdateOnID     int64  // only fail for this ID
 	failStatusUpdateAfter    string // only fail when setting this status
@@ -501,6 +521,14 @@ func (m *errorMockRepo) UpdateOperationStats(ctx context.Context, id int64, play
 
 func (m *errorMockRepo) SelectStatsBackfill(ctx context.Context) ([]server.Operation, error) {
 	return m.statsBackfill, nil
+}
+
+func (m *errorMockRepo) ReplaceOperationPlayers(ctx context.Context, id int64, players []server.OperationPlayer) error {
+	return m.replacePlayersErr
+}
+
+func (m *errorMockRepo) SelectPlayerIndexBackfill(ctx context.Context) ([]server.Operation, error) {
+	return nil, nil
 }
 
 func (m *errorMockRepo) ResetConversionStatus(ctx context.Context, fromStatus, toStatus string) (int64, error) {
@@ -1374,4 +1402,217 @@ func TestWorker_BackfillStats_CancelledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	w.BackfillStats(ctx)
+}
+
+// Uploading a recording keyed "debrief.json" with conversion enabled must not
+// let the converter (or interrupted-conversion cleanup) overwrite a neighboring
+// recording's plain "debrief.json" file. Conversion refuses the collision and
+// the upload is listed as a completed JSON recording, which the recording list
+// launches, with its stats and players read from that JSON.
+func TestUploadWithConverterPreservesNeighboringPlainJSON(t *testing.T) {
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	require.NoError(t, os.MkdirAll(dataDir, 0o755))
+	for _, sub := range []string{"markers", "ammo"} {
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, sub), 0o755))
+	}
+
+	repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+	repoMarker, err := server.NewRepoMarker(filepath.Join(dir, "markers"))
+	require.NoError(t, err)
+	repoAmmo, err := server.NewRepoAmmo(filepath.Join(dir, "ammo"))
+	require.NoError(t, err)
+
+	worker := NewWorker(repo, Config{DataDir: dataDir, ChunkSize: 300})
+	const secret = "synthetic-test-secret"
+	setting := server.Setting{
+		PrefixURL: "/ocap",
+		Secret:    secret,
+		Data:      dataDir,
+		Auth:      server.Auth{Mode: "password", SessionTTL: time.Hour},
+	}
+	srv := fuego.NewServer(fuego.WithoutStartupMessages(), fuego.WithoutAutoGroupTags(), fuego.WithSecurity(server.OpenAPISecuritySchemes))
+	server.NewHandler(srv, repo, repoMarker, repoAmmo, setting, server.WithConversionTrigger(worker))
+
+	viewer, err := server.NewJWTManager(secret, time.Hour).Create("synthetic-viewer", server.WithRole("viewer"))
+	require.NoError(t, err)
+	getData := func(p string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		req.Header.Set("Authorization", "Bearer "+viewer)
+		rec := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Neighboring recording "debrief" whose only copy is a plain debrief.json.
+	neighborPlain := filepath.Join(dataDir, "debrief.json")
+	require.NoError(t, os.WriteFile(neighborPlain, []byte(`{"missionName":"Neighbor Plain","events":[]}`), 0o644))
+	require.NoError(t, repo.Store(t.Context(), &server.Operation{
+		WorldName: "altis", MissionName: "Neighbor Plain", Filename: "debrief",
+		Date: "2026-01-01", StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted,
+	}))
+
+	before := getData("/ocap/data/debrief.json")
+	require.Equal(t, http.StatusOK, before.Code)
+	assert.Contains(t, before.Body.String(), "Neighbor Plain")
+
+	// Upload a separate recording whose normalized key is "debrief.json".
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	for k, v := range map[string]string{
+		"secret": secret, "filename": "debrief.json.json", "worldName": "altis",
+		"missionName": "DotJSON Upload", "missionDuration": "60",
+	} {
+		require.NoError(t, form.WriteField(k, v))
+	}
+	part, err := form.CreateFormFile("file", "debrief.json.json")
+	require.NoError(t, err)
+	_, err = part.Write([]byte(uidRecording))
+	require.NoError(t, err)
+	require.NoError(t, form.Close())
+
+	uploadReq := httptest.NewRequest(http.MethodPost, "/ocap/api/v1/operations/add", &body)
+	uploadReq.Header.Set("Content-Type", form.FormDataContentType())
+	uploadRec := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(uploadRec, uploadReq)
+	require.Equal(t, http.StatusOK, uploadRec.Code)
+
+	// The recording list launches only completed rows. Wait for the async
+	// converter to refuse the collision and keep the upload as JSON.
+	listed := func() server.Operation {
+		t.Helper()
+		var ops []server.Operation
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			rec := getData("/ocap/api/v1/operations")
+			if !assert.Equal(c, http.StatusOK, rec.Code) {
+				return
+			}
+			ops = nil
+			if !assert.NoError(c, json.Unmarshal(rec.Body.Bytes(), &ops)) {
+				return
+			}
+			for _, op := range ops {
+				if op.Filename == "debrief.json" {
+					assert.Equal(c, server.ConversionStatusCompleted, op.ConversionStatus)
+					return
+				}
+			}
+			assert.Fail(c, "uploaded recording is not listed")
+		}, 5*time.Second, 10*time.Millisecond)
+		for _, op := range ops {
+			if op.Filename == "debrief.json" {
+				return op
+			}
+		}
+		return server.Operation{}
+	}
+	dotJSONOp := listed()
+	assert.Equal(t, "DotJSON Upload", dotJSONOp.MissionName)
+	assert.Equal(t, "json", dotJSONOp.StorageFormat, "the list must launch the upload from its JSON")
+	assert.Equal(t, 2, dotJSONOp.PlayerCount, "stats must be read from the kept JSON")
+	profile, err := repo.GetPlayerProfile(t.Context(), "76561190000000001", "")
+	require.NoError(t, err)
+	assert.Equal(t, "Nosey", profile.Name, "players must be indexed from the kept JSON")
+
+	info, err := os.Lstat(neighborPlain)
+	require.NoError(t, err)
+	assert.True(t, info.Mode().IsRegular(), "neighboring plain .json must remain a regular file")
+
+	after := getData("/ocap/data/debrief.json")
+	require.Equal(t, http.StatusOK, after.Code, "neighboring plain .json must survive triggered conversion")
+	assert.Contains(t, after.Body.String(), "Neighbor Plain")
+
+	gotUpload := getData("/ocap/data/debrief.json.json.gz")
+	require.Equal(t, http.StatusOK, gotUpload.Code, "uploaded recording must remain playable as JSON")
+	gr, err := gzip.NewReader(bytes.NewReader(gotUpload.Body.Bytes()))
+	require.NoError(t, err)
+	rawUpload, err := io.ReadAll(gr)
+	require.NoError(t, err)
+	require.NoError(t, gr.Close())
+	assert.Contains(t, string(rawUpload), "Synthetic UIDs")
+
+	// Interrupted-conversion cleanup must also leave the regular file untouched,
+	// and the conversion it requeues must end with the upload listed as ready.
+	require.NoError(t, repo.UpdateConversionStatus(t.Context(), dotJSONOp.ID, server.ConversionStatusConverting))
+	worker.cleanupInterrupted(t.Context())
+
+	afterCleanup := getData("/ocap/data/debrief.json")
+	require.Equal(t, http.StatusOK, afterCleanup.Code, "neighboring plain .json must survive interrupted-conversion cleanup")
+	assert.Contains(t, afterCleanup.Body.String(), "Neighbor Plain")
+
+	worker.processOnce(t.Context())
+	requeued := listed()
+	assert.Equal(t, "json", requeued.StorageFormat)
+	afterRetry := getData("/ocap/data/debrief.json")
+	require.Equal(t, http.StatusOK, afterRetry.Code, "neighboring plain .json must survive the requeued conversion")
+	assert.Contains(t, afterRetry.Body.String(), "Neighbor Plain")
+}
+
+// A refused conversion keeps the recording as JSON only when that JSON reads
+// to the end; the bookkeeping around it fails or warns like a conversion.
+func TestConvertOperation_RefusedOutputPathKeepsReadableJSON(t *testing.T) {
+	setup := func(t *testing.T, recording string) string {
+		t.Helper()
+		dir := t.TempDir()
+		writeRecording(t, dir, "debrief.json", recording)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "debrief.json"), []byte(`{"keep":true}`), 0o644))
+		return dir
+	}
+	assertNeighborKept := func(t *testing.T, dir string) {
+		t.Helper()
+		kept, err := os.ReadFile(filepath.Join(dir, "debrief.json"))
+		require.NoError(t, err)
+		assert.Equal(t, `{"keep":true}`, string(kept))
+	}
+	op := server.Operation{ID: 1, Filename: "debrief.json"}
+
+	t.Run("kept as completed JSON", func(t *testing.T) {
+		dir := setup(t, uidRecording)
+		repo := newMockRepo()
+		repo.format[1] = "protobuf"
+		require.NoError(t, NewWorker(repo, Config{DataDir: dir}).convertOperation(t.Context(), op))
+		assert.Equal(t, server.ConversionStatusCompleted, repo.status[1])
+		assert.Equal(t, "json", repo.format[1])
+		assert.Equal(t, "2", repo.stats[1][0])
+		assertNeighborKept(t, dir)
+	})
+
+	t.Run("unreadable JSON fails", func(t *testing.T) {
+		dir := setup(t, `{"worldName":"altis","entities":[`)
+		repo := newMockRepo()
+		w := NewWorker(repo, Config{DataDir: dir})
+		repo.pending = []server.Operation{op}
+		w.processOnce(t.Context())
+		assert.Equal(t, server.ConversionStatusFailed, repo.status[1])
+		err := w.convertOperation(t.Context(), op)
+		assert.ErrorIs(t, err, storage.ErrOutputNotDirectory)
+		assert.ErrorContains(t, err, "JSON copy unreadable")
+		assertNeighborKept(t, dir)
+	})
+
+	t.Run("storage format error", func(t *testing.T) {
+		repo := newErrorMockRepo()
+		repo.updateFormatErr = fmt.Errorf("format boom")
+		err := NewWorker(repo, Config{DataDir: setup(t, uidRecording)}).convertOperation(t.Context(), op)
+		assert.ErrorContains(t, err, "update storage format: format boom")
+		assert.Equal(t, server.ConversionStatusConverting, repo.status[1])
+	})
+
+	t.Run("stats error only warns", func(t *testing.T) {
+		repo := newErrorMockRepo()
+		repo.updateOperationStatsErr = fmt.Errorf("stats boom")
+		require.NoError(t, NewWorker(repo, Config{DataDir: setup(t, uidRecording)}).convertOperation(t.Context(), op))
+		assert.Equal(t, server.ConversionStatusCompleted, repo.status[1])
+		assert.Equal(t, "json", repo.format[1])
+	})
+
+	t.Run("completed status error", func(t *testing.T) {
+		repo := newErrorMockRepo()
+		repo.updateStatusErr = fmt.Errorf("status boom")
+		repo.failStatusUpdateAfter = server.ConversionStatusCompleted
+		err := NewWorker(repo, Config{DataDir: setup(t, uidRecording)}).convertOperation(t.Context(), op)
+		assert.ErrorContains(t, err, "update status to completed: status boom")
+	})
 }
