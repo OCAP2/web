@@ -89,6 +89,28 @@ func TestGetManifestV2_HeaderAndEntities(t *testing.T) {
 	assert.Equal(t, uint32(120), vehicle.EndFrame)
 }
 
+func TestGetManifestV2_PlayerShotsAndProjectileEvents(t *testing.T) {
+	dir := t.TempDir()
+	engine := writeV2Manifest(t, dir, "rec", &pbv2.Manifest{
+		Version:  2,
+		Soldiers: []*pbv2.SoldierDef{{Id: 7, IsPlayer: true, FramesFired: []*pbv2.FiredFrame{{FrameNum: 2}, {FrameNum: 5}}}},
+		Events: []*pbv2.Event{
+			{FrameNum: 6, Event: &pbv2.Event_Projectile{Projectile: &pbv2.ProjectileEvent{FirerId: 7}}},
+			{FrameNum: 7, Event: &pbv2.Event_Hit{Hit: &pbv2.HitEvent{ShooterSoldierId: 7, VictimSoldierId: 8}}},
+		},
+	})
+
+	m := getV2(t, engine, "rec")
+
+	require.Len(t, m.Entities, 1)
+	assert.True(t, m.Entities[0].HasFramesFired)
+	assert.Len(t, m.Entities[0].FramesFired, 2)
+	require.Len(t, m.Events, 2)
+	assert.Equal(t, "projectile", m.Events[0].Type)
+	assert.Equal(t, uint32(7), m.Events[0].SourceID)
+	assert.Equal(t, "hit", m.Events[1].Type, "a hit must remain separate from observed shots")
+}
+
 // A frame count of zero means no frames were captured. It must not be
 // decremented, or the unsigned subtraction wraps to a huge end frame and
 // playback probes chunks that do not exist.
@@ -141,14 +163,14 @@ func TestGetManifestV2_Events(t *testing.T) {
 		FrameCount: 100,
 		Events: []*pbv2.Event{
 			{FrameNum: 1, Event: &pbv2.Event_Kill{Kill: &pbv2.KillEvent{
-				KillerSoldierId: 1, VictimSoldierId: 2, EventText: "M16A4", Distance: 210.5,
+				KillerSoldierId: 1, VictimSoldierId: 2, WeaponName: "M16A4", EventText: "Player 1 killed Player 2", Distance: 210.5,
 			}}},
 			{FrameNum: 2, Event: &pbv2.Event_Kill{Kill: &pbv2.KillEvent{
 				KillerSoldierId: 1, KillerVehicleId: 9, KillerIsVehicle: true,
 				VictimSoldierId: 2, VictimVehicleId: 8, VictimIsVehicle: true, EventText: "RAM",
 			}}},
 			{FrameNum: 3, Event: &pbv2.Event_Hit{Hit: &pbv2.HitEvent{
-				ShooterSoldierId: 3, VictimSoldierId: 4, EventText: "MXM", Distance: 44,
+				ShooterSoldierId: 3, VictimSoldierId: 4, WeaponName: " MXM ", Distance: 44,
 			}}},
 			{FrameNum: 4, Event: &pbv2.Event_Hit{Hit: &pbv2.HitEvent{
 				ShooterSoldierId: 3, ShooterVehicleId: 11, ShooterIsVehicle: true,

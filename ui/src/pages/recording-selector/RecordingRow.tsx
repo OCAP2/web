@@ -48,6 +48,9 @@ export function RecordingRow(props: {
             <Show when={props.worldDisplayName && props.worldDisplayName !== props.rec.worldName}>
               <span class={styles.rowMapSystemName}>{props.rec.worldName}</span>
             </Show>
+            <Show when={props.rec.missionAuthor}>
+              {(author) => <span class={styles.rowMissionAuthor}> · {author()}</span>}
+            </Show>
           </div>
         </div>
       </div>

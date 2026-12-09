@@ -46,27 +46,30 @@ func (e *ProtobufEngine) GetManifest(ctx context.Context, filename string) (*Man
 
 	// Convert protobuf to storage types
 	manifest := &Manifest{
-		Version:        pbManifest.Version,
-		WorldName:      pbManifest.WorldName,
-		MissionName:    pbManifest.MissionName,
-		EndFrame:       pbManifest.EndFrame,
-		ChunkSize:      pbManifest.ChunkSize,
-		CaptureDelayMs: pbManifest.CaptureDelayMs,
-		ChunkCount:     pbManifest.ChunkCount,
+		Version:         pbManifest.Version,
+		WorldName:       pbManifest.WorldName,
+		MissionName:     pbManifest.MissionName,
+		EndFrame:        pbManifest.EndFrame,
+		ChunkSize:       pbManifest.ChunkSize,
+		CaptureDelayMs:  pbManifest.CaptureDelayMs,
+		ChunkCount:      pbManifest.ChunkCount,
+		SnapshotUnitIDs: pbManifest.SnapshotUnitIds,
 	}
 
 	for _, ent := range pbManifest.Entities {
 		manifest.Entities = append(manifest.Entities, EntityDef{
-			ID:           ent.Id,
-			Type:         entityTypeToString(ent.Type),
-			Name:         ent.Name,
-			Side:         sideToString(ent.Side),
-			Group:        ent.GroupName,
-			Role:         ent.Role,
-			StartFrame:   ent.StartFrame,
-			EndFrame:     ent.EndFrame,
-			IsPlayer:     ent.IsPlayer,
-			VehicleClass: ent.VehicleClass,
+			ID:             ent.Id,
+			Type:           entityTypeToString(ent.Type),
+			Name:           ent.Name,
+			Side:           sideToString(ent.Side),
+			Group:          ent.GroupName,
+			Role:           ent.Role,
+			StartFrame:     ent.StartFrame,
+			EndFrame:       ent.EndFrame,
+			IsPlayer:       ent.IsPlayer,
+			VehicleClass:   ent.VehicleClass,
+			FramesFired:    firedFramesV1(ent.FramesFired),
+			HasFramesFired: len(ent.FramesFired) > 0,
 		})
 	}
 
@@ -88,6 +91,20 @@ func (e *ProtobufEngine) GetManifest(ctx context.Context, filename string) (*Man
 	}
 
 	return manifest, nil
+}
+
+func firedFramesV1(frames []*pbv1.FiredFrame) []FiredFrame {
+	if len(frames) == 0 {
+		return nil
+	}
+	result := make([]FiredFrame, 0, len(frames))
+	for _, frame := range frames {
+		if frame == nil {
+			continue
+		}
+		result = append(result, FiredFrame{FrameNum: frame.FrameNum, PosX: frame.PosX, PosY: frame.PosY, PosZ: frame.PosZ})
+	}
+	return result
 }
 
 // ManifestVersion returns the schema version a protobuf manifest declares, 1

@@ -1,4 +1,5 @@
 import { Show, For, createSignal, createEffect, on } from "solid-js";
+import { A } from "@solidjs/router";
 import type { Recording } from "../../data/types";
 import { useI18n } from "../../hooks/useLocale";
 import { C, SIDE_COLORS, SIDE_HEX } from "./constants";
@@ -81,6 +82,9 @@ export function DetailSidebar(props: {
             </Show>
             <StatusBadge status={status().key} />
           </div>
+          <Show when={props.rec.missionAuthor}>
+            {(author) => <p class={styles.sidebarAuthor}>{t("statistics_mission_author")} · {author()}</p>}
+          </Show>
         </div>
 
         {/* Stats Grid */}
@@ -224,6 +228,12 @@ export function DetailSidebar(props: {
             <PlayIcon /> {t("open_recording")}
           </Show>
         </button>
+        <A
+          class={styles.sidebarStatsLink}
+          href={`/statistics?mission=${encodeURIComponent(props.rec.id)}`}
+        >
+          {t("dashboard_mission_statistics")}
+        </A>
       </div>
     </div>
   );

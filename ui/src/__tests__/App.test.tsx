@@ -3,6 +3,7 @@ import { render, cleanup } from "@solidjs/testing-library";
 import { Router, Route } from "@solidjs/router";
 import { App } from "../App";
 import { RecordingSelector } from "../pages/recording-selector";
+import { DashboardLayout } from "../pages/recording-selector/DashboardLayout";
 
 // Mock LeafletRenderer to avoid Leaflet in jsdom
 vi.mock("../renderers/leaflet/leafletRenderer", () => ({
@@ -39,7 +40,9 @@ describe("App", () => {
   it("renders without crashing", () => {
     const { container } = render(() => (
       <Router root={App}>
-        <Route path="/" component={RecordingSelector} />
+        <Route path="/" component={DashboardLayout}>
+          <Route path="/" component={RecordingSelector} />
+        </Route>
       </Router>
     ));
     expect(container).toBeDefined();
@@ -48,7 +51,9 @@ describe("App", () => {
   it("renders the recording selector on /", () => {
     const { getByTestId } = render(() => (
       <Router root={App}>
-        <Route path="/" component={RecordingSelector} />
+        <Route path="/" component={DashboardLayout}>
+          <Route path="/" component={RecordingSelector} />
+        </Route>
       </Router>
     ));
     expect(getByTestId("recording-selector")).toBeDefined();

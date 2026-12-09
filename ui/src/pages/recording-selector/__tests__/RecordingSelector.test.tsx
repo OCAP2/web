@@ -6,6 +6,7 @@ import { CustomizeProvider } from "../../../hooks/useCustomize";
 import { AuthProvider } from "../../../hooks/useAuth";
 import { setAuthToken } from "../../../data/apiClient";
 import { RecordingSelector } from "..";
+import { DashboardLayout } from "../DashboardLayout";
 import { SEARCH_DEBOUNCE_MS } from "../RecordingSelector";
 import type { PlayerSummary, Recording } from "../../../data/types";
 
@@ -186,9 +187,12 @@ function PlayersStub() {
 function renderPage() {
   return render(() => (
     <Router root={(p) => <I18nProvider locale="en"><CustomizeProvider><AuthProvider>{p.children}</AuthProvider></CustomizeProvider></I18nProvider>}>
-      <Route path="/" component={RecordingSelector} />
+      <Route path="/" component={DashboardLayout}>
+        <Route path="/" component={RecordingSelector} />
+        <Route path="/players" component={PlayersStub} />
+        <Route path="/statistics" component={() => <div data-testid="statistics-stub" />} />
+      </Route>
       <Route path="/recording/:id/:name" component={RecordingStub} />
-      <Route path="/players" component={PlayersStub} />
     </Router>
   ));
 }
@@ -2191,11 +2195,26 @@ describe("RecordingSelector (player search)", () => {
     expect(recordingRows()).toHaveLength(5);
   });
 
-  it("opens the players page from the header", async () => {
+  it("keeps the missions header mounted while switching dashboard tabs", async () => {
     mockFetchWith(mockRecordings);
     renderPage();
     await screen.findByTestId("recording-1");
-    fireEvent.click(screen.getByTestId("players-button"));
+    const header = screen.getByTestId("dashboard-header");
+    const nav = within(header);
+    expect(nav.queryByTestId("search-input")).toBeNull();
+
+    fireEvent.click(nav.getByRole("link", { name: "Players" }));
     expect((await screen.findByTestId("players-stub")).textContent).toBe("");
+    expect(screen.getByTestId("dashboard-header")).toBe(header);
+    expect(screen.queryByTestId("search-input")).toBeNull();
+
+    fireEvent.click(nav.getByRole("link", { name: "Statistics" }));
+    await screen.findByTestId("statistics-stub");
+    expect(screen.getByTestId("dashboard-header")).toBe(header);
+
+    fireEvent.click(nav.getByRole("link", { name: "Missions" }));
+    await screen.findByTestId("recording-1");
+    expect(screen.getByTestId("dashboard-header")).toBe(header);
+    expect(screen.getByTestId("search-input")).toBeDefined();
   });
 });

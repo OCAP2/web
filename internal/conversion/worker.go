@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -29,7 +30,7 @@ type OperationRepo interface {
 	UpdateSchemaVersion(ctx context.Context, id int64, version uint32) error
 	UpdateChunkCount(ctx context.Context, id int64, count int) error
 	UpdateOperationStats(ctx context.Context, id int64, playerCount, killCount, playerKillCount int, sideComposition server.SideComposition) error
-	ReplaceOperationPlayers(ctx context.Context, id int64, players []server.OperationPlayer) error
+	ReplaceOperationPlayers(ctx context.Context, id int64, missionAuthor string, incomplete bool, statistics server.IndexedMissionStatistics, players []server.OperationPlayer) error
 	SelectPlayerIndexBackfill(ctx context.Context) ([]server.Operation, error)
 }
 
@@ -153,16 +154,29 @@ func (w *Worker) Start(ctx context.Context) {
 	// Run immediately on start
 	w.processOnce(ctx)
 
+	w.runPeriodic(ctx, func(ctx context.Context) {
+		w.processOnce(ctx)
+		w.BackfillStats(ctx)
+	})
+	slog.Info("conversion worker stopped")
+}
+
+// StartStatsBackfill updates statistics even when conversion is disabled.
+func (w *Worker) StartStatsBackfill(ctx context.Context) {
+	w.BackfillStats(ctx)
+	w.runPeriodic(ctx, w.BackfillStats)
+}
+
+func (w *Worker) runPeriodic(ctx context.Context, run func(context.Context)) {
 	ticker := time.NewTicker(w.interval)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
-			slog.Info("conversion worker stopped")
 			return
 		case <-ticker.C:
-			w.processOnce(ctx)
+			run(ctx)
 		}
 	}
 }
@@ -273,7 +287,7 @@ func (w *Worker) keepAsJSON(ctx context.Context, op server.Operation, refused er
 	if err := w.repo.UpdateStorageFormat(ctx, op.ID, "json"); err != nil {
 		return fmt.Errorf("update storage format: %w", err)
 	}
-	if err := w.storeStats(ctx, op.ID, manifest); err != nil {
+	if err := w.storeStats(ctx, op.ID, op.Filename, manifest, true); err != nil {
 		slog.Warn("failed to store stats for JSON recording", "operation_id", op.ID, "error", err)
 	}
 	if err := w.repo.UpdateConversionStatus(ctx, op.ID, server.ConversionStatusCompleted); err != nil {
@@ -387,6 +401,11 @@ func computeStats(manifest *storage.Manifest) (playerCount, killCount, playerKil
 // a team kill is also a kill, a vehicle kill is not, and a suicide is a death
 // but no kill. Zeus operators take part on the VIRTUAL side.
 func computePlayers(manifest *storage.Manifest) []server.OperationPlayer {
+	players, _ := computePlayersWithOwners(manifest)
+	return players
+}
+
+func computePlayersWithOwners(manifest *storage.Manifest) ([]server.OperationPlayer, map[uint32]*server.OperationPlayer) {
 	var players []*server.OperationPlayer
 	byKey := make(map[string]*server.OperationPlayer)
 	player := func(uid, name, side, role, group string) *server.OperationPlayer {
@@ -462,7 +481,14 @@ func computePlayers(manifest *storage.Manifest) []server.OperationPlayer {
 		}
 		unitSide[ent.ID] = ent.Side
 		if ent.IsPlayer && server.NameKey(ent.Name) != "" {
-			owner[ent.ID] = player(uidOf(ent.Name, ent.PlayerUID), ent.Name, ent.Side, ent.Role, ent.Group)
+			assigned := player(uidOf(ent.Name, ent.PlayerUID), ent.Name, ent.Side, ent.Role, ent.Group)
+			owner[ent.ID] = assigned
+			if isCommanderRole(ent.Role) {
+				if assigned.Participation == nil {
+					assigned.Participation = &server.PlayerParticipation{}
+				}
+				assigned.Participation.Commander = true
+			}
 		}
 	}
 	for _, slot := range zeus {
@@ -500,70 +526,190 @@ func computePlayers(manifest *storage.Manifest) []server.OperationPlayer {
 		}
 	}
 
+	addPlayerMedical(manifest.Events, owner)
+	addPlayerCombat(manifest, owner, unitSide)
+	addPlayerParticipation(manifest, owner)
 	result := make([]server.OperationPlayer, len(players))
 	for i, p := range players {
 		result[i] = *p
 	}
-	return result
+	return result, owner
+}
+
+func isCommanderRole(role string) bool {
+	role, _, _ = strings.Cut(role, "@")
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "pl", "sl", "platoon leader", "squad leader", "velitel čety", "velitel družstva", "mission commander":
+		return true
+	default:
+		return false
+	}
+}
+
+func addPlayerParticipation(manifest *storage.Manifest, owners map[uint32]*server.OperationPlayer) {
+	if manifest == nil || manifest.CaptureDelayMs == 0 {
+		return
+	}
+	type interval struct{ start, end uint32 }
+	byPlayer := make(map[*server.OperationPlayer][]interval)
+	for _, entity := range manifest.Entities {
+		player := owners[entity.ID]
+		if player == nil || entity.Type != "unit" || entity.EndFrame < entity.StartFrame {
+			continue
+		}
+		end := entity.EndFrame
+		if end > manifest.EndFrame {
+			end = manifest.EndFrame
+		}
+		if end >= entity.StartFrame {
+			byPlayer[player] = append(byPlayer[player], interval{start: entity.StartFrame, end: end})
+		}
+	}
+	for player, intervals := range byPlayer {
+		sort.Slice(intervals, func(i, j int) bool {
+			if intervals[i].start == intervals[j].start {
+				return intervals[i].end < intervals[j].end
+			}
+			return intervals[i].start < intervals[j].start
+		})
+		var frames uint64
+		current := intervals[0]
+		for _, next := range intervals[1:] {
+			if next.start <= current.end {
+				if next.end > current.end {
+					current.end = next.end
+				}
+				continue
+			}
+			frames += uint64(current.end) - uint64(current.start) + 1
+			current = next
+		}
+		frames += uint64(current.end) - uint64(current.start) + 1
+		if player.Participation == nil {
+			player.Participation = &server.PlayerParticipation{}
+		}
+		seconds := float64(frames) * float64(manifest.CaptureDelayMs) / 1000
+		player.Participation.PlayTimeSeconds = &seconds
+	}
 }
 
 // readManifest reads an operation's manifest for stats and the player index.
-// A native v2 manifest has everything. A v1 recording is streamed from its
-// JSON whenever that is still there, converted or not: the converted v1
-// protobuf manifest has no Steam UIDs, and streaming keeps a large recording
-// out of memory. Without the JSON the v1 protobuf manifest still serves, with
-// players identified by name.
-func (w *Worker) readManifest(ctx context.Context, filename string) (*storage.Manifest, error) {
+// Native v2 carries the author and player identities. For v1, stream the JSON
+// whenever it exists: its Protobuf copy lacks Steam UIDs and author credits.
+// Without JSON the v1 Protobuf manifest still identifies players by name.
+func (w *Worker) readManifest(ctx context.Context, filename string) (*storage.Manifest, bool, error) {
 	manifest, err := w.engine.GetManifest(ctx, filename)
-	if err == nil && manifest.Version >= 2 {
-		return manifest, nil
+	if err != nil || manifest.Version < 2 {
+		streamed, jsonErr := storage.NewJSONEngine(w.dataDir).StreamManifest(ctx, filename)
+		if jsonErr == nil {
+			return streamed, true, nil
+		}
+		if err != nil {
+			return nil, false, jsonErr
+		}
 	}
-	streamed, jsonErr := storage.NewJSONEngine(w.dataDir).StreamManifest(ctx, filename)
-	if jsonErr == nil {
-		return streamed, nil
-	}
-	if err != nil {
-		return nil, jsonErr
-	}
-	return manifest, nil
+	return manifest, false, nil
 }
 
 // ComputeStatsFor derives and stores the dashboard stats and the player index
 // for one operation without converting it.
 //
-// Both are read out of the manifest and have nothing to do with the protobuf
-// format, so this deliberately works on an unconverted recording too. That is
-// what lets a deployment with conversion switched off still show force
-// composition, kill counts and player profiles.
+// This also works on unconverted recordings so deployments with conversion
+// switched off still get dashboard statistics and player profiles.
 func (w *Worker) ComputeStatsFor(ctx context.Context, id int64, filename string) error {
-	manifest, err := w.readManifest(ctx, filename)
+	manifest, fromJSON, err := w.readManifest(ctx, filename)
 	if err != nil {
 		return fmt.Errorf("read manifest for stats: %w", err)
 	}
-	return w.storeStats(ctx, id, manifest)
+	return w.storeStats(ctx, id, filename, manifest, fromJSON)
 }
 
 // storeStats stores the dashboard stats and the player index derived from
 // manifest.
-func (w *Worker) storeStats(ctx context.Context, id int64, manifest *storage.Manifest) error {
+func (w *Worker) storeStats(ctx context.Context, id int64, filename string, manifest *storage.Manifest, fromJSON bool) error {
 	playerCount, killCount, playerKillCount, sides := computeStats(manifest)
 	if err := w.repo.UpdateOperationStats(ctx, id, playerCount, killCount, playerKillCount, sides); err != nil {
 		return fmt.Errorf("store stats: %w", err)
 	}
-	if err := w.repo.ReplaceOperationPlayers(ctx, id, computePlayers(manifest)); err != nil {
-		return fmt.Errorf("index players: %w", err)
-	}
-	return nil
+	return w.storePlayerIndex(ctx, id, filename, manifest, fromJSON)
 }
 
 // IndexPlayersFor indexes the players of one operation for player search and
 // profiles.
 func (w *Worker) IndexPlayersFor(ctx context.Context, id int64, filename string) error {
-	manifest, err := w.readManifest(ctx, filename)
+	manifest, fromJSON, err := w.readManifest(ctx, filename)
 	if err != nil {
 		return fmt.Errorf("read manifest for players: %w", err)
 	}
-	if err := w.repo.ReplaceOperationPlayers(ctx, id, computePlayers(manifest)); err != nil {
+	return w.storePlayerIndex(ctx, id, filename, manifest, fromJSON)
+}
+
+func (w *Worker) storePlayerIndex(ctx context.Context, id int64, filename string, manifest *storage.Manifest, fromJSON bool) error {
+	// Legacy JSON already includes its snapshots. Missing declared Protobuf
+	// sidecars leave the rest of the player index usable while a retry waits.
+	protobuf := storage.NewProtobufEngine(w.dataDir)
+	incomplete := false
+	for _, unitID := range manifest.SnapshotUnitIDs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		events, err := protobuf.ReadPlayerMedicalSnapshots(filename, unitID)
+		if err != nil {
+			incomplete = true
+			slog.Debug("skipping unavailable medical snapshots", "filename", filename, "unit_id", unitID, "error", err)
+			continue
+		}
+		manifest.Events = append(manifest.Events, events...)
+	}
+	players, owners := computePlayersWithOwners(manifest)
+	if manifest.CaptureDelayMs > 0 && len(owners) > 0 {
+		entityOwners := make(map[uint32]string, len(owners))
+		for entityID, player := range owners {
+			entityOwners[entityID] = server.PlayerKey(player.UID, player.Name)
+		}
+		var movement map[string]storage.PlayerPositionStatistics
+		var movementErr error
+		if fromJSON {
+			movement, movementErr = storage.NewJSONEngine(w.dataDir).ReadPlayerPositionSamples(ctx, filename, manifest, entityOwners)
+		} else {
+			movement, movementErr = storage.NewProtobufEngine(w.dataDir).ReadPlayerPositionSamples(ctx, filename, manifest, entityOwners)
+		}
+		if movementErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			incomplete = true
+			slog.Debug("skipping unavailable player movement", "filename", filename, "error", movementErr)
+		} else {
+			for _, player := range owners {
+				if stats, ok := movement[server.PlayerKey(player.UID, player.Name)]; ok {
+					if stats.HasDistance {
+						if player.Participation == nil {
+							player.Participation = &server.PlayerParticipation{}
+						}
+						distance := stats.DistanceTraveledMeters
+						player.Participation.DistanceTraveledMeters = &distance
+					}
+					if stats.HasPlayerControlStates {
+						if player.Participation == nil {
+							player.Participation = &server.PlayerParticipation{}
+						}
+						playTime := stats.PlayTimeSeconds
+						player.Participation.PlayTimeSeconds = &playTime
+					}
+				}
+			}
+		}
+	}
+	participationByPlayer := make(map[string]*server.PlayerParticipation, len(owners))
+	for _, player := range owners {
+		participationByPlayer[server.PlayerKey(player.UID, player.Name)] = player.Participation
+	}
+	for i := range players {
+		players[i].Participation = participationByPlayer[server.PlayerKey(players[i].UID, players[i].Name)]
+	}
+	statistics := buildIndexedMissionStatistics(manifest, owners)
+	if err := w.repo.ReplaceOperationPlayers(ctx, id, manifest.MissionAuthor, incomplete, statistics, players); err != nil {
 		return fmt.Errorf("index players: %w", err)
 	}
 	return nil

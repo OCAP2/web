@@ -93,19 +93,21 @@ type EntityPositionData struct {
 
 // EntityPosition is a single frame's position for an entity
 type EntityPosition struct {
-	FrameNum    uint32
-	PosX        float32
-	PosY        float32
-	PosZ        float32
-	Direction   uint32
-	Alive       uint32
-	CrewIDs     []uint32
-	VehicleID   uint32
-	IsInVehicle bool
-	Name        string
-	IsPlayer    bool
-	GroupName   string
-	Side        string
+	FrameNum       uint32
+	PosX           float32
+	PosY           float32
+	PosZ           float32
+	Direction      uint32
+	Alive          uint32
+	CrewIDs        []uint32
+	VehicleID      uint32
+	IsInVehicle    bool
+	Name           string
+	IsPlayer       bool
+	HasPlayerFlag  bool
+	hasCoordinates bool
+	GroupName      string
+	Side           string
 }
 
 // Parser converts JSON input to ParseResult

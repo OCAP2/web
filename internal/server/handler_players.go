@@ -128,6 +128,26 @@ func (h *Handler) SearchPlayers(c fuego.Context[any, PlayerSearchParams]) ([]Pla
 	return h.repoOperation.SearchPlayers(c.Context(), c.QueryParam("q"), limit)
 }
 
+func (h *Handler) GetPlayersSummary(c ContextNoBody) (*PlayersSummary, error) {
+	return h.repoOperation.PlayersSummary(c.Context())
+}
+
+func (h *Handler) GetArchiveStatistics(c ContextNoBody) (*ArchiveStatistics, error) {
+	return h.repoOperation.ArchiveStatistics(c.Context())
+}
+
+func (h *Handler) GetMissionStatistics(c ContextNoBody) (*MissionStatistics, error) {
+	id, err := strconv.ParseInt(c.PathParam("id"), 10, 64)
+	if err != nil || id < 1 {
+		return nil, fuego.BadRequestError{Detail: "id must be a positive integer"}
+	}
+	report, err := h.repoOperation.MissionStatistics(c.Context(), id)
+	if errors.Is(err, ErrNotFound) {
+		return nil, fuego.NotFoundError{Err: err, Detail: "recording not found"}
+	}
+	return report, err
+}
+
 // GetPlayerProfile returns a player's record across all indexed recordings.
 func (h *Handler) GetPlayerProfile(c fuego.Context[any, PlayerProfileParams]) (*PlayerProfile, error) {
 	uid, name := c.QueryParam("uid"), c.QueryParam("name")

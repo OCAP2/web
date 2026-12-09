@@ -40,6 +40,64 @@ func mustExec(t *testing.T, db *sql.DB, query string) {
 	require.NoError(t, err)
 }
 
+func TestPlayerProfileStats(t *testing.T) {
+	repo := newPlayersRepo(t)
+	ctx := t.Context()
+	const uid = "76561190000000001"
+	first := storePlayerOp(t, repo, "first", "First", "altis", "2026-01-01")
+	second := storePlayerOp(t, repo, "second", "Second", "altis", "2026-02-01")
+	third := storePlayerOp(t, repo, "third", "Third", "stratis", "2026-03-01")
+	fourth := storePlayerOp(t, repo, "fourth", "Fourth", "altis", "2026-04-01")
+	require.NoError(t, repo.ReplaceOperationPlayers(ctx, first, "A Shared Name", false, IndexedMissionStatistics{}, []OperationPlayer{
+		{UID: uid, Name: "Viper", OtherNames: []string{"Maker", "A Shared Name"}, Kills: 4, Medical: &PlayerMedical{Samples: 4, Incapacitations: 1}},
+	}))
+	require.NoError(t, repo.ReplaceOperationPlayers(ctx, second, "maker, other", false, IndexedMissionStatistics{}, []OperationPlayer{{UID: uid, Name: "Viper", Deaths: 2}}))
+	require.NoError(t, repo.ReplaceOperationPlayers(ctx, third, "  mAkEr ", false, IndexedMissionStatistics{}, []OperationPlayer{{Name: "A Shared Name", Kills: 3}}))
+	require.NoError(t, repo.ReplaceOperationPlayers(ctx, fourth, "viper", false, IndexedMissionStatistics{}, nil))
+
+	summary, err := repo.PlayersSummary(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, &PlayersSummary{Players: 2, Recordings: 3, Participations: 3, Kills: 7, Deaths: 2}, summary)
+
+	p, err := repo.GetPlayerProfile(ctx, uid, "")
+	require.NoError(t, err)
+	require.Len(t, p.Recordings, 2)
+	assert.Nil(t, p.Recordings[0].Medical, "no snapshots are distinct from zero incapacitations")
+	assert.Equal(t, &PlayerMedical{Samples: 4, Incapacitations: 1}, p.Recordings[1].Medical)
+	assert.Equal(t, []PlayerAuthoredRecording{
+		{OperationID: fourth, MissionName: "Fourth", WorldName: "altis", Date: "2026-04-01", Tag: "coop", Filename: "fourth", MissionDuration: 600},
+		{OperationID: third, MissionName: "Third", WorldName: "stratis", Date: "2026-03-01", Tag: "coop", Filename: "third", MissionDuration: 600},
+	}, p.AuthoredRecordings, "authors need not have played the mission, and shared or partial names give no credit")
+
+	require.NoError(t, repo.ReplaceOperationPlayers(ctx, fourth, "", false, IndexedMissionStatistics{}, nil))
+	p, err = repo.GetPlayerProfile(ctx, uid, "")
+	require.NoError(t, err)
+	require.Len(t, p.AuthoredRecordings, 1, "reindex removes previous credits")
+}
+
+func TestPlayerParticipationDoesNotImplyCombatCoverage(t *testing.T) {
+	repo := newPlayersRepo(t)
+	id := storePlayerOp(t, repo, "participation", "Participation only", "altis", "2026-03-01")
+	lifetime := 600.0
+	distance := 1250.0
+	require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "", false, IndexedMissionStatistics{}, []OperationPlayer{{
+		Name: "Walker",
+		Participation: &PlayerParticipation{
+			PlayTimeSeconds: &lifetime, DistanceTraveledMeters: &distance,
+		},
+	}}))
+
+	profile, err := repo.GetPlayerProfile(t.Context(), "", "Walker")
+	require.NoError(t, err)
+	require.Len(t, profile.Recordings, 1)
+	assert.Nil(t, profile.Recordings[0].Combat)
+	assert.Equal(t, &PlayerParticipation{PlayTimeSeconds: &lifetime, DistanceTraveledMeters: &distance}, profile.Recordings[0].Participation)
+	players, err := repo.SearchPlayers(t.Context(), "", 10)
+	require.NoError(t, err)
+	require.Len(t, players, 1)
+	assert.Nil(t, players[0].Combat)
+}
+
 func TestPlayerKeys(t *testing.T) {
 	assert.Equal(t, "nosey", NameKey("  NoSey\t"))
 	assert.Equal(t, "", NameKey("   "))
@@ -59,15 +117,15 @@ func TestPlayerIndexSearchAndProfile(t *testing.T) {
 	second := storePlayerOp(t, repo, "second", "Op Second", "stratis", "2026-02-01")
 	third := storePlayerOp(t, repo, "third", "Op Third", "altis", "2026-03-01")
 
-	require.NoError(t, repo.ReplaceOperationPlayers(ctx, first, []OperationPlayer{
+	require.NoError(t, repo.ReplaceOperationPlayers(ctx, first, "", false, IndexedMissionStatistics{}, []OperationPlayer{
 		{Name: "nosey", Side: "WEST", Role: "Rifleman", Group: "Alpha 1-1", Kills: 2, Deaths: 1},
 		{Name: "Under_Score", Side: "EAST", Kills: 1},
 	}))
-	require.NoError(t, repo.ReplaceOperationPlayers(ctx, second, []OperationPlayer{
+	require.NoError(t, repo.ReplaceOperationPlayers(ctx, second, "", false, IndexedMissionStatistics{}, []OperationPlayer{
 		{Name: "Nosey", Side: "WEST", Kills: 3, VehicleKills: 1, TeamKills: 1, Deaths: 2},
 		{Name: "UnderXScore", Side: "EAST"},
 	}))
-	require.NoError(t, repo.ReplaceOperationPlayers(ctx, third, []OperationPlayer{
+	require.NoError(t, repo.ReplaceOperationPlayers(ctx, third, "", false, IndexedMissionStatistics{}, []OperationPlayer{
 		{Name: "NOSEY", Side: "", Role: "Zeus"},
 	}))
 
@@ -75,7 +133,7 @@ func TestPlayerIndexSearchAndProfile(t *testing.T) {
 		players, err := repo.SearchPlayers(ctx, "", 10)
 		require.NoError(t, err)
 		require.Len(t, players, 3)
-		assert.Equal(t, PlayerSummary{Name: "NOSEY", Missions: 3, Kills: 5, Deaths: 3, LastPlayed: "2026-03-01"}, players[0],
+		assert.Equal(t, PlayerSummary{Name: "NOSEY", Missions: 3, Kills: 5, Deaths: 3, LastPlayed: "2026-03-01", TeamKills: 1, VehicleKills: 1}, players[0],
 			"the name is spelled as in the latest recording")
 		assert.Equal(t, "Under_Score", players[1].Name, "equal activity falls back to name order")
 		assert.Equal(t, "UnderXScore", players[2].Name)
@@ -130,7 +188,7 @@ func TestPlayerIndexSearchAndProfile(t *testing.T) {
 	})
 
 	t.Run("replacing drops the old rows", func(t *testing.T) {
-		require.NoError(t, repo.ReplaceOperationPlayers(ctx, third, nil))
+		require.NoError(t, repo.ReplaceOperationPlayers(ctx, third, "", false, IndexedMissionStatistics{}, nil))
 		profile, err := repo.GetPlayerProfile(ctx, "", "nosey")
 		require.NoError(t, err)
 		assert.Equal(t, 2, profile.Missions)
@@ -170,16 +228,16 @@ func TestPlayerIndexBySteamUID(t *testing.T) {
 	first := storePlayerOp(t, repo, "first", "Op First", "altis", "2026-01-01")
 	second := storePlayerOp(t, repo, "second", "Op Second", "stratis", "2026-02-01")
 	third := storePlayerOp(t, repo, "third", "Op Third", "altis", "2026-03-01")
-	require.NoError(t, repo.ReplaceOperationPlayers(ctx, first, []OperationPlayer{
+	require.NoError(t, repo.ReplaceOperationPlayers(ctx, first, "", false, IndexedMissionStatistics{}, []OperationPlayer{
 		{UID: nosey, Name: "Nosey", Side: "WEST", Kills: 1},
 		{Name: "Nosey", Side: "EAST", Kills: 5},
 		{UID: " " + raven + " ", Name: "Raven", Side: "EAST"},
 	}))
-	require.NoError(t, repo.ReplaceOperationPlayers(ctx, second, []OperationPlayer{
+	require.NoError(t, repo.ReplaceOperationPlayers(ctx, second, "", false, IndexedMissionStatistics{}, []OperationPlayer{
 		{UID: nosey, Name: "Ghost", Side: "WEST", Kills: 2, Deaths: 1},
 		{UID: raven, Name: "Raven", Side: "EAST"},
 	}))
-	require.NoError(t, repo.ReplaceOperationPlayers(ctx, third, []OperationPlayer{
+	require.NoError(t, repo.ReplaceOperationPlayers(ctx, third, "", false, IndexedMissionStatistics{}, []OperationPlayer{
 		{UID: nosey, Name: "N0sey", Side: "WEST"},
 		{UID: raven, Name: "RAVEN", Side: "EAST"},
 	}))
@@ -266,10 +324,10 @@ func TestPlayerIndexKeepsEveryNameOfARecording(t *testing.T) {
 	const uid = "76561190000000001"
 	first := storePlayerOp(t, repo, "first", "Op First", "altis", "2026-01-01")
 	second := storePlayerOp(t, repo, "second", "Op Second", "altis", "2026-02-01")
-	require.NoError(t, repo.ReplaceOperationPlayers(ctx, first, []OperationPlayer{
+	require.NoError(t, repo.ReplaceOperationPlayers(ctx, first, "", false, IndexedMissionStatistics{}, []OperationPlayer{
 		{UID: uid, Name: "Nosey", OtherNames: []string{"Raven", "GHOST", "raven"}, Kills: 2},
 	}))
-	require.NoError(t, repo.ReplaceOperationPlayers(ctx, second, []OperationPlayer{{UID: uid, Name: "Ghost", Kills: 1}}))
+	require.NoError(t, repo.ReplaceOperationPlayers(ctx, second, "", false, IndexedMissionStatistics{}, []OperationPlayer{{UID: uid, Name: "Ghost", Kills: 1}}))
 
 	players, err := repo.SearchPlayers(ctx, "raven", 10)
 	require.NoError(t, err)
@@ -303,10 +361,10 @@ func TestPlayerSearchAndProfileAgreeOnSameDayRecordings(t *testing.T) {
 			newer := storePlayerOp(t, repo, "newer", "Newer", "altis", "2026-03-01")
 			index := []func(){
 				func() {
-					require.NoError(t, repo.ReplaceOperationPlayers(ctx, older, []OperationPlayer{{UID: uid, Name: "Old"}}))
+					require.NoError(t, repo.ReplaceOperationPlayers(ctx, older, "", false, IndexedMissionStatistics{}, []OperationPlayer{{UID: uid, Name: "Old"}}))
 				},
 				func() {
-					require.NoError(t, repo.ReplaceOperationPlayers(ctx, newer, []OperationPlayer{{UID: uid, Name: "New"}}))
+					require.NoError(t, repo.ReplaceOperationPlayers(ctx, newer, "", false, IndexedMissionStatistics{}, []OperationPlayer{{UID: uid, Name: "New"}}))
 				},
 			}
 			if !olderFirst {
@@ -338,11 +396,11 @@ func TestStalePlayerIndexJobWritesNothing(t *testing.T) {
 	t.Run("after deletion", func(t *testing.T) {
 		repo := newPlayersRepo(t)
 		survivor := storePlayerOp(t, repo, "survivor", "Survivor", "altis", "2026-01-01")
-		require.NoError(t, repo.ReplaceOperationPlayers(ctx, survivor, []OperationPlayer{{UID: "76561190000000001", Name: "Nosey"}}))
+		require.NoError(t, repo.ReplaceOperationPlayers(ctx, survivor, "", false, IndexedMissionStatistics{}, []OperationPlayer{{UID: "76561190000000001", Name: "Nosey"}}))
 		deleted := storePlayerOp(t, repo, "deleted", "Deleted", "altis", "2026-01-02")
 		require.NoError(t, repo.Delete(ctx, deleted))
 
-		assert.ErrorIs(t, repo.ReplaceOperationPlayers(ctx, deleted, stale), ErrNotFound)
+		assert.ErrorIs(t, repo.ReplaceOperationPlayers(ctx, deleted, "", false, IndexedMissionStatistics{}, stale), ErrNotFound)
 		found, err := repo.SearchPlayers(ctx, "raven", 10)
 		require.NoError(t, err)
 		assert.Empty(t, found, "a name from the deleted recording finds no one")
@@ -357,9 +415,9 @@ func TestStalePlayerIndexJobWritesNothing(t *testing.T) {
 		replacement := &Operation{WorldName: "altis", MissionName: "Replacement", Filename: "replaced", Date: "2026-01-02"}
 		require.NoError(t, repo.StoreReplacingByFilename(ctx, replacement))
 		require.NotEqual(t, old, replacement.ID)
-		require.NoError(t, repo.ReplaceOperationPlayers(ctx, replacement.ID, []OperationPlayer{{UID: "76561190000000002", Name: "Ghost"}}))
+		require.NoError(t, repo.ReplaceOperationPlayers(ctx, replacement.ID, "", false, IndexedMissionStatistics{}, []OperationPlayer{{UID: "76561190000000002", Name: "Ghost"}}))
 
-		assert.ErrorIs(t, repo.ReplaceOperationPlayers(ctx, old, stale), ErrNotFound)
+		assert.ErrorIs(t, repo.ReplaceOperationPlayers(ctx, old, "", false, IndexedMissionStatistics{}, stale), ErrNotFound)
 		found, err := repo.SearchPlayers(ctx, "", 10)
 		require.NoError(t, err)
 		require.Len(t, found, 1)
@@ -382,7 +440,7 @@ func TestDeleteRemovesTheRecordingAndItsIndexTogether(t *testing.T) {
 	t.Run("a recording that cannot be deleted keeps its index", func(t *testing.T) {
 		repo := newPlayersRepo(t)
 		id := storePlayerOp(t, repo, "kept", "Kept", "altis", "2026-01-01")
-		require.NoError(t, repo.ReplaceOperationPlayers(ctx, id, nosey))
+		require.NoError(t, repo.ReplaceOperationPlayers(ctx, id, "", false, IndexedMissionStatistics{}, nosey))
 		mustExec(t, repo.db, `INSERT INTO marker_blacklist (operation_id, player_entity_id) VALUES (`+itoa(id)+`, 7)`)
 		mustExec(t, repo.db, `CREATE TRIGGER fail BEFORE DELETE ON operations BEGIN SELECT RAISE(ABORT, 'recording delete failed'); END`)
 
@@ -411,19 +469,21 @@ func TestDeleteRemovesTheRecordingAndItsIndexTogether(t *testing.T) {
 		t.Cleanup(func() { _ = job.Close() })
 
 		survivor := storePlayerOp(t, repo, "survivor", "Survivor", "altis", "2026-01-01")
-		require.NoError(t, repo.ReplaceOperationPlayers(ctx, survivor, []OperationPlayer{{UID: "76561190000000001", Name: "Nosey"}}))
+		require.NoError(t, repo.ReplaceOperationPlayers(ctx, survivor, "", false, IndexedMissionStatistics{}, []OperationPlayer{{UID: "76561190000000001", Name: "Nosey"}}))
 		deleted := storePlayerOp(t, repo, "deleted", "Deleted", "altis", "2026-01-02")
-		require.NoError(t, repo.ReplaceOperationPlayers(ctx, deleted, nosey))
+		require.NoError(t, repo.ReplaceOperationPlayers(ctx, deleted, "", false, IndexedMissionStatistics{}, nosey))
 		mustExec(t, repo.db, `INSERT INTO marker_blacklist (operation_id, player_entity_id) VALUES (`+itoa(deleted)+`, 7)`)
 
 		// A job that read the recording before it was deleted writes its
 		// players once the index is gone, and before the row is.
 		var during error
 		t.Cleanup(func() { repoTestHooks.afterIndexDeleted = nil })
-		repoTestHooks.afterIndexDeleted = func() { during = job.ReplaceOperationPlayers(ctx, deleted, nosey) }
+		repoTestHooks.afterIndexDeleted = func() {
+			during = job.ReplaceOperationPlayers(ctx, deleted, "", false, IndexedMissionStatistics{}, nosey)
+		}
 		require.NoError(t, repo.Delete(ctx, deleted))
 		assert.ErrorContains(t, during, "database is locked", "the job cannot write while the recording is deleted")
-		assert.ErrorIs(t, job.ReplaceOperationPlayers(ctx, deleted, nosey), ErrNotFound, "nor after")
+		assert.ErrorIs(t, job.ReplaceOperationPlayers(ctx, deleted, "", false, IndexedMissionStatistics{}, nosey), ErrNotFound, "nor after")
 
 		found, err := repo.SearchPlayers(ctx, "raven", 10)
 		require.NoError(t, err)
@@ -658,7 +718,7 @@ func TestRecordingsSortByInstant(t *testing.T) {
 		ids[op.Filename] = op.ID
 	}
 	for _, filename := range []string{"late", "early"} {
-		require.NoError(t, repo.ReplaceOperationPlayers(ctx, ids[filename], []OperationPlayer{{UID: "76561190000000001", Name: filename}}))
+		require.NoError(t, repo.ReplaceOperationPlayers(ctx, ids[filename], "", false, IndexedMissionStatistics{}, []OperationPlayer{{UID: "76561190000000001", Name: filename}}))
 	}
 	profile, err := repo.GetPlayerProfile(ctx, "76561190000000001", "")
 	require.NoError(t, err)
@@ -736,8 +796,8 @@ func TestSelectPlayerIndexBackfill(t *testing.T) {
 	converting := &Operation{WorldName: "altis", MissionName: "Converting", Filename: "converting", Date: "2026-01-04", ConversionStatus: ConversionStatusConverting}
 	require.NoError(t, repo.Store(ctx, converting))
 
-	require.NoError(t, repo.ReplaceOperationPlayers(ctx, indexed, nil))
-	require.NoError(t, repo.ReplaceOperationPlayers(ctx, stale, nil))
+	require.NoError(t, repo.ReplaceOperationPlayers(ctx, indexed, "", false, IndexedMissionStatistics{}, nil))
+	require.NoError(t, repo.ReplaceOperationPlayers(ctx, stale, "", false, IndexedMissionStatistics{}, nil))
 	mustExec(t, repo.db, `UPDATE operations SET player_index_revision = 0 WHERE filename = 'stale'`)
 
 	ops, err := repo.SelectPlayerIndexBackfill(ctx)
@@ -759,7 +819,7 @@ func TestReplaceOperationPlayersErrors(t *testing.T) {
 		orig := dbBegin
 		t.Cleanup(func() { dbBegin = orig })
 		dbBegin = func(*sql.DB) (*sql.Tx, error) { return nil, errors.New("begin failed") }
-		assert.ErrorContains(t, repo.ReplaceOperationPlayers(t.Context(), 1, players), "begin failed")
+		assert.ErrorContains(t, repo.ReplaceOperationPlayers(t.Context(), 1, "", false, IndexedMissionStatistics{}, players), "begin failed")
 	})
 
 	for name, trigger := range map[string]string{
@@ -776,7 +836,7 @@ func TestReplaceOperationPlayersErrors(t *testing.T) {
 			mustExec(t, repo.db, `INSERT INTO operation_players (operation_id, player_key, name_key, name) VALUES (1, 'name:old', 'old', 'Old')`)
 			mustExec(t, repo.db, `INSERT INTO operation_player_names VALUES (1, 'name:old', 0, 'old', 'Old')`)
 			mustExec(t, repo.db, trigger)
-			assert.ErrorContains(t, repo.ReplaceOperationPlayers(t.Context(), id, players), name+" failed")
+			assert.ErrorContains(t, repo.ReplaceOperationPlayers(t.Context(), id, "", false, IndexedMissionStatistics{}, players), name+" failed")
 
 			var n int
 			require.NoError(t, repo.db.QueryRow(`SELECT COUNT(*) FROM operation_players`).Scan(&n))
@@ -796,6 +856,8 @@ func TestPlayerQueriesFailures(t *testing.T) {
 		assert.NotErrorIs(t, err, ErrNotFound)
 		_, err = repo.Summary(t.Context())
 		assert.Error(t, err)
+		_, err = repo.PlayersSummary(t.Context())
+		assert.Error(t, err)
 		_, err = repo.Count(t.Context(), Filter{})
 		assert.Error(t, err)
 	})
@@ -806,8 +868,9 @@ func TestPlayerQueriesFailures(t *testing.T) {
 		mustExec(t, repo.db, `DROP TABLE operation_players`)
 		mustExec(t, repo.db, `CREATE TABLE operation_players (
 			operation_id INTEGER, player_key TEXT, player_uid TEXT, name_key TEXT, name TEXT, side TEXT, role TEXT,
-			group_name TEXT, kills INTEGER, vehicle_kills INTEGER, team_kills INTEGER, deaths INTEGER)`)
-		mustExec(t, repo.db, `INSERT INTO operation_players VALUES (`+itoa(id)+`, 'name:ghost', '', 'ghost', NULL, '', '', '', 0, 0, 0, 0)`)
+			group_name TEXT, kills INTEGER, vehicle_kills INTEGER, team_kills INTEGER, deaths INTEGER,
+			medical_samples INTEGER, incapacitations INTEGER, combat_json TEXT)`)
+		mustExec(t, repo.db, `INSERT INTO operation_players VALUES (`+itoa(id)+`, 'name:ghost', '', 'ghost', NULL, '', '', '', 0, 0, 0, 0, 0, 0, NULL)`)
 		mustExec(t, repo.db, `INSERT INTO operation_player_names VALUES (`+itoa(id)+`, 'name:ghost', 0, 'ghost', 'ghost')`)
 
 		_, err := repo.SearchPlayers(t.Context(), "ghost", 10)
@@ -819,7 +882,7 @@ func TestPlayerQueriesFailures(t *testing.T) {
 	t.Run("unreadable names", func(t *testing.T) {
 		repo := newPlayersRepo(t)
 		id := storePlayerOp(t, repo, "op", "Op", "altis", "2026-01-01")
-		require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, []OperationPlayer{{Name: "Ghost"}}))
+		require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "", false, IndexedMissionStatistics{}, []OperationPlayer{{Name: "Ghost"}}))
 		mustExec(t, repo.db, `DROP TABLE operation_player_names`)
 		_, err := repo.GetPlayerProfile(t.Context(), "", "ghost")
 		assert.ErrorContains(t, err, "operation_player_names")
@@ -834,7 +897,7 @@ func TestPlayerQueriesFailures(t *testing.T) {
 		t.Run("delete from "+table+" fails before the recording is removed", func(t *testing.T) {
 			repo := newPlayersRepo(t)
 			id := storePlayerOp(t, repo, "op", "Op", "altis", "2026-01-01")
-			require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, []OperationPlayer{{Name: "N"}}))
+			require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "", false, IndexedMissionStatistics{}, []OperationPlayer{{Name: "N"}}))
 			mustExec(t, repo.db, `CREATE TRIGGER fail BEFORE DELETE ON `+table+` BEGIN SELECT RAISE(ABORT, 'players delete failed'); END`)
 			assert.ErrorContains(t, repo.Delete(t.Context(), id), "players delete failed")
 			_, err := repo.GetByID(t.Context(), itoa(id))
@@ -942,7 +1005,7 @@ func TestSelectFiltersSortsAndPages(t *testing.T) {
 }
 
 func TestMigrationsSinceV17(t *testing.T) {
-	for _, version := range []string{"17", "18", "19"} {
+	for _, version := range []string{"17", "18", "19", "20", "21"} {
 		t.Run(version, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "operations.db")
 			repo, err := NewRepoOperation(path)
@@ -960,9 +1023,12 @@ func TestMigrationsSinceV17(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, repo.Close()) })
 			var latest int
 			require.NoError(t, repo.db.QueryRow(`SELECT MAX(db) FROM version`).Scan(&latest))
-			assert.Equal(t, 19, latest)
+			assert.Equal(t, 21, latest)
 			assert.True(t, repo.hasColumn("operations", "player_index_revision"))
 			assert.True(t, repo.hasColumn("operations", "chat_redaction_revision"))
+			assert.True(t, repo.hasColumn("operations", "mission_author_key"))
+			assert.True(t, repo.hasColumn("operation_players", "medical_samples"))
+			assert.True(t, repo.hasColumn("operation_players", "combat_json"))
 		})
 	}
 }

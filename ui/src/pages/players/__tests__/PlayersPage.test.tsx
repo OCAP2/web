@@ -3,7 +3,7 @@ import { render, cleanup, fireEvent, screen, within } from "@solidjs/testing-lib
 import { Router, Route, useLocation } from "@solidjs/router";
 import { I18nProvider } from "../../../hooks/useLocale";
 import { PlayersPage } from "..";
-import { PLAYER_SEARCH_DEBOUNCE_MS, killDeathRatio } from "../PlayersPage";
+import { buildActivityMonths, PLAYER_SEARCH_DEBOUNCE_MS, killDeathRatio } from "../PlayersPage";
 import type { PlayerProfile, PlayerSummary } from "../../../data/types";
 
 const VIPER_UID = "76561190000000005";
@@ -12,6 +12,12 @@ const players: PlayerSummary[] = [
   { name: "Nosey", missions: 3, kills: 5, deaths: 1, lastPlayed: "2024-05-01" },
   { name: "Nomad", missions: 1, kills: 0, deaths: 2, lastPlayed: "2024-04-01" },
   { uid: VIPER_UID, name: "Viper", missions: 2, kills: 4, deaths: 0, lastPlayed: "2024-06-01" },
+];
+
+const leaderboardPlayers = [
+  { ...players[0], combat: { shots: 10, hits: 4, teamHits: 1 }, teamKills: 1, vehicleKills: 0, accuracy: 40, killRate: 50, kd: 5, killsPerMission: 1.67 },
+  { ...players[1], combat: { hits: 0, teamHits: 0 }, teamKills: 0, vehicleKills: 0 },
+  { ...players[2], combat: { shots: 20, hits: 6, teamHits: 2 }, teamKills: 0, vehicleKills: 1, accuracy: 30, killRate: 20, kd: 4, killsPerMission: 2 },
 ];
 
 const profile: PlayerProfile = {
@@ -25,8 +31,9 @@ const profile: PlayerProfile = {
   firstPlayed: "2024-01-01",
   lastPlayed: "2024-05-01",
   sides: { WEST: 2, LOGIC: 1 },
+  authoredRecordings: [{ operationId: "10", missionName: "Op Thunder", worldName: "altis", date: "2024-05-01", tag: "TvT", filename: "op_thunder", missionDuration: 3600, playerCount: 18 }],
   recordings: [
-    { operationId: "7", missionName: "Op Thunder", worldName: "altis", date: "2024-05-01", tag: "TvT", filename: "op_thunder", missionDuration: 3600, name: "Nosey", side: "WEST", role: "Rifleman", group: "Alpha", kills: 3, vehicleKills: 1, teamKills: 0, deaths: 1 },
+    { operationId: "7", missionName: "Op Thunder", worldName: "altis", date: "2024-05-01", tag: "TvT", filename: "op_thunder", missionDuration: 3600, name: "Nosey", side: "WEST", role: "Rifleman", group: "Alpha", kills: 3, vehicleKills: 1, teamKills: 0, deaths: 1, medical: { samples: 2, incapacitations: 1 } },
     { operationId: "8", missionName: "Op Zeus", worldName: "stratis", date: "2024-01-01", tag: "", filename: "op_zeus", missionDuration: 600, name: "Nosey", side: "", role: "", group: "", kills: 0, vehicleKills: 0, teamKills: 0, deaths: 0 },
   ],
 };
@@ -62,9 +69,26 @@ function mockServer(options: ServerOptions = {}) {
         const q = (url.searchParams.get("q") ?? "").toLowerCase();
         return Promise.resolve(json(players.filter((p) => p.name.toLowerCase().includes(q))));
       }
+      case "/api/v1/players/leaderboard": {
+        const q = (url.searchParams.get("q") ?? "").toLowerCase();
+        const tags = url.searchParams.getAll("tag");
+        const filtered = leaderboardPlayers.filter((player) => player.name.toLowerCase().includes(q) && (!tags.length || tags.includes("TvT")));
+        const offset = Number(url.searchParams.get("offset") ?? 0);
+        const limit = Number(url.searchParams.get("limit") ?? 50);
+        return Promise.resolve(json({
+          players: filtered.slice(offset, offset + limit),
+          total: filtered.length,
+          recordings: 120,
+          indexedRecordings: 110,
+        }));
+      }
       case "/api/v1/players/profile":
         if (url.searchParams.get("uid") === VIPER_UID) return Promise.resolve(json(viperProfile));
         return Promise.resolve(url.searchParams.get("name") === "Nosey" ? json(profile) : json({ detail: "player not found" }, 404));
+      case "/api/v1/players/summary":
+        return Promise.resolve(json({ players: 75, recordings: 15, participations: 315, kills: 415, deaths: 86 }));
+      case "/api/v1/operations/summary":
+        return Promise.resolve(json({ total: 15, worlds: ["altis"], tags: ["COOP", "TvT"], maxPlayers: 40, totalKills: 415 }));
       case "/api/v1/worlds":
         return Promise.resolve(json([{ name: "altis", displayName: "Altis Island" }]));
       default:
@@ -107,35 +131,121 @@ describe("PlayersPage", () => {
   it("lists the most active players before a search", async () => {
     renderPage();
     expect(screen.getByText("Most active players")).toBeDefined();
-    expect(screen.getByText("Pick a player to see their profile")).toBeDefined();
     const nosey = await screen.findByTestId("player-Nosey");
     expect(nosey.textContent).toContain("3 missions · 5/1");
     expect(requests("/api/v1/players")[0].searchParams.get("limit")).toBe("50");
+    const row = await screen.findByTestId("leaderboard-player-Nosey");
+    expect(row.textContent).toContain("40.0%");
+    expect(row.textContent).toContain("1.67");
+    expect(within(row).queryByText(VIPER_UID)).toBeNull();
+    expect(requests("/api/v1/players/leaderboard")[0].searchParams.get("limit")).toBe("50");
   });
 
-  it("marks the players recorded without a Steam UID", async () => {
+  it("filters and pages the full leaderboard and requests server-side sorting", async () => {
+    const manyPlayers = Array.from({ length: 120 }, (_, index) => ({
+      ...players[0],
+      name: `Player ${index}`,
+      kills: index,
+      accuracy: 50,
+      killRate: 20,
+      kd: 2,
+      killsPerMission: index / 2,
+    }));
+    mockServer({
+      route: (url) => {
+        if (url.pathname !== "/api/v1/players/leaderboard") return undefined;
+        const q = (url.searchParams.get("q") ?? "").toLowerCase();
+        const selected = url.searchParams.getAll("tag");
+        const filtered = manyPlayers.filter((player) => player.name.toLowerCase().includes(q) && (!selected.length || selected.includes("COOP")));
+        const offset = Number(url.searchParams.get("offset") ?? 0);
+        const limit = Number(url.searchParams.get("limit") ?? 50);
+        return Promise.resolve(json({
+          players: filtered.slice(offset, offset + limit),
+          total: filtered.length,
+          recordings: 120,
+          indexedRecordings: 110,
+        }));
+      },
+    });
     renderPage();
-    expect((await screen.findByTestId("player-Nosey")).textContent).toContain("no Steam ID");
-    expect(screen.getByTestId(`player-${VIPER_UID}`).textContent).not.toContain("no Steam ID");
+    await screen.findByTestId("leaderboard-player-Player 49");
+    expect(screen.queryByTestId("leaderboard-player-Player 50")).toBeNull();
+    expect(screen.getByText("Showing 1–50 of 120 players")).toBeDefined();
+    expect(screen.getByText("110 of 120 recordings indexed")).toBeDefined();
+
+    expect(screen.getByRole("columnheader", { name: "Kills" }).getAttribute("aria-sort")).toBe("descending");
+    fireEvent.click(screen.getByRole("button", { name: "Kills" }));
+    await vi.waitFor(() => expect(requests("/api/v1/players/leaderboard").length).toBeGreaterThan(1));
+    const sortedRequests = requests("/api/v1/players/leaderboard");
+    const sortedRequest = sortedRequests[sortedRequests.length - 1];
+    expect(sortedRequest.searchParams.get("sort")).toBe("kills");
+    expect(sortedRequest.searchParams.get("dir")).toBe("asc");
+
+    fireEvent.click(screen.getByTestId("player-tag-COOP"));
+    await vi.waitFor(() => {
+      const current = requests("/api/v1/players/leaderboard");
+      expect(current[current.length - 1]?.searchParams.getAll("tag")).toEqual(["COOP"]);
+    });
+    await vi.waitFor(() => expect(screen.getByTestId("player-leaderboard").getAttribute("aria-busy")).toBe("false"));
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+    await vi.waitFor(() => {
+      const current = requests("/api/v1/players/leaderboard");
+      expect(current[current.length - 1]?.searchParams.get("offset")).toBe("50");
+    });
+    await screen.findByTestId("leaderboard-player-Player 50");
+    const pagedRequests = requests("/api/v1/players/leaderboard");
+    expect(pagedRequests[pagedRequests.length - 1]?.searchParams.get("offset")).toBe("50");
+
+    expect(screen.getByRole("columnheader", { name: "Kills" }).getAttribute("aria-sort")).toBe("ascending");
+    fireEvent.click(screen.getByRole("button", { name: "Kills" }));
+    await vi.waitFor(() => {
+      const current = requests("/api/v1/players/leaderboard");
+      expect(current[current.length - 1]?.searchParams.get("offset")).toBe("0");
+    });
+    expect(requests("/api/v1/players/leaderboard")).toHaveLength(pagedRequests.length + 1);
   });
 
-  it("links a player with a Steam UID by it and shows their other names", async () => {
+  it("uses the UID in links while hiding it from the roster and profile", async () => {
     renderPage();
-    fireEvent.click(await screen.findByTestId(`player-${VIPER_UID}`));
+    const row = await screen.findByTestId("player-Viper");
+    fireEvent.click(row);
     const card = await screen.findByTestId("player-profile");
     expect(window.location.search).toBe(`?uid=${VIPER_UID}`);
-    expect(screen.getByTestId(`player-${VIPER_UID}`).className).toContain("listItemActive");
+    expect(row.className).toContain("listItemActive");
     expect(screen.getByTestId("player-Nosey").className).not.toContain("listItemActive");
     expect(within(card).getByRole("heading", { name: "Viper" })).toBeDefined();
-    expect(screen.getByTestId("player-identity").textContent).toBe(`Steam ID ${VIPER_UID}`);
+    expect(screen.getByTestId("players-page").textContent).not.toMatch(new RegExp(`Steam ID|${VIPER_UID}`));
     expect(screen.getByTestId("player-aliases").textContent).toBe("Other names: Ghost, V1per");
     expect(requests("/api/v1/players/profile")[0].searchParams.get("uid")).toBe(VIPER_UID);
 
     // A player without a UID replaces the uid in the link with their name.
     fireEvent.click(screen.getByTestId("player-Nosey"));
     await vi.waitFor(() => expect(window.location.search).toBe("?name=Nosey"));
-    expect(await screen.findByText("Recorded without a Steam ID, so matched by in-game name")).toBeDefined();
+    expect(await screen.findByRole("heading", { name: "Nosey" })).toBeDefined();
     expect(screen.queryByTestId("player-aliases")).toBeNull();
+  });
+
+  it("replaces a legacy name or alias that is a raw Steam UID", async () => {
+    mockServer({
+      route: (url) => {
+        if (url.pathname === "/api/v1/players/leaderboard") {
+          return Promise.resolve(json({ players: [{ ...players[2], name: VIPER_UID }], total: 1 }));
+        }
+        if (url.pathname === "/api/v1/players") return Promise.resolve(json([{ ...players[2], name: VIPER_UID }]));
+        if (url.pathname === "/api/v1/players/profile") {
+          return Promise.resolve(json({ ...viperProfile, name: VIPER_UID, aliases: [VIPER_UID] }));
+        }
+        return undefined;
+      },
+    });
+    renderPage();
+    const leaderboardRow = await screen.findByTestId("leaderboard-player-unknown");
+    fireEvent.click(within(leaderboardRow).getByRole("button", { name: "No data available" }));
+    const card = await screen.findByTestId("player-profile");
+    expect(screen.getByTestId("players-page").textContent).not.toContain(VIPER_UID);
+    expect(screen.getByTestId("player-unknown").textContent).not.toContain(VIPER_UID);
+    expect(within(card).getByRole("heading", { name: "No data available" })).toBeDefined();
+    expect(screen.getByTestId("player-aliases").textContent).not.toContain(VIPER_UID);
   });
 
   it("opens a linked Steam UID even when it is not in the list", async () => {
@@ -161,23 +271,37 @@ describe("PlayersPage", () => {
     renderPage();
     await screen.findByTestId("player-Nosey");
     fireEvent.input(screen.getByTestId("players-search"), { target: { value: "zzz" } });
-    expect(await screen.findByText("No players found", undefined, { timeout: 1500 })).toBeDefined();
+    expect((await screen.findAllByText("No players found", undefined, { timeout: 1500 })).length).toBeGreaterThan(0);
     fireEvent.input(screen.getByTestId("players-search"), { target: { value: "broken" } });
     await vi.waitFor(() => expect(requests("/api/v1/players").some((u) => u.searchParams.get("q") === "broken")).toBe(true), { timeout: 1500 });
-    expect(await screen.findByText("No players found")).toBeDefined();
+    expect((await screen.findAllByText("No players found")).length).toBeGreaterThan(0);
   });
 
   it("shows a player's profile and links it", async () => {
+    const observedRecordings = [
+      { ...profile.recordings[0], participation: { playTimeSeconds: 1800, distanceTraveledMeters: 850, commander: true } },
+      { ...profile.recordings[1], participation: { playTimeSeconds: 300, distanceTraveledMeters: 125, commander: false } },
+    ];
+    mockServer({
+      route: (url) => url.pathname === "/api/v1/players/profile"
+        ? Promise.resolve(json({ ...profile, recordings: observedRecordings }))
+        : undefined,
+    });
     renderPage();
     fireEvent.click(await screen.findByTestId("player-Nosey"));
     const card = await screen.findByTestId("player-profile");
     expect(window.location.search).toBe("?name=Nosey");
+    expect(card.textContent).toContain("Observed time in game");
     expect(screen.getByTestId("player-Nosey").className).toContain("listItemActive");
 
     expect(within(card).getByRole("heading", { name: "Nosey" })).toBeDefined();
     expect(card.textContent).toContain("First played 2024-01-01 · Last played 2024-05-01");
-    for (const [label, value] of [["Missions", "3"], ["Kills", "5"], ["Deaths", "2"], ["K/D", "2.50"], ["Vehicle kills", "1"], ["Team kills", "1"]]) {
-      const tile = within(card).getAllByText(label).map((el) => el.parentElement!).find((el) => el.textContent === value + label);
+    for (const [label, value] of [["Missions", "3"], ["K/D", "2.50"], ["Mission recording time", "1h 10m"]]) {
+      const tile = within(card).getAllByText(label).map((el) => el.parentElement!).find((el) => el.querySelector("span")?.textContent === value);
+      expect(tile, label).toBeDefined();
+    }
+    for (const [label, value] of [["Observed time in game", "35m"], ["Distance traveled", "975 m"], ["Command roles", "1"]]) {
+      const tile = within(card).getAllByText(label).map((el) => el.parentElement!).find((el) => el.querySelector("span")?.textContent === value);
       expect(tile, label).toBeDefined();
     }
     expect(card.textContent).toContain("BLUFOR · 2");
@@ -188,9 +312,139 @@ describe("PlayersPage", () => {
     expect(thunder.textContent).toContain("BLUFOR");
     expect(thunder.textContent).toContain("Rifleman");
     expect(screen.getByTestId("player-recording-8").textContent).toContain("stratis");
+    expect(screen.getByText("Recorded missions by month")).toBeDefined();
+    expect(within(card).getByRole("tablist", { name: "Player profile sections" })).toBeDefined();
+    expect(within(card).getByRole("tab", { name: "Activity", selected: true })).toBeDefined();
+    expect(within(card).getAllByRole("tabpanel")).toHaveLength(1);
+    expect(within(card).queryByRole("heading", { name: "Combat record" })).toBeNull();
+  });
+
+  it("shows only the active statistics tab and keeps it in the profile link", async () => {
+    renderPage("/players?name=Nosey");
+    const card = await screen.findByTestId("player-profile");
+
+    fireEvent.click(within(card).getByRole("tab", { name: "Activity", selected: true }));
+    expect(window.location.hash).toBe("");
+    expect(requests("/api/v1/players/profile")).toHaveLength(1);
+
+    fireEvent.click(within(card).getByRole("tab", { name: "Mission maker" }));
+    const maker = await within(card).findByRole("tabpanel", { name: "Mission maker" });
+    expect(maker.textContent).toContain("Credited missions");
+    expect(within(card).getAllByRole("tabpanel")).toEqual([maker]);
+    expect(window.location.pathname + window.location.search + window.location.hash).toBe("/players?name=Nosey#player-maker");
+
+    fireEvent.click(within(card).getByRole("tab", { name: "Medical" }));
+    const medical = await within(card).findByRole("tabpanel", { name: "Medical" });
+    expect(medical.textContent).toContain("1.0 per measured mission");
+    expect(within(card).getAllByRole("tabpanel")).toEqual([medical]);
+
+    fireEvent.click(within(card).getByRole("tab", { name: "Combat record" }));
+    const combat = await within(card).findByRole("tabpanel", { name: "Combat record" });
+    expect(within(combat).getByRole("row", { name: /Kills 3 1\.5/ })).toBeDefined();
+    expect(within(combat).getByRole("columnheader", { name: "Average / mission" })).toBeDefined();
+    expect(within(card).getAllByRole("tabpanel")).toEqual([combat]);
+  });
+
+  it("shows years on the activity chart when its months cross a year boundary", async () => {
+    mockServer({
+      route: (url) => url.pathname === "/api/v1/players/profile"
+        ? Promise.resolve(json({
+            ...profile,
+            recordings: [
+              { ...profile.recordings[0], date: "2024-01-01" },
+              { ...profile.recordings[1], date: "2023-12-01" },
+            ],
+          }))
+        : undefined,
+    });
+    renderPage("/players?name=Nosey");
+    const chart = await screen.findByRole("list", { name: "Recorded missions by month" });
+    expect(within(chart).getByText("Dec 2023")).toBeDefined();
+    expect(within(chart).getByText("Jan 2024")).toBeDefined();
+  });
+
+  it("shows aggregate player index totals", async () => {
+    renderPage();
+    const index = await screen.findByLabelText("Indexed player data");
+    expect(index.textContent).toContain("75Players");
+    expect(index.textContent).toContain("315Player appearances");
+    expect(requests("/api/v1/players/summary")).toHaveLength(1);
+  });
+
+  it("opens a profile from the full leaderboard", async () => {
+    mockServer({
+      route: (url) => url.pathname === "/api/v1/players/leaderboard"
+        ? Promise.resolve(json({ players: [{ ...players[0], combat: { shots: 12, hits: 4, teamHits: 1 } }], total: 1 }))
+        : undefined,
+    });
+    renderPage();
+    const row = await screen.findByTestId("leaderboard-player-Nosey");
+    fireEvent.click(within(row).getByRole("button", { name: "Nosey" }));
+    expect(await screen.findByRole("heading", { name: "Nosey" })).toBeDefined();
+  });
+
+  it("averages measured shots and links individual mission combat reports", async () => {
+    const measured = { ...profile.recordings[0], combat: { shots: 20, hits: 6, teamHits: 2, longestKillDistance: 340 } };
+    mockServer({
+      route: (url) => url.pathname === "/api/v1/players/profile"
+        ? Promise.resolve(json({ ...profile, recordings: [measured, profile.recordings[1]] }))
+        : undefined,
+    });
+    renderPage("/players?name=Nosey#player-other");
+    const panel = await screen.findByRole("tabpanel", { name: "Combat record" });
+    expect(within(panel).getByRole("row", { name: /Recorded shots 20 20\.0/ })).toBeDefined();
+    expect(within(panel).getByRole("row", { name: /Op Thunder.*340 m/ })).toBeDefined();
+    expect(within(panel).getByRole("link", { name: "Op Thunder" }).getAttribute("href")).toBe("/statistics?mission=7");
+  });
+
+  it("keeps missing medical tracking distinct from measured zero events", async () => {
+    mockServer({ route: (url) => (url.pathname === "/api/v1/players/profile" ? Promise.resolve(json({ ...profile, authoredRecordings: [], recordings: profile.recordings.map(({ medical: _medical, ...mission }) => mission) })) : undefined) });
+    renderPage("/players?name=Nosey#player-medical");
+    expect(await screen.findByText("No medical snapshots are available in these recordings.")).toBeDefined();
+    fireEvent.click(screen.getByRole("tab", { name: "Mission maker" }));
+    expect(await screen.findByText("No recordings are credited to this player by author name.")).toBeDefined();
   });
 
   it("opens a recording from the profile", async () => {
+    renderPage("/players?name=Nosey");
+    const link = await screen.findByRole("link", { name: "Op Thunder" });
+    expect(link.getAttribute("href")).toBe("/recording/7/op_thunder");
+    link.focus();
+    expect(document.activeElement).toBe(link);
+    fireEvent.click(link);
+    expect((await screen.findByTestId("route-stub")).textContent).toBe("/recording/7/op_thunder Op Thunder");
+  });
+
+  it("opens a linked tab as soon as the profile loads", async () => {
+    renderPage("/players?name=Nosey#player-medical");
+    const panel = await screen.findByRole("tabpanel", { name: "Medical" });
+    const tab = screen.getByRole("tab", { name: "Medical", selected: true });
+    expect(tab.getAttribute("aria-controls")).toBe(panel.id);
+    expect(screen.getAllByRole("tabpanel")).toEqual([panel]);
+    expect(screen.queryByTestId("player-recording-7")).toBeNull();
+  });
+
+  it("wraps keyboard navigation and keeps only the active tab in the focus order", async () => {
+    renderPage("/players?name=Nosey");
+    const activity = await screen.findByRole("tab", { name: "Activity", selected: true });
+    activity.focus();
+    fireEvent.keyDown(activity, { key: "Tab" });
+    expect(document.activeElement).toBe(activity);
+    fireEvent.keyDown(activity, { key: "ArrowLeft" });
+    const combat = await screen.findByRole("tab", { name: "Combat record", selected: true });
+    expect(document.activeElement).toBe(combat);
+    expect(activity.tabIndex).toBe(-1);
+    expect(combat.tabIndex).toBe(0);
+
+    fireEvent.keyDown(combat, { key: "ArrowRight" });
+    expect(await screen.findByRole("tab", { name: "Activity", selected: true })).toBe(document.activeElement);
+    fireEvent.keyDown(activity, { key: "End" });
+    expect(await screen.findByRole("tab", { name: "Combat record", selected: true })).toBe(document.activeElement);
+    fireEvent.keyDown(combat, { key: "Home" });
+    expect(await screen.findByRole("tab", { name: "Activity", selected: true })).toBe(document.activeElement);
+  });
+
+  it("preserves click-row recording navigation", async () => {
     renderPage("/players?name=Nosey");
     fireEvent.click(await screen.findByTestId("player-recording-7"));
     expect((await screen.findByTestId("route-stub")).textContent).toBe("/recording/7/op_thunder Op Thunder");
@@ -226,7 +480,7 @@ describe("PlayersPage", () => {
     renderPage();
     fireEvent.click(await screen.findByTestId("player-Nosey"));
     await vi.waitFor(() => expect(answers).toHaveLength(1));
-    fireEvent.click(screen.getByTestId(`player-${VIPER_UID}`));
+    fireEvent.click(screen.getByTestId("player-Viper"));
     await vi.waitFor(() => expect(answers).toHaveLength(2));
     fireEvent.click(screen.getByTestId("player-Nosey"));
     await vi.waitFor(() => expect(answers).toHaveLength(3));
@@ -264,7 +518,7 @@ describe("PlayersPage", () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(screen.queryByText("No players found")).toBeNull();
     expect(screen.getByTestId("player-Nomad")).toBeDefined();
-    expect(screen.getByTestId(`player-${VIPER_UID}`)).toBeDefined();
+    expect(screen.getByTestId("player-Viper")).toBeDefined();
   });
 
   it("shows the profile as loading until it arrives", async () => {
@@ -285,11 +539,6 @@ describe("PlayersPage", () => {
     expect((await screen.findByTestId("player-recording-7")).textContent).toContain("altis");
   });
 
-  it("goes back to the recordings", async () => {
-    renderPage();
-    fireEvent.click(screen.getByTestId("players-back"));
-    expect((await screen.findByTestId("route-stub")).textContent).toContain("/");
-  });
 });
 
 describe("killDeathRatio", () => {
@@ -297,5 +546,19 @@ describe("killDeathRatio", () => {
     expect(killDeathRatio(5, 2)).toBe("2.50");
     expect(killDeathRatio(3, 0)).toBe("3.00");
     expect(killDeathRatio(0, 4)).toBe("0.00");
+  });
+});
+
+describe("buildActivityMonths", () => {
+  it("returns the latest twelve calendar months in chronological order with quiet months", () => {
+    expect(buildActivityMonths([
+      { date: "2025-11-30" },
+      { date: "2026-02-01" },
+      { date: "not-a-date" },
+    ])).toEqual([
+      ["2025-03", 0], ["2025-04", 0], ["2025-05", 0], ["2025-06", 0],
+      ["2025-07", 0], ["2025-08", 0], ["2025-09", 0], ["2025-10", 0],
+      ["2025-11", 1], ["2025-12", 0], ["2026-01", 0], ["2026-02", 1],
+    ]);
   });
 });

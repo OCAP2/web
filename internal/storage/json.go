@@ -31,6 +31,7 @@ func (e *JSONEngine) GetManifest(ctx context.Context, filename string) (*Manifes
 		Version:        1,
 		WorldName:      getString(data, "worldName"),
 		MissionName:    getString(data, "missionName"),
+		MissionAuthor:  getString(data, "missionAuthor"),
 		EndFrame:       getUint32(data, "endFrame"),
 		ChunkSize:      300,
 		CaptureDelayMs: CaptureDelayMillis(getFloat64(data, "captureDelay")),
@@ -113,6 +114,7 @@ func streamManifestFile(path string) (*Manifest, error) {
 	}
 	manifest.WorldName = meta.WorldName
 	manifest.MissionName = meta.MissionName
+	manifest.MissionAuthor = meta.MissionAuthor
 	manifest.EndFrame = meta.EndFrame
 	manifest.CaptureDelayMs = meta.CaptureDelayMs
 	return manifest, nil
@@ -130,6 +132,11 @@ func entityDefFromJSON(em map[string]interface{}) EntityDef {
 		StartFrame: getUint32(em, "startFrameNum"),
 		IsPlayer:   getFloat64(em, "isPlayer") == 1,
 		PlayerUID:  getString(em, "playerUid"),
+	}
+	def.EndFrame = (&ParserV1{}).calculateEndFrame(em, def.StartFrame)
+	if framesFired, ok := em["framesFired"].([]interface{}); ok {
+		def.HasFramesFired = true
+		def.FramesFired = parseFramesFired(framesFired)
 	}
 	if em["class"] != nil {
 		def.VehicleClass = getString(em, "class")

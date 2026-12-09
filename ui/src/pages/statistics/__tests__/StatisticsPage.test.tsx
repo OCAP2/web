@@ -1,0 +1,191 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, within } from "@solidjs/testing-library";
+import { Route, Router } from "@solidjs/router";
+import type { ArchiveStatistics, MissionStatistics } from "../../../data/types";
+import { I18nProvider } from "../../../hooks/useLocale";
+import { buildStatisticsTimeline, StatisticsPage } from "../StatisticsPage";
+
+const rawUid = "76561190000000001";
+
+const archive: ArchiveStatistics = {
+  recordings: 3,
+  indexedRecordings: 2,
+  players: 12,
+  appearances: 27,
+  durationSeconds: 10800,
+  combatRecordings: 2,
+  shotRecordings: 1,
+  shots: 42,
+  hits: 19,
+  kills: 16,
+  deaths: 12,
+  teamHits: 2,
+  teamKills: 1,
+  medicalRecordings: 1,
+  incapacitations: 4,
+  maps: [{ name: "altis", count: 2 }, { name: "stratis", count: 1 }],
+  roles: [{ name: "Rifleman", count: 4 }],
+  groups: [{ name: "Alpha", count: 4 }],
+  authors: [{ name: "Mission Maker", count: 3 }, { name: rawUid, count: 2 }],
+  months: [{ name: "2025-11", count: 2 }, { name: "2026-02", count: 1 }],
+  assets: [{ name: "T-100 Varsuk", className: "O_T_MBT_02_cannon_ghex_F", count: 7 }],
+  weapons: [{ name: "MX 6.5 mm", hits: 10, kills: 5, averageHitDistance: 73, averageKillDistance: 122 }],
+};
+
+const mission: MissionStatistics = {
+  operationId: "7",
+  missionName: "Operation Thunder",
+  worldName: "altis",
+  date: "2026-02-02",
+  filename: "op_thunder",
+  missionDuration: 3600,
+  author: "Mission Maker",
+  tag: "TvT",
+  indexReady: false,
+  weapons: [{
+    name: "MX 6.5 mm", hits: 10, kills: 5, teamHits: 1, teamKills: 0, averageHitDistance: 73, averageKillDistance: 122,
+    players: [{ name: "Viper", hits: 4, kills: 3, teamHits: 1, teamKills: 0 }],
+  }],
+  assets: [{ name: "T-100 Varsuk", className: "O_T_MBT_02_cannon_ghex_F", count: 7 }],
+  players: [{
+    operationId: "7",
+    uid: rawUid,
+    name: "Viper",
+    worldName: "altis",
+    missionName: "Operation Thunder",
+    date: "2026-02-02",
+    tag: "TvT",
+    filename: "op_thunder",
+    missionDuration: 3600,
+    side: "WEST",
+    role: "Rifleman",
+    group: "Alpha",
+    kills: 3,
+    vehicleKills: 1,
+    teamKills: 1,
+    deaths: 2,
+    combat: { shots: 9, hits: 4, teamHits: 1, longestKillDistance: 270 },
+    participation: { playTimeSeconds: 1275, distanceTraveledMeters: 660, commander: true },
+  }],
+};
+
+function json(data: unknown, status = 200): Response {
+  return {
+    ok: status < 300,
+    status,
+    statusText: status < 300 ? "OK" : "Error",
+    json: () => Promise.resolve(data),
+    text: () => Promise.resolve(typeof data === "string" ? data : ""),
+  } as unknown as Response;
+}
+
+function mockServer({ archiveStatus = 200, missionStatus = 200, archiveData = archive }: { archiveStatus?: number; missionStatus?: number; archiveData?: ArchiveStatistics } = {}) {
+  globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+    const url = new URL(String(input), "http://localhost");
+    if (url.pathname === "/api/v1/statistics") return Promise.resolve(json(archiveData, archiveStatus));
+    if (url.pathname === "/api/v1/operations/7/statistics") return Promise.resolve(json(mission, missionStatus));
+    if (url.pathname === "/api/v1/worlds") return Promise.resolve(json([{ name: "altis", displayName: "Altis Island" }]));
+    return Promise.resolve(json({}, 404));
+  });
+}
+
+function renderPage(path = "/statistics") {
+  window.history.replaceState(null, "", path);
+  return render(() => (
+    <Router root={(props) => <I18nProvider locale="en">{props.children}</I18nProvider>}>
+      <Route path="/statistics" component={StatisticsPage} />
+      <Route path="/recording/:id/:name" component={() => <div data-testid="replay-route" />} />
+    </Router>
+  ));
+}
+
+describe("StatisticsPage", () => {
+  beforeEach(() => mockServer());
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    window.history.replaceState(null, "", "/");
+  });
+
+  it("shows archive totals, rankings, weapons, and assets without exposing raw UIDs", async () => {
+    renderPage();
+    const report = await screen.findByTestId("archive-statistics");
+    expect(screen.getByRole("heading", { name: "Archive statistics" })).toBeDefined();
+    expect(report.textContent).toContain("12");
+    expect(report.textContent).toContain("Altis Island");
+    expect(report.textContent).toContain("Mission Maker");
+    expect(report.textContent).toContain("MX 6.5 mm");
+    expect(report.textContent).toContain("O_T_MBT_02_cannon_ghex_F");
+    expect(report.textContent).not.toContain(rawUid);
+    expect(report.textContent).toContain("several hit events");
+    expect(report.textContent).toContain("2 of 3 recordings indexed");
+  });
+
+  it("shows a mission report with profile and prefix-aware replay links", async () => {
+    renderPage("/statistics?mission=7");
+    const report = await screen.findByTestId("mission-statistics");
+    expect(within(report).getByRole("heading", { name: "Operation Thunder" })).toBeDefined();
+    expect(report.textContent).toContain("Altis Island");
+    expect(within(report).getByRole("link", { name: "Viper" }).getAttribute("href")).toBe("/players?uid=76561190000000001");
+    expect(within(report).getByRole("link", { name: "Open replay" }).getAttribute("href")).toBe("/recording/7/op_thunder");
+    expect(within(report).getByRole("link", { name: "View event log" }).getAttribute("href")).toBe("/recording/7/op_thunder?tab=events");
+    expect(report.textContent).not.toContain(rawUid);
+    const roster = within(report).getByRole("region", { name: "Player roster" });
+    expect(within(roster).getByRole("columnheader", { name: "Friendly-fire hits" })).toBeDefined();
+    expect(within(roster).getByRole("cell", { name: "21m 15s" })).toBeDefined();
+    expect(within(roster).getByRole("cell", { name: "660 m" })).toBeDefined();
+    expect(report.textContent).toContain("Command roles");
+    expect(within(report).getByRole("status").textContent).toContain("Indexing is incomplete");
+    expect(within(report).getByText("Viper · Hits 4 · Kills 3")).toBeDefined();
+  });
+
+  it("expands, pages and searches the full archive ranking", async () => {
+    mockServer({
+      archiveData: {
+        ...archive,
+        roles: Array.from({ length: 60 }, (_, i) => ({ name: `Role ${i + 1}`, count: 60 - i })),
+      },
+    });
+    renderPage();
+    const roles = within(await screen.findByRole("region", { name: "Roles" }));
+    expect(roles.getAllByRole("listitem")).toHaveLength(10);
+    fireEvent.click(roles.getByRole("button", { name: "Show all (60)" }));
+    expect(roles.getAllByRole("listitem")).toHaveLength(50);
+    fireEvent.click(roles.getByRole("button", { name: "Next page" }));
+    expect(roles.getByText("Role 60")).toBeDefined();
+    fireEvent.input(roles.getByRole("searchbox"), { target: { value: "Role 42" } });
+    expect(roles.getAllByRole("listitem")).toHaveLength(1);
+    expect(roles.getByText("Role 42")).toBeDefined();
+    fireEvent.click(roles.getByRole("button", { name: "Show top 10" }));
+    expect(roles.getAllByRole("listitem")).toHaveLength(10);
+  });
+
+  it("opens the replay event log from a historical event link", async () => {
+    renderPage("/statistics?mission=7&view=events");
+    expect(await screen.findByTestId("replay-route")).toBeDefined();
+    expect(window.location.search).toBe("?tab=events");
+  });
+
+  it("distinguishes an absent archive from an archive load error", async () => {
+    mockServer({ archiveStatus: 500 });
+    renderPage();
+    expect(await screen.findByText("Could not load statistics")).toBeDefined();
+  });
+
+  it("shows a not-found state for a missing mission report", async () => {
+    mockServer({ missionStatus: 404 });
+    renderPage("/statistics?mission=7");
+    expect(await screen.findByText("Mission report not found")).toBeDefined();
+  });
+});
+
+describe("buildStatisticsTimeline", () => {
+  it("orders month buckets chronologically and fills gaps", () => {
+    expect(buildStatisticsTimeline([{ name: "2025-11", count: 2 }, { name: "2026-02", count: 1 }], 4)).toEqual([
+      { name: "2025-11", count: 2 },
+      { name: "2025-12", count: 0 },
+      { name: "2026-01", count: 0 },
+      { name: "2026-02", count: 1 },
+    ]);
+  });
+});

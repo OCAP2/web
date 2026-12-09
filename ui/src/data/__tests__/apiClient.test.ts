@@ -1649,6 +1649,57 @@ describe("ApiClient", () => {
 describe("additional API responses", () => {
   afterEach(() => vi.unstubAllGlobals());
 
+  it("encodes leaderboard filters and paging under the configured prefix", async () => {
+    mockFetchJson({ players: [], total: 0 });
+    const client = new ApiClient("/aar/");
+    expect(await client.getPlayerLeaderboard({
+      query: "Player One", tags: ["Sci-fi", "World War II"], sort: "accuracy", dir: "desc", limit: 50, offset: 0,
+    })).toEqual({ players: [], total: 0 });
+    expect(fetch).toHaveBeenCalledWith(
+      "/aar/api/v1/players/leaderboard?q=Player+One&tag=Sci-fi&tag=World+War+II&sort=accuracy&dir=desc&limit=50&offset=0",
+      expect.anything(),
+    );
+    await client.getPlayerLeaderboard({});
+    expect(fetch).toHaveBeenCalledWith("/aar/api/v1/players/leaderboard?", expect.anything());
+  });
+
+  it("loads player index totals and supplies defaults for missing counts", async () => {
+    mockFetchJson({ players: 12, recordings: 4, participations: 39, kills: 18 });
+    expect(await new ApiClient("/aar/").getPlayersSummary()).toEqual({ players: 12, recordings: 4, participations: 39, kills: 18, deaths: 0 });
+    expect(fetch).toHaveBeenCalledWith("/aar/api/v1/players/summary", expect.anything());
+  });
+
+  it("requests archive statistics under the configured prefix", async () => {
+    mockFetchJson({ recordings: 2, combatRecordings: 1, shotRecordings: 0 });
+    expect(await new ApiClient("/aar/").getArchiveStatistics()).toMatchObject({
+      recordings: 2,
+      combatRecordings: 1,
+      shotRecordings: 0,
+    });
+    expect(fetch).toHaveBeenCalledWith("/aar/api/v1/statistics", expect.anything());
+  });
+
+  it("normalizes mission statistics IDs for replay and player links", async () => {
+    mockFetchJson({ operationId: 7, players: [{ operationId: 7, name: "Synthetic", combat: { shots: 0, hits: 1 } }], weapons: [], assets: [] });
+    const report = await new ApiClient("/aar/").getMissionStatistics("7");
+    expect(report.operationId).toBe("7");
+    expect(report.players[0]).toMatchObject({ operationId: "7", combat: { shots: 0 } });
+    expect(fetch).toHaveBeenCalledWith("/aar/api/v1/operations/7/statistics", expect.anything());
+  });
+
+  it("normalizes player recording IDs and optional authored mission IDs", async () => {
+    mockFetchJson({
+      name: "Nosey", aliases: [], missions: 1, kills: 1, vehicleKills: 0, teamKills: 0, deaths: 0,
+      firstPlayed: "2024-01-01", lastPlayed: "2024-01-01", sides: {},
+      recordings: [{ operationId: 7, missionName: "Op Thunder", worldName: "altis", date: "2024-01-01", tag: "", filename: "op_thunder", missionDuration: 600, name: "Nosey", side: "WEST", role: "Rifleman", group: "Alpha", kills: 1, vehicleKills: 0, teamKills: 0, deaths: 0, medical: { samples: 8, incapacitations: 1 } }],
+      authoredRecordings: [{ operationId: 8, missionName: "Op Zeus", worldName: "stratis", date: "2024-01-01", tag: "", filename: "op_zeus", missionDuration: 900, playerCount: 12 }],
+    });
+    const profile = await new ApiClient().getPlayerProfile({ name: "Nosey" });
+    expect(profile.recordings[0].operationId).toBe("7");
+    expect(profile.recordings[0].medical).toEqual({ samples: 8, incapacitations: 1 });
+    expect(profile.authoredRecordings?.[0].operationId).toBe("8");
+  });
+
   it("loads recording snapshot sidecars as binary data", async () => {
     const data = new Uint8Array([1, 2, 3]).buffer;
     const fetchMock = vi.fn().mockResolvedValue(new Response(data));

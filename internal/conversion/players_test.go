@@ -7,9 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/OCAP2/web/internal/server"
 	"github.com/OCAP2/web/internal/storage"
+	pbv1 "github.com/OCAP2/web/pkg/schemas/protobuf/v1"
 	pbv2 "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,6 +25,7 @@ import (
 const playersRecording = `{
 	"worldName": "altis",
 	"missionName": "Synthetic players",
+	"missionAuthor": "Nosey",
 	"captureDelay": 1,
 	"endFrame": 100,
 	"entities": [
@@ -36,7 +40,9 @@ const playersRecording = `{
 		[11, "killed", 3, [1, "rifle"], 20],
 		[12, "killed", 5, [2, "launcher"], 80],
 		[13, "killed", 1, [2, "rifle"], 30],
-		[14, "killed", 2, [2, "grenade"], 0]
+		[14, "killed", 2, [2, "grenade"], 0],
+		[51, "medicalSnapshot", {"unitId": 4, "vanilla": {"incapacitated": false}}],
+		[52, "medicalSnapshot", {"unitId": 4, "vanilla": {"incapacitated": true}}]
 	],
 	"times": []
 }`
@@ -101,7 +107,8 @@ func TestComputePlayers(t *testing.T) {
 	}
 
 	assert.Equal(t, []server.OperationPlayer{
-		{Name: "Nosey", Side: "WEST", Role: "Rifleman", Group: "Alpha", Kills: 2, TeamKills: 1, VehicleKills: 1, Deaths: 1},
+		{Name: "Nosey", Side: "WEST", Role: "Rifleman", Group: "Alpha", Kills: 2, TeamKills: 1, VehicleKills: 1, Deaths: 1,
+			Combat: &server.PlayerCombat{Hits: 1}},
 		{Name: "Nomad", Side: "EAST", Deaths: 2},
 		{Name: "Sideless", Kills: 1},
 		{Name: "Game Master", Side: "VIRTUAL", Role: "Zeus"},
@@ -209,7 +216,8 @@ func TestPlayerIndexKeepsConnectionNames(t *testing.T) {
 	found, err := repo.SearchPlayers(t.Context(), "nosey", 10)
 	require.NoError(t, err)
 	require.Len(t, found, 1)
-	assert.Equal(t, server.PlayerSummary{UID: "76561190000000001", Name: "Raven", Missions: 1, LastPlayed: "2026-01-01"}, found[0])
+	assert.Equal(t, server.PlayerSummary{UID: "76561190000000001", Name: "Raven", Missions: 1, LastPlayed: "2026-01-01",
+		Combat: &server.PlayerCombat{Shots: new(int)}}, found[0])
 	profile, err := repo.GetPlayerProfile(t.Context(), "76561190000000001", "")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"Nosey"}, profile.Aliases)
@@ -244,12 +252,17 @@ func TestPlayerIndexEndToEnd(t *testing.T) {
 	assert.Equal(t, 1, profile.TeamKills)
 	assert.Equal(t, 1, profile.Deaths)
 	assert.Equal(t, "Rifleman", profile.Recordings[0].Role)
+	assert.Equal(t, &server.PlayerMedical{Samples: 2, Incapacitations: 1}, profile.Recordings[0].Medical)
+	require.Len(t, profile.AuthoredRecordings, 1)
+	assert.Equal(t, op.ID, profile.AuthoredRecordings[0].OperationID)
 
 	nomad, err := repo.GetPlayerProfile(t.Context(), "", "Nomad")
 	require.NoError(t, err)
 	assert.Equal(t, 1, nomad.VehicleKills)
 	assert.Equal(t, 2, nomad.Deaths, "killed once and once by their own grenade")
 	assert.Equal(t, 1, nomad.Kills)
+	assert.Nil(t, nomad.Recordings[0].Medical)
+	assert.Empty(t, nomad.AuthoredRecordings)
 
 	pending, err := repo.SelectPlayerIndexBackfill(t.Context())
 	require.NoError(t, err)
@@ -281,9 +294,11 @@ func TestConvertOperationIndexesPlayers(t *testing.T) {
 	repo := newMockRepo()
 	w := NewWorker(repo, Config{DataDir: dir})
 	require.NoError(t, w.convertOperation(t.Context(), server.Operation{ID: 1, Filename: "synthetic"}))
+	distance := 50.0
+	playTime := 1.0
 	assert.Equal(t, []server.OperationPlayer{
-		{UID: "76561190000000001", Name: "Nosey", Side: "WEST", Kills: 1},
-		{UID: "76561190000000002", Name: "Nomad", Side: "EAST", Deaths: 1},
+		{UID: "76561190000000001", Name: "Nosey", Side: "WEST", Kills: 1, Combat: &server.PlayerCombat{Shots: new(int), LongestKillDistance: &distance}, Participation: &server.PlayerParticipation{PlayTimeSeconds: &playTime}},
+		{UID: "76561190000000002", Name: "Nomad", Side: "EAST", Deaths: 1, Combat: &server.PlayerCombat{Shots: new(int)}, Participation: &server.PlayerParticipation{PlayTimeSeconds: &playTime}},
 	}, repo.players[1], "the Steam UIDs come from the JSON source, which the v1 protobuf lacks")
 
 	// A failed index does not fail the conversion.
@@ -301,7 +316,8 @@ func TestConvertOperationIndexesPlayers(t *testing.T) {
 // without it.
 func TestReadManifestSources(t *testing.T) {
 	dir := t.TempDir()
-	w := NewWorker(newMockRepo(), Config{DataDir: dir})
+	repo := newMockRepo()
+	w := NewWorker(repo, Config{DataDir: dir})
 	uidsOf := func(m *storage.Manifest) []string {
 		var uids []string
 		for _, ent := range m.Entities {
@@ -312,38 +328,98 @@ func TestReadManifestSources(t *testing.T) {
 
 	writeRecording(t, dir, "converted", uidRecording)
 	require.NoError(t, w.engine.Convert(t.Context(), filepath.Join(dir, "converted.json.gz"), filepath.Join(dir, "converted")))
-	m, err := w.readManifest(t.Context(), "converted")
+	m, fromJSON, err := w.readManifest(t.Context(), "converted")
 	require.NoError(t, err)
+	assert.True(t, fromJSON)
 	assert.Equal(t, []string{"76561190000000001", ""}, uidsOf(m), "the JSON source wins over the converted protobuf")
 	assert.Equal(t, "connected", m.Events[0].Type)
 	assert.Equal(t, "76561190000000002", m.Events[0].PlayerUID)
 
 	require.NoError(t, os.Remove(filepath.Join(dir, "converted.json.gz")))
-	m, err = w.readManifest(t.Context(), "converted")
+	m, fromJSON, err = w.readManifest(t.Context(), "converted")
 	require.NoError(t, err)
+	assert.False(t, fromJSON)
 	assert.Equal(t, "Synthetic UIDs", m.MissionName)
 	assert.Equal(t, []string{"", ""}, uidsOf(m), "without its JSON the converted protobuf has no UIDs")
 
-	writeRecording(t, dir, "unconverted", uidRecording)
-	m, err = w.readManifest(t.Context(), "unconverted")
+	writeRecording(t, dir, "snapshots", playersRecording)
+	legacyJSON := filepath.Join(dir, "snapshots.json.gz")
+	require.NoError(t, w.engine.Convert(t.Context(), legacyJSON, filepath.Join(dir, "snapshots")))
+	require.NoError(t, os.Remove(legacyJSON))
+	m, fromJSON, err = w.readManifest(t.Context(), "snapshots")
 	require.NoError(t, err)
+	assert.False(t, fromJSON)
+	assert.Empty(t, m.MissionAuthor, "v1 Protobuf does not contain author credits")
+	require.Contains(t, m.SnapshotUnitIDs, uint32(4))
+	require.NoError(t, w.IndexPlayersFor(t.Context(), 5, "snapshots"))
+	assert.Equal(t, &server.PlayerMedical{Samples: 2, Incapacitations: 1}, repo.players[5][0].Medical)
+
+	writeRecording(t, dir, "unconverted", uidRecording)
+	m, fromJSON, err = w.readManifest(t.Context(), "unconverted")
+	require.NoError(t, err)
+	assert.True(t, fromJSON)
 	assert.Equal(t, []string{"76561190000000001", ""}, uidsOf(m))
 
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "native"), 0o755))
-	data, err := proto.Marshal(&pbv2.Manifest{Version: 2, FrameCount: 5, Soldiers: []*pbv2.SoldierDef{
-		{Id: 1, Name: "Viper", IsPlayer: true, PlayerUid: "76561190000000005"},
-	}})
+	data, err := proto.Marshal(&pbv2.Manifest{
+		Version: 2, FrameCount: 5, Mission: &pbv2.MissionMeta{Author: "Viper"},
+		Soldiers: []*pbv2.SoldierDef{{Id: 1, Name: "Viper", IsPlayer: true, PlayerUid: "76561190000000005"}},
+	})
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "native", "manifest.pb"), data, 0o644))
 	// A stray JSON next to a native recording is not read.
 	writeRecording(t, dir, "native", uidRecording)
-	m, err = w.readManifest(t.Context(), "native")
+	m, fromJSON, err = w.readManifest(t.Context(), "native")
 	require.NoError(t, err)
+	assert.False(t, fromJSON)
 	assert.Equal(t, uint32(2), m.Version)
 	assert.Equal(t, []string{"76561190000000005"}, uidsOf(m))
+	assert.Equal(t, "Viper", m.MissionAuthor)
 
-	_, err = w.readManifest(t.Context(), "missing")
+	_, _, err = w.readManifest(t.Context(), "missing")
 	assert.EqualError(t, err, "recording not found: missing")
+}
+
+func TestPlayerIndexRetriesMissingSidecar(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = repo.Close() })
+	op := &server.Operation{
+		WorldName: "altis", MissionName: "Synthetic snapshots", Filename: "native",
+		Date: "2026-01-01", ConversionStatus: server.ConversionStatusCompleted,
+	}
+	require.NoError(t, repo.Store(ctx, op))
+	native := filepath.Join(dir, op.Filename)
+	require.NoError(t, os.MkdirAll(native, 0o755))
+	data, err := proto.Marshal(&pbv2.Manifest{
+		Version: 2, FrameCount: 5, Mission: &pbv2.MissionMeta{Author: "Viper"}, SnapshotUnitIds: []uint32{1},
+		Soldiers: []*pbv2.SoldierDef{{Id: 1, Name: "Viper", IsPlayer: true}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(native, "manifest.pb"), data, 0o644))
+
+	w := NewWorker(repo, Config{DataDir: dir})
+	require.NoError(t, w.IndexPlayersFor(ctx, op.ID, op.Filename))
+	profile, err := repo.GetPlayerProfile(ctx, "", "Viper")
+	require.NoError(t, err)
+	require.Len(t, profile.AuthoredRecordings, 1)
+	assert.Nil(t, profile.Recordings[0].Medical)
+	pending, err := repo.SelectPlayerIndexBackfill(ctx)
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+
+	require.NoError(t, storage.WritePlayerSnapshots(native, map[uint32][]*pbv1.Event{
+		1: {{Type: "medicalSnapshot", FrameNum: 2, Message: `{"unitId":1,"ace":{"unconscious":false}}`}, {Type: "inventorySnapshot"}},
+	}))
+	w.backfillPlayerIndex(ctx)
+	pending, err = repo.SelectPlayerIndexBackfill(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, pending)
+	profile, err = repo.GetPlayerProfile(ctx, "", "Viper")
+	require.NoError(t, err)
+	assert.Equal(t, &server.PlayerMedical{Samples: 1}, profile.Recordings[0].Medical)
 }
 
 // playerBackfillRepo serves a player index backfill.
@@ -440,4 +516,102 @@ func TestBackfillPlayerIndexFallsBackToPlainJSONForSteamUIDs(t *testing.T) {
 	// No name-only split profile should exist for Nosey.
 	_, err = repo.GetPlayerProfile(t.Context(), "", "Nosey")
 	assert.ErrorIs(t, err, server.ErrNotFound)
+}
+
+func TestPlayerIndexReadsPositionsFromProtobufWhenJSONIsBroken(t *testing.T) {
+	dir := t.TempDir()
+	recording := `{
+		"worldName":"altis", "missionName":"Fallback", "captureDelay":5, "endFrame":2,
+		"entities":[{"id":1, "type":"unit", "name":"Walker", "side":"WEST", "isPlayer":1,
+			"positions":[[[10,10],0,1],[[12,10],0,1],[[14,10],0,1]]}]
+	}`
+	writeRecording(t, dir, "fallback", recording)
+	repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+	ctx := t.Context()
+	worker := NewWorker(repo, Config{DataDir: dir})
+	jsonPath := filepath.Join(dir, "fallback.json.gz")
+	require.NoError(t, worker.engine.Convert(ctx, jsonPath, filepath.Join(dir, "fallback")))
+	require.NoError(t, os.WriteFile(jsonPath, []byte(`{"entities":[`), 0o600))
+
+	op := &server.Operation{
+		Filename: "fallback", WorldName: "altis", MissionName: "Fallback",
+		StorageFormat: "protobuf", ConversionStatus: server.ConversionStatusCompleted,
+	}
+	require.NoError(t, repo.Store(ctx, op))
+	require.NoError(t, worker.IndexPlayersFor(ctx, op.ID, op.Filename))
+	report, err := repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	assert.True(t, report.IndexReady)
+	require.Len(t, report.Players, 1)
+	participation := report.Players[0].Participation
+	require.NotNil(t, participation)
+	require.NotNil(t, participation.DistanceTraveledMeters)
+	assert.Equal(t, 4.0, *participation.DistanceTraveledMeters)
+	require.NotNil(t, participation.PlayTimeSeconds)
+	assert.Equal(t, 15.0, *participation.PlayTimeSeconds)
+}
+
+func TestPlayerIndexUsesLegacyEntityBoundsForSlotTime(t *testing.T) {
+	dir := t.TempDir()
+	writeRecording(t, dir, "legacy", `{
+		"worldName":"altis", "missionName":"Legacy", "captureDelay":1, "endFrame":100,
+		"entities":[{"id":1, "type":"unit", "name":"Walker", "side":"WEST", "isPlayer":1,
+			"startFrameNum":6, "positions":[[[10,10],0,1],[[11,10],0,1],[[12,10],0,1]]}]
+	}`)
+	repo := newMockRepo()
+	worker := NewWorker(repo, Config{DataDir: dir})
+	require.NoError(t, worker.IndexPlayersFor(t.Context(), 1, "legacy"))
+	require.Len(t, repo.players[1], 1)
+	participation := repo.players[1][0].Participation
+	require.NotNil(t, participation)
+	require.NotNil(t, participation.PlayTimeSeconds)
+	assert.Equal(t, 3.0, *participation.PlayTimeSeconds)
+}
+
+type retryPlayerIndexRepo struct {
+	*playerBackfillRepo
+	attempts int
+	indexed  chan struct{}
+}
+
+func (r *retryPlayerIndexRepo) ReplaceOperationPlayers(ctx context.Context, id int64, author string, incomplete bool, stats server.IndexedMissionStatistics, players []server.OperationPlayer) error {
+	r.attempts++
+	if r.attempts == 1 {
+		return errors.New("temporary write failure")
+	}
+	if err := r.mockRepo.ReplaceOperationPlayers(ctx, id, author, incomplete, stats, players); err != nil {
+		return err
+	}
+	r.ops = nil
+	close(r.indexed)
+	return nil
+}
+
+func TestStatsBackfillRetriesPlayerIndexWithoutRestart(t *testing.T) {
+	dir := t.TempDir()
+	writeRecording(t, dir, "synthetic", playersRecording)
+	synctest.Test(t, func(t *testing.T) {
+		repo := &retryPlayerIndexRepo{
+			playerBackfillRepo: &playerBackfillRepo{
+				mockRepo: newMockRepo(),
+				ops:      []server.Operation{{ID: 1, Filename: "synthetic"}},
+			},
+			indexed: make(chan struct{}),
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		worker := NewWorker(repo, Config{DataDir: dir, Interval: 5 * time.Minute})
+		go worker.StartStatsBackfill(ctx)
+		select {
+		case <-repo.indexed:
+			cancel()
+		case <-time.After(6 * time.Minute):
+			t.Fatal("player index was not retried")
+		}
+		synctest.Wait()
+		assert.Len(t, repo.players[1], 2)
+		assert.Equal(t, 2, repo.attempts)
+	})
 }

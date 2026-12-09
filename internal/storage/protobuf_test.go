@@ -158,6 +158,7 @@ func TestProtobufEngineFullEntityDef(t *testing.T) {
 				EndFrame:     450,
 				IsPlayer:     true,
 				VehicleClass: "",
+				FramesFired:  []*pbv1.FiredFrame{{FrameNum: 12, PosX: 20, PosY: 30, PosZ: 5}},
 			},
 		},
 	}
@@ -183,5 +184,7 @@ func TestProtobufEngineFullEntityDef(t *testing.T) {
 	assert.Equal(t, uint32(450), ent.EndFrame)
 	assert.True(t, ent.IsPlayer)
 	assert.Empty(t, ent.VehicleClass)
+	assert.True(t, ent.HasFramesFired)
+	require.Len(t, ent.FramesFired, 1)
+	assert.Equal(t, uint32(12), ent.FramesFired[0].FrameNum)
 }
-

@@ -96,7 +96,7 @@ func (m *mockRepo) SelectStatsBackfill(ctx context.Context) ([]server.Operation,
 	return nil, nil
 }
 
-func (m *mockRepo) ReplaceOperationPlayers(ctx context.Context, id int64, players []server.OperationPlayer) error {
+func (m *mockRepo) ReplaceOperationPlayers(ctx context.Context, id int64, missionAuthor string, incomplete bool, statistics server.IndexedMissionStatistics, players []server.OperationPlayer) error {
 	m.players[id] = players
 	return nil
 }
@@ -523,7 +523,7 @@ func (m *errorMockRepo) SelectStatsBackfill(ctx context.Context) ([]server.Opera
 	return m.statsBackfill, nil
 }
 
-func (m *errorMockRepo) ReplaceOperationPlayers(ctx context.Context, id int64, players []server.OperationPlayer) error {
+func (m *errorMockRepo) ReplaceOperationPlayers(ctx context.Context, id int64, missionAuthor string, incomplete bool, statistics server.IndexedMissionStatistics, players []server.OperationPlayer) error {
 	return m.replacePlayersErr
 }
 

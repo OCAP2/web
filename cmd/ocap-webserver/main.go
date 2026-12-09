@@ -214,7 +214,7 @@ func runApp(d appDeps) error {
 		// No conversion, so nothing else would ever fill in the stats: compute
 		// them on upload, and sweep the recordings already stored without them.
 		handlerOpts = append(handlerOpts, server.WithStatsComputer(worker))
-		go worker.BackfillStats(ctx)
+		go worker.StartStatsBackfill(ctx)
 	}
 
 	// Auto-detect maptool: enable if all required tools are available.

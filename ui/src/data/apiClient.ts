@@ -1,8 +1,14 @@
 import type {
+  ArchiveStatistics,
+  MissionStatistics,
   PlayerMission,
+  PlayerAuthoredRecording,
+  PlayerLeaderboardPage,
+  PlayerLeaderboardQuery,
   PlayerProfile,
   PlayerRef,
   PlayerSummary,
+  PlayersSummary,
   Recording,
   RecordingPage,
   RecordingsSummary,
@@ -123,6 +129,7 @@ interface RawRecording {
   id: number;
   world_name: string;
   mission_name: string;
+  mission_author?: string;
   mission_duration: number;
   filename: string;
   date: string;
@@ -144,6 +151,7 @@ function mapRecording(raw: RawRecording): Recording {
     id: String(raw.id),
     worldName: raw.world_name,
     missionName: raw.mission_name,
+    missionAuthor: raw.mission_author,
     missionDuration: raw.mission_duration,
     date: raw.date,
     tag: raw.tag,
@@ -162,10 +170,17 @@ function mapRecording(raw: RawRecording): Recording {
 }
 
 type RawPlayerMission = Omit<PlayerMission, "operationId"> & { operationId: number };
+type RawPlayerAuthoredRecording = Omit<PlayerAuthoredRecording, "operationId"> & { operationId: number };
 
-interface RawPlayerProfile extends Omit<PlayerProfile, "recordings" | "aliases"> {
+interface RawPlayerProfile extends Omit<PlayerProfile, "recordings" | "aliases" | "authoredRecordings"> {
   aliases?: string[];
   recordings: RawPlayerMission[];
+  authoredRecordings?: RawPlayerAuthoredRecording[];
+}
+
+interface RawMissionStatistics extends Omit<MissionStatistics, "operationId" | "players"> {
+  operationId: number;
+  players: RawPlayerMission[];
 }
 
 // ─── Query filter parameters for recordings endpoint ───
@@ -320,6 +335,43 @@ export class ApiClient {
     return this.fetchJson<PlayerSummary[]>(`${this.baseUrl}/api/v1/players?${params}`);
   }
 
+  async getPlayerLeaderboard(query: PlayerLeaderboardQuery): Promise<PlayerLeaderboardPage> {
+    const params = new URLSearchParams();
+    if (query.query) params.set("q", query.query);
+    for (const tag of query.tags ?? []) params.append("tag", tag);
+    if (query.sort) params.set("sort", query.sort);
+    if (query.dir) params.set("dir", query.dir);
+    if (query.limit != null) params.set("limit", String(query.limit));
+    if (query.offset != null) params.set("offset", String(query.offset));
+    return this.fetchJson<PlayerLeaderboardPage>(`${this.baseUrl}/api/v1/players/leaderboard?${params}`);
+  }
+
+  /** Fetch totals from the player index across all stored recordings. */
+  async getPlayersSummary(): Promise<PlayersSummary> {
+    const raw = await this.fetchJson<Partial<PlayersSummary>>(`${this.baseUrl}/api/v1/players/summary`);
+    return {
+      players: raw.players ?? 0,
+      recordings: raw.recordings ?? 0,
+      participations: raw.participations ?? 0,
+      kills: raw.kills ?? 0,
+      deaths: raw.deaths ?? 0,
+    };
+  }
+
+  async getArchiveStatistics(): Promise<ArchiveStatistics> {
+    return this.fetchJson<ArchiveStatistics>(`${this.baseUrl}/api/v1/statistics`);
+  }
+
+  async getMissionStatistics(id: string): Promise<MissionStatistics> {
+    const url = `${this.baseUrl}/api/v1/operations/${encodeURIComponent(id)}/statistics`;
+    const raw = await this.fetchJson<RawMissionStatistics>(url);
+    return {
+      ...raw,
+      operationId: String(raw.operationId),
+      players: raw.players.map((player) => ({ ...player, operationId: String(player.operationId) })),
+    };
+  }
+
   /**
    * Fetch a player's record across every indexed recording, by Steam UID when
    * the player has one, otherwise by in-game name.
@@ -332,6 +384,7 @@ export class ApiClient {
       ...raw,
       aliases: raw.aliases ?? [],
       recordings: raw.recordings.map((r) => ({ ...r, operationId: String(r.operationId) })),
+      authoredRecordings: (raw.authoredRecordings ?? []).map((r) => ({ ...r, operationId: String(r.operationId) })),
     };
   }
 

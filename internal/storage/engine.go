@@ -10,12 +10,14 @@ type Manifest struct {
 	Version          uint32      `json:"version"`
 	WorldName        string      `json:"worldName"`
 	MissionName      string      `json:"missionName"`
+	MissionAuthor    string      `json:"missionAuthor,omitempty"`
 	EndFrame         uint32      `json:"endFrame"`
 	ChunkSize        uint32      `json:"chunkSize"`
 	CaptureDelayMs   uint32      `json:"captureDelayMs"`
 	ChunkCount       uint32      `json:"chunkCount"`
 	Entities         []EntityDef `json:"entities"`
 	Events           []Event     `json:"events,omitempty"`
+	SnapshotUnitIDs  []uint32    `json:"snapshotUnitIds,omitempty"`
 	ExtensionVersion string      `json:"extensionVersion,omitempty"`
 	AddonVersion     string      `json:"addonVersion,omitempty"`
 }
@@ -37,6 +39,8 @@ type Event struct {
 	// PlayerUID is the Steam UID of a connected or disconnected player, when
 	// the recording has one.
 	PlayerUID string `json:"playerUid,omitempty"`
+	// Shooter ownership for projectile events in native v2 recordings. These
+	// are retained as events so shot counts can distinguish absent evidence.
 }
 
 // EntityDef defines an entity's metadata
@@ -52,6 +56,9 @@ type EntityDef struct {
 	IsPlayer     bool         `json:"isPlayer"`
 	VehicleClass string       `json:"vehicleClass,omitempty"`
 	FramesFired  []FiredFrame `json:"framesFired,omitempty"`
+	// HasFramesFired preserves the v1 JSON distinction between a present empty
+	// framesFired array (zero observed shots) and a missing field (unknown).
+	HasFramesFired bool `json:"-"`
 	// PlayerUID is the Steam UID of a player unit. v1 JSON and v2 recordings
 	// carry it when the addon sent one; converted v1 protobuf has none.
 	PlayerUID string `json:"playerUid,omitempty"`
@@ -73,4 +80,3 @@ type Engine interface {
 	// Convert transforms from JSON to this engine's format
 	Convert(ctx context.Context, jsonPath, outputPath string) error
 }
-

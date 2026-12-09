@@ -45,17 +45,18 @@ func (p *ParserV1) Parse(data map[string]interface{}, chunkSize uint32) (*ParseR
 			endFrame := p.calculateEndFrame(em, startFrame)
 
 			def := EntityDef{
-				ID:           getUint32(em, "id"),
-				Type:         entityType,
-				Name:         getString(em, "name"),
-				Side:         getString(em, "side"),
-				Group:        getString(em, "group"),
-				Role:         getString(em, "role"),
-				StartFrame:   startFrame,
-				EndFrame:     endFrame,
-				IsPlayer:     getFloat64(em, "isPlayer") == 1,
-				VehicleClass: getString(em, "class"),
-				FramesFired:  p.parseFramesFired(em),
+				ID:             getUint32(em, "id"),
+				Type:           entityType,
+				Name:           getString(em, "name"),
+				Side:           getString(em, "side"),
+				Group:          getString(em, "group"),
+				Role:           getString(em, "role"),
+				StartFrame:     startFrame,
+				EndFrame:       endFrame,
+				IsPlayer:       getFloat64(em, "isPlayer") == 1,
+				VehicleClass:   getString(em, "class"),
+				FramesFired:    p.parseFramesFired(em),
+				HasFramesFired: em["framesFired"] != nil,
 			}
 			result.Entities = append(result.Entities, def)
 
@@ -563,6 +564,9 @@ func (p *ParserV1) visitEntityPositions(positions []interface{}, startFrame uint
 		if coords, ok := posArr[0].([]interface{}); ok && len(coords) >= 2 {
 			pos.PosX = float32(toFloat64(coords[0]))
 			pos.PosY = float32(toFloat64(coords[1]))
+			_, hasX := coords[0].(float64)
+			_, hasY := coords[1].(float64)
+			pos.hasCoordinates = hasX && hasY
 			if len(coords) > 2 {
 				pos.PosZ = float32(toFloat64(coords[2]))
 			}
@@ -595,7 +599,14 @@ func (p *ParserV1) visitEntityPositions(positions []interface{}, startFrame uint
 				pos.Name = toString(posArr[4])
 			}
 			if len(posArr) > 5 {
-				pos.IsPlayer = toFloat64(posArr[5]) == 1
+				switch flag := posArr[5].(type) {
+				case float64:
+					pos.HasPlayerFlag = flag == 0 || flag == 1
+					pos.IsPlayer = flag == 1
+				case bool:
+					pos.HasPlayerFlag = true
+					pos.IsPlayer = flag
+				}
 			}
 			if len(posArr) > 7 {
 				pos.GroupName = toString(posArr[7])
@@ -652,7 +663,10 @@ func (p *ParserV1) parseFramesFired(em map[string]interface{}) []FiredFrame {
 	if !ok {
 		return nil
 	}
+	return parseFramesFired(framesFired)
+}
 
+func parseFramesFired(framesFired []interface{}) []FiredFrame {
 	result := make([]FiredFrame, 0, len(framesFired))
 	for _, ff := range framesFired {
 		arr, ok := ff.([]interface{})

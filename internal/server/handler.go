@@ -193,6 +193,10 @@ func NewHandler(
 	fuego.Get(g, "/api/healthcheck", hdlr.GetHealthcheck, fuego.OptionTags("Health"))
 	fuego.Get(g, "/api/version", hdlr.GetVersion, fuego.OptionTags("Health"))
 
+	fuego.GetStd(g, "/assorted-data", hdlr.redirectArchiveStatistics)
+	fuego.GetStd(g, "/op/{id}", hdlr.redirectMissionStatistics)
+	fuego.GetStd(g, "/op/{id}/{view}", hdlr.redirectMissionStatistics)
+
 	// Public recording endpoints (own auth or needed before login)
 	fuego.PostStd(g, "/api/v1/operations/add", hdlr.StoreOperation, fuego.OptionTags("Recordings"))
 	fuego.Get(g, "/api/v1/customize", hdlr.GetCustomize, fuego.OptionTags("Recordings"))
@@ -206,10 +210,14 @@ func NewHandler(
 		fuego.OptionResponseHeader(nextCursorHeader, "The after of the next page; absent on the last"))
 	fuego.Get(viewer, "/api/v1/operations/summary", hdlr.GetOperationsSummary, fuego.OptionTags("Recordings"))
 	fuego.Get(viewer, "/api/v1/operations/{id}", hdlr.GetOperation, fuego.OptionTags("Recordings"))
+	fuego.Get(viewer, "/api/v1/operations/{id}/statistics", hdlr.GetMissionStatistics, fuego.OptionTags("Recordings"))
 	fuego.Get(viewer, "/api/v1/operations/{id}/marker-blacklist", hdlr.GetMarkerBlacklist, fuego.OptionTags("Recordings"))
 	fuego.Get(viewer, "/api/v1/worlds", hdlr.GetWorlds, fuego.OptionTags("Recordings"))
 	fuego.Get(viewer, "/api/v1/players", hdlr.SearchPlayers, fuego.OptionTags("Players"))
+	fuego.Get(viewer, "/api/v1/players/leaderboard", hdlr.GetPlayerLeaderboard, fuego.OptionTags("Players"))
+	fuego.Get(viewer, "/api/v1/players/summary", hdlr.GetPlayersSummary, fuego.OptionTags("Players"))
 	fuego.Get(viewer, "/api/v1/players/profile", hdlr.GetPlayerProfile, fuego.OptionTags("Players"))
+	fuego.Get(viewer, "/api/v1/statistics", hdlr.GetArchiveStatistics, fuego.OptionTags("Recordings"))
 
 	// Assets (static file serving)
 	cacheMiddleware := hdlr.cacheControl(CacheDuration)
