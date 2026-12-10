@@ -867,6 +867,7 @@ export interface MissionStatistics {
   filename: string;
   missionDuration: number;
   indexReady?: boolean;
+  playbackReady?: boolean;
   author?: string;
   players: PlayerMission[];
   weapons: StatisticsWeapon[];

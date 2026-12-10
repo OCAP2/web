@@ -103,13 +103,13 @@ func (m *mockRepo) SelectStatsBackfill(ctx context.Context) ([]server.Operation,
 	return nil, nil
 }
 
-func (m *mockRepo) ReplaceOperationPlayers(ctx context.Context, id int64, missionAuthor string, incomplete bool, statistics server.IndexedMissionStatistics, players []server.OperationPlayer) error {
+func (m *mockRepo) ReplaceOperationPlayers(ctx context.Context, id int64, missionAuthor string, options server.PlayerIndexOptions, statistics server.IndexedMissionStatistics, players []server.OperationPlayer) error {
 	m.players[id] = players
 	return nil
 }
 
-func (m *mockRepo) HasRicherAttribution(ctx context.Context, id int64) (bool, error) {
-	return false, nil
+func (m *mockRepo) MarkPlayerIndexIncomplete(ctx context.Context, id int64) error {
+	return nil
 }
 
 func (m *mockRepo) SelectPlayerIndexBackfill(ctx context.Context) ([]server.Operation, error) {
@@ -435,26 +435,26 @@ func TestWorker_ContextCancellation(t *testing.T) {
 
 // errorMockRepo is a mock that can return errors for testing error paths
 type errorMockRepo struct {
-	pending                  []server.Operation
-	byStatus                 map[string][]server.Operation
-	status                   map[int64]string
-	format                   map[int64]string
-	duration                 map[int64]float64
-	schemaVersion            map[int64]uint32
-	chunkCount               map[int64]int
-	selectPendingErr         error
-	selectByStatusErr        error
-	resetConversionStatusErr error
-	updateStatusErr          error
-	updateFormatErr          error
-	updateDurationErr        error
-	updateChunkCountErr      error
-	updateOperationStatsErr  error
-	replacePlayersErr        error
-	hasRicherAttributionErr  error
-	statsBackfill            []server.Operation
-	failStatusUpdateOnID     int64  // only fail for this ID
-	failStatusUpdateAfter    string // only fail when setting this status
+	pending                      []server.Operation
+	byStatus                     map[string][]server.Operation
+	status                       map[int64]string
+	format                       map[int64]string
+	duration                     map[int64]float64
+	schemaVersion                map[int64]uint32
+	chunkCount                   map[int64]int
+	selectPendingErr             error
+	selectByStatusErr            error
+	resetConversionStatusErr     error
+	updateStatusErr              error
+	updateFormatErr              error
+	updateDurationErr            error
+	updateChunkCountErr          error
+	updateOperationStatsErr      error
+	replacePlayersErr            error
+	markPlayerIndexIncompleteErr error
+	statsBackfill                []server.Operation
+	failStatusUpdateOnID         int64  // only fail for this ID
+	failStatusUpdateAfter        string // only fail when setting this status
 }
 
 func newErrorMockRepo() *errorMockRepo {
@@ -539,12 +539,12 @@ func (m *errorMockRepo) SelectStatsBackfill(ctx context.Context) ([]server.Opera
 	return m.statsBackfill, nil
 }
 
-func (m *errorMockRepo) ReplaceOperationPlayers(ctx context.Context, id int64, missionAuthor string, incomplete bool, statistics server.IndexedMissionStatistics, players []server.OperationPlayer) error {
+func (m *errorMockRepo) ReplaceOperationPlayers(ctx context.Context, id int64, missionAuthor string, options server.PlayerIndexOptions, statistics server.IndexedMissionStatistics, players []server.OperationPlayer) error {
 	return m.replacePlayersErr
 }
 
-func (m *errorMockRepo) HasRicherAttribution(ctx context.Context, id int64) (bool, error) {
-	return false, m.hasRicherAttributionErr
+func (m *errorMockRepo) MarkPlayerIndexIncomplete(ctx context.Context, id int64) error {
+	return m.markPlayerIndexIncompleteErr
 }
 
 func (m *errorMockRepo) SelectPlayerIndexBackfill(ctx context.Context) ([]server.Operation, error) {

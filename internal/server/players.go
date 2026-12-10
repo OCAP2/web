@@ -12,7 +12,7 @@ import (
 // CurrentPlayerIndexRevision is stored on each operation when its players were
 // last indexed. Bump it when the indexed fields change so every completed
 // recording is indexed again once.
-const CurrentPlayerIndexRevision = 8
+const CurrentPlayerIndexRevision = 9
 
 // OperationPlayer is one player's part in one recording. A player is
 // identified by Steam UID when the recording has one and by in-game name
@@ -166,12 +166,17 @@ func PlayerKey(uid, name string) string {
 	return ""
 }
 
+type PlayerIndexOptions struct {
+	Incomplete          bool
+	PreserveAttribution bool
+}
+
 // ReplaceOperationPlayers replaces the player index rows of an operation and
 // marks it indexed at CurrentPlayerIndexRevision. It returns ErrNotFound, and
 // writes nothing, when the operation is gone: a job that read a recording
 // before it was deleted or replaced, which gives the new one another id, must
 // not leave its players searchable.
-func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, missionAuthor string, incomplete bool, statistics IndexedMissionStatistics, players []OperationPlayer) error {
+func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, missionAuthor string, options PlayerIndexOptions, statistics IndexedMissionStatistics, players []OperationPlayer) error {
 	statsJSON, err := json.Marshal(statistics)
 	if err != nil {
 		return err
@@ -182,10 +187,26 @@ func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, m
 	}
 	defer tx.Rollback()
 
+	missionAuthor = strings.TrimSpace(missionAuthor)
+	if options.PreserveAttribution {
+		// Hold the write lock while comparing the fallback against the existing
+		// index. If it loses attribution, commit only the downgrade in revision.
+		if err := markPlayerIndexIncomplete(ctx, tx, id); err != nil {
+			return err
+		}
+		lost, err := losesPlayerAttribution(ctx, tx, id, missionAuthor, players)
+		if err != nil {
+			return err
+		}
+		if lost {
+			return tx.Commit()
+		}
+	}
+
 	// Marking first takes the write lock, so the operation cannot be deleted
 	// before this commits, and tells whether it is still there.
 	revision := CurrentPlayerIndexRevision
-	if incomplete {
+	if options.Incomplete {
 		// Commit the usable data, but backfill again if a missing sidecar is restored.
 		revision--
 	}
@@ -193,7 +214,7 @@ func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, m
 	err = tx.QueryRowContext(ctx,
 		`UPDATE operations SET player_index_revision = ?, mission_author_key = ?, mission_author = ?, statistics_json = ?
 		 WHERE id = ? RETURNING id`,
-		revision, NameKey(missionAuthor), strings.TrimSpace(missionAuthor), string(statsJSON), id,
+		revision, NameKey(missionAuthor), missionAuthor, string(statsJSON), id,
 	).Scan(&live)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
@@ -256,18 +277,41 @@ func (r *RepoOperation) PlayersSummary(ctx context.Context) (*PlayersSummary, er
 	return &summary, nil
 }
 
-// HasRicherAttribution reports whether an operation's existing index already
-// carries author or Steam UID attribution that a schema-v1 protobuf fallback
-// cannot reproduce.
-func (r *RepoOperation) HasRicherAttribution(ctx context.Context, id int64) (bool, error) {
-	var has bool
-	err := r.db.QueryRowContext(ctx, `
+// MarkPlayerIndexIncomplete keeps the existing index searchable while making
+// the operation eligible for backfill once its telemetry is readable again.
+func (r *RepoOperation) MarkPlayerIndexIncomplete(ctx context.Context, id int64) error {
+	return markPlayerIndexIncomplete(ctx, r.db, id)
+}
+
+func markPlayerIndexIncomplete(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, id int64) error {
+	var live int64
+	err := db.QueryRowContext(ctx, `UPDATE operations
+		SET player_index_revision = MIN(player_index_revision, ?)
+		WHERE id = ? RETURNING id`, CurrentPlayerIndexRevision-1, id).Scan(&live)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+
+func losesPlayerAttribution(ctx context.Context, tx *sql.Tx, id int64, author string, players []OperationPlayer) (bool, error) {
+	uids := make([]string, 0, len(players))
+	for _, player := range players {
+		uids = append(uids, strings.TrimSpace(player.UID))
+	}
+	// An array containing only strings can always be marshaled as JSON.
+	encoded, _ := json.Marshal(uids)
+	var lost bool
+	err := tx.QueryRowContext(ctx, `
 		SELECT EXISTS(
-			SELECT 1 FROM operations WHERE id = ? AND mission_author != ''
+			SELECT 1 FROM operations WHERE id = ? AND mission_author != '' AND mission_author != ?
 			UNION ALL
 			SELECT 1 FROM operation_players WHERE operation_id = ? AND player_uid != ''
-		)`, id, id).Scan(&has)
-	return has, err
+			AND player_uid NOT IN (SELECT value FROM json_each(?))
+		)`, id, author, id, string(encoded)).Scan(&lost)
+	return lost, err
 }
 
 // SelectPlayerIndexBackfill returns completed operations whose players were

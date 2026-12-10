@@ -35,7 +35,7 @@ func storeLeaderboardPlayer(t *testing.T, repo *RepoOperation, filename, mission
 	t.Helper()
 	id := storePlayerOp(t, repo, filename, mission, "altis", date)
 	require.NoError(t, repo.UpdateOperation(t.Context(), id, mission, tag, date, nil, nil))
-	require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "", false, IndexedMissionStatistics{}, players))
+	require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "", PlayerIndexOptions{}, IndexedMissionStatistics{}, players))
 	return id
 }
 

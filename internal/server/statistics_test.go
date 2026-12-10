@@ -39,17 +39,17 @@ func TestArchiveStatisticsAggregatesCompletedRecordings(t *testing.T) {
 		},
 		Assets: []StatisticsAsset{{Name: "truck", ClassName: "c_truck", Count: 1}, {Name: "Tank", ClassName: "B_Tank", Count: 1}},
 	}
-	require.NoError(t, repo.ReplaceOperationPlayers(ctx, first, "Maker", false, firstStats, []OperationPlayer{
+	require.NoError(t, repo.ReplaceOperationPlayers(ctx, first, "Maker", PlayerIndexOptions{}, firstStats, []OperationPlayer{
 		{UID: "76561190000000001", Name: "Alice", Role: "SL", Group: "Alpha", Kills: 2, TeamKills: 1,
 			Combat: &PlayerCombat{Shots: intPointer(10), Hits: 3, TeamHits: 1}},
 		{Name: "Bob", Role: "Medic", Group: "Bravo", Deaths: 1,
 			Combat: &PlayerCombat{Hits: 1}},
 	}))
-	require.NoError(t, repo.ReplaceOperationPlayers(ctx, second, "Maker", false, secondStats, []OperationPlayer{
+	require.NoError(t, repo.ReplaceOperationPlayers(ctx, second, "Maker", PlayerIndexOptions{}, secondStats, []OperationPlayer{
 		{UID: "76561190000000001", Name: "Alice", Role: "SL", Group: "Alpha", Kills: 1, Deaths: 1,
 			Medical: &PlayerMedical{Samples: 4, Incapacitations: 2}, Combat: &PlayerCombat{Shots: intPointer(5), Hits: 2, TeamHits: 2}},
 	}))
-	require.NoError(t, repo.ReplaceOperationPlayers(ctx, pending, "Ignored", false, IndexedMissionStatistics{}, []OperationPlayer{
+	require.NoError(t, repo.ReplaceOperationPlayers(ctx, pending, "Ignored", PlayerIndexOptions{}, IndexedMissionStatistics{}, []OperationPlayer{
 		{Name: "Ignored", Role: "Ignored", Kills: 99, Combat: &PlayerCombat{Shots: intPointer(99), Hits: 99}},
 	}))
 
@@ -96,7 +96,7 @@ func TestArchiveStatisticsEmptyRepositoryReturnsArrays(t *testing.T) {
 func TestMissionStatisticsIncludesPlayersAndIndexedRollups(t *testing.T) {
 	repo := newPlayersRepo(t)
 	id := storePlayerOp(t, repo, "mission", "Mission", "Altis", "2026-02-01")
-	require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "Builder", false, IndexedMissionStatistics{
+	require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "Builder", PlayerIndexOptions{}, IndexedMissionStatistics{
 		Weapons: []IndexedWeapon{{
 			Name: "MX", Hits: 2, Kills: 1, TeamHits: 1, HitDistanceCount: 1, HitDistanceTotal: 120,
 			Players: []IndexedWeaponPlayer{{Name: "Alice", Hits: 2, Kills: 1, TeamHits: 1}},
@@ -129,10 +129,22 @@ func TestStatisticsShowsBackfillPending(t *testing.T) {
 	mission, err := repo.MissionStatistics(ctx, id)
 	require.NoError(t, err)
 	assert.False(t, mission.IndexReady)
+	assert.True(t, mission.PlaybackReady)
 	archive, err := repo.ArchiveStatistics(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, 1, archive.Recordings)
 	assert.Zero(t, archive.IndexedRecordings)
+}
+
+func TestMissionStatisticsMarksLiveRecordingUnavailableForPlayback(t *testing.T) {
+	repo := newPlayersRepo(t)
+	id := storePlayerOp(t, repo, "live", "Live", "Altis", "2026-02-01")
+	mustExec(t, repo.db, "UPDATE operations SET conversion_status = 'streaming' WHERE id = "+itoa(id))
+
+	mission, err := repo.MissionStatistics(t.Context(), id)
+	require.NoError(t, err)
+	assert.False(t, mission.IndexReady)
+	assert.False(t, mission.PlaybackReady)
 }
 
 func TestMissionStatisticsMissingOperation(t *testing.T) {
@@ -154,7 +166,7 @@ func TestStatisticsRejectMalformedPersistedJSON(t *testing.T) {
 	// Combat JSON is part of the player index and malformed persisted data must
 	// not quietly produce incomplete archive totals.
 	mustExec(t, repo.db, "UPDATE operations SET statistics_json = '{}' WHERE id = "+itoa(id))
-	require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "", false, IndexedMissionStatistics{}, []OperationPlayer{{Name: "Alice"}}))
+	require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "", PlayerIndexOptions{}, IndexedMissionStatistics{}, []OperationPlayer{{Name: "Alice"}}))
 	mustExec(t, repo.db, "UPDATE operation_players SET combat_json = '{' WHERE operation_id = "+itoa(id))
 	_, err = repo.ArchiveStatistics(t.Context())
 	assert.Error(t, err)
@@ -310,7 +322,7 @@ func TestStatisticsReturnsPlayerRowErrors(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			repo := newPlayersRepo(t)
 			id := storePlayerOp(t, repo, "mission", "Mission", "Altis", "2026-02-01")
-			require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "", false, IndexedMissionStatistics{}, []OperationPlayer{
+			require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "", PlayerIndexOptions{}, IndexedMissionStatistics{}, []OperationPlayer{
 				{Name: "Alpha", Kills: 1}, {Name: "Bravo", Kills: 2},
 			}))
 			// Give both queries their read order without a sort which would
@@ -360,12 +372,12 @@ func TestUploadRejectsNonFiniteDurationAndStatisticsToleratesBadRows(t *testing.
 	// Simulate pre-existing rows with valid and non-finite (+Inf / negative) durations.
 	goodID := storePlayerOp(t, s.repo, "good_dur", "Good Duration", "altis", "2026-02-01")
 	require.NoError(t, s.repo.UpdateMissionDuration(t.Context(), goodID, 120))
-	require.NoError(t, s.repo.ReplaceOperationPlayers(t.Context(), goodID, "", false, IndexedMissionStatistics{}, []OperationPlayer{
+	require.NoError(t, s.repo.ReplaceOperationPlayers(t.Context(), goodID, "", PlayerIndexOptions{}, IndexedMissionStatistics{}, []OperationPlayer{
 		{Name: "Pat", Kills: 1},
 	}))
 	badID := storePlayerOp(t, s.repo, "inf_dur", "Inf Duration", "altis", "2026-02-02")
 	mustExec(t, s.repo.db, "UPDATE operations SET mission_duration = 9e999 WHERE id = "+strconv.FormatInt(badID, 10))
-	require.NoError(t, s.repo.ReplaceOperationPlayers(t.Context(), badID, "Pat", false, IndexedMissionStatistics{}, []OperationPlayer{
+	require.NoError(t, s.repo.ReplaceOperationPlayers(t.Context(), badID, "Pat", PlayerIndexOptions{}, IndexedMissionStatistics{}, []OperationPlayer{
 		{Name: "Viper", Kills: 1},
 	}))
 
@@ -435,7 +447,7 @@ func TestOperationsFilenameQueryIsUnambiguousForNumericFilenames(t *testing.T) {
 		INSERT INTO operations (id, world_name, mission_name, mission_duration, filename, date, tag, storage_format, conversion_status)
 		VALUES (73, 'altis', 'Operation 73', 600, 'other_op', '2026-02-01', 'TvT', 'json', 'completed'),
 		       (80, 'stratis', 'Numeric Filename', 900, '73', '2026-02-02', 'Coop', 'json', 'completed')`)
-	require.NoError(t, s.repo.ReplaceOperationPlayers(t.Context(), 80, "Author 80", false, IndexedMissionStatistics{}, []OperationPlayer{
+	require.NoError(t, s.repo.ReplaceOperationPlayers(t.Context(), 80, "Author 80", PlayerIndexOptions{}, IndexedMissionStatistics{}, []OperationPlayer{
 		{Name: "Alpha", Kills: 2},
 	}))
 

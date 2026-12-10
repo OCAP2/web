@@ -141,6 +141,9 @@ func (e *ProtobufEngine) ReadPlayerMedicalSnapshots(filename string, unitID uint
 	if series.UnitId != unitID {
 		return nil, fmt.Errorf("snapshot sidecar belongs to unit %d, want %d", series.UnitId, unitID)
 	}
+	if len(series.Events) == 0 {
+		return nil, fmt.Errorf("snapshot sidecar for unit %d has no events", unitID)
+	}
 	var events []Event
 	for _, event := range series.Events {
 		if event.GetType() == "medicalSnapshot" {

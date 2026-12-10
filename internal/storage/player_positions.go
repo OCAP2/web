@@ -54,8 +54,9 @@ type FrameRange struct {
 	Start, End uint32
 }
 
-// PlayerControl maps a player unit's entity ID to the ascending frame ranges in
-// which a player controlled it. A unit without any controlled frame is absent.
+// PlayerControl maps a unit with observed control flags to the ascending frame
+// ranges under player control. A unit observed only under AI control has an
+// empty list. A unit without observed flags is absent.
 type PlayerControl map[uint32][]FrameRange
 
 // add records that a player controlled the unit at frame. Frames of one unit
@@ -67,6 +68,13 @@ func (c PlayerControl) add(entityID, frame uint32) {
 		return
 	}
 	c[entityID] = append(ranges, FrameRange{Start: frame, End: frame})
+}
+
+// observe records that a control flag was present even when it said AI.
+func (c PlayerControl) observe(entityID uint32) {
+	if _, ok := c[entityID]; !ok {
+		c[entityID] = nil
+	}
 }
 
 // At reports whether a player controlled the unit at frame. known is false
@@ -106,6 +114,15 @@ func (e *JSONEngine) ReadPlayerPositionSamples(ctx context.Context, filename str
 // ReadPlayerTelemetry streams a JSON recording once to collect player movement,
 // active control frames, and event-frame unit sides for hit and killed events.
 func (e *JSONEngine) ReadPlayerTelemetry(ctx context.Context, filename string, manifest *Manifest, entityOwners map[uint32]string) (PlayerTelemetry, error) {
+	return readJSONPlayerTelemetry(ctx, e.jsonPaths(filename), manifest, entityOwners)
+}
+
+// ReadJSONPlayerTelemetry reads the same copy selected by StreamManifestWithPath.
+func ReadJSONPlayerTelemetry(ctx context.Context, path string, manifest *Manifest, entityOwners map[uint32]string) (PlayerTelemetry, error) {
+	return readJSONPlayerTelemetry(ctx, []string{path}, manifest, entityOwners)
+}
+
+func readJSONPlayerTelemetry(ctx context.Context, paths []string, manifest *Manifest, entityOwners map[uint32]string) (PlayerTelemetry, error) {
 	wantMovement := movementSamplingAvailable(manifest, entityOwners)
 	wantedByEntity, _ := wantedCombatSides(manifest)
 	if !wantMovement && len(wantedByEntity) == 0 {
@@ -117,7 +134,7 @@ func (e *JSONEngine) ReadPlayerTelemetry(ctx context.Context, filename string, m
 	eventSides := make(EventSides)
 	control := make(PlayerControl)
 	var firstErr error
-	for _, path := range e.jsonPaths(filename) {
+	for _, path := range paths {
 		positions = positions[:0]
 		clear(activeFrames)
 		clear(hasPlayerStates)
@@ -170,6 +187,7 @@ func (e *JSONEngine) ReadPlayerTelemetry(ctx context.Context, filename string, m
 						return nil
 					}
 					if pos.HasPlayerFlag {
+						control.observe(id)
 						hasPlayerStates[owner] = true
 						if !pos.IsPlayer {
 							stint.active = false
@@ -253,7 +271,10 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 	positions := make([]PlayerPosition, 0)
 	v1FallbackPositions := make([]PlayerPosition, 0)
 	v1HasControl := make(map[uint32]bool)
+	v1LastStateFrame := make(map[uint32]uint32)
+	v1HasLastState := make(map[uint32]bool)
 	stints := make(map[uint32]playerControlStint)
+	v1FallbackStints := make(map[uint32]playerControlStint)
 	activeFrames := make(map[string]map[uint32]struct{})
 	hasPlayerStates := make(map[string]bool)
 	eventSides := make(EventSides)
@@ -302,6 +323,17 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 				if !wantMovement || !ok || frame.FrameNum < unit.StartFrame || frame.FrameNum > unit.EndFrame {
 					continue
 				}
+				if v1HasLastState[state.EntityId] && frame.FrameNum > v1LastStateFrame[state.EntityId] &&
+					frame.FrameNum-v1LastStateFrame[state.EntityId] > 1 {
+					st := stints[state.EntityId]
+					st.active = false
+					stints[state.EntityId] = st
+					fallback := v1FallbackStints[state.EntityId]
+					fallback.active = false
+					v1FallbackStints[state.EntityId] = fallback
+				}
+				v1LastStateFrame[state.EntityId] = frame.FrameNum
+				v1HasLastState[state.EntityId] = true
 				if state.IsPlayer {
 					v1HasControl[state.EntityId] = true
 					hasPlayerStates[owner] = true
@@ -324,9 +356,16 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 					st := stints[state.EntityId]
 					st.active = false
 					stints[state.EntityId] = st
-					if isPlayerMovementSample(manifest, unit.StartFrame, frame.FrameNum) {
+					fallback := v1FallbackStints[state.EntityId]
+					if !fallback.active {
+						fallback.id++
+						fallback.start = frame.FrameNum
+						fallback.active = true
+						v1FallbackStints[state.EntityId] = fallback
+					}
+					if isPlayerMovementSample(manifest, fallback.start, frame.FrameNum) {
 						v1FallbackPositions = append(v1FallbackPositions, PlayerPosition{
-							EntityID: state.EntityId, Frame: frame.FrameNum, StartFrame: unit.StartFrame,
+							EntityID: state.EntityId, Stint: fallback.id, Frame: frame.FrameNum, StartFrame: fallback.start,
 							X: float64(state.PosX), Y: float64(state.PosY),
 						})
 					}
@@ -422,6 +461,7 @@ func collectV2TelemetrySamples(chunk *pbv2.Chunk, manifest *Manifest, units, tra
 				continue
 			}
 			owner := entityOwners[id]
+			control.observe(id)
 			hasPlayerStates[owner] = true
 			if !state.IsPlayer {
 				st := stints[id]

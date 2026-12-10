@@ -24,11 +24,13 @@ import (
 
 // soldierRecord tracks a soldier and their accumulated states/events.
 type soldierRecord struct {
-	deleted      bool
-	deleteFrames []core.Frame
-	Soldier      core.Soldier
-	States       []core.SoldierState
-	FiredEvents  []core.FiredEvent
+	deleted        bool
+	deleteFrames   []core.Frame
+	breakFrames    []core.Frame
+	pendingDeletes map[core.Frame]struct{}
+	Soldier        core.Soldier
+	States         []core.SoldierState
+	FiredEvents    []core.FiredEvent
 	// bulletFireLines is populated at write time from session.projectiles.
 	bulletFireLines []core.ProjectileEvent
 }
@@ -314,8 +316,9 @@ func (s *Session) Finalize(outputDir string) error {
 // HandleAddSoldier registers a new soldier entity.
 func (s *Session) HandleAddSoldier(sol core.Soldier) {
 	if rec := s.soldiers[sol.ID]; rec != nil {
-		if rec.deleted && sol.JoinFrame > rec.Soldier.DeleteFrame {
-			s.clearSoldierDeletion(rec, sol.ID, sol.JoinFrame)
+		if rec.deleted {
+			// A repeated add has metadata. The next state ends the gap.
+			sol.DeleteFrame = rec.Soldier.DeleteFrame
 		}
 		if len(rec.States) > 0 && rec.Soldier.JoinFrame < sol.JoinFrame {
 			sol.JoinFrame = rec.Soldier.JoinFrame
@@ -341,9 +344,10 @@ func (s *Session) HandleSoldierState(state core.SoldierState) {
 		s.soldiers[state.SoldierID] = rec
 	}
 	if rec.deleted && state.CaptureFrame > rec.Soldier.DeleteFrame {
-		s.clearSoldierDeletion(rec, state.SoldierID, state.CaptureFrame)
+		s.clearSoldierDeletion(rec)
 	}
 	rec.States = append(rec.States, state)
+	s.reconcileDisconnectBreaks(rec, state.SoldierID, state.CaptureFrame)
 	if rec.Soldier.Side == "" {
 		rec.Soldier.Side = state.Side
 	}
@@ -371,28 +375,56 @@ func (s *Session) HandleSoldierState(state core.SoldierState) {
 // opens a disconnected gap instead of ending the soldier.
 func (s *Session) deleteSoldier(rec *soldierRecord, id uint16, frame core.Frame) {
 	rec.deleteFrames = append(rec.deleteFrames, frame)
-	var resume core.Frame
-	returned := false
+	var resumeFrame core.Frame
+	resumeFound := false
 	for _, st := range rec.States {
-		if st.CaptureFrame > frame && (!returned || st.CaptureFrame < resume) {
-			resume, returned = st.CaptureFrame, true
+		if st.CaptureFrame > frame && (!resumeFound || st.CaptureFrame < resumeFrame) {
+			resumeFrame = st.CaptureFrame
+			resumeFound = true
 		}
 	}
-	if !returned {
+	if !resumeFound && (!rec.deleted || frame > rec.Soldier.DeleteFrame) {
 		rec.Soldier.DeleteFrame = frame
 		rec.deleted = true
+	}
+	if resumeFound {
+		s.addDisconnectBreakOnce(rec, id, frame, resumeFrame)
+	} else {
+		if rec.pendingDeletes == nil {
+			rec.pendingDeletes = make(map[core.Frame]struct{})
+		}
+		rec.pendingDeletes[frame] = struct{}{}
+	}
+}
+
+// reconcileDisconnectBreaks inserts one break for every deletion followed by
+// an actual state frame. Deletions can arrive after buffered states and in an
+// order different from their capture frames, so the latest deletion alone is
+// not enough to describe the gaps.
+func (s *Session) reconcileDisconnectBreaks(rec *soldierRecord, id uint16, stateFrame core.Frame) {
+	for deletedAt := range rec.pendingDeletes {
+		if stateFrame <= deletedAt {
+			continue
+		}
+		delete(rec.pendingDeletes, deletedAt)
+		s.addDisconnectBreakOnce(rec, id, deletedAt, stateFrame)
+	}
+}
+
+func (s *Session) addDisconnectBreakOnce(rec *soldierRecord, id uint16, deleteFrame, resumeFrame core.Frame) {
+	breakFrame := deleteFrame + 1
+	if resumeFrame <= breakFrame || slices.Contains(rec.breakFrames, breakFrame) {
 		return
 	}
-	s.addDisconnectBreak(id, frame, resume)
+	rec.breakFrames = append(rec.breakFrames, breakFrame)
+	s.addDisconnectBreak(id, deleteFrame, resumeFrame)
 }
 
 // clearSoldierDeletion ends a disconnected gap when the same soldier ID resumes
 // after an earlier deletion.
-func (s *Session) clearSoldierDeletion(rec *soldierRecord, id uint16, resumeFrame core.Frame) {
-	deleteFrame := rec.Soldier.DeleteFrame
+func (s *Session) clearSoldierDeletion(rec *soldierRecord) {
 	rec.deleted = false
 	rec.Soldier.DeleteFrame = 0
-	s.addDisconnectBreak(id, deleteFrame, resumeFrame)
 }
 
 // addDisconnectBreak writes a position-less break state at deleteFrame+1 so

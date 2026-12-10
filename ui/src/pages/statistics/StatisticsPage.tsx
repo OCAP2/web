@@ -112,7 +112,7 @@ export function StatisticsPage(): JSX.Element {
   }));
 
   createEffect(on([mission, () => params.view], ([data, view]) => {
-    if (!data) return;
+    if (!data || data.playbackReady === false) return;
     if (view === "events") {
       navigate(`${missionReplayPath(data)}?tab=events`, { replace: true });
     } else if (view === "weapons") {
@@ -144,6 +144,12 @@ export function StatisticsPage(): JSX.Element {
             <Match when={missionState() === "loading"}><StatusMessage message={t("statistics_loading")} /></Match>
             <Match when={missionState() === "missing"}><StatusMessage message={t("statistics_mission_not_found")} /></Match>
             <Match when={missionState() === "failed"}><StatusMessage message={t("statistics_mission_load_failed")} /></Match>
+            <Match when={mission()?.playbackReady === false}>
+              <div class={styles.content} data-testid="mission-statistics-unavailable">
+                <A href="/statistics" class={styles.backLink}><ArrowLeftIcon />{t("archive_statistics_title")}</A>
+                <StatusMessage message={t("statistics_playback_unavailable")} />
+              </div>
+            </Match>
             <Match when={mission()}>{(data) => <MissionReport
               mission={data()}
               locale={locale()}

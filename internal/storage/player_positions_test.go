@@ -41,6 +41,72 @@ func TestReadPlayerPositionSamplesFromJSON(t *testing.T) {
 	}, distance["name:walker"])
 }
 
+func TestReadPlayerTelemetryMarksExplicitAIControlAsKnown(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte(`{"endFrame":10,"captureDelay":1,"entities":[{"id":1,"type":"unit","isPlayer":1,"positions":[[[0,0],0,1,0,"AI",0],[[1,0],0,1,0,"AI",0]]}]}`)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "ai.json"), data, 0o600))
+	engine := NewJSONEngine(dir)
+	manifest, err := engine.StreamManifest(t.Context(), "ai")
+	require.NoError(t, err)
+	telemetry, err := engine.ReadPlayerTelemetry(t.Context(), "ai", manifest, map[uint32]string{1: "player"})
+	require.NoError(t, err)
+	assert.Equal(t, PlayerPositionStatistics{HasPlayerControlStates: true, PlayTimeSeconds: 0}, telemetry.Movement["player"])
+	controlled, known := telemetry.Control.At(1, 1)
+	assert.False(t, controlled)
+	assert.True(t, known, "an explicit AI flag distinguishes observed AI from missing flags")
+}
+
+func TestReadPlayerPositionSamplesFromSparseProtobufV1BreaksMovementStints(t *testing.T) {
+	dir := t.TempDir()
+	manifest := &pbv1.Manifest{
+		Version: 1, EndFrame: 12, ChunkSize: 13, ChunkCount: 1, CaptureDelayMs: 1000,
+		Entities: []*pbv1.EntityDef{{Id: 1, Type: pbv1.EntityType_ENTITY_TYPE_UNIT, Name: "Walker", IsPlayer: true, StartFrame: 0, EndFrame: 12}},
+	}
+	var frames []*pbv1.Frame
+	for frame := uint32(0); frame <= 12; frame++ {
+		if frame == 6 {
+			continue
+		}
+		x := float32(frame)
+		if frame >= 7 {
+			x += 100
+		}
+		frames = append(frames, &pbv1.Frame{
+			FrameNum: frame, Entities: []*pbv1.EntityState{{EntityId: 1, IsPlayer: true, PosX: x}},
+		})
+	}
+	writeMovementProtobuf(t, filepath.Join(dir, "sparse"), manifest, &pbv1.Chunk{Index: 0, StartFrame: 0, FrameCount: 13, Frames: frames})
+	storageManifest, err := NewProtobufEngine(dir).GetManifest(t.Context(), "sparse")
+	require.NoError(t, err)
+	stats, err := NewProtobufEngine(dir).ReadPlayerPositionSamples(t.Context(), "sparse", storageManifest, map[uint32]string{1: "player"})
+	require.NoError(t, err)
+	assert.Equal(t, PlayerPositionStatistics{HasDistance: true, DistanceTraveledMeters: 10, HasPlayerControlStates: true, PlayTimeSeconds: 12}, stats["player"])
+}
+
+func TestReadPlayerPositionSamplesStartsV1StintAfterAIControl(t *testing.T) {
+	dir := t.TempDir()
+	manifest := &pbv1.Manifest{
+		Version: 1, EndFrame: 7, ChunkSize: 8, ChunkCount: 1, CaptureDelayMs: 1000,
+		Entities: []*pbv1.EntityDef{{Id: 1, Type: pbv1.EntityType_ENTITY_TYPE_UNIT, Name: "Pilot", IsPlayer: true, StartFrame: 0, EndFrame: 7}},
+	}
+	var frames []*pbv1.Frame
+	for frame := uint32(0); frame <= 7; frame++ {
+		x := float32(frame * 100)
+		if frame >= 2 {
+			x = 100 + float32(frame-2)*10
+		}
+		frames = append(frames, &pbv1.Frame{
+			FrameNum: frame, Entities: []*pbv1.EntityState{{EntityId: 1, IsPlayer: frame >= 2, PosX: x}},
+		})
+	}
+	writeMovementProtobuf(t, filepath.Join(dir, "ai-transition"), manifest, &pbv1.Chunk{Index: 0, StartFrame: 0, FrameCount: 8, Frames: frames})
+	storageManifest, err := NewProtobufEngine(dir).GetManifest(t.Context(), "ai-transition")
+	require.NoError(t, err)
+	stats, err := NewProtobufEngine(dir).ReadPlayerPositionSamples(t.Context(), "ai-transition", storageManifest, map[uint32]string{1: "player"})
+	require.NoError(t, err)
+	assert.Equal(t, PlayerPositionStatistics{HasDistance: true, DistanceTraveledMeters: 50, HasPlayerControlStates: true, PlayTimeSeconds: 6}, stats["player"])
+}
+
 func TestJSONMovementSamplingUnavailableAndFileFallback(t *testing.T) {
 	dir := t.TempDir()
 	engine := NewJSONEngine(dir)
@@ -249,6 +315,10 @@ func TestReadPlayerPositionSamplesSkipsMissingCoordinatesAndUnknownControl(t *te
 	assert.Equal(t, PlayerPositionStatistics{
 		HasPlayerControlStates: true, PlayTimeSeconds: 10, HasDistance: true, DistanceTraveledMeters: 1,
 	}, stats["runner"])
+	telemetry, err := engine.ReadPlayerTelemetry(t.Context(), "walk", manifest, map[uint32]string{1: "walker", 2: "runner"})
+	require.NoError(t, err)
+	_, known := telemetry.Control.At(1, 0)
+	assert.False(t, known, "null and unrecognized flags remain unknown")
 }
 
 func TestReadPlayerPositionSamplesFromProtobufV1(t *testing.T) {
@@ -269,7 +339,7 @@ func TestReadPlayerPositionSamplesFromProtobufV1(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 2.0, distance["name:walker"].DistanceTraveledMeters)
 	assert.True(t, distance["name:walker"].HasDistance)
-	assert.Equal(t, 3.0, distance["name:walker"].PlayTimeSeconds)
+	assert.Equal(t, 11.0, distance["name:walker"].PlayTimeSeconds)
 	assert.True(t, distance["name:walker"].HasPlayerControlStates)
 }
 
@@ -281,6 +351,7 @@ func TestReadPlayerPositionSamplesFromProtobufV2(t *testing.T) {
 			{Id: 1, Name: "Walker", IsPlayer: true, StartFrame: 0, EndFrame: 10},
 			{Id: 2, Name: "Short stint", IsPlayer: true, StartFrame: 0, EndFrame: 0},
 			{Id: 3, Name: "AI slot", IsPlayer: true, StartFrame: 0, EndFrame: 10},
+			{Id: 4, Name: "Observed AI", IsPlayer: true, StartFrame: 0, EndFrame: 10},
 		},
 	}
 	data, err := proto.Marshal(manifest)
@@ -295,7 +366,7 @@ func TestReadPlayerPositionSamplesFromProtobufV2(t *testing.T) {
 			Soldiers: []*pbv2.SoldierState{{Id: 1, IsPlayer: true, Position: &pbv2.Position3D{X: float32(frame / 5), Y: 0}}, {Id: 99}},
 		})
 	}
-	frames[0].Soldiers = append(frames[0].Soldiers, &pbv2.SoldierState{Id: 2, IsPlayer: true}, &pbv2.SoldierState{Id: 3})
+	frames[0].Soldiers = append(frames[0].Soldiers, &pbv2.SoldierState{Id: 2, IsPlayer: true}, &pbv2.SoldierState{Id: 3}, &pbv2.SoldierState{Id: 4, Lifestate: 1, Position: &pbv2.Position3D{X: 1}})
 	data, err = proto.Marshal(&pbv2.Chunk{Index: 0, StartFrame: 0, FrameCount: 11, Frames: frames})
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(recordingDir, "chunks", "0000.pb"), data, 0o600))
@@ -303,7 +374,7 @@ func TestReadPlayerPositionSamplesFromProtobufV2(t *testing.T) {
 	require.NoError(t, err)
 
 	distance, err := NewProtobufEngine(dir).ReadPlayerPositionSamples(context.Background(), "recording", storageManifest, map[uint32]string{
-		1: "name:walker", 2: "name:short stint", 3: "name:ai slot",
+		1: "name:walker", 2: "name:short stint", 3: "name:ai slot", 4: "name:observed ai",
 	})
 
 	require.NoError(t, err)
@@ -313,6 +384,16 @@ func TestReadPlayerPositionSamplesFromProtobufV2(t *testing.T) {
 	assert.True(t, distance["name:walker"].HasPlayerControlStates)
 	assert.Equal(t, PlayerPositionStatistics{HasPlayerControlStates: true, PlayTimeSeconds: 1}, distance["name:short stint"])
 	assert.Equal(t, PlayerPositionStatistics{HasPlayerControlStates: true}, distance["name:ai slot"])
+	assert.Equal(t, PlayerPositionStatistics{HasPlayerControlStates: true}, distance["name:observed ai"])
+	telemetry, err := NewProtobufEngine(dir).ReadPlayerTelemetry(context.Background(), "recording", storageManifest, map[uint32]string{
+		1: "name:walker", 2: "name:short stint", 3: "name:ai slot", 4: "name:observed ai",
+	})
+	require.NoError(t, err)
+	controlled, known := telemetry.Control.At(4, 0)
+	assert.False(t, controlled)
+	assert.True(t, known, "a real v2 AI state carries authoritative false control")
+	_, known = telemetry.Control.At(3, 0)
+	assert.False(t, known, "an ID-only disconnect break carries no control evidence")
 }
 
 func TestReadPlayerPositionSamplesOmitsIncompleteChunkData(t *testing.T) {
@@ -521,8 +602,8 @@ func jsonPositions(start, end uint32) []any {
 }
 
 func v1MovementFrames(id uint32) []*pbv1.Frame {
-	frames := make([]*pbv1.Frame, 0, 3)
-	for _, frame := range []uint32{0, 5, 10} {
+	frames := make([]*pbv1.Frame, 0, 11)
+	for frame := uint32(0); frame <= 10; frame++ {
 		frames = append(frames, &pbv1.Frame{
 			FrameNum: frame,
 			Entities: []*pbv1.EntityState{{EntityId: id, PosX: float32(frame / 5), IsPlayer: true}},

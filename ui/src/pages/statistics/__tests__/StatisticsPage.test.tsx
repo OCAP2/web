@@ -142,6 +142,25 @@ describe("StatisticsPage", () => {
     expect(within(report).getByText("Viper · Hits 4 · Kills 3")).toBeDefined();
   });
 
+  it("hides measured totals and replay links while a recording is live", async () => {
+    mockServer();
+    const liveMission = { ...mission, playbackReady: false };
+    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname === "/api/v1/customize") return Promise.resolve(json({ enabled: false }));
+      if (url.pathname === "/api/v1/operations/7/statistics") return Promise.resolve(json(liveMission));
+      if (url.pathname === "/api/v1/worlds") return Promise.resolve(json([]));
+      return Promise.resolve(json({}, 404));
+    });
+
+    renderPage("/statistics?mission=7");
+    const report = await screen.findByTestId("mission-statistics-unavailable");
+    expect(report.textContent).toContain("Statistics and replay are unavailable");
+    expect(within(report).queryByRole("link", { name: "Open replay" })).toBeNull();
+    expect(within(report).queryByRole("link", { name: "View event log" })).toBeNull();
+    expect(screen.queryByTestId("mission-statistics")).toBeNull();
+  });
+
   it("keeps aggregate mission totals and hides named personal kill counts when configured", async () => {
     disableKillCount = true;
     mockServer();
@@ -225,6 +244,19 @@ describe("StatisticsPage", () => {
     renderPage("/statistics?mission=7&view=events");
     expect(await screen.findByTestId("replay-route")).toBeDefined();
     expect(window.location.search).toBe("?tab=events");
+  });
+
+  it("does not auto-open the replay for a legacy event link while the recording is live", async () => {
+    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname === "/api/v1/operations/7/statistics") return Promise.resolve(json({ ...mission, playbackReady: false }));
+      if (url.pathname === "/api/v1/worlds") return Promise.resolve(json([]));
+      return Promise.resolve(json({}, 404));
+    });
+    renderPage("/statistics?mission=7&view=events");
+    await screen.findByTestId("mission-statistics-unavailable");
+    expect(screen.queryByTestId("replay-route")).toBeNull();
+    expect(window.location.search).toBe("?mission=7&view=events");
   });
 
   it("distinguishes an absent archive from an archive load error", async () => {

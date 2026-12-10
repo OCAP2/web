@@ -112,7 +112,7 @@ func TestGetOperationsPaging(t *testing.T) {
 	})
 
 	t.Run("player limits the list to their recordings", func(t *testing.T) {
-		require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), 2, "", false, IndexedMissionStatistics{}, []OperationPlayer{{Name: "Nosey"}}))
+		require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), 2, "", PlayerIndexOptions{}, IndexedMissionStatistics{}, []OperationPlayer{{Name: "Nosey"}}))
 		c := listContext(map[string]string{"player": "nosey"})
 		ops, err := h.GetOperations(c)
 		require.NoError(t, err)
@@ -130,7 +130,7 @@ func TestGetOperationsPaging(t *testing.T) {
 	})
 
 	t.Run("playerUid limits the list to that player's recordings", func(t *testing.T) {
-		require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), 3, "", false, IndexedMissionStatistics{}, []OperationPlayer{{UID: "76561190000000001", Name: "Viper"}}))
+		require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), 3, "", PlayerIndexOptions{}, IndexedMissionStatistics{}, []OperationPlayer{{UID: "76561190000000001", Name: "Viper"}}))
 		c := listContext(map[string]string{"playerUid": " 76561190000000001 "})
 		ops, err := h.GetOperations(c)
 		require.NoError(t, err)
@@ -195,7 +195,7 @@ func TestPlayerHandlers(t *testing.T) {
 		players = append(players, OperationPlayer{Name: "Rifleman " + itoa(int64(i))})
 	}
 	players = append(players, OperationPlayer{UID: "76561190000000001", Name: "Viper", Side: "EAST"})
-	require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "", false, IndexedMissionStatistics{}, players))
+	require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "", PlayerIndexOptions{}, IndexedMissionStatistics{}, players))
 	h := &Handler{repoOperation: repo}
 
 	search := func(params map[string]string) ([]PlayerSummary, error) {
@@ -339,7 +339,7 @@ func TestPlayerAndSummaryRouteAccess(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, repo.Close()) })
 	id := storePlayerOp(t, repo, "summary", "Synthetic", "altis", "2026-01-01")
-	require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "Synthetic maker", false, IndexedMissionStatistics{}, []OperationPlayer{
+	require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "Synthetic maker", PlayerIndexOptions{}, IndexedMissionStatistics{}, []OperationPlayer{
 		{Name: "Nosey", Kills: 4}, {UID: "76561190000000001", Name: "Viper"},
 	}))
 
@@ -412,6 +412,7 @@ func TestPlayerAndSummaryRouteAccess(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &report))
 	assert.Equal(t, id, report.OperationID)
 	assert.True(t, report.IndexReady)
+	assert.True(t, report.PlaybackReady)
 	require.Len(t, report.Players, 2)
 
 	rec = get("/ocap/api/v1/players/leaderboard?q=nos&limit=1&sort=kills", viewer)
@@ -472,6 +473,15 @@ func TestPlayerAndSummaryRouteAccess(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, get("/ocap/api/v1/operations?sort=players", viewer).Code)
 	assert.Equal(t, http.StatusBadRequest, get("/ocap/api/v1/operations/invalid/statistics", viewer).Code)
 	assert.Equal(t, http.StatusNotFound, get("/ocap/api/v1/operations/"+itoa(id+1)+"/statistics", viewer).Code)
+
+	live := &Operation{Filename: "live", MissionName: "Synthetic live stream", WorldName: "altis", ConversionStatus: ConversionStatusStreaming}
+	require.NoError(t, repo.Store(t.Context(), live))
+	path := "/ocap/api/v1/operations/" + itoa(live.ID) + "/statistics"
+	assert.Equal(t, http.StatusUnauthorized, get(path, "").Code)
+	rec = get(path, viewer)
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.JSONEq(t, `false`, string(mustField(t, rec.Body.Bytes(), "playbackReady")))
+	assert.JSONEq(t, `false`, string(mustField(t, rec.Body.Bytes(), "indexReady")))
 }
 
 // A script on another origin reads only the response headers CORS exposes to

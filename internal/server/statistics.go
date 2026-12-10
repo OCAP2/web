@@ -71,6 +71,7 @@ type MissionStatistics struct {
 	Author          string             `json:"author,omitempty"`
 	MissionDuration float64            `json:"missionDuration"`
 	IndexReady      bool               `json:"indexReady"`
+	PlaybackReady   bool               `json:"playbackReady"`
 	Players         []PlayerMission    `json:"players"`
 	Weapons         []StatisticsWeapon `json:"weapons"`
 	Assets          []StatisticsAsset  `json:"assets"`
@@ -252,6 +253,7 @@ func (r *RepoOperation) MissionStatistics(ctx context.Context, id int64) (*Missi
 	}
 	result.MissionDuration = finiteDuration(result.MissionDuration)
 	result.IndexReady = status == ConversionStatusCompleted && revision == CurrentPlayerIndexRevision
+	result.PlaybackReady = status == ConversionStatusCompleted
 
 	var indexed IndexedMissionStatistics
 	if err := json.Unmarshal([]byte(statistics), &indexed); err != nil {

@@ -15,6 +15,7 @@ import (
 	"github.com/OCAP2/web/internal/ingestion"
 	"github.com/OCAP2/web/internal/server"
 	"github.com/OCAP2/web/internal/storage"
+	pbv1 "github.com/OCAP2/web/pkg/schemas/protobuf/v1"
 	pb "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -429,6 +430,26 @@ func v1Presence(t *testing.T, recording map[string]any, id uint32) map[uint32]bo
 	return present
 }
 
+func v1PresenceAllowEnd(t *testing.T, recording map[string]any, id uint32) map[uint32]bool {
+	t.Helper()
+	present := make(map[uint32]bool)
+	for _, raw := range recording["entities"].([]any) {
+		entity, _ := raw.(map[string]any)
+		if entity["type"] != "unit" || entity["id"] != float64(id) {
+			continue
+		}
+		start := uint32(entity["startFrameNum"].(float64))
+		for i, row := range entity["positions"].([]any) {
+			if cells, _ := row.([]any); len(cells) > 0 {
+				if _, ok := cells[0].([]any); ok {
+					present[start+uint32(i)] = true
+				}
+			}
+		}
+	}
+	return present
+}
+
 func readV1Copy(t *testing.T, path string) map[string]any {
 	t.Helper()
 	file, err := os.Open(path)
@@ -439,6 +460,29 @@ func readV1Copy(t *testing.T, path string) map[string]any {
 	var recording map[string]any
 	require.NoError(t, json.NewDecoder(reader).Decode(&recording))
 	return recording
+}
+
+func convertedV1Presence(t *testing.T, output string, id uint32) map[uint32]bool {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(output, "manifest.pb"))
+	require.NoError(t, err)
+	var manifest pbv1.Manifest
+	require.NoError(t, proto.Unmarshal(data, &manifest))
+	present := make(map[uint32]bool)
+	for index := uint32(0); index < manifest.ChunkCount; index++ {
+		data, err := os.ReadFile(filepath.Join(output, "chunks", fmt.Sprintf("%04d.pb", index)))
+		require.NoError(t, err)
+		var chunk pbv1.Chunk
+		require.NoError(t, proto.Unmarshal(data, &chunk))
+		for _, frame := range chunk.Frames {
+			for _, state := range frame.Entities {
+				if state.EntityId == id && state.IsPlayer {
+					present[frame.FrameNum] = true
+				}
+			}
+		}
+	}
+	return present
 }
 
 // The extension buffers states and deletions separately, so a disconnect can
@@ -482,6 +526,9 @@ func TestNativeReconnectGapAgreesAcrossPlaybackV1AndStatistics(t *testing.T) {
 			state(5)
 			if !lateDelete {
 				disconnect()
+				// The add can arrive at delete+1 before the buffered reconnect
+				// state. It must not consume the break at that frame.
+				session.HandleAddSoldier(core.Soldier{ID: 1, JoinFrame: 6, UnitName: "Reconnector", Side: "WEST", IsPlayer: true, PlayerUID: uid})
 			}
 			state(20)
 			state(25)
@@ -536,6 +583,77 @@ func TestNativeReconnectGapAgreesAcrossPlaybackV1AndStatistics(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("multiple buffered deletes and converted schema v1", func(t *testing.T) {
+		ctx := t.Context()
+		dir := t.TempDir()
+		const filename = "reconnect-gap-v1"
+		const uid = "76561190000000104"
+		output := filepath.Join(dir, filename)
+		flusher, err := ingestion.NewChunkFlusher(output, 10)
+		require.NoError(t, err)
+		session := ingestion.NewSession()
+		session.SetMission(&core.Mission{MissionName: "Reconnect gap", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+		session.SetChunkFlusher(flusher)
+		session.HandleAddSoldier(core.Soldier{ID: 1, UnitName: "Reconnector", Side: "WEST", IsPlayer: true, PlayerUID: uid})
+		for _, frame := range []core.Frame{0, 5} {
+			session.HandleSoldierState(core.SoldierState{
+				CaptureFrame: frame, SoldierID: 1, UnitName: "Reconnector", Side: "WEST", IsPlayer: true,
+				Lifestate: 1, Position: core.Position3D{X: float64(frame)},
+			})
+		}
+		for _, frame := range []uint32{6, 26} {
+			payload, err := json.Marshal(map[string]any{"ID": 1, "Frame": frame})
+			require.NoError(t, err)
+			require.NoError(t, session.HandleMessage(streaming.Envelope{Type: streaming.TypeDeleteSoldier, Payload: payload}))
+		}
+		session.HandleSoldierState(core.SoldierState{
+			CaptureFrame: 20, SoldierID: 1, UnitName: "Reconnector", Side: "WEST", IsPlayer: true,
+			Lifestate: 1, Position: core.Position3D{X: 20},
+		})
+		require.NoError(t, session.WriteJSONGzNamed(dir, filename))
+		require.NoError(t, session.Finalize(output))
+
+		want := make(map[uint32]bool)
+		for frame := uint32(0); frame <= 25; frame++ {
+			if frame <= 5 || frame >= 20 {
+				want[frame] = true
+			}
+		}
+		assert.Equal(t, want, nativePresence(t, output, 1), "native playback")
+		assert.Equal(t, want, v1PresenceAllowEnd(t, readV1Copy(t, filepath.Join(dir, filename+".json.gz")), 1), "v1 copy")
+
+		convertedDataDir := t.TempDir()
+		convertedOutput := filepath.Join(convertedDataDir, filename)
+		jsonPath := filepath.Join(dir, filename+".json.gz")
+		require.NoError(t, storage.NewProtobufEngine(convertedDataDir).Convert(ctx, jsonPath, convertedOutput))
+		require.NoError(t, os.Remove(jsonPath))
+		_, err = os.Stat(jsonPath)
+		require.ErrorIs(t, err, os.ErrNotExist)
+		manifest, err := storage.NewProtobufEngine(convertedDataDir).GetManifest(ctx, filename)
+		require.NoError(t, err)
+		require.Equal(t, uint32(storage.SchemaVersionV1), manifest.Version)
+		assert.Equal(t, want, convertedV1Presence(t, convertedOutput, 1), "converted schema-v1 replay")
+
+		repo, err := server.NewRepoOperation(filepath.Join(convertedDataDir, "operations.db"))
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+		op := &server.Operation{
+			WorldName: "altis", MissionName: "Reconnect gap", Filename: filename, Date: "2026-02-04",
+			StorageFormat: "protobuf", SchemaVersion: uint32(storage.SchemaVersionV1), ConversionStatus: server.ConversionStatusCompleted,
+		}
+		require.NoError(t, repo.Store(ctx, op))
+		require.NoError(t, NewWorker(repo, Config{DataDir: convertedDataDir}).IndexPlayersFor(ctx, *op))
+		report, err := repo.MissionStatistics(ctx, op.ID)
+		require.NoError(t, err)
+		require.Len(t, report.Players, 1)
+		participation := report.Players[0].Participation
+		require.NotNil(t, participation)
+		require.NotNil(t, participation.PlayTimeSeconds)
+		require.NotNil(t, participation.DistanceTraveledMeters)
+		assert.Equal(t, 12.0, *participation.PlayTimeSeconds, "converted schema-v1 statistics")
+		assert.Equal(t, 5.0, *participation.DistanceTraveledMeters, "converted schema-v1 statistics")
+	})
 }
 
 // An archived native recording indexed with Steam UIDs keeps that index while
@@ -602,4 +720,59 @@ func TestNativePlayerIndexKeepsUIDIndexWhileManifestIsUnavailable(t *testing.T) 
 	require.NoError(t, os.Rename(aside, manifest))
 	worker.BackfillStats(ctx)
 	assertUIDIndex(true)
+}
+
+func TestNativePlayerIndexKeepsTotalsWhileChunkIsUnavailable(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	const filename = "chunk-outage"
+	const uid = "76561190000000001"
+	output := filepath.Join(dir, filename)
+	flusher, err := ingestion.NewChunkFlusher(output, 10)
+	require.NoError(t, err)
+	session := ingestion.NewSession()
+	session.SetMission(&core.Mission{MissionName: "Chunk outage", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+	session.SetChunkFlusher(flusher)
+	session.HandleAddSoldier(core.Soldier{ID: 1, UnitName: "Walker", Side: "WEST", IsPlayer: true, PlayerUID: uid})
+	session.HandleAddSoldier(core.Soldier{ID: 2, UnitName: "Target", Side: "EAST"})
+	for _, frame := range []core.Frame{0, 5, 10} {
+		session.HandleSoldierState(core.SoldierState{SoldierID: 1, CaptureFrame: frame,
+			Position: core.Position3D{X: float64(frame)}, IsPlayer: frame < 10, Lifestate: 1})
+	}
+	session.HandleKillEvent(core.KillEvent{CaptureFrame: 12, KillerSoldierID: new(uint(1)), VictimSoldierID: new(uint(2)), WeaponName: "Rifle"})
+	require.NoError(t, session.Finalize(output))
+
+	repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+	op := server.Operation{Filename: filename, WorldName: "altis", MissionName: "Chunk outage",
+		StorageFormat: "protobuf", SchemaVersion: uint32(storage.SchemaVersionV2), ConversionStatus: server.ConversionStatusCompleted}
+	require.NoError(t, repo.Store(ctx, &op))
+	worker := NewWorker(repo, Config{DataDir: dir})
+	worker.BackfillStats(ctx)
+	verified, err := repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	require.True(t, verified.IndexReady)
+	require.Len(t, verified.Players, 1)
+	assert.Zero(t, verified.Players[0].Kills)
+	require.NotNil(t, verified.Players[0].Participation)
+	require.NotNil(t, verified.Players[0].Participation.DistanceTraveledMeters)
+	assert.Equal(t, 5.0, *verified.Players[0].Participation.DistanceTraveledMeters)
+
+	chunk := filepath.Join(output, "chunks", "0001.pb")
+	aside := chunk + ".aside"
+	require.NoError(t, os.Rename(chunk, aside))
+	require.NoError(t, worker.IndexPlayersFor(ctx, op))
+	worker.BackfillStats(ctx)
+	duringOutage, err := repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	assert.False(t, duringOutage.IndexReady)
+	assert.Equal(t, verified.Players, duringOutage.Players)
+	assert.Equal(t, verified.Weapons, duringOutage.Weapons)
+
+	require.NoError(t, os.Rename(aside, chunk))
+	worker.BackfillStats(ctx)
+	restored, err := repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	assert.Equal(t, verified, restored)
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -295,7 +296,7 @@ func TestStorePlayerIndexHonorsCancellation(t *testing.T) {
 	w := NewWorker(newMockRepo(), Config{DataDir: dir})
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	err := w.storePlayerIndex(ctx, server.Operation{ID: 1, Filename: "unused"}, &storage.Manifest{SnapshotUnitIDs: []uint32{7}}, false)
+	err := w.storePlayerIndex(ctx, server.Operation{ID: 1, Filename: "unused"}, &storage.Manifest{SnapshotUnitIDs: []uint32{7}}, "")
 	require.ErrorIs(t, err, context.Canceled, "cancellation while reading declared medical snapshots stops indexing")
 
 	// The movement reader also honors cancellation while streaming a JSON
@@ -309,7 +310,7 @@ func TestStorePlayerIndexHonorsCancellation(t *testing.T) {
 		EndFrame:       10,
 		Entities:       []storage.EntityDef{{ID: 1, Type: "unit", Name: "Walker", IsPlayer: true}},
 	}
-	err = w.storePlayerIndex(ctx, server.Operation{ID: 2, Filename: "walk"}, manifest, true)
+	err = w.storePlayerIndex(ctx, server.Operation{ID: 2, Filename: "walk"}, manifest, filepath.Join(dir, "walk.json"))
 	require.ErrorIs(t, err, context.Canceled, "cancellation in movement sampling is propagated")
 }
 
@@ -326,7 +327,7 @@ func TestStorePlayerIndexInitializesMovementOnlyParticipation(t *testing.T) {
 	}
 	players := computePlayers(manifest)
 	require.Nil(t, players[0].Participation, "invalid slot lifetime contributes no participation")
-	require.NoError(t, w.storePlayerIndex(t.Context(), server.Operation{ID: 3, Filename: "walk"}, manifest, true))
+	require.NoError(t, w.storePlayerIndex(t.Context(), server.Operation{ID: 3, Filename: "walk"}, manifest, filepath.Join(dir, "walk.json")))
 	require.Len(t, repo.players[3], 1)
 	require.NotNil(t, repo.players[3][0].Participation)
 	require.NotNil(t, repo.players[3][0].Participation.DistanceTraveledMeters)
@@ -337,7 +338,7 @@ func TestStorePlayerIndexInitializesMovementOnlyParticipation(t *testing.T) {
 	// With only one sampled frame in range, control-state playtime is still
 	// useful even though there is not enough position data to measure distance.
 	manifest.EndFrame = 6
-	require.NoError(t, w.storePlayerIndex(t.Context(), server.Operation{ID: 4, Filename: "walk"}, manifest, true))
+	require.NoError(t, w.storePlayerIndex(t.Context(), server.Operation{ID: 4, Filename: "walk"}, manifest, filepath.Join(dir, "walk.json")))
 	require.NotNil(t, repo.players[4][0].Participation)
 	assert.Nil(t, repo.players[4][0].Participation.DistanceTraveledMeters)
 	require.NotNil(t, repo.players[4][0].Participation.PlayTimeSeconds)
@@ -384,17 +385,17 @@ func TestReadManifestSources(t *testing.T) {
 
 	writeRecording(t, dir, "converted", uidRecording)
 	require.NoError(t, w.engine.Convert(t.Context(), filepath.Join(dir, "converted.json.gz"), filepath.Join(dir, "converted")))
-	m, fromJSON, err := w.readManifest(t.Context(), "converted")
+	m, jsonPath, err := w.readManifest(t.Context(), "converted")
 	require.NoError(t, err)
-	assert.True(t, fromJSON)
+	assert.Equal(t, filepath.Join(dir, "converted.json.gz"), jsonPath)
 	assert.Equal(t, []string{"76561190000000001", ""}, uidsOf(m), "the JSON source wins over the converted protobuf")
 	assert.Equal(t, "connected", m.Events[0].Type)
 	assert.Equal(t, "76561190000000002", m.Events[0].PlayerUID)
 
 	require.NoError(t, os.Remove(filepath.Join(dir, "converted.json.gz")))
-	m, fromJSON, err = w.readManifest(t.Context(), "converted")
+	m, jsonPath, err = w.readManifest(t.Context(), "converted")
 	require.NoError(t, err)
-	assert.False(t, fromJSON)
+	assert.Empty(t, jsonPath)
 	assert.Equal(t, "Synthetic UIDs", m.MissionName)
 	assert.Equal(t, []string{"", ""}, uidsOf(m), "without its JSON the converted protobuf has no UIDs")
 
@@ -402,18 +403,18 @@ func TestReadManifestSources(t *testing.T) {
 	legacyJSON := filepath.Join(dir, "snapshots.json.gz")
 	require.NoError(t, w.engine.Convert(t.Context(), legacyJSON, filepath.Join(dir, "snapshots")))
 	require.NoError(t, os.Remove(legacyJSON))
-	m, fromJSON, err = w.readManifest(t.Context(), "snapshots")
+	m, jsonPath, err = w.readManifest(t.Context(), "snapshots")
 	require.NoError(t, err)
-	assert.False(t, fromJSON)
+	assert.Empty(t, jsonPath)
 	assert.Empty(t, m.MissionAuthor, "v1 Protobuf does not contain author credits")
 	require.Contains(t, m.SnapshotUnitIDs, uint32(4))
 	require.NoError(t, w.IndexPlayersFor(t.Context(), server.Operation{ID: 5, Filename: "snapshots"}))
 	assert.Equal(t, &server.PlayerMedical{Samples: 2, Incapacitations: 1}, repo.players[5][0].Medical)
 
 	writeRecording(t, dir, "unconverted", uidRecording)
-	m, fromJSON, err = w.readManifest(t.Context(), "unconverted")
+	m, jsonPath, err = w.readManifest(t.Context(), "unconverted")
 	require.NoError(t, err)
-	assert.True(t, fromJSON)
+	assert.Equal(t, filepath.Join(dir, "unconverted.json.gz"), jsonPath)
 	assert.Equal(t, []string{"76561190000000001", ""}, uidsOf(m))
 
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "native"), 0o755))
@@ -425,9 +426,9 @@ func TestReadManifestSources(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "native", "manifest.pb"), data, 0o644))
 	// A stray JSON next to a native recording is not read.
 	writeRecording(t, dir, "native", uidRecording)
-	m, fromJSON, err = w.readManifest(t.Context(), "native")
+	m, jsonPath, err = w.readManifest(t.Context(), "native")
 	require.NoError(t, err)
-	assert.False(t, fromJSON)
+	assert.Empty(t, jsonPath)
 	assert.Equal(t, uint32(2), m.Version)
 	assert.Equal(t, []string{"76561190000000005"}, uidsOf(m))
 	assert.Equal(t, "Viper", m.MissionAuthor)
@@ -476,6 +477,47 @@ func TestPlayerIndexRetriesMissingSidecar(t *testing.T) {
 	profile, err = repo.GetPlayerProfile(ctx, "", "Viper")
 	require.NoError(t, err)
 	assert.Equal(t, &server.PlayerMedical{Samples: 1}, profile.Recordings[0].Medical)
+}
+
+func TestPlayerIndexRetriesTruncatedUnitZeroSidecar(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	const filename = "snapshot-zero"
+	writeRecording(t, dir, filename, `{
+		"worldName":"altis","missionName":"Synthetic snapshots","captureDelay":1,"endFrame":1,
+		"entities":[{"id":0,"type":"unit","name":"Zero","isPlayer":1,"positions":[[[0,0],0,1,0,"Zero",1]]}],
+		"events":[[0,"medicalSnapshot",{"unitId":0,"ace":{"unconscious":false}}]]
+	}`)
+	jsonPath := filepath.Join(dir, filename+".json.gz")
+	output := filepath.Join(dir, filename)
+	require.NoError(t, storage.NewProtobufEngine(dir).Convert(ctx, jsonPath, output))
+	require.NoError(t, os.Remove(jsonPath))
+	sidecar := filepath.Join(output, storage.SnapshotsDirName, "0.pb")
+	data, err := os.ReadFile(sidecar)
+	require.NoError(t, err)
+	require.NoError(t, os.Truncate(sidecar, 0))
+
+	repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+	op := &server.Operation{Filename: filename, WorldName: "altis", MissionName: "Synthetic snapshots",
+		StorageFormat: "protobuf", ConversionStatus: server.ConversionStatusCompleted}
+	require.NoError(t, repo.Store(ctx, op))
+	worker := NewWorker(repo, Config{DataDir: dir})
+	worker.BackfillStats(ctx)
+	report, err := repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	assert.False(t, report.IndexReady)
+	require.Len(t, report.Players, 1)
+	assert.Nil(t, report.Players[0].Medical)
+
+	require.NoError(t, os.WriteFile(sidecar, data, 0o600))
+	worker.BackfillStats(ctx)
+	report, err = repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	assert.True(t, report.IndexReady)
+	require.Len(t, report.Players, 1)
+	assert.Equal(t, &server.PlayerMedical{Samples: 1}, report.Players[0].Medical)
 }
 
 // playerBackfillRepo serves a player index backfill.
@@ -554,6 +596,9 @@ func TestBackfillPlayerIndexFallsBackToPlainJSONForSteamUIDs(t *testing.T) {
 	require.NoError(t, repo.Store(t.Context(), op))
 
 	w.BackfillStats(t.Context())
+	report, err := repo.MissionStatistics(t.Context(), op.ID)
+	require.NoError(t, err)
+	assert.True(t, report.IndexReady)
 
 	profile, err := repo.GetPlayerProfile(t.Context(), "76561190000000001", "")
 	require.NoError(t, err)
@@ -572,6 +617,55 @@ func TestBackfillPlayerIndexFallsBackToPlainJSONForSteamUIDs(t *testing.T) {
 	// No name-only split profile should exist for Nosey.
 	_, err = repo.GetPlayerProfile(t.Context(), "", "Nosey")
 	assert.ErrorIs(t, err, server.ErrNotFound)
+}
+
+func TestBackfillKeepsAttributionWhenPlainJSONIsLessComplete(t *testing.T) {
+	ctx := t.Context()
+	const filename = "copies"
+	const uid = "76561190000000001"
+	const author = "Synthetic author"
+	const source = `{"missionName":"Copies","captureDelay":1,"endFrame":0,
+		"missionAuthor":"` + author + `","entities":[{"id":1,"type":"unit","name":"Walker","isPlayer":1,
+		"playerUid":"` + uid + `","positions":[[[0,0],0,1,0,"Walker",1]]}]}`
+	for name, removed := range map[string]string{
+		"missing UID":    `"playerUid":"` + uid + `",`,
+		"missing author": `"missionAuthor":"` + author + `",`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeRecording(t, dir, filename, source)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, filename+".json"), []byte(strings.Replace(source, removed, "", 1)), 0o600))
+			gzipPath := filepath.Join(dir, filename+".json.gz")
+			original, err := os.ReadFile(gzipPath)
+			require.NoError(t, err)
+			repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+			op := server.Operation{Filename: filename, WorldName: "altis", MissionName: "Copies", StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted}
+			require.NoError(t, repo.Store(ctx, &op))
+			worker := NewWorker(repo, Config{DataDir: dir})
+			assertIndex := func(ready bool) {
+				t.Helper()
+				report, err := repo.MissionStatistics(ctx, op.ID)
+				require.NoError(t, err)
+				assert.Equal(t, ready, report.IndexReady)
+				assert.Equal(t, author, report.Author)
+				require.Len(t, report.Players, 1)
+				assert.Equal(t, uid, report.Players[0].UID)
+			}
+			worker.BackfillStats(ctx)
+			assertIndex(true)
+
+			require.NoError(t, os.WriteFile(gzipPath, original[:len(original)/2], 0o600))
+			require.NoError(t, worker.IndexPlayersFor(ctx, op))
+			worker.BackfillStats(ctx)
+			assertIndex(false)
+
+			require.NoError(t, os.WriteFile(gzipPath, original, 0o600))
+			worker.BackfillStats(ctx)
+			assertIndex(true)
+		})
+	}
 }
 
 func TestPlayerIndexReadsPositionsFromProtobufOnlyAndRetriesBrokenJSON(t *testing.T) {
@@ -761,6 +855,9 @@ func TestBackfillRepairsMovementAfterTruncatedChunkIsRestored(t *testing.T) {
 		StorageFormat: "protobuf", ConversionStatus: server.ConversionStatusCompleted,
 	}
 	require.NoError(t, repo.Store(ctx, op))
+	failing := newErrorMockRepo()
+	failing.markPlayerIndexIncompleteErr = errors.New("could not mark the index for retry")
+	require.ErrorIs(t, NewWorker(failing, Config{DataDir: dir}).IndexPlayersFor(ctx, *op), failing.markPlayerIndexIncompleteErr)
 	worker.backfillPlayerIndex(ctx)
 
 	report, err := repo.MissionStatistics(ctx, op.ID)
@@ -780,6 +877,37 @@ func TestBackfillRepairsMovementAfterTruncatedChunkIsRestored(t *testing.T) {
 	require.NotNil(t, report.Players[0].Participation)
 	require.NotNil(t, report.Players[0].Participation.DistanceTraveledMeters)
 	assert.Equal(t, 2.0, *report.Players[0].Participation.DistanceTraveledMeters)
+}
+
+func TestPlayerIndexDistinguishesAIOnlyFromUnrecordedControl(t *testing.T) {
+	for _, tc := range []struct {
+		name, position string
+		kills          int
+		seconds        float64
+	}{
+		{name: "observed AI", position: `[[0,0],0,1,0,"Walker",0]`, kills: 0, seconds: 0},
+		{name: "legacy without flags", position: `[[0,0],0,1]`, kills: 1, seconds: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			const filename = "control"
+			writeRecording(t, dir, filename, `{
+				"worldName":"altis","missionName":"Slot control","captureDelay":1,"endFrame":0,
+				"entities":[{"id":1,"type":"unit","name":"Walker","side":"WEST","isPlayer":1,
+					"positions":[`+tc.position+`]}, {"id":2,"type":"unit","name":"Target","side":"EAST"}],
+				"events":[[0,"killed",2,[1,"rifle"],50]]
+			}`)
+			repo := newMockRepo()
+			worker := NewWorker(repo, Config{DataDir: dir})
+			require.NoError(t, worker.IndexPlayersFor(t.Context(), server.Operation{ID: 1, Filename: filename}))
+			require.Len(t, repo.players[1], 1)
+			player := repo.players[1][0]
+			assert.Equal(t, tc.kills, player.Kills)
+			require.NotNil(t, player.Participation)
+			require.NotNil(t, player.Participation.PlayTimeSeconds)
+			assert.Equal(t, tc.seconds, *player.Participation.PlayTimeSeconds)
+		})
+	}
 }
 
 func TestPlayerIndexUsesLegacyEntityBoundsForSlotTime(t *testing.T) {
@@ -805,12 +933,12 @@ type retryPlayerIndexRepo struct {
 	indexed  chan struct{}
 }
 
-func (r *retryPlayerIndexRepo) ReplaceOperationPlayers(ctx context.Context, id int64, author string, incomplete bool, stats server.IndexedMissionStatistics, players []server.OperationPlayer) error {
+func (r *retryPlayerIndexRepo) ReplaceOperationPlayers(ctx context.Context, id int64, author string, options server.PlayerIndexOptions, stats server.IndexedMissionStatistics, players []server.OperationPlayer) error {
 	r.attempts++
 	if r.attempts == 1 {
 		return errors.New("temporary write failure")
 	}
-	if err := r.mockRepo.ReplaceOperationPlayers(ctx, id, author, incomplete, stats, players); err != nil {
+	if err := r.mockRepo.ReplaceOperationPlayers(ctx, id, author, options, stats, players); err != nil {
 		return err
 	}
 	r.ops = nil
@@ -872,7 +1000,7 @@ func TestPlayerIndexPreservesRicherAttributionWhenV1JSONTemporarilyAbsent(t *tes
 		MissionDuration: 11, StorageFormat: "protobuf", ConversionStatus: server.ConversionStatusCompleted,
 	}
 	require.NoError(t, repo.Store(ctx, op))
-	require.NoError(t, repo.ReplaceOperationPlayers(ctx, op.ID, "MissionMaker", false, server.IndexedMissionStatistics{}, []server.OperationPlayer{
+	require.NoError(t, repo.ReplaceOperationPlayers(ctx, op.ID, "MissionMaker", server.PlayerIndexOptions{}, server.IndexedMissionStatistics{}, []server.OperationPlayer{
 		{UID: uid, Name: "Viper", Side: "WEST"},
 	}))
 	db, err := sql.Open("sqlite3", dbPath)
@@ -934,10 +1062,4 @@ func TestPlayerIndexPreservesRicherAttributionWhenV1JSONTemporarilyAbsent(t *tes
 	pending, err = repo.SelectPlayerIndexBackfill(ctx)
 	require.NoError(t, err)
 	assert.Empty(t, pending)
-
-	// Exercise HasRicherAttribution error propagation on v1 protobuf fallback.
-	errRepo := &errorMockRepo{hasRicherAttributionErr: errors.New("attribution query failed")}
-	errWorker := NewWorker(errRepo, Config{DataDir: dir})
-	err = errWorker.IndexPlayersFor(ctx, server.Operation{ID: 99, Filename: "pbonly_v1"})
-	require.ErrorContains(t, err, "check existing attribution")
 }
