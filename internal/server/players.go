@@ -193,7 +193,9 @@ type PlayerIndexOptions struct {
 	// be read, such as a native manifest or a .json.gz.
 	Fallback bool
 	// PreserveAttribution keeps a stored index that has an author or Steam
-	// UIDs the new one lacks. It covers indexes stored without a source.
+	// UIDs the new one lacks. It covers indexes stored without a source, and
+	// keeps one of those whose counts the new index would lower too: it may
+	// have been read from a better copy that is missing for now.
 	PreserveAttribution bool
 }
 
@@ -247,6 +249,9 @@ func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, m
 	missionAuthor = strings.TrimSpace(missionAuthor)
 	if options.PreserveAttribution {
 		lost, err := losesPlayerAttribution(ctx, tx, id, missionAuthor, players)
+		if err == nil && !lost && storedSource == PlayerIndexSourceUnknown && storedRevision > 0 {
+			lost, err = lowersPlayerCounts(ctx, tx, id, players)
+		}
 		if err != nil {
 			return err
 		}
@@ -366,6 +371,46 @@ func losesPlayerAttribution(ctx context.Context, tx *sql.Tx, id int64, author st
 			AND player_uid NOT IN (SELECT value FROM json_each(?))
 		)`, id, author, id, string(encoded)).Scan(&lost)
 	return lost, err
+}
+
+// lowersPlayerCounts tells whether players would list fewer players than the
+// stored index of the operation, or lower any count its players sum to.
+func lowersPlayerCounts(ctx context.Context, tx *sql.Tx, id int64, players []OperationPlayer) (bool, error) {
+	var stored [10]int
+	err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*), COALESCE(SUM(kills), 0), COALESCE(SUM(vehicle_kills), 0), COALESCE(SUM(team_kills), 0),
+		       COALESCE(SUM(deaths), 0), COALESCE(SUM(medical_samples), 0), COALESCE(SUM(incapacitations), 0),
+		       COALESCE(SUM(json_extract(combat_json, '$.shots')), 0), COALESCE(SUM(json_extract(combat_json, '$.hits')), 0),
+		       COALESCE(SUM(json_extract(combat_json, '$.teamHits')), 0)
+		FROM operation_players WHERE operation_id = ?`, id,
+	).Scan(&stored[0], &stored[1], &stored[2], &stored[3], &stored[4], &stored[5], &stored[6], &stored[7], &stored[8], &stored[9])
+	if err != nil {
+		return false, err
+	}
+	counts := [10]int{len(players)}
+	for _, p := range players {
+		counts[1] += p.Kills
+		counts[2] += p.VehicleKills
+		counts[3] += p.TeamKills
+		counts[4] += p.Deaths
+		if p.Medical != nil {
+			counts[5] += p.Medical.Samples
+			counts[6] += p.Medical.Incapacitations
+		}
+		if p.Combat != nil {
+			if p.Combat.Shots != nil {
+				counts[7] += *p.Combat.Shots
+			}
+			counts[8] += p.Combat.Hits
+			counts[9] += p.Combat.TeamHits
+		}
+	}
+	for i, count := range counts {
+		if count < stored[i] {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // SelectPlayerIndexBackfill returns completed operations whose players were

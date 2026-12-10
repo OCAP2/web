@@ -1,4 +1,4 @@
-import { createContext, createEffect, createSignal, onCleanup, onMount, Show, For, useContext } from "solid-js";
+import { batch, createContext, createEffect, createSignal, on, onCleanup, onMount, Show, For, useContext } from "solid-js";
 import type { Accessor, JSX } from "solid-js";
 import { useNavigate } from "@solidjs/router";
 import type { RouteSectionProps } from "@solidjs/router";
@@ -53,6 +53,19 @@ export function DashboardLayout(props: RouteSectionProps): JSX.Element {
     const updated = await api.getRecordingsSummary().catch(() => EMPTY_SUMMARY);
     if (request === summaryRequest) setSummary(updated);
   };
+
+  // Pages keep what they loaded for the signed-in user. Signing out starts the
+  // page again and drops the summary, so none of it stays on screen while the
+  // requests for the signed-out state are pending or fail.
+  const [session, setSession] = createSignal(1);
+  createEffect(on(authenticated, (signedIn, wasSignedIn) => {
+    if (wasSignedIn && !signedIn) {
+      batch(() => {
+        setSummary(EMPTY_SUMMARY);
+        setSession((current) => current + 1);
+      });
+    }
+  }));
 
   createEffect(() => {
     void authenticated();
@@ -232,7 +245,7 @@ export function DashboardLayout(props: RouteSectionProps): JSX.Element {
             uploading={uploading()}
           />
         </Show>
-        {props.children}
+        <Show when={session()} keyed>{props.children}</Show>
       </div>
     </DashboardContext.Provider>
   );

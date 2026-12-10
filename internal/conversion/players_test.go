@@ -779,14 +779,174 @@ func TestBackfillKeepsGzipIndexWhilePlainJSONIsRead(t *testing.T) {
 		worker.BackfillStats(ctx)
 		assertIndexed(t, repo, op, true, 1)
 
-		// An index stored before sources were recorded is replaced too.
+		// An index stored before sources were recorded is kept while a copy
+		// that lowers its counts is read, as that copy may stand in for a
+		// .json.gz missing for now, and replaced by one that does not.
 		bump(t, db, op)
 		_, err := db.ExecContext(ctx, `UPDATE operations SET player_index_source = 0 WHERE id = ?`, op.ID)
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(filepath.Join(dir, filename+".json"), []byte(strings.Replace(source, kill, "", 1)), 0o600))
 		worker.BackfillStats(ctx)
-		assertIndexed(t, repo, op, true, 0)
+		assertIndexed(t, repo, op, false, 1)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, filename+".json"), []byte(source), 0o600))
+		worker.BackfillStats(ctx)
+		assertIndexed(t, repo, op, true, 1)
 	})
+}
+
+// TestBackfillAfterUpgradeKeepsCountsWhileGzipIsMissing upgrades a database
+// indexed by the base release, at schema 19 and index revision 1 with no
+// author, statistics or source. While the first sweep after the upgrade can
+// read only a plain .json that lowers the counts read from the .json.gz, the
+// index and totals stay and the recording is indexed again once the .json.gz
+// is back. A recording with only a plain .json finishes in that sweep.
+func TestBackfillAfterUpgradeKeepsCountsWhileGzipIsMissing(t *testing.T) {
+	const filename = "upgraded"
+	const uid = "76561190000000001"
+	const author = "Synthetic author"
+	const kill = `[0,"killed",2,[1,"Rifle"],10]`
+	const source = `{"worldName":"altis","missionName":"Upgraded","captureDelay":1,"endFrame":0,
+		"missionAuthor":"` + author + `","entities":[
+		{"id":1,"type":"unit","name":"Walker","side":"WEST","isPlayer":1,"playerUid":"` + uid + `","positions":[[[0,0],0,1,0,"Walker",1]]},
+		{"id":2,"type":"unit","name":"Target","side":"EAST","isPlayer":0,"positions":[[[0,0],0,1,0,"Target",0]]}],
+		"events":[` + kill + `]}`
+	// Indexes the recording, then reverts the database to the base release.
+	indexAtBase := func(t *testing.T, dir string) server.Operation {
+		t.Helper()
+		dbPath := filepath.Join(dir, "operations.db")
+		repo, err := server.NewRepoOperation(dbPath)
+		require.NoError(t, err)
+		op := server.Operation{Filename: filename, WorldName: "altis", MissionName: "Upgraded", StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted}
+		require.NoError(t, repo.Store(t.Context(), &op))
+		NewWorker(repo, Config{DataDir: dir}).BackfillStats(t.Context())
+		require.NoError(t, repo.Close())
+
+		db, err := sql.Open("sqlite3", dbPath)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, db.Close()) }()
+		for _, stmt := range []string{
+			`DROP INDEX idx_operations_mission_author`,
+			`ALTER TABLE operations DROP COLUMN mission_author_key`,
+			`ALTER TABLE operations DROP COLUMN mission_author`,
+			`ALTER TABLE operations DROP COLUMN statistics_json`,
+			`ALTER TABLE operations DROP COLUMN player_index_source`,
+			`ALTER TABLE operation_players DROP COLUMN medical_samples`,
+			`ALTER TABLE operation_players DROP COLUMN incapacitations`,
+			`ALTER TABLE operation_players DROP COLUMN combat_json`,
+			`DELETE FROM version WHERE db > 19`,
+			`UPDATE operations SET player_index_revision = 1`,
+		} {
+			_, err := db.ExecContext(t.Context(), stmt)
+			require.NoError(t, err, stmt)
+		}
+		return op
+	}
+	upgrade := func(t *testing.T, dir string) (*server.RepoOperation, *Worker) {
+		t.Helper()
+		repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+		return repo, NewWorker(repo, Config{DataDir: dir})
+	}
+	assertIndexed := func(t *testing.T, repo *server.RepoOperation, op server.Operation, ready bool, author string) {
+		t.Helper()
+		report, err := repo.MissionStatistics(t.Context(), op.ID)
+		require.NoError(t, err)
+		assert.Equal(t, ready, report.IndexReady)
+		assert.Equal(t, author, report.Author)
+		require.Len(t, report.Players, 1)
+		assert.Equal(t, uid, report.Players[0].UID)
+		assert.Equal(t, 1, report.Players[0].Kills, "the verified kill stays")
+		stored, err := repo.GetByID(t.Context(), strconv.FormatInt(op.ID, 10))
+		require.NoError(t, err)
+		assert.Equal(t, 1, stored.KillCount, "operation totals")
+	}
+
+	t.Run("gzip missing during the first sweep", func(t *testing.T) {
+		dir := t.TempDir()
+		writeRecording(t, dir, filename, source)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, filename+".json"), []byte(strings.Replace(source, kill, "", 1)), 0o600))
+		op := indexAtBase(t, dir)
+		gzipPath := filepath.Join(dir, filename+".json.gz")
+		original, err := os.ReadFile(gzipPath)
+		require.NoError(t, err)
+		require.NoError(t, os.Remove(gzipPath))
+
+		repo, worker := upgrade(t, dir)
+		require.ErrorIs(t, worker.IndexPlayersFor(t.Context(), op), server.ErrPlayerIndexKept)
+		worker.BackfillStats(t.Context())
+		assertIndexed(t, repo, op, false, "")
+
+		require.NoError(t, os.WriteFile(gzipPath, original, 0o600))
+		worker.BackfillStats(t.Context())
+		assertIndexed(t, repo, op, true, author)
+	})
+
+	t.Run("plain-only recording", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, filename+".json"), []byte(source), 0o600))
+		op := indexAtBase(t, dir)
+		repo, worker := upgrade(t, dir)
+		worker.BackfillStats(t.Context())
+		assertIndexed(t, repo, op, true, author)
+	})
+}
+
+// TestPlayerIndexKeepsConvertedIndexWhileManifestIsEmpty keeps the index of
+// a recording that has only its converted protobuf while the manifest is
+// empty, as a truncated write leaves it, and indexes the recording again once
+// the manifest is restored.
+func TestPlayerIndexKeepsConvertedIndexWhileManifestIsEmpty(t *testing.T) {
+	dir := t.TempDir()
+	ctx := t.Context()
+	writeRecording(t, dir, "converted", `{"worldName":"altis","missionName":"Converted","captureDelay":1,"endFrame":2,
+		"entities":[
+		{"id":1,"type":"unit","name":"Walker","side":"WEST","isPlayer":1,"positions":[[[0,0],0,1,0,"Walker",1],[[0,0],0,1,0,"Walker",1]]},
+		{"id":2,"type":"unit","name":"Target","side":"EAST","isPlayer":0,"positions":[[[0,0],0,1,0,"Target",0]]}],
+		"events":[[1,"killed",2,[1,"Rifle"],10]]}`)
+	dbPath := filepath.Join(dir, "operations.db")
+	repo, err := server.NewRepoOperation(dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+	db, err := sql.Open("sqlite3", dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, db.Close()) })
+	worker := NewWorker(repo, Config{DataDir: dir})
+	jsonPath := filepath.Join(dir, "converted.json.gz")
+	require.NoError(t, worker.engine.Convert(ctx, jsonPath, filepath.Join(dir, "converted")))
+	require.NoError(t, os.Remove(jsonPath))
+	op := server.Operation{Filename: "converted", WorldName: "altis", MissionName: "Converted",
+		StorageFormat: "protobuf", ConversionStatus: server.ConversionStatusCompleted}
+	require.NoError(t, repo.Store(ctx, &op))
+
+	assertIndexed := func(t *testing.T, ready bool) {
+		t.Helper()
+		report, err := repo.MissionStatistics(ctx, op.ID)
+		require.NoError(t, err)
+		assert.Equal(t, ready, report.IndexReady)
+		require.Len(t, report.Players, 1)
+		assert.Equal(t, "Walker", report.Players[0].Name)
+		assert.Equal(t, 1, report.Players[0].Kills)
+		require.Len(t, report.Weapons, 1)
+		assert.Equal(t, "Rifle", report.Weapons[0].Name)
+	}
+	worker.BackfillStats(ctx)
+	assertIndexed(t, true)
+
+	// A revision bump sweeps the archive while the manifest is empty.
+	_, err = db.ExecContext(ctx, `UPDATE operations SET player_index_revision = ? WHERE id = ?`, server.CurrentPlayerIndexRevision-1, op.ID)
+	require.NoError(t, err)
+	manifestPath := filepath.Join(dir, "converted", "manifest.pb")
+	manifest, err := os.ReadFile(manifestPath)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(manifestPath, nil, 0o600))
+	require.ErrorIs(t, worker.IndexPlayersFor(ctx, op), storage.ErrManifestUnversioned)
+	worker.BackfillStats(ctx)
+	assertIndexed(t, false)
+
+	require.NoError(t, os.WriteFile(manifestPath, manifest, 0o600))
+	worker.BackfillStats(ctx)
+	assertIndexed(t, true)
 }
 
 func TestPlayerIndexReadsPositionsFromProtobufOnlyAndRetriesBrokenJSON(t *testing.T) {
@@ -1009,9 +1169,13 @@ func TestPlayerIndexDistinguishesAIOnlyFromUnrecordedControl(t *testing.T) {
 		name, position string
 		kills          int
 		seconds        float64
+		// What a conversion that did not record control reads.
+		olderSeconds float64
 	}{
-		{name: "observed AI", position: `[[0,0],0,1,0,"Walker",0]`, kills: 0, seconds: 0},
-		{name: "legacy without flags", position: `[[0,0],0,1]`, kills: 1, seconds: 1},
+		{name: "observed AI", position: `[[0,0],0,1,0,"Walker",0]`, kills: 0, seconds: 0, olderSeconds: 1},
+		{name: "legacy without flags", position: `[[0,0],0,1]`, kills: 1, seconds: 1, olderSeconds: 1},
+		// The explicit AI row stays AI beside a row without the flag.
+		{name: "AI row beside a legacy row", position: `[[0,0],0,1,0,"Walker",0],[[0,0],0,1]`, kills: 0, seconds: 0, olderSeconds: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -1052,7 +1216,7 @@ func TestPlayerIndexDistinguishesAIOnlyFromUnrecordedControl(t *testing.T) {
 			data, err = proto.Marshal(&manifest)
 			require.NoError(t, err)
 			require.NoError(t, os.WriteFile(manifestPath, data, 0o644))
-			t.Run("older conversion", func(t *testing.T) { assertSlot(t, 1, 1) })
+			t.Run("older conversion", func(t *testing.T) { assertSlot(t, 1, tc.olderSeconds) })
 		})
 	}
 }

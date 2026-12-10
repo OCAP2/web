@@ -7,6 +7,7 @@ import { AuthProvider } from "../../../hooks/useAuth";
 import { setAuthToken } from "../../../data/apiClient";
 import { RecordingSelector } from "..";
 import { DashboardLayout } from "../DashboardLayout";
+import { StatisticsPage } from "../../statistics";
 import { SEARCH_DEBOUNCE_MS } from "../RecordingSelector";
 import type { PlayerSummary, Recording } from "../../../data/types";
 
@@ -1796,6 +1797,74 @@ describe("RecordingSelector (Admin)", () => {
     await findByTestId("loading-screen");
   });
 
+});
+
+// ─── Sign-out ───
+
+describe("DashboardLayout (sign-out)", () => {
+  const privateArchive = {
+    recordings: 4, indexedRecordings: 4, players: 2, appearances: 2, durationSeconds: 600,
+    combatRecordings: 0, shotRecordings: 0, shots: 0, hits: 0, kills: 0, deaths: 0, teamHits: 0, teamKills: 0,
+    medicalRecordings: 0, incapacitations: 0, maps: [], roles: [], groups: [],
+    authors: [{ name: "Private Author", count: 4 }], months: [], assets: [], weapons: [],
+  };
+  const privateRecordings: Recording[] = [{ ...mockRecordings[0], killCount: 7, playerCount: 3 }];
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    setAuthToken(null);
+  });
+
+  // The requests sent after signing out answer with what the test gives.
+  async function signOutWhile(afterSignOut: () => Promise<Response>) {
+    setAuthToken("valid-token");
+    let signedOut = false;
+    const signedIn = fakeServer(privateRecordings);
+    mockFetchWith([], {
+      route: (url, init) => {
+        if (url.pathname === "/api/v1/auth/me") {
+          return Promise.resolve(jsonResponse({ authenticated: true, role: "viewer", steamId: "1", steamName: "Viewer" }));
+        }
+        if (url.pathname === "/api/v1/auth/logout") {
+          signedOut = true;
+          return Promise.resolve(jsonResponse({}));
+        }
+        if (signedOut && url.pathname !== "/api/v1/customize") return afterSignOut();
+        if (url.pathname === "/api/v1/statistics") return Promise.resolve(jsonResponse(privateArchive));
+        return signedIn(url.href, init) as Promise<Response>;
+      },
+    });
+    const { findByText } = render(() => (
+      <Router root={(p) => <I18nProvider locale="en"><CustomizeProvider><AuthProvider>{p.children}</AuthProvider></CustomizeProvider></I18nProvider>}>
+        <Route path="/" component={DashboardLayout}>
+          {/* At the root: earlier tests fix window.location there. */}
+          <Route path="/" component={StatisticsPage} />
+        </Route>
+      </Router>
+    ));
+    await findByText("Private Author");
+    await vi.waitFor(() => expect(screen.getByText("7")).toBeDefined());
+
+    fireEvent.click(await screen.findByTitle("Sign out"));
+    await vi.waitFor(() => expect(screen.getByRole("button", { name: /Sign in/ })).toBeDefined());
+    expect(screen.queryByText("Private Author")).toBeNull();
+    expect(screen.queryByText("7")).toBeNull();
+    expect(screen.getByTestId("dashboard-header").textContent).toContain("0 recordings");
+  }
+
+  it("drops the loaded report while its refresh is still pending", async () => {
+    await signOutWhile(() => new Promise<Response>(() => undefined));
+    expect(screen.getByText("Loading statistics…")).toBeDefined();
+  });
+
+  it("drops the loaded report when its refresh fails", async () => {
+    await signOutWhile(() => Promise.resolve({
+      ok: false, status: 401, statusText: "Unauthorized", text: () => Promise.resolve(""),
+    } as unknown as Response));
+    await vi.waitFor(() => expect(screen.getByText("Could not load statistics")).toBeDefined());
+    expect(screen.queryByText("Private Author")).toBeNull();
+  });
 });
 
 // ─── Server paging ───

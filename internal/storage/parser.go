@@ -87,7 +87,10 @@ type TimeSample struct {
 
 // EntityPositionData holds position data for an entity across frames
 type EntityPositionData struct {
-	EntityID  uint32
+	EntityID uint32
+	// Unit marks the positions of a unit, whose states record whether their
+	// row carried the player-control flag.
+	Unit      bool
 	Positions []EntityPosition
 }
 

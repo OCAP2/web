@@ -352,8 +352,8 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 							X: float64(state.PosX), Y: float64(state.PosY),
 						})
 					}
-				} else if unit.PlayerControlRecorded {
-					// The conversion kept the flag: AI controlled the unit.
+				} else if unit.PlayerControlRecorded && !state.PlayerFlagMissing {
+					// The row carried the flag: AI controlled the unit.
 					control.observe(state.EntityId)
 					hasPlayerStates[owner] = true
 					st := stints[state.EntityId]

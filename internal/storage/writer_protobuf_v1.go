@@ -278,6 +278,8 @@ func (w *ProtobufWriterV1) getEntityStateAtFrame(ep EntityPositionData, frameNum
 				IsPlayer:    pos.IsPlayer,
 				GroupName:   pos.GroupName,
 				Side:        pos.Side,
+
+				PlayerFlagMissing: ep.Unit && !pos.HasPlayerFlag,
 			}
 		}
 	}

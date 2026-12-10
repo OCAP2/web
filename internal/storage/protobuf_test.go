@@ -84,6 +84,23 @@ func TestProtobufEngineGetManifestInvalidData(t *testing.T) {
 	assert.Contains(t, err.Error(), "unmarshal manifest")
 }
 
+// TestProtobufEngineGetManifestUnversioned rejects a manifest that declares
+// no version, such as an empty file or one holding only other fields, rather
+// than reading it as an empty recording.
+func TestProtobufEngineGetManifestUnversioned(t *testing.T) {
+	unversioned, err := proto.Marshal(&pbv1.Manifest{WorldName: "altis"})
+	require.NoError(t, err)
+	for name, data := range map[string][]byte{"empty": nil, "no version": unversioned} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, os.MkdirAll(filepath.Join(dir, "test_mission"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "test_mission", "manifest.pb"), data, 0o644))
+			_, err := NewProtobufEngine(dir).GetManifest(t.Context(), "test_mission")
+			require.ErrorIs(t, err, ErrManifestUnversioned)
+		})
+	}
+}
+
 func TestProtobufEngineConvert(t *testing.T) {
 	dir := t.TempDir()
 	engine := NewProtobufEngine(dir)

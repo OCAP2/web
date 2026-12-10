@@ -353,10 +353,11 @@ type EntityDef struct {
 	IsPlayer     bool                   `protobuf:"varint,9,opt,name=is_player,json=isPlayer,proto3" json:"is_player,omitempty"`
 	VehicleClass string                 `protobuf:"bytes,10,opt,name=vehicle_class,json=vehicleClass,proto3" json:"vehicle_class,omitempty"`
 	FramesFired  []*FiredFrame          `protobuf:"bytes,11,rep,name=frames_fired,json=framesFired,proto3" json:"frames_fired,omitempty"`
-	// Set when every recorded state of the unit carried its player-control
-	// flag, so a state with is_player false was under AI control. Unset in
-	// recordings converted before this field and for sources without the flag:
-	// there a false is_player may only mean that control was not recorded.
+	// Set on units by conversions that record, per state, whether its source
+	// row carried the player-control flag (EntityState.player_flag_missing): a
+	// state with the flag and is_player false was under AI control. Unset in
+	// recordings converted before: there a false is_player may only mean that
+	// control was not recorded.
 	PlayerControlRecorded bool `protobuf:"varint,12,opt,name=player_control_recorded,json=playerControlRecorded,proto3" json:"player_control_recorded,omitempty"`
 	unknownFields         protoimpl.UnknownFields
 	sizeCache             protoimpl.SizeCache
@@ -743,23 +744,27 @@ func (x *Frame) GetEntities() []*EntityState {
 }
 
 type EntityState struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	EntityId      uint32                 `protobuf:"varint,1,opt,name=entity_id,json=entityId,proto3" json:"entity_id,omitempty"`
-	PosX          float32                `protobuf:"fixed32,2,opt,name=pos_x,json=posX,proto3" json:"pos_x,omitempty"`
-	PosY          float32                `protobuf:"fixed32,3,opt,name=pos_y,json=posY,proto3" json:"pos_y,omitempty"`
-	Direction     uint32                 `protobuf:"varint,4,opt,name=direction,proto3" json:"direction,omitempty"`
-	Alive         uint32                 `protobuf:"varint,5,opt,name=alive,proto3" json:"alive,omitempty"`
-	CrewIds       []uint32               `protobuf:"varint,6,rep,packed,name=crew_ids,json=crewIds,proto3" json:"crew_ids,omitempty"`
-	VehicleId     uint32                 `protobuf:"varint,7,opt,name=vehicle_id,json=vehicleId,proto3" json:"vehicle_id,omitempty"`
-	IsInVehicle   bool                   `protobuf:"varint,8,opt,name=is_in_vehicle,json=isInVehicle,proto3" json:"is_in_vehicle,omitempty"`
-	Name          string                 `protobuf:"bytes,9,opt,name=name,proto3" json:"name,omitempty"`
-	IsPlayer      bool                   `protobuf:"varint,10,opt,name=is_player,json=isPlayer,proto3" json:"is_player,omitempty"`
-	PosZ          float32                `protobuf:"fixed32,11,opt,name=pos_z,json=posZ,proto3" json:"pos_z,omitempty"`
-	GroupName     string                 `protobuf:"bytes,12,opt,name=group_name,json=groupName,proto3" json:"group_name,omitempty"`
-	Side          string                 `protobuf:"bytes,13,opt,name=side,proto3" json:"side,omitempty"`
-	FrameNum      uint32                 `protobuf:"varint,14,opt,name=frame_num,json=frameNum,proto3" json:"frame_num,omitempty"` // Used in temp files during streaming conversion; zero in final chunks
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	EntityId    uint32                 `protobuf:"varint,1,opt,name=entity_id,json=entityId,proto3" json:"entity_id,omitempty"`
+	PosX        float32                `protobuf:"fixed32,2,opt,name=pos_x,json=posX,proto3" json:"pos_x,omitempty"`
+	PosY        float32                `protobuf:"fixed32,3,opt,name=pos_y,json=posY,proto3" json:"pos_y,omitempty"`
+	Direction   uint32                 `protobuf:"varint,4,opt,name=direction,proto3" json:"direction,omitempty"`
+	Alive       uint32                 `protobuf:"varint,5,opt,name=alive,proto3" json:"alive,omitempty"`
+	CrewIds     []uint32               `protobuf:"varint,6,rep,packed,name=crew_ids,json=crewIds,proto3" json:"crew_ids,omitempty"`
+	VehicleId   uint32                 `protobuf:"varint,7,opt,name=vehicle_id,json=vehicleId,proto3" json:"vehicle_id,omitempty"`
+	IsInVehicle bool                   `protobuf:"varint,8,opt,name=is_in_vehicle,json=isInVehicle,proto3" json:"is_in_vehicle,omitempty"`
+	Name        string                 `protobuf:"bytes,9,opt,name=name,proto3" json:"name,omitempty"`
+	IsPlayer    bool                   `protobuf:"varint,10,opt,name=is_player,json=isPlayer,proto3" json:"is_player,omitempty"`
+	PosZ        float32                `protobuf:"fixed32,11,opt,name=pos_z,json=posZ,proto3" json:"pos_z,omitempty"`
+	GroupName   string                 `protobuf:"bytes,12,opt,name=group_name,json=groupName,proto3" json:"group_name,omitempty"`
+	Side        string                 `protobuf:"bytes,13,opt,name=side,proto3" json:"side,omitempty"`
+	FrameNum    uint32                 `protobuf:"varint,14,opt,name=frame_num,json=frameNum,proto3" json:"frame_num,omitempty"` // Used in temp files during streaming conversion; zero in final chunks
+	// Set on a unit state whose source row had no player-control flag, so its
+	// is_player false does not say who controlled the unit. Read only where the
+	// unit's EntityDef.player_control_recorded is set.
+	PlayerFlagMissing bool `protobuf:"varint,15,opt,name=player_flag_missing,json=playerFlagMissing,proto3" json:"player_flag_missing,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *EntityState) Reset() {
@@ -888,6 +893,13 @@ func (x *EntityState) GetFrameNum() uint32 {
 		return x.FrameNum
 	}
 	return 0
+}
+
+func (x *EntityState) GetPlayerFlagMissing() bool {
+	if x != nil {
+		return x.PlayerFlagMissing
+	}
+	return false
 }
 
 type Event struct {
@@ -1345,7 +1357,7 @@ const file_ocap_proto_rawDesc = "" +
 	"\x06frames\x18\x04 \x03(\v2\x0e.ocap.v1.FrameR\x06frames\"V\n" +
 	"\x05Frame\x12\x1b\n" +
 	"\tframe_num\x18\x01 \x01(\rR\bframeNum\x120\n" +
-	"\bentities\x18\x02 \x03(\v2\x14.ocap.v1.EntityStateR\bentities\"\xfc\x02\n" +
+	"\bentities\x18\x02 \x03(\v2\x14.ocap.v1.EntityStateR\bentities\"\xac\x03\n" +
 	"\vEntityState\x12\x1b\n" +
 	"\tentity_id\x18\x01 \x01(\rR\bentityId\x12\x13\n" +
 	"\x05pos_x\x18\x02 \x01(\x02R\x04posX\x12\x13\n" +
@@ -1363,7 +1375,8 @@ const file_ocap_proto_rawDesc = "" +
 	"\n" +
 	"group_name\x18\f \x01(\tR\tgroupName\x12\x12\n" +
 	"\x04side\x18\r \x01(\tR\x04side\x12\x1b\n" +
-	"\tframe_num\x18\x0e \x01(\rR\bframeNum\"\xbc\x02\n" +
+	"\tframe_num\x18\x0e \x01(\rR\bframeNum\x12.\n" +
+	"\x13player_flag_missing\x18\x0f \x01(\bR\x11playerFlagMissing\"\xbc\x02\n" +
 	"\x05Event\x12\x1b\n" +
 	"\tframe_num\x18\x01 \x01(\rR\bframeNum\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12\x1b\n" +

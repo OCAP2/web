@@ -3,6 +3,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,6 +13,10 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
+
+// ErrManifestUnversioned reports a protobuf manifest that declares no schema
+// version, such as an empty or truncated file.
+var ErrManifestUnversioned = errors.New("unmarshal manifest: no schema version")
 
 // ProtobufEngine reads chunked protobuf recordings
 type ProtobufEngine struct {
@@ -42,6 +47,11 @@ func (e *ProtobufEngine) GetManifest(ctx context.Context, filename string) (*Man
 	var pbManifest pbv1.Manifest
 	if err := proto.Unmarshal(data, &pbManifest); err != nil {
 		return nil, fmt.Errorf("unmarshal manifest: %w", err)
+	}
+	// Every converter declared version 1. A manifest that declares none, such
+	// as an empty file, decodes as an empty recording and cannot be read.
+	if pbManifest.Version == 0 {
+		return nil, ErrManifestUnversioned
 	}
 
 	// Convert protobuf to storage types

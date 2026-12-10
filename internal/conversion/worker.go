@@ -637,7 +637,8 @@ type recordingCopy struct {
 // If a JSON copy exists on disk but cannot be read, return that error instead
 // of overwriting the index with degraded v1 Protobuf attribution so a later
 // sweep retries once the source is restored. Without JSON the v1 Protobuf
-// manifest still identifies players by name.
+// manifest still identifies players by name, and the error reading it, as
+// for an empty manifest, leaves the stored index for a later sweep.
 func (w *Worker) readManifest(ctx context.Context, op server.Operation) (recordingCopy, error) {
 	manifest, err := w.engine.GetManifest(ctx, op.Filename)
 	if err == nil && manifest.Version >= 2 {
@@ -648,8 +649,13 @@ func (w *Worker) readManifest(ctx context.Context, op server.Operation) (recordi
 	if jsonErr == nil {
 		return w.jsonSource(op, streamed, path), nil
 	}
-	if err != nil || jsonEngine.HasJSONSource(op.Filename) {
+	if jsonEngine.HasJSONSource(op.Filename) || errors.Is(err, fs.ErrNotExist) {
 		return recordingCopy{}, jsonErr
+	}
+	if err != nil {
+		// Without JSON, a manifest that cannot be read, such as an empty one,
+		// is why the recording cannot be read.
+		return recordingCopy{}, err
 	}
 	return recordingCopy{manifest: manifest, source: server.PlayerIndexSourceConvertedProtobuf}, nil
 }

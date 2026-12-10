@@ -57,18 +57,21 @@ func TestReadPlayerTelemetryMarksExplicitAIControlAsKnown(t *testing.T) {
 }
 
 // TestReadPlayerTelemetryFromConvertedV1Control reads a converted unit that
-// recorded its player-control flag as the JSON it came from: a state without
-// player control was AI. A conversion without the flag, as made before it
+// recorded its player-control flag as the JSON it came from: a state with the
+// flag and without player control was AI, and a state whose row had no flag
+// says nothing of control. A conversion without the flag, as made before it
 // existed, keeps reading such a state as unrecorded control.
 func TestReadPlayerTelemetryFromConvertedV1Control(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		recorded bool
+		missing  bool
 		want     PlayerPositionStatistics
 		known    bool
 	}{
 		{name: "control recorded", recorded: true, want: PlayerPositionStatistics{HasPlayerControlStates: true}, known: true},
 		// Nothing is known, and the index falls back to the slot's lifetime.
+		{name: "rows without the flag", recorded: true, missing: true},
 		{name: "older conversion"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -78,8 +81,8 @@ func TestReadPlayerTelemetryFromConvertedV1Control(t *testing.T) {
 				Entities: []*pbv1.EntityDef{{Id: 1, Type: pbv1.EntityType_ENTITY_TYPE_UNIT, Name: "AI", IsPlayer: true,
 					EndFrame: 1, PlayerControlRecorded: tc.recorded}},
 			}, &pbv1.Chunk{Index: 0, StartFrame: 0, FrameCount: 2, Frames: []*pbv1.Frame{
-				{FrameNum: 0, Entities: []*pbv1.EntityState{{EntityId: 1, Alive: 1}}},
-				{FrameNum: 1, Entities: []*pbv1.EntityState{{EntityId: 1, Alive: 1, PosX: 1}}},
+				{FrameNum: 0, Entities: []*pbv1.EntityState{{EntityId: 1, Alive: 1, PlayerFlagMissing: tc.missing}}},
+				{FrameNum: 1, Entities: []*pbv1.EntityState{{EntityId: 1, Alive: 1, PosX: 1, PlayerFlagMissing: tc.missing}}},
 			}})
 			engine := NewProtobufEngine(dir)
 			manifest, err := engine.GetManifest(t.Context(), "ai")

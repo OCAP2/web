@@ -80,10 +80,10 @@ type EntityDef struct {
 	// PlayerUID is the Steam UID of a player unit. v1 JSON and v2 recordings
 	// carry it when the addon sent one; converted v1 protobuf has none.
 	PlayerUID string `json:"playerUid,omitempty"`
-	// PlayerControlRecorded marks a unit whose every v1 state carried its
-	// player-control flag, so a state without player control was AI. A v1
-	// conversion keeps it; protobuf converted before that loses the
-	// distinction between an AI state and a state without the flag.
+	// PlayerControlRecorded marks a unit whose v1 conversion records, per
+	// state, whether its row carried the player-control flag, so a state with
+	// the flag and without player control was AI. Protobuf converted before
+	// loses the distinction between an AI state and a state without the flag.
 	PlayerControlRecorded bool `json:"-"`
 }
 
