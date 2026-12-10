@@ -70,6 +70,8 @@ func (e *ProtobufEngine) GetManifest(ctx context.Context, filename string) (*Man
 			VehicleClass:   ent.VehicleClass,
 			FramesFired:    firedFramesV1(ent.FramesFired),
 			HasFramesFired: len(ent.FramesFired) > 0,
+
+			PlayerControlRecorded: ent.PlayerControlRecorded,
 		})
 	}
 

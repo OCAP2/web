@@ -56,6 +56,44 @@ func TestReadPlayerTelemetryMarksExplicitAIControlAsKnown(t *testing.T) {
 	assert.True(t, known, "an explicit AI flag distinguishes observed AI from missing flags")
 }
 
+// TestReadPlayerTelemetryFromConvertedV1Control reads a converted unit that
+// recorded its player-control flag as the JSON it came from: a state without
+// player control was AI. A conversion without the flag, as made before it
+// existed, keeps reading such a state as unrecorded control.
+func TestReadPlayerTelemetryFromConvertedV1Control(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		recorded bool
+		want     PlayerPositionStatistics
+		known    bool
+	}{
+		{name: "control recorded", recorded: true, want: PlayerPositionStatistics{HasPlayerControlStates: true}, known: true},
+		// Nothing is known, and the index falls back to the slot's lifetime.
+		{name: "older conversion"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeMovementProtobuf(t, filepath.Join(dir, "ai"), &pbv1.Manifest{
+				Version: 1, EndFrame: 1, ChunkSize: 2, ChunkCount: 1, CaptureDelayMs: 1000,
+				Entities: []*pbv1.EntityDef{{Id: 1, Type: pbv1.EntityType_ENTITY_TYPE_UNIT, Name: "AI", IsPlayer: true,
+					EndFrame: 1, PlayerControlRecorded: tc.recorded}},
+			}, &pbv1.Chunk{Index: 0, StartFrame: 0, FrameCount: 2, Frames: []*pbv1.Frame{
+				{FrameNum: 0, Entities: []*pbv1.EntityState{{EntityId: 1, Alive: 1}}},
+				{FrameNum: 1, Entities: []*pbv1.EntityState{{EntityId: 1, Alive: 1, PosX: 1}}},
+			}})
+			engine := NewProtobufEngine(dir)
+			manifest, err := engine.GetManifest(t.Context(), "ai")
+			require.NoError(t, err)
+			telemetry, err := engine.ReadPlayerTelemetry(t.Context(), "ai", manifest, map[uint32]string{1: "player"})
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, telemetry.Movement["player"])
+			controlled, known := telemetry.Control.At(1, 1)
+			assert.False(t, controlled)
+			assert.Equal(t, tc.known, known)
+		})
+	}
+}
+
 func TestReadPlayerPositionSamplesFromSparseProtobufV1BreaksMovementStints(t *testing.T) {
 	dir := t.TempDir()
 	manifest := &pbv1.Manifest{

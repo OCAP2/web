@@ -45,6 +45,20 @@ type Event struct {
 	// ProjectileHasFireLine marks a native v2 projectile already counted in
 	// its soldier's FramesFired.
 	ProjectileHasFireLine bool `json:"-"`
+	// FiredFrameNum is the frame the projectile behind a native v2 hit was
+	// fired on, when HasFiredFrame is set. The hit is recorded at impact, and
+	// another player or the AI may have taken over the shooter by then.
+	FiredFrameNum uint32 `json:"-"`
+	HasFiredFrame bool   `json:"-"`
+}
+
+// ActorFrame is the frame on which the event's source acted: the firing frame
+// of a hit linked to its projectile, otherwise the event's own frame.
+func (e Event) ActorFrame() uint32 {
+	if e.HasFiredFrame {
+		return e.FiredFrameNum
+	}
+	return e.FrameNum
 }
 
 // EntityDef defines an entity's metadata
@@ -66,6 +80,11 @@ type EntityDef struct {
 	// PlayerUID is the Steam UID of a player unit. v1 JSON and v2 recordings
 	// carry it when the addon sent one; converted v1 protobuf has none.
 	PlayerUID string `json:"playerUid,omitempty"`
+	// PlayerControlRecorded marks a unit whose every v1 state carried its
+	// player-control flag, so a state without player control was AI. A v1
+	// conversion keeps it; protobuf converted before that loses the
+	// distinction between an AI state and a state without the flag.
+	PlayerControlRecorded bool `json:"-"`
 }
 
 // FiredFrame represents a projectile fired at a specific frame

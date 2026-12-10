@@ -23,7 +23,7 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 	m := &Manifest{Version: p.Version, EndFrame: endFrame, ChunkSize: p.ChunkSize, CaptureDelayMs: p.CaptureDelayMs, ChunkCount: p.ChunkCount, SnapshotUnitIDs: p.SnapshotUnitIds}
 	soldierIDs := make(map[uint32]struct{}, len(p.Soldiers))
 	fireLines := make(map[nativeFireLine]int)
-	mountedHits := collectMountedProjectileHits(p.Events)
+	projectileHits := collectProjectileHits(p.Events)
 	if p.World != nil {
 		m.WorldName = p.World.WorldName
 	}
@@ -69,9 +69,11 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 			evt.TargetID = k.VictimSoldierId
 			evt.Weapon = cmp.Or(strings.TrimSpace(k.WeaponName), k.EventText)
 			evt.Distance = k.Distance
+			fired, linked := projectileHits.link(e.FrameNum, k)
+			evt.FiredFrameNum, evt.HasFiredFrame = fired, linked
 			if k.ShooterIsVehicle {
 				evt.SourceVehicleID = k.ShooterVehicleId
-				evt.SourceID = mountedHitSourceID(e.FrameNum, k, soldierIDs, mountedHits)
+				evt.SourceID = mountedHitSourceID(k, soldierIDs, linked)
 			}
 			if k.VictimIsVehicle {
 				evt.TargetID = k.VictimVehicleId
@@ -133,7 +135,9 @@ func mountedSourceID(soldierID, vehicleID uint32, soldierIDs map[uint32]struct{}
 	return vehicleID
 }
 
-type mountedProjectileHit struct {
+// projectileHitKey holds the fields ingestion copies from a raw projectile hit
+// into the HitEvent it derives, at the hit's impact frame.
+type projectileHitKey struct {
 	frame           uint32
 	shooterSoldier  uint32
 	shooterVehicle  uint32
@@ -143,14 +147,16 @@ type mountedProjectileHit struct {
 	magazine        string
 }
 
-// collectMountedProjectileHits indexes raw projectile hits so derived HitEvents
-// can recover a known mounted shooter whose soldier ID is zero without treating
-// every legacy zero scalar as a known actor.
-func collectMountedProjectileHits(events []*pb.Event) map[mountedProjectileHit]int {
-	hits := make(map[mountedProjectileHit]int)
+// projectileHits maps each raw projectile hit to the frames its projectiles
+// were fired on. Hits sharing a key differ only in that frame, so they can be
+// linked in any order.
+type projectileHits map[projectileHitKey][]uint32
+
+func collectProjectileHits(events []*pb.Event) projectileHits {
+	hits := make(projectileHits)
 	for _, e := range events {
 		proj := e.GetProjectile()
-		if proj == nil || len(proj.Hits) == 0 {
+		if proj == nil {
 			continue
 		}
 		weapon := cmp.Or(proj.Muzzle, proj.Weapon)
@@ -160,7 +166,7 @@ func collectMountedProjectileHits(events []*pb.Event) map[mountedProjectileHit]i
 			if victimIsVehicle {
 				victimID = h.GetVehicleId()
 			}
-			key := mountedProjectileHit{
+			key := projectileHitKey{
 				frame:           h.GetFrameNum(),
 				shooterSoldier:  proj.FirerId,
 				shooterVehicle:  proj.VehicleId,
@@ -169,27 +175,21 @@ func collectMountedProjectileHits(events []*pb.Event) map[mountedProjectileHit]i
 				weapon:          weapon,
 				magazine:        proj.Magazine,
 			}
-			hits[key]++
+			hits[key] = append(hits[key], e.FrameNum)
 		}
 	}
 	return hits
 }
 
-func mountedHitSourceID(frame uint32, hit *pb.HitEvent, soldierIDs map[uint32]struct{}, mountedHits map[mountedProjectileHit]int) uint32 {
-	if _, exists := soldierIDs[hit.ShooterSoldierId]; exists {
-		if hit.ShooterSoldierId != 0 || consumeMountedProjectileHit(frame, hit, mountedHits) {
-			return hit.ShooterSoldierId
-		}
-	}
-	return hit.ShooterVehicleId
-}
-
-func consumeMountedProjectileHit(frame uint32, hit *pb.HitEvent, mountedHits map[mountedProjectileHit]int) bool {
+// link consumes the raw projectile hit a HitEvent was derived from and returns
+// the frame its projectile was fired on. A hit the producer reported on its
+// own, or one from before raw projectiles were stored, has none.
+func (hits projectileHits) link(frame uint32, hit *pb.HitEvent) (uint32, bool) {
 	victimID := hit.VictimSoldierId
 	if hit.VictimIsVehicle {
 		victimID = hit.VictimVehicleId
 	}
-	key := mountedProjectileHit{
+	key := projectileHitKey{
 		frame:           frame,
 		shooterSoldier:  hit.ShooterSoldierId,
 		shooterVehicle:  hit.ShooterVehicleId,
@@ -198,11 +198,22 @@ func consumeMountedProjectileHit(frame uint32, hit *pb.HitEvent, mountedHits map
 		weapon:          hit.WeaponName,
 		magazine:        hit.WeaponMagazine,
 	}
-	if mountedHits[key] == 0 {
-		return false
+	fired := hits[key]
+	if len(fired) == 0 {
+		return 0, false
 	}
-	mountedHits[key]--
-	return true
+	hits[key] = fired[1:]
+	return fired[0], true
+}
+
+// mountedHitSourceID keeps the soldier of a mounted hit when ingestion knew
+// one. Legacy v2 scalar IDs do not distinguish an absent soldier ID from zero,
+// so soldier 0 counts only when the hit's raw projectile names it.
+func mountedHitSourceID(hit *pb.HitEvent, soldierIDs map[uint32]struct{}, linked bool) uint32 {
+	if _, exists := soldierIDs[hit.ShooterSoldierId]; exists && (hit.ShooterSoldierId != 0 || linked) {
+		return hit.ShooterSoldierId
+	}
+	return hit.ShooterVehicleId
 }
 
 type nativeFireLine struct {

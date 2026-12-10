@@ -142,6 +142,8 @@ func (w *ProtobufWriterV1) toProtoEntityDef(e EntityDef) *pbv1.EntityDef {
 		EndFrame:     e.EndFrame,
 		IsPlayer:     e.IsPlayer,
 		VehicleClass: e.VehicleClass,
+
+		PlayerControlRecorded: e.PlayerControlRecorded,
 	}
 
 	// Convert frames fired

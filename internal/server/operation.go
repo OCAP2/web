@@ -520,6 +520,20 @@ func (r *RepoOperation) migration() (err error) {
 		}
 	}
 
+	if version < 22 {
+		// player_index_source records which copy of the recording the player
+		// index was read from (see PlayerIndexSource), so that a fallback copy
+		// does not replace it while the better copy is unavailable. Indexes
+		// stored before have no recorded source.
+		var stmts []string
+		if !r.hasColumn("operations", "player_index_source") {
+			stmts = append(stmts, `ALTER TABLE operations ADD COLUMN player_index_source INTEGER NOT NULL DEFAULT 0`)
+		}
+		if err = r.runMigration(22, stmts...); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 

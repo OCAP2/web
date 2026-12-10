@@ -145,7 +145,9 @@ func (sc *Converter) Convert(ctx context.Context, jsonPath, outputPath string) e
 
 			// Collect positions and bucket them to disk
 			if positions, ok := em["positions"].([]interface{}); ok {
+				var flags controlFlags
 				if err := parser.visitEntityPositions(positions, startFrame, entityType, func(pos EntityPosition) error {
+					flags.visit(entityType, pos)
 					chunkIdx := pos.FrameNum / sc.ChunkSize
 					state := &pbv1.EntityState{
 						EntityId:    def.Id,
@@ -170,6 +172,8 @@ func (sc *Converter) Convert(ctx context.Context, jsonPath, outputPath string) e
 				}); err != nil {
 					return err
 				}
+				// A state's is_player cannot say whether the flag was there.
+				def.PlayerControlRecorded = flags.recorded()
 			}
 
 			return nil

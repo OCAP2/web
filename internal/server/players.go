@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -12,7 +13,7 @@ import (
 // CurrentPlayerIndexRevision is stored on each operation when its players were
 // last indexed. Bump it when the indexed fields change so every completed
 // recording is indexed again once.
-const CurrentPlayerIndexRevision = 9
+const CurrentPlayerIndexRevision = 10
 
 // OperationPlayer is one player's part in one recording. A player is
 // identified by Steam UID when the recording has one and by in-game name
@@ -166,16 +167,53 @@ func PlayerKey(uid, name string) string {
 	return ""
 }
 
+// PlayerIndexSource ranks the copy of a recording its player index was read
+// from, worst first. A native v2 recording has every raw projectile and
+// control state; its v1 copy and an uploaded .json.gz have neither but keep
+// the Steam UIDs and author; a plain .json beside them may be a less complete
+// copy; and a converted v1 protobuf has no Steam UIDs or author.
+type PlayerIndexSource int
+
+const (
+	// PlayerIndexSourceUnknown is an index stored before sources were recorded.
+	PlayerIndexSourceUnknown PlayerIndexSource = iota
+	PlayerIndexSourceConvertedProtobuf
+	PlayerIndexSourcePlainJSON
+	PlayerIndexSourceGzipJSON
+	PlayerIndexSourceNative
+)
+
 type PlayerIndexOptions struct {
-	Incomplete          bool
+	// Incomplete stores the index but leaves the recording to be indexed
+	// again, as when a declared sidecar is missing.
+	Incomplete bool
+	// Source is the copy of the recording the index was read from.
+	Source PlayerIndexSource
+	// Fallback means that a better copy of the recording exists but could not
+	// be read, such as a native manifest or a .json.gz.
+	Fallback bool
+	// PreserveAttribution keeps a stored index that has an author or Steam
+	// UIDs the new one lacks. It covers indexes stored without a source.
 	PreserveAttribution bool
 }
+
+// ErrPlayerIndexKept reports that ReplaceOperationPlayers kept the stored
+// index, read from a better copy of the recording, and left the recording to
+// be indexed again once that copy can be read.
+var ErrPlayerIndexKept = errors.New("player index kept until a better copy of the recording can be read")
 
 // ReplaceOperationPlayers replaces the player index rows of an operation and
 // marks it indexed at CurrentPlayerIndexRevision. It returns ErrNotFound, and
 // writes nothing, when the operation is gone: a job that read a recording
 // before it was deleted or replaced, which gives the new one another id, must
 // not leave its players searchable.
+//
+// An index read from a fallback, or from a copy ranked below the one the
+// stored index came from, does not replace a stored index: its measurements
+// can be lower even where its players and author match. The stored index
+// stays searchable and the recording is indexed again later, and
+// ErrPlayerIndexKept is returned. A fallback still indexes a recording that
+// was never indexed, for another attempt once the better copy is readable.
 func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, missionAuthor string, options PlayerIndexOptions, statistics IndexedMissionStatistics, players []OperationPlayer) error {
 	statsJSON, err := json.Marshal(statistics)
 	if err != nil {
@@ -187,39 +225,46 @@ func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, m
 	}
 	defer tx.Rollback()
 
+	// Reading the stored index through an update takes the write lock first,
+	// so the operation cannot be deleted or indexed by another job before this
+	// commits, and tells whether it is still there.
+	var storedRevision int
+	var storedSource PlayerIndexSource
+	err = tx.QueryRowContext(ctx,
+		`UPDATE operations SET player_index_revision = player_index_revision
+		 WHERE id = ? RETURNING player_index_revision, player_index_source`, id,
+	).Scan(&storedRevision, &storedSource)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	fallback := options.Fallback || options.Source < storedSource
+	if fallback && storedRevision > 0 {
+		return keepPlayerIndex(ctx, tx, id)
+	}
 	missionAuthor = strings.TrimSpace(missionAuthor)
 	if options.PreserveAttribution {
-		// Hold the write lock while comparing the fallback against the existing
-		// index. If it loses attribution, commit only the downgrade in revision.
-		if err := markPlayerIndexIncomplete(ctx, tx, id); err != nil {
-			return err
-		}
 		lost, err := losesPlayerAttribution(ctx, tx, id, missionAuthor, players)
 		if err != nil {
 			return err
 		}
 		if lost {
-			return tx.Commit()
+			return keepPlayerIndex(ctx, tx, id)
 		}
 	}
 
-	// Marking first takes the write lock, so the operation cannot be deleted
-	// before this commits, and tells whether it is still there.
 	revision := CurrentPlayerIndexRevision
-	if options.Incomplete {
-		// Commit the usable data, but backfill again if a missing sidecar is restored.
+	if options.Incomplete || fallback {
+		// Commit the usable data, but index again once the rest is readable.
 		revision--
 	}
-	var live int64
-	err = tx.QueryRowContext(ctx,
-		`UPDATE operations SET player_index_revision = ?, mission_author_key = ?, mission_author = ?, statistics_json = ?
-		 WHERE id = ? RETURNING id`,
-		revision, NameKey(missionAuthor), missionAuthor, string(statsJSON), id,
-	).Scan(&live)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrNotFound
-	}
-	if err != nil {
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE operations SET player_index_revision = ?, player_index_source = ?, mission_author_key = ?, mission_author = ?, statistics_json = ?
+		 WHERE id = ?`,
+		revision, options.Source, NameKey(missionAuthor), missionAuthor, string(statsJSON), id,
+	); err != nil {
 		return err
 	}
 	if err := deletePlayerIndex(ctx, tx, `= ?`, id); err != nil {
@@ -281,6 +326,15 @@ func (r *RepoOperation) PlayersSummary(ctx context.Context) (*PlayersSummary, er
 // the operation eligible for backfill once its telemetry is readable again.
 func (r *RepoOperation) MarkPlayerIndexIncomplete(ctx context.Context, id int64) error {
 	return markPlayerIndexIncomplete(ctx, r.db, id)
+}
+
+// keepPlayerIndex commits a transaction that leaves the stored index as it is
+// but marks the recording to be indexed again.
+func keepPlayerIndex(ctx context.Context, tx *sql.Tx, id int64) error {
+	if err := markPlayerIndexIncomplete(ctx, tx, id); err != nil {
+		return err
+	}
+	return cmp.Or(tx.Commit(), ErrPlayerIndexKept)
 }
 
 func markPlayerIndexIncomplete(ctx context.Context, db interface {

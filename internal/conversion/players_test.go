@@ -1,12 +1,15 @@
 package conversion
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"database/sql"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -296,7 +299,7 @@ func TestStorePlayerIndexHonorsCancellation(t *testing.T) {
 	w := NewWorker(newMockRepo(), Config{DataDir: dir})
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	err := w.storePlayerIndex(ctx, server.Operation{ID: 1, Filename: "unused"}, &storage.Manifest{SnapshotUnitIDs: []uint32{7}}, "")
+	err := w.storePlayerIndex(ctx, server.Operation{ID: 1, Filename: "unused"}, recordingCopy{manifest: &storage.Manifest{SnapshotUnitIDs: []uint32{7}}})
 	require.ErrorIs(t, err, context.Canceled, "cancellation while reading declared medical snapshots stops indexing")
 
 	// The movement reader also honors cancellation while streaming a JSON
@@ -310,7 +313,7 @@ func TestStorePlayerIndexHonorsCancellation(t *testing.T) {
 		EndFrame:       10,
 		Entities:       []storage.EntityDef{{ID: 1, Type: "unit", Name: "Walker", IsPlayer: true}},
 	}
-	err = w.storePlayerIndex(ctx, server.Operation{ID: 2, Filename: "walk"}, manifest, filepath.Join(dir, "walk.json"))
+	err = w.storePlayerIndex(ctx, server.Operation{ID: 2, Filename: "walk"}, recordingCopy{manifest: manifest, jsonPath: filepath.Join(dir, "walk.json")})
 	require.ErrorIs(t, err, context.Canceled, "cancellation in movement sampling is propagated")
 }
 
@@ -327,7 +330,7 @@ func TestStorePlayerIndexInitializesMovementOnlyParticipation(t *testing.T) {
 	}
 	players := computePlayers(manifest)
 	require.Nil(t, players[0].Participation, "invalid slot lifetime contributes no participation")
-	require.NoError(t, w.storePlayerIndex(t.Context(), server.Operation{ID: 3, Filename: "walk"}, manifest, filepath.Join(dir, "walk.json")))
+	require.NoError(t, w.storePlayerIndex(t.Context(), server.Operation{ID: 3, Filename: "walk"}, recordingCopy{manifest: manifest, jsonPath: filepath.Join(dir, "walk.json")}))
 	require.Len(t, repo.players[3], 1)
 	require.NotNil(t, repo.players[3][0].Participation)
 	require.NotNil(t, repo.players[3][0].Participation.DistanceTraveledMeters)
@@ -338,7 +341,7 @@ func TestStorePlayerIndexInitializesMovementOnlyParticipation(t *testing.T) {
 	// With only one sampled frame in range, control-state playtime is still
 	// useful even though there is not enough position data to measure distance.
 	manifest.EndFrame = 6
-	require.NoError(t, w.storePlayerIndex(t.Context(), server.Operation{ID: 4, Filename: "walk"}, manifest, filepath.Join(dir, "walk.json")))
+	require.NoError(t, w.storePlayerIndex(t.Context(), server.Operation{ID: 4, Filename: "walk"}, recordingCopy{manifest: manifest, jsonPath: filepath.Join(dir, "walk.json")}))
 	require.NotNil(t, repo.players[4][0].Participation)
 	assert.Nil(t, repo.players[4][0].Participation.DistanceTraveledMeters)
 	require.NotNil(t, repo.players[4][0].Participation.PlayTimeSeconds)
@@ -370,7 +373,7 @@ func TestConvertOperationIndexesPlayers(t *testing.T) {
 
 // TestReadManifestSources reads a native v2 manifest as it is, a v1 recording
 // from its JSON whenever that is there, and the converted v1 protobuf only
-// without it.
+// without it, and records which copy was read.
 func TestReadManifestSources(t *testing.T) {
 	dir := t.TempDir()
 	repo := newMockRepo()
@@ -382,40 +385,69 @@ func TestReadManifestSources(t *testing.T) {
 		}
 		return uids
 	}
+	converted := server.Operation{Filename: "converted", StorageFormat: "protobuf", SchemaVersion: 1}
 
 	writeRecording(t, dir, "converted", uidRecording)
 	require.NoError(t, w.engine.Convert(t.Context(), filepath.Join(dir, "converted.json.gz"), filepath.Join(dir, "converted")))
-	m, jsonPath, err := w.readManifest(t.Context(), "converted")
+	src, err := w.readManifest(t.Context(), converted)
 	require.NoError(t, err)
-	assert.Equal(t, filepath.Join(dir, "converted.json.gz"), jsonPath)
-	assert.Equal(t, []string{"76561190000000001", ""}, uidsOf(m), "the JSON source wins over the converted protobuf")
-	assert.Equal(t, "connected", m.Events[0].Type)
-	assert.Equal(t, "76561190000000002", m.Events[0].PlayerUID)
+	assert.Equal(t, filepath.Join(dir, "converted.json.gz"), src.jsonPath)
+	assert.Equal(t, server.PlayerIndexSourceGzipJSON, src.source)
+	assert.False(t, src.fallback)
+	assert.Equal(t, []string{"76561190000000001", ""}, uidsOf(src.manifest), "the JSON source wins over the converted protobuf")
+	assert.Equal(t, "connected", src.manifest.Events[0].Type)
+	assert.Equal(t, "76561190000000002", src.manifest.Events[0].PlayerUID)
 
 	require.NoError(t, os.Remove(filepath.Join(dir, "converted.json.gz")))
-	m, jsonPath, err = w.readManifest(t.Context(), "converted")
+	src, err = w.readManifest(t.Context(), converted)
 	require.NoError(t, err)
-	assert.Empty(t, jsonPath)
-	assert.Equal(t, "Synthetic UIDs", m.MissionName)
-	assert.Equal(t, []string{"", ""}, uidsOf(m), "without its JSON the converted protobuf has no UIDs")
+	assert.Empty(t, src.jsonPath)
+	assert.Equal(t, server.PlayerIndexSourceConvertedProtobuf, src.source)
+	assert.False(t, src.fallback)
+	assert.Equal(t, "Synthetic UIDs", src.manifest.MissionName)
+	assert.Equal(t, []string{"", ""}, uidsOf(src.manifest), "without its JSON the converted protobuf has no UIDs")
 
 	writeRecording(t, dir, "snapshots", playersRecording)
 	legacyJSON := filepath.Join(dir, "snapshots.json.gz")
 	require.NoError(t, w.engine.Convert(t.Context(), legacyJSON, filepath.Join(dir, "snapshots")))
 	require.NoError(t, os.Remove(legacyJSON))
-	m, jsonPath, err = w.readManifest(t.Context(), "snapshots")
+	src, err = w.readManifest(t.Context(), server.Operation{Filename: "snapshots"})
 	require.NoError(t, err)
-	assert.Empty(t, jsonPath)
-	assert.Empty(t, m.MissionAuthor, "v1 Protobuf does not contain author credits")
-	require.Contains(t, m.SnapshotUnitIDs, uint32(4))
+	assert.Empty(t, src.jsonPath)
+	assert.Empty(t, src.manifest.MissionAuthor, "v1 Protobuf does not contain author credits")
+	require.Contains(t, src.manifest.SnapshotUnitIDs, uint32(4))
 	require.NoError(t, w.IndexPlayersFor(t.Context(), server.Operation{ID: 5, Filename: "snapshots"}))
 	assert.Equal(t, &server.PlayerMedical{Samples: 2, Incapacitations: 1}, repo.players[5][0].Medical)
 
 	writeRecording(t, dir, "unconverted", uidRecording)
-	m, jsonPath, err = w.readManifest(t.Context(), "unconverted")
+	unconverted := server.Operation{Filename: "unconverted", StorageFormat: "json", SchemaVersion: 1}
+	src, err = w.readManifest(t.Context(), unconverted)
 	require.NoError(t, err)
-	assert.Equal(t, filepath.Join(dir, "unconverted.json.gz"), jsonPath)
-	assert.Equal(t, []string{"76561190000000001", ""}, uidsOf(m))
+	assert.Equal(t, filepath.Join(dir, "unconverted.json.gz"), src.jsonPath)
+	assert.Equal(t, server.PlayerIndexSourceGzipJSON, src.source)
+	assert.False(t, src.fallback)
+	assert.Equal(t, []string{"76561190000000001", ""}, uidsOf(src.manifest))
+
+	// A plain .json is read in place of a .json.gz that cannot be read, and
+	// is then a fallback. Without a .json.gz it is the recording itself.
+	plain, err := os.ReadFile(filepath.Join(dir, "unconverted.json.gz"))
+	require.NoError(t, err)
+	gz, err := gzip.NewReader(bytes.NewReader(plain))
+	require.NoError(t, err)
+	plain, err = io.ReadAll(gz)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "unconverted.json"), plain, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "unconverted.json.gz"), []byte("not gzip"), 0o600))
+	src, err = w.readManifest(t.Context(), unconverted)
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(dir, "unconverted.json"), src.jsonPath)
+	assert.Equal(t, server.PlayerIndexSourcePlainJSON, src.source)
+	assert.True(t, src.fallback, "the .json.gz beside it could not be read")
+	require.NoError(t, os.Remove(filepath.Join(dir, "unconverted.json.gz")))
+	src, err = w.readManifest(t.Context(), unconverted)
+	require.NoError(t, err)
+	assert.Equal(t, server.PlayerIndexSourcePlainJSON, src.source)
+	assert.False(t, src.fallback, "a plain-only recording is not a fallback")
 
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "native"), 0o755))
 	data, err := proto.Marshal(&pbv2.Manifest{
@@ -426,14 +458,31 @@ func TestReadManifestSources(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "native", "manifest.pb"), data, 0o644))
 	// A stray JSON next to a native recording is not read.
 	writeRecording(t, dir, "native", uidRecording)
-	m, jsonPath, err = w.readManifest(t.Context(), "native")
+	native := server.Operation{Filename: "native", StorageFormat: "protobuf", SchemaVersion: 2}
+	src, err = w.readManifest(t.Context(), native)
 	require.NoError(t, err)
-	assert.Empty(t, jsonPath)
-	assert.Equal(t, uint32(2), m.Version)
-	assert.Equal(t, []string{"76561190000000005"}, uidsOf(m))
-	assert.Equal(t, "Viper", m.MissionAuthor)
+	assert.Empty(t, src.jsonPath)
+	assert.Equal(t, server.PlayerIndexSourceNative, src.source)
+	assert.False(t, src.fallback)
+	assert.Equal(t, uint32(2), src.manifest.Version)
+	assert.Equal(t, []string{"76561190000000005"}, uidsOf(src.manifest))
+	assert.Equal(t, "Viper", src.manifest.MissionAuthor)
 
-	_, _, err = w.readManifest(t.Context(), "missing")
+	// Without its manifest, the v1 copy of a native recording is a fallback.
+	require.NoError(t, os.Remove(filepath.Join(dir, "native", "manifest.pb")))
+	src, err = w.readManifest(t.Context(), native)
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(dir, "native.json.gz"), src.jsonPath)
+	assert.Equal(t, server.PlayerIndexSourceGzipJSON, src.source)
+	assert.True(t, src.fallback)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "native.json"), plain, 0o600))
+	require.NoError(t, os.Remove(filepath.Join(dir, "native.json.gz")))
+	src, err = w.readManifest(t.Context(), native)
+	require.NoError(t, err)
+	assert.Equal(t, server.PlayerIndexSourcePlainJSON, src.source)
+	assert.True(t, src.fallback)
+
+	_, err = w.readManifest(t.Context(), server.Operation{Filename: "missing"})
 	assert.EqualError(t, err, "recording not found: missing")
 }
 
@@ -569,6 +618,8 @@ func TestBackfillPlayerIndex(t *testing.T) {
 // When a converted v1 recording has a broken .json.gz alongside an intact
 // plain .json, player backfill must read the plain .json (which carries Steam
 // UIDs) before falling back to the converted v1 protobuf (which lacks them).
+// The plain .json stands in for the .json.gz, so the recording is indexed
+// again until the .json.gz is readable or gone.
 func TestBackfillPlayerIndexFallsBackToPlainJSONForSteamUIDs(t *testing.T) {
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
@@ -598,7 +649,20 @@ func TestBackfillPlayerIndexFallsBackToPlainJSONForSteamUIDs(t *testing.T) {
 	w.BackfillStats(t.Context())
 	report, err := repo.MissionStatistics(t.Context(), op.ID)
 	require.NoError(t, err)
+	assert.False(t, report.IndexReady)
+	stats, err := repo.SelectStatsBackfill(t.Context())
+	require.NoError(t, err)
+	require.Len(t, stats, 1, "operation stats wait for the .json.gz")
+
+	// Without the broken .json.gz, the plain .json is the recording.
+	require.NoError(t, os.Remove(gzPath))
+	w.BackfillStats(t.Context())
+	report, err = repo.MissionStatistics(t.Context(), op.ID)
+	require.NoError(t, err)
 	assert.True(t, report.IndexReady)
+	stats, err = repo.SelectStatsBackfill(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, stats)
 
 	profile, err := repo.GetPlayerProfile(t.Context(), "76561190000000001", "")
 	require.NoError(t, err)
@@ -619,53 +683,110 @@ func TestBackfillPlayerIndexFallsBackToPlainJSONForSteamUIDs(t *testing.T) {
 	assert.ErrorIs(t, err, server.ErrNotFound)
 }
 
-func TestBackfillKeepsAttributionWhenPlainJSONIsLessComplete(t *testing.T) {
-	ctx := t.Context()
+// TestBackfillKeepsGzipIndexWhilePlainJSONIsRead keeps the index and totals
+// read from a .json.gz while only a less complete plain .json beside it can be
+// read, whether that copy lacks the identities or matches them, and indexes
+// the recording again once the .json.gz is back. A recording with only a plain
+// .json finishes indexing from it.
+func TestBackfillKeepsGzipIndexWhilePlainJSONIsRead(t *testing.T) {
 	const filename = "copies"
 	const uid = "76561190000000001"
 	const author = "Synthetic author"
-	const source = `{"missionName":"Copies","captureDelay":1,"endFrame":0,
-		"missionAuthor":"` + author + `","entities":[{"id":1,"type":"unit","name":"Walker","isPlayer":1,
-		"playerUid":"` + uid + `","positions":[[[0,0],0,1,0,"Walker",1]]}]}`
-	for name, removed := range map[string]string{
-		"missing UID":    `"playerUid":"` + uid + `",`,
-		"missing author": `"missionAuthor":"` + author + `",`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			dir := t.TempDir()
-			writeRecording(t, dir, filename, source)
-			require.NoError(t, os.WriteFile(filepath.Join(dir, filename+".json"), []byte(strings.Replace(source, removed, "", 1)), 0o600))
-			gzipPath := filepath.Join(dir, filename+".json.gz")
-			original, err := os.ReadFile(gzipPath)
-			require.NoError(t, err)
-			repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
-			require.NoError(t, err)
-			t.Cleanup(func() { assert.NoError(t, repo.Close()) })
-			op := server.Operation{Filename: filename, WorldName: "altis", MissionName: "Copies", StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted}
-			require.NoError(t, repo.Store(ctx, &op))
-			worker := NewWorker(repo, Config{DataDir: dir})
-			assertIndex := func(ready bool) {
-				t.Helper()
-				report, err := repo.MissionStatistics(ctx, op.ID)
-				require.NoError(t, err)
-				assert.Equal(t, ready, report.IndexReady)
-				assert.Equal(t, author, report.Author)
-				require.Len(t, report.Players, 1)
-				assert.Equal(t, uid, report.Players[0].UID)
-			}
-			worker.BackfillStats(ctx)
-			assertIndex(true)
-
-			require.NoError(t, os.WriteFile(gzipPath, original[:len(original)/2], 0o600))
-			require.NoError(t, worker.IndexPlayersFor(ctx, op))
-			worker.BackfillStats(ctx)
-			assertIndex(false)
-
-			require.NoError(t, os.WriteFile(gzipPath, original, 0o600))
-			worker.BackfillStats(ctx)
-			assertIndex(true)
-		})
+	const kill = `[0,"killed",2,[1,"Rifle"],10]`
+	const source = `{"worldName":"altis","missionName":"Copies","captureDelay":1,"endFrame":0,
+		"missionAuthor":"` + author + `","entities":[
+		{"id":1,"type":"unit","name":"Walker","side":"WEST","isPlayer":1,"playerUid":"` + uid + `","positions":[[[0,0],0,1,0,"Walker",1]]},
+		{"id":2,"type":"unit","name":"Target","side":"EAST","isPlayer":0,"positions":[[[0,0],0,1,0,"Target",0]]}],
+		"events":[` + kill + `]}`
+	setup := func(t *testing.T) (*server.RepoOperation, *sql.DB, *Worker, server.Operation, string) {
+		t.Helper()
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "operations.db")
+		repo, err := server.NewRepoOperation(dbPath)
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+		db, err := sql.Open("sqlite3", dbPath)
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, db.Close()) })
+		op := server.Operation{Filename: filename, WorldName: "altis", MissionName: "Copies", StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted}
+		require.NoError(t, repo.Store(t.Context(), &op))
+		return repo, db, NewWorker(repo, Config{DataDir: dir}), op, dir
 	}
+	assertIndexed := func(t *testing.T, repo *server.RepoOperation, op server.Operation, ready bool, kills int) {
+		t.Helper()
+		report, err := repo.MissionStatistics(t.Context(), op.ID)
+		require.NoError(t, err)
+		assert.Equal(t, ready, report.IndexReady)
+		assert.Equal(t, author, report.Author)
+		require.Len(t, report.Players, 1)
+		assert.Equal(t, uid, report.Players[0].UID)
+		assert.Equal(t, kills, report.Players[0].Kills)
+		stored, err := repo.GetByID(t.Context(), strconv.FormatInt(op.ID, 10))
+		require.NoError(t, err)
+		assert.Equal(t, kills, stored.KillCount, "operation totals")
+		assert.Equal(t, kills, stored.PlayerKillCount, "operation totals")
+		pending, err := repo.SelectStatsBackfill(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, !ready, len(pending) == 1, "stats are computed again from the better copy")
+	}
+	// A revision bump sweeps the archive.
+	bump := func(t *testing.T, db *sql.DB, op server.Operation) {
+		t.Helper()
+		_, err := db.ExecContext(t.Context(), `UPDATE operations SET player_index_revision = ?, stats_revision = 0 WHERE id = ?`,
+			server.CurrentPlayerIndexRevision-1, op.ID)
+		require.NoError(t, err)
+	}
+
+	for _, plain := range []struct{ name, removed string }{
+		{"missing UID", `"playerUid":"` + uid + `",`},
+		{"missing author", `"missionAuthor":"` + author + `",`},
+		{"matching identities", kill},
+	} {
+		for _, outage := range []string{"unreadable", "removed"} {
+			t.Run(plain.name+"/"+outage, func(t *testing.T) {
+				ctx := t.Context()
+				repo, db, worker, op, dir := setup(t)
+				writeRecording(t, dir, filename, source)
+				require.NoError(t, os.WriteFile(filepath.Join(dir, filename+".json"), []byte(strings.Replace(source, plain.removed, "", 1)), 0o600))
+				gzipPath := filepath.Join(dir, filename+".json.gz")
+				original, err := os.ReadFile(gzipPath)
+				require.NoError(t, err)
+				worker.BackfillStats(ctx)
+				assertIndexed(t, repo, op, true, 1)
+
+				bump(t, db, op)
+				if outage == "unreadable" {
+					require.NoError(t, os.WriteFile(gzipPath, original[:len(original)/2], 0o600))
+				} else {
+					require.NoError(t, os.Remove(gzipPath))
+				}
+				require.ErrorIs(t, worker.ComputeStatsFor(ctx, op), server.ErrPlayerIndexKept)
+				require.ErrorIs(t, worker.IndexPlayersFor(ctx, op), server.ErrPlayerIndexKept)
+				worker.BackfillStats(ctx)
+				assertIndexed(t, repo, op, false, 1)
+
+				require.NoError(t, os.WriteFile(gzipPath, original, 0o600))
+				worker.BackfillStats(ctx)
+				assertIndexed(t, repo, op, true, 1)
+			})
+		}
+	}
+
+	t.Run("plain-only recording", func(t *testing.T) {
+		ctx := t.Context()
+		repo, db, worker, op, dir := setup(t)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, filename+".json"), []byte(source), 0o600))
+		worker.BackfillStats(ctx)
+		assertIndexed(t, repo, op, true, 1)
+
+		// An index stored before sources were recorded is replaced too.
+		bump(t, db, op)
+		_, err := db.ExecContext(ctx, `UPDATE operations SET player_index_source = 0 WHERE id = ?`, op.ID)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, filename+".json"), []byte(strings.Replace(source, kill, "", 1)), 0o600))
+		worker.BackfillStats(ctx)
+		assertIndexed(t, repo, op, true, 0)
+	})
 }
 
 func TestPlayerIndexReadsPositionsFromProtobufOnlyAndRetriesBrokenJSON(t *testing.T) {
@@ -879,6 +1000,10 @@ func TestBackfillRepairsMovementAfterTruncatedChunkIsRestored(t *testing.T) {
 	assert.Equal(t, 2.0, *report.Players[0].Participation.DistanceTraveledMeters)
 }
 
+// TestPlayerIndexDistinguishesAIOnlyFromUnrecordedControl credits a slot that
+// only AI controlled with nothing, and a legacy slot without control flags
+// with its lifetime and kills, from the JSON and from a conversion of it
+// alone. A conversion made before conversions kept the flag reads as legacy.
 func TestPlayerIndexDistinguishesAIOnlyFromUnrecordedControl(t *testing.T) {
 	for _, tc := range []struct {
 		name, position string
@@ -892,20 +1017,42 @@ func TestPlayerIndexDistinguishesAIOnlyFromUnrecordedControl(t *testing.T) {
 			dir := t.TempDir()
 			const filename = "control"
 			writeRecording(t, dir, filename, `{
-				"worldName":"altis","missionName":"Slot control","captureDelay":1,"endFrame":0,
+				"worldName":"altis","missionName":"Slot control","captureDelay":1,"endFrame":1,
 				"entities":[{"id":1,"type":"unit","name":"Walker","side":"WEST","isPlayer":1,
 					"positions":[`+tc.position+`]}, {"id":2,"type":"unit","name":"Target","side":"EAST"}],
 				"events":[[0,"killed",2,[1,"rifle"],50]]
 			}`)
-			repo := newMockRepo()
-			worker := NewWorker(repo, Config{DataDir: dir})
-			require.NoError(t, worker.IndexPlayersFor(t.Context(), server.Operation{ID: 1, Filename: filename}))
-			require.Len(t, repo.players[1], 1)
-			player := repo.players[1][0]
-			assert.Equal(t, tc.kills, player.Kills)
-			require.NotNil(t, player.Participation)
-			require.NotNil(t, player.Participation.PlayTimeSeconds)
-			assert.Equal(t, tc.seconds, *player.Participation.PlayTimeSeconds)
+			assertSlot := func(t *testing.T, kills int, seconds float64) {
+				t.Helper()
+				repo := newMockRepo()
+				worker := NewWorker(repo, Config{DataDir: dir})
+				require.NoError(t, worker.IndexPlayersFor(t.Context(), server.Operation{ID: 1, Filename: filename}))
+				require.Len(t, repo.players[1], 1)
+				player := repo.players[1][0]
+				assert.Equal(t, kills, player.Kills)
+				require.NotNil(t, player.Participation)
+				require.NotNil(t, player.Participation.PlayTimeSeconds)
+				assert.Equal(t, seconds, *player.Participation.PlayTimeSeconds)
+			}
+			assertSlot(t, tc.kills, tc.seconds)
+
+			jsonPath := filepath.Join(dir, filename+".json.gz")
+			require.NoError(t, storage.NewProtobufEngine(dir).Convert(t.Context(), jsonPath, filepath.Join(dir, filename)))
+			require.NoError(t, os.Remove(jsonPath))
+			t.Run("converted only", func(t *testing.T) { assertSlot(t, tc.kills, tc.seconds) })
+
+			manifestPath := filepath.Join(dir, filename, "manifest.pb")
+			data, err := os.ReadFile(manifestPath)
+			require.NoError(t, err)
+			var manifest pbv1.Manifest
+			require.NoError(t, proto.Unmarshal(data, &manifest))
+			for _, entity := range manifest.Entities {
+				entity.PlayerControlRecorded = false
+			}
+			data, err = proto.Marshal(&manifest)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(manifestPath, data, 0o644))
+			t.Run("older conversion", func(t *testing.T) { assertSlot(t, 1, 1) })
 		})
 	}
 }

@@ -58,13 +58,17 @@ func (p *ParserV1) Parse(data map[string]interface{}, chunkSize uint32) (*ParseR
 				FramesFired:    p.parseFramesFired(em),
 				HasFramesFired: em["framesFired"] != nil,
 			}
-			result.Entities = append(result.Entities, def)
-
 			// Collect position data
 			positionData := p.collectEntityPositions(em, def.ID, startFrame, entityType)
 			if positionData != nil {
+				var flags controlFlags
+				for _, pos := range positionData.Positions {
+					flags.visit(entityType, pos)
+				}
+				def.PlayerControlRecorded = flags.recorded()
 				result.EntityPositions = append(result.EntityPositions, *positionData)
 			}
+			result.Entities = append(result.Entities, def)
 		}
 	}
 
@@ -549,6 +553,25 @@ func (p *ParserV1) collectEntityPositions(em map[string]interface{}, entityID ui
 		return nil
 	})
 	return data
+}
+
+// controlFlags tracks whether every visited state of a unit carried its
+// player-control flag. Only then does a conversion record that a state
+// without player control was AI, as EntityDef.PlayerControlRecorded.
+type controlFlags struct {
+	unitStates, unflagged bool
+}
+
+func (c *controlFlags) visit(entityType string, pos EntityPosition) {
+	if entityType != "unit" {
+		return
+	}
+	c.unitStates = true
+	c.unflagged = c.unflagged || !pos.HasPlayerFlag
+}
+
+func (c controlFlags) recorded() bool {
+	return c.unitStates && !c.unflagged
 }
 
 func (p *ParserV1) visitEntityPositions(positions []interface{}, startFrame uint32, entityType string, visit func(EntityPosition) error) error {

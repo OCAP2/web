@@ -47,6 +47,11 @@ message EntityDef {
   bool is_player = 9;
   string vehicle_class = 10;
   repeated FiredFrame frames_fired = 11;
+  // Set when every recorded state of the unit carried its player-control
+  // flag, so a state with is_player false was under AI control. Unset in
+  // recordings converted before this field and for sources without the flag:
+  // there a false is_player may only mean that control was not recorded.
+  bool player_control_recorded = 12;
 }
 
 // FiredFrame represents a projectile fired at a specific frame

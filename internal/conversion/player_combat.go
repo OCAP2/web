@@ -25,8 +25,9 @@ func creditedPlayer(owners map[uint32]*server.OperationPlayer, control storage.P
 
 // addPlayerCombat derives combat observations without replacing indexed kill
 // counts. Event ownership is limited to credited player units under player
-// control; unknown sides never produce a team-hit credit. Event-frame sides
-// take precedence over spawn sides when available.
+// control when they acted, which for a projectile hit is when it was fired;
+// unknown sides never produce a team-hit credit. Event-frame sides take
+// precedence over spawn sides when available.
 func addPlayerCombat(manifest *storage.Manifest, owners map[uint32]*server.OperationPlayer, unitSide map[uint32]string, telemetry storage.PlayerTelemetry) {
 	if manifest == nil {
 		return
@@ -54,7 +55,7 @@ func addPlayerCombat(manifest *storage.Manifest, owners map[uint32]*server.Opera
 	}
 
 	for _, event := range manifest.Events {
-		player := creditedPlayer(owners, telemetry.Control, event.SourceID, event.FrameNum)
+		player := creditedPlayer(owners, telemetry.Control, event.SourceID, event.ActorFrame())
 		if player == nil {
 			continue
 		}
@@ -106,8 +107,8 @@ func buildIndexedMissionStatistics(manifest *storage.Manifest, ownerSets ...map[
 }
 
 // buildIndexedMissionStatisticsWithTelemetry credits a player in a weapon's
-// breakdown only for what their unit did under player control. The weapon's
-// own totals count every event.
+// breakdown only for what their unit did under player control, judged for a
+// projectile hit when it was fired. The weapon's own totals count every event.
 func buildIndexedMissionStatisticsWithTelemetry(manifest *storage.Manifest, telemetry storage.PlayerTelemetry, ownerSets ...map[uint32]*server.OperationPlayer) server.IndexedMissionStatistics {
 	eventSides := telemetry.EventSides
 	var owners map[uint32]*server.OperationPlayer
@@ -144,7 +145,7 @@ func buildIndexedMissionStatisticsWithTelemetry(manifest *storage.Manifest, tele
 		}
 		var shooter *server.OperationPlayer
 		if event.SourceID != event.TargetID {
-			shooter = creditedPlayer(owners, telemetry.Control, event.SourceID, event.FrameNum)
+			shooter = creditedPlayer(owners, telemetry.Control, event.SourceID, event.ActorFrame())
 		}
 		if event.Type == "hit" {
 			weapon.Hits++

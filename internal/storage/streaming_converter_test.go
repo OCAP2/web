@@ -634,3 +634,66 @@ func readChunk(t *testing.T, outputPath string, idx uint32) *pbv1.Chunk {
 	require.NoError(t, proto.Unmarshal(data, &c))
 	return &c
 }
+
+// TestConvertersRecordPlayerControlPresence records on each converted unit
+// whether every one of its states carried the player-control flag, so a reader
+// of the conversion alone can tell AI control from a flag that was never
+// recorded. Both v1 converters agree, and the manifest keeps it.
+func TestConvertersRecordPlayerControlPresence(t *testing.T) {
+	flagged := func(isPlayer float64) []interface{} {
+		return []interface{}{[]interface{}{1.0, 2.0}, 0.0, 1.0, 0.0, "Unit", isPlayer}
+	}
+	legacy := []interface{}{[]interface{}{1.0, 2.0}, 0.0, 1.0}
+	data := map[string]interface{}{
+		"worldName": "altis", "missionName": "Control", "endFrame": 1.0, "captureDelay": 1.0,
+		"entities": []interface{}{
+			map[string]interface{}{"id": 0.0, "type": "unit", "name": "Flagged", "isPlayer": 1.0, "startFrameNum": 0.0,
+				"positions": []interface{}{flagged(1), flagged(0)}},
+			map[string]interface{}{"id": 1.0, "type": "unit", "name": "Legacy", "isPlayer": 1.0, "startFrameNum": 0.0,
+				"positions": []interface{}{legacy, legacy}},
+			map[string]interface{}{"id": 2.0, "type": "unit", "name": "Mixed", "isPlayer": 1.0, "startFrameNum": 0.0,
+				"positions": []interface{}{flagged(1), legacy}},
+			map[string]interface{}{"id": 3.0, "type": "unit", "name": "Unplaced", "isPlayer": 1.0, "startFrameNum": 0.0,
+				"positions": []interface{}{}},
+			map[string]interface{}{"id": 4.0, "type": "vehicle", "name": "Truck", "class": "car", "startFrameNum": 0.0,
+				"positions": []interface{}{[]interface{}{[]interface{}{1.0, 2.0}, 0.0, 1.0, []interface{}{}}}},
+		},
+	}
+	want := map[string]bool{"Flagged": true, "Legacy": false, "Mixed": false, "Unplaced": false, "Truck": false}
+
+	result, err := (&ParserV1{}).Parse(data, 100)
+	require.NoError(t, err)
+	parsed := make(map[string]bool)
+	for _, entity := range result.Entities {
+		parsed[entity.Name] = entity.PlayerControlRecorded
+	}
+	assert.Equal(t, want, parsed, "parser")
+
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "written"), 0o755))
+	require.NoError(t, (&ProtobufWriterV1{}).WriteManifest(t.Context(), filepath.Join(dir, "written"), result))
+	written := make(map[string]bool)
+	for _, entity := range readManifest(t, filepath.Join(dir, "written")).Entities {
+		written[entity.Name] = entity.PlayerControlRecorded
+	}
+	assert.Equal(t, want, written, "protobuf writer")
+
+	encoded, err := json.Marshal(data)
+	require.NoError(t, err)
+	inputPath := filepath.Join(dir, "control.json")
+	require.NoError(t, os.WriteFile(inputPath, encoded, 0o600))
+	require.NoError(t, NewConverter(100).Convert(t.Context(), inputPath, filepath.Join(dir, "control")))
+	converted := make(map[string]bool)
+	for _, entity := range readManifest(t, filepath.Join(dir, "control")).Entities {
+		converted[entity.Name] = entity.PlayerControlRecorded
+	}
+	assert.Equal(t, want, converted, "streaming converter")
+
+	manifest, err := NewProtobufEngine(dir).GetManifest(t.Context(), "control")
+	require.NoError(t, err)
+	read := make(map[string]bool)
+	for _, entity := range manifest.Entities {
+		read[entity.Name] = entity.PlayerControlRecorded
+	}
+	assert.Equal(t, want, read, "manifest reader")
+}

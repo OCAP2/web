@@ -292,7 +292,7 @@ func (w *Worker) keepAsJSON(ctx context.Context, op server.Operation, refused er
 		return fmt.Errorf("update storage format: %w", err)
 	}
 	op.StorageFormat = "json"
-	if err := w.storeStats(ctx, op, manifest, jsonPath); err != nil {
+	if err := w.storeStats(ctx, op, w.jsonSource(op, manifest, jsonPath)); err != nil {
 		slog.Warn("failed to store stats for JSON recording", "operation_id", op.ID, "error", err)
 	}
 	if err := w.repo.UpdateConversionStatus(ctx, op.ID, server.ConversionStatusCompleted); err != nil {
@@ -535,7 +535,7 @@ func applyPlayerStats(manifest *storage.Manifest, roster playerRoster, telemetry
 			if victim := roster.owners[evt.TargetID]; victim != nil {
 				victim.Deaths++
 			}
-			killer := creditedPlayer(roster.owners, telemetry.Control, evt.SourceID, evt.FrameNum)
+			killer := creditedPlayer(roster.owners, telemetry.Control, evt.SourceID, evt.ActorFrame())
 			if killer == nil || evt.SourceID == evt.TargetID {
 				continue
 			}
@@ -617,6 +617,20 @@ func addPlayerParticipation(manifest *storage.Manifest, owners map[uint32]*serve
 	}
 }
 
+// recordingCopy is a manifest read for stats and the player index, and the copy
+// of the recording it was read from.
+type recordingCopy struct {
+	manifest *storage.Manifest
+	// jsonPath is the JSON file the manifest was streamed from, which its
+	// telemetry is read from too. It is empty for a protobuf manifest.
+	jsonPath string
+	source   server.PlayerIndexSource
+	// fallback means that a better copy of the recording exists but could not
+	// be read: the native manifest of a v2 recording, or a .json.gz beside the
+	// plain .json that was read instead.
+	fallback bool
+}
+
 // readManifest reads an operation's manifest for stats and the player index.
 // Native v2 carries the author and player identities. For v1, stream the JSON
 // whenever it exists: its Protobuf copy lacks Steam UIDs and author credits.
@@ -624,20 +638,42 @@ func addPlayerParticipation(manifest *storage.Manifest, owners map[uint32]*serve
 // of overwriting the index with degraded v1 Protobuf attribution so a later
 // sweep retries once the source is restored. Without JSON the v1 Protobuf
 // manifest still identifies players by name.
-func (w *Worker) readManifest(ctx context.Context, filename string) (*storage.Manifest, string, error) {
-	manifest, err := w.engine.GetManifest(ctx, filename)
-	if err != nil || manifest.Version < 2 {
-		jsonEngine := storage.NewJSONEngine(w.dataDir)
-		streamed, path, jsonErr := jsonEngine.StreamManifestWithPath(ctx, filename)
-		if jsonErr == nil {
-			return streamed, path, nil
-		}
-		if err != nil || jsonEngine.HasJSONSource(filename) {
-			return nil, "", jsonErr
-		}
+func (w *Worker) readManifest(ctx context.Context, op server.Operation) (recordingCopy, error) {
+	manifest, err := w.engine.GetManifest(ctx, op.Filename)
+	if err == nil && manifest.Version >= 2 {
+		return recordingCopy{manifest: manifest, source: server.PlayerIndexSourceNative}, nil
 	}
-	return manifest, "", nil
+	jsonEngine := storage.NewJSONEngine(w.dataDir)
+	streamed, path, jsonErr := jsonEngine.StreamManifestWithPath(ctx, op.Filename)
+	if jsonErr == nil {
+		return w.jsonSource(op, streamed, path), nil
+	}
+	if err != nil || jsonEngine.HasJSONSource(op.Filename) {
+		return recordingCopy{}, jsonErr
+	}
+	return recordingCopy{manifest: manifest, source: server.PlayerIndexSourceConvertedProtobuf}, nil
 }
+
+// jsonSource describes a manifest streamed from the JSON file at path.
+func (w *Worker) jsonSource(op server.Operation, manifest *storage.Manifest, path string) recordingCopy {
+	if strings.HasSuffix(path, ".json.gz") {
+		return recordingCopy{manifest: manifest, jsonPath: path, source: server.PlayerIndexSourceGzipJSON, fallback: isNative(op)}
+	}
+	// The .json.gz is read first, so one that is there could not be read.
+	gzip, err := os.Stat(filepath.Join(w.dataDir, op.Filename+".json.gz"))
+	gzipFailed := err == nil && gzip.Mode().IsRegular()
+	return recordingCopy{manifest: manifest, jsonPath: path, source: server.PlayerIndexSourcePlainJSON, fallback: gzipFailed || isNative(op)}
+}
+
+// isNative reports whether op is stored as a native v2 recording, of which
+// any JSON is a copy.
+func isNative(op server.Operation) bool {
+	return op.StorageFormat == "protobuf" && op.SchemaVersion >= uint32(storage.SchemaVersionV2)
+}
+
+// errStatsFromFallback reports that operation stats were not stored from a
+// fallback copy of the recording; a later sweep stores them from the better one.
+var errStatsFromFallback = errors.New("operation stats not stored from a fallback copy of the recording")
 
 // ComputeStatsFor derives and stores the dashboard stats and the player index
 // for one operation without converting it.
@@ -645,42 +681,49 @@ func (w *Worker) readManifest(ctx context.Context, filename string) (*storage.Ma
 // This also works on unconverted recordings so deployments with conversion
 // switched off still get dashboard statistics and player profiles.
 func (w *Worker) ComputeStatsFor(ctx context.Context, op server.Operation) error {
-	manifest, jsonPath, err := w.readManifest(ctx, op.Filename)
+	src, err := w.readManifest(ctx, op)
 	if err != nil {
 		return fmt.Errorf("read manifest for stats: %w", err)
 	}
-	return w.storeStats(ctx, op, manifest, jsonPath)
+	return w.storeStats(ctx, op, src)
 }
 
-// storeStats stores the dashboard stats and the player index derived from
-// manifest.
-func (w *Worker) storeStats(ctx context.Context, op server.Operation, manifest *storage.Manifest, jsonPath string) error {
-	playerCount, killCount, playerKillCount, sides := computeStats(manifest)
-	if err := w.repo.UpdateOperationStats(ctx, op.ID, playerCount, killCount, playerKillCount, sides); err != nil {
-		return fmt.Errorf("store stats: %w", err)
+// storeStats stores the dashboard stats and the player index derived from a
+// copy of the recording. Totals already stored from a better copy are not
+// replaced by a fallback's, which can be lower: the player index is kept, and
+// stats still to be computed wait for a sweep that can read the better copy.
+func (w *Worker) storeStats(ctx context.Context, op server.Operation, src recordingCopy) error {
+	playerCount, killCount, playerKillCount, sides := computeStats(src.manifest)
+	err := w.storePlayerIndex(ctx, op, src)
+	if errors.Is(err, server.ErrPlayerIndexKept) {
+		return err
 	}
-	return w.storePlayerIndex(ctx, op, manifest, jsonPath)
+	if src.fallback {
+		return errors.Join(errStatsFromFallback, err)
+	}
+	if statsErr := w.repo.UpdateOperationStats(ctx, op.ID, playerCount, killCount, playerKillCount, sides); statsErr != nil {
+		return errors.Join(fmt.Errorf("store stats: %w", statsErr), err)
+	}
+	return err
 }
 
 // IndexPlayersFor indexes the players of one operation for player search and
 // profiles.
 func (w *Worker) IndexPlayersFor(ctx context.Context, op server.Operation) error {
-	manifest, jsonPath, err := w.readManifest(ctx, op.Filename)
+	src, err := w.readManifest(ctx, op)
 	if err != nil {
 		return fmt.Errorf("read manifest for players: %w", err)
 	}
-	return w.storePlayerIndex(ctx, op, manifest, jsonPath)
+	return w.storePlayerIndex(ctx, op, src)
 }
 
 func recordingDuration(manifest *storage.Manifest) float64 {
 	return (float64(manifest.EndFrame) + 1) * float64(manifest.CaptureDelayMs) / 1000
 }
 
-func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, manifest *storage.Manifest, jsonPath string) error {
-	// A temporary legacy copy of a native recording may lack Steam identities.
-	nativeFallback := op.StorageFormat == "protobuf" && op.SchemaVersion >= uint32(storage.SchemaVersionV2) &&
-		manifest.Version < uint32(storage.SchemaVersionV2)
-	if jsonPath != "" && !nativeFallback && op.MissionDuration <= 0 && manifest.CaptureDelayMs > 0 {
+func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, src recordingCopy) error {
+	manifest, jsonPath := src.manifest, src.jsonPath
+	if jsonPath != "" && !src.fallback && op.MissionDuration <= 0 && manifest.CaptureDelayMs > 0 {
 		if err := w.repo.FillMissingMissionDuration(ctx, op.ID, recordingDuration(manifest)); err != nil {
 			return fmt.Errorf("fill missing mission duration: %w", err)
 		}
@@ -688,7 +731,7 @@ func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, mani
 
 	// Legacy JSON already includes its snapshots. Missing declared Protobuf
 	// sidecars leave the rest of the player index usable while a retry waits.
-	incomplete := nativeFallback
+	incomplete := false
 	filename := op.Filename
 	protobuf := storage.NewProtobufEngine(w.dataDir)
 	for _, unitID := range manifest.SnapshotUnitIDs {
@@ -753,9 +796,11 @@ func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, mani
 	statistics := buildIndexedMissionStatisticsWithTelemetry(manifest, telemetry, roster.owners)
 	options := server.PlayerIndexOptions{
 		Incomplete: incomplete,
-		// A plain JSON fallback can also lack author or Steam UIDs. Keep an
-		// existing index if any legacy copy would remove that attribution.
-		PreserveAttribution: manifest.Version < uint32(storage.SchemaVersionV2) && (nativeFallback || jsonPath == "" || filepath.Ext(jsonPath) == ".json"),
+		Source:     src.source,
+		Fallback:   src.fallback,
+		// A plain .json or converted protobuf can lack the author or Steam
+		// UIDs of an index stored before its source was recorded.
+		PreserveAttribution: src.source == server.PlayerIndexSourcePlainJSON || src.source == server.PlayerIndexSourceConvertedProtobuf,
 	}
 	if err := w.repo.ReplaceOperationPlayers(ctx, op.ID, manifest.MissionAuthor, options, statistics, players); err != nil {
 		return fmt.Errorf("index players: %w", err)

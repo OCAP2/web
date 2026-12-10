@@ -249,19 +249,25 @@ func TestNativeTelemetryExcludesAIMovementBeforeTakeoverAndIncludesReconnectAfte
 	}
 	// Soldier 1 fires and hits as AI at frame 2 and kills as AI at frame 3,
 	// before the player takes it over, then hits once more under player control.
+	// A carbine round the AI fires at frame 4 lands at frame 8, after the
+	// takeover, and a launcher round the player fires at frame 11 lands at
+	// frame 13, after the disconnect: a hit is credited to whoever controlled
+	// the unit when it fired.
 	session.HandleAddSoldier(core.Soldier{ID: 3, UnitName: "Target", Side: "EAST"})
 	session.HandleAddSoldier(core.Soldier{ID: 4, UnitName: "Victim", Side: "EAST"})
-	shoot := func(frame core.Frame) {
+	shoot := func(weapon string, fired, impact core.Frame) {
 		session.HandleProjectileEvent(core.ProjectileEvent{
-			FirerObjectID: 1, CaptureFrame: frame, WeaponDisplay: "Rifle", SimulationType: "shotBullet",
-			Trajectory: []core.TrajectoryPoint{{FrameNum: frame, Position: core.Position3D{X: 40}}, {FrameNum: frame, Position: core.Position3D{X: 90}}},
-			Hits:       []core.ProjectileHit{{CaptureFrame: frame, Position: core.Position3D{X: 90}, SoldierID: new(uint16(3))}},
+			FirerObjectID: 1, CaptureFrame: fired, WeaponDisplay: weapon, SimulationType: "shotBullet",
+			Trajectory: []core.TrajectoryPoint{{FrameNum: fired, Position: core.Position3D{X: 40}}, {FrameNum: impact, Position: core.Position3D{X: 90}}},
+			Hits:       []core.ProjectileHit{{CaptureFrame: impact, Position: core.Position3D{X: 90}, SoldierID: new(uint16(3))}},
 		})
 	}
-	shoot(2)
+	shoot("Rifle", 2, 2)
 	aiKiller, aiVictim := uint(1), uint(4)
 	session.HandleKillEvent(core.KillEvent{CaptureFrame: 3, KillerSoldierID: &aiKiller, VictimSoldierID: &aiVictim, WeaponName: "Rifle", Distance: 50})
-	shoot(8)
+	shoot("Carbine", 4, 8)
+	shoot("Rifle", 8, 8)
+	shoot("Launcher", 11, 13)
 	takeoverDel, err := json.Marshal(map[string]any{"ID": 1, "Frame": 12})
 	require.NoError(t, err)
 	require.NoError(t, session.HandleMessage(streaming.Envelope{Type: streaming.TypeDeleteSoldier, Payload: takeoverDel}))
@@ -314,17 +320,29 @@ func TestNativeTelemetryExcludesAIMovementBeforeTakeoverAndIncludesReconnectAfte
 	assert.Equal(t, 10.0, *takeover.Participation.DistanceTraveledMeters, "AI movement before takeover must not be credited to player")
 	require.NotNil(t, takeover.Combat)
 	require.NotNil(t, takeover.Combat.Shots)
-	assert.Equal(t, 1, *takeover.Combat.Shots, "the AI shot before the takeover is not the player's")
-	assert.Equal(t, 1, takeover.Combat.Hits, "the AI hit before the takeover is not the player's")
+	assert.Equal(t, 2, *takeover.Combat.Shots, "the AI shots before the takeover are not the player's")
+	assert.Equal(t, 2, takeover.Combat.Hits, "the player's rifle and launcher hits")
 	assert.Equal(t, 0, takeover.Kills, "the AI kill before the takeover is not the player's")
-	require.Len(t, report.Weapons, 1)
-	rifle := report.Weapons[0]
+	weapons := make(map[string]server.StatisticsWeapon)
+	for _, weapon := range report.Weapons {
+		weapons[weapon.Name] = weapon
+	}
+	require.Len(t, weapons, 3)
+	rifle := weapons["Rifle"]
 	assert.Equal(t, 2, rifle.Hits, "weapon totals keep every hit")
 	assert.Equal(t, 1, rifle.Kills, "weapon totals keep every kill")
 	require.Len(t, rifle.Players, 1)
 	assert.Equal(t, "Takeover", rifle.Players[0].Name)
 	assert.Equal(t, 1, rifle.Players[0].Hits)
 	assert.Equal(t, 0, rifle.Players[0].Kills)
+	carbine := weapons["Carbine"]
+	assert.Equal(t, 1, carbine.Hits, "weapon totals keep the AI hit landing after the takeover")
+	assert.Empty(t, carbine.Players, "the AI fired the carbine round that landed after the takeover")
+	launcher := weapons["Launcher"]
+	assert.Equal(t, 1, launcher.Hits)
+	require.Len(t, launcher.Players, 1, "the player fired the launcher round that landed after the disconnect")
+	assert.Equal(t, "Takeover", launcher.Players[0].Name)
+	assert.Equal(t, 1, launcher.Players[0].Hits)
 
 	reconnector := byName["Reconnector"]
 	require.NotNil(t, reconnector.Participation)
@@ -720,6 +738,79 @@ func TestNativePlayerIndexKeepsUIDIndexWhileManifestIsUnavailable(t *testing.T) 
 	require.NoError(t, os.Rename(aside, manifest))
 	worker.BackfillStats(ctx)
 	assertUIDIndex(true)
+}
+
+// A native recording without Steam UIDs or an author has nothing the
+// attribution check could miss, but its v1 copy still lacks the raw-only shot
+// of a projectile without a fire line: the index read from the native manifest
+// stays while the manifest is unreadable, and finishes once it is back.
+func TestNativePlayerIndexKeepsRawShotsWhileManifestIsUnavailable(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	const filename = "native-raw-shots"
+	output := filepath.Join(dir, filename)
+	flusher, err := ingestion.NewChunkFlusher(output, 10)
+	require.NoError(t, err)
+	session := ingestion.NewSession()
+	session.SetMission(&core.Mission{MissionName: "Native raw shots", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+	session.SetChunkFlusher(flusher)
+	session.HandleAddSoldier(core.Soldier{ID: 1, UnitName: "Yethe", Side: "WEST", IsPlayer: true})
+	for frame := core.Frame(0); frame <= 3; frame++ {
+		session.HandleSoldierState(core.SoldierState{SoldierID: 1, UnitName: "Yethe", Side: "WEST", IsPlayer: true, CaptureFrame: frame, Lifestate: 1})
+	}
+	session.HandleProjectileEvent(core.ProjectileEvent{
+		FirerObjectID: 1, CaptureFrame: 1, WeaponDisplay: "Rifle", SimulationType: "shotBullet",
+		Trajectory: []core.TrajectoryPoint{{FrameNum: 1}, {FrameNum: 2, Position: core.Position3D{X: 50}}},
+	})
+	session.HandleProjectileEvent(core.ProjectileEvent{FirerObjectID: 1, CaptureFrame: 2, WeaponDisplay: "Grenade", SimulationType: "shotGrenade"})
+	require.NoError(t, session.WriteJSONGzNamed(dir, filename))
+	require.NoError(t, session.Finalize(output))
+
+	dbPath := filepath.Join(dir, "operations.db")
+	repo, err := server.NewRepoOperation(dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+	op := server.Operation{
+		WorldName: "altis", MissionName: "Native raw shots", Filename: filename, Date: "2026-01-01",
+		MissionDuration: 4, StorageFormat: "protobuf", SchemaVersion: uint32(storage.SchemaVersionV2),
+		ConversionStatus: server.ConversionStatusCompleted,
+	}
+	require.NoError(t, repo.Store(ctx, &op))
+	worker := NewWorker(repo, Config{DataDir: dir})
+	require.NoError(t, worker.ComputeStatsFor(ctx, op))
+	assertShots := func(ready bool) {
+		t.Helper()
+		mission, err := repo.MissionStatistics(ctx, op.ID)
+		require.NoError(t, err)
+		assert.Equal(t, ready, mission.IndexReady)
+		assert.Empty(t, mission.Author)
+		require.Len(t, mission.Players, 1)
+		assert.Empty(t, mission.Players[0].UID)
+		require.NotNil(t, mission.Players[0].Combat)
+		require.NotNil(t, mission.Players[0].Combat.Shots)
+		assert.Equal(t, 2, *mission.Players[0].Combat.Shots, "the raw-only shot stays")
+	}
+	assertShots(true)
+
+	// An index revision bump sweeps the archive while the manifest is unreadable.
+	db, err := sql.Open("sqlite3", dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, db.Close()) })
+	_, err = db.ExecContext(ctx, `UPDATE operations SET player_index_revision = 1, stats_revision = 0 WHERE id = ?`, op.ID)
+	require.NoError(t, err)
+	manifest := filepath.Join(output, "manifest.pb")
+	aside := filepath.Join(output, "manifest-unavailable.pb")
+	require.NoError(t, os.Rename(manifest, aside))
+	copyOnly := newMockRepo()
+	require.NoError(t, NewWorker(copyOnly, Config{DataDir: dir}).IndexPlayersFor(ctx, server.Operation{ID: 1, Filename: filename}))
+	require.Len(t, copyOnly.players[1], 1)
+	assert.Equal(t, 1, *copyOnly.players[1][0].Combat.Shots, "the v1 copy has no raw-only shot")
+	worker.BackfillStats(ctx)
+	assertShots(false)
+
+	require.NoError(t, os.Rename(aside, manifest))
+	worker.BackfillStats(ctx)
+	assertShots(true)
 }
 
 func TestNativePlayerIndexKeepsTotalsWhileChunkIsUnavailable(t *testing.T) {

@@ -99,7 +99,9 @@ it as it does with conversion switched off; only an unreadable copy is marked
 `failed`. Server-side JSON manifest streaming for stats and
 player indexing reads `.json.gz` first and falls back to an intact plain `.json`
 (ignoring directories) before falling back to a converted v1 protobuf manifest,
-preserving Steam UIDs when only the plain `.json` is readable. `/data/` serves a file only by the name it is stored
+preserving Steam UIDs when only the plain `.json` is readable. A fallback does
+not replace totals read from a better copy; see
+[statistics and the player index](#statistics-and-the-player-index). `/data/` serves a file only by the name it is stored
 under: no backslash, and on Windows no other case, trailing dot or space, 8.3
 short name or stream suffix. Conversion carries chat into v1 protobuf as JSON
 in the event message, masked too, and playback masks again. The v1 JSON chat entry is `[frame, "chat",
@@ -391,6 +393,12 @@ flowchart TD
         S[convert --all] --> G
     end
 ```
+
+### Statistics and the player index
+
+- **Totals come from the best readable copy.** Operation stats and the player index read a native v2 manifest, then a `.json.gz` (an upload or the v1 copy), a plain `.json`, and last a converted v1 protobuf, which has no Steam UIDs or author. The index records which copy it was read from. A fallback, read because a better copy exists but cannot be read, does not replace the stored index or operation stats, even when its players and author match, because its totals can be lower. Neither does a copy ranked below the one the index came from. Fallbacks include the v1 copy of a native recording without its manifest and a plain `.json` beside an unreadable `.json.gz`. The stored rows stay and the recording is indexed again until the better copy is readable. A fallback still indexes a recording that was never indexed, so the recording waits for that retry with usable rows, and a recording with only a plain `.json` finishes from it. An index stored before copies were recorded is replaced by any copy that is not a fallback, unless that copy would lose its author or Steam UIDs. [Worker](../internal/conversion/worker.go) · [Player index](../internal/server/players.go)
+- **A hit belongs to whoever fired.** A player is credited with a combat event only while they controlled the unit. A native hit is linked to its raw projectile and credited by the frame it was fired on. An AI round landing after a takeover is not the player's, and the player's round landing after a disconnect still is. Event timing, side checks and weapon totals keep the impact frame and every hit. v1 JSON has no raw projectiles, so its hits are credited at impact. [Native reader](../internal/storage/protobuf_v2.go) · [Combat statistics](../internal/conversion/player_combat.go)
+- **Conversion keeps whether control was recorded.** A v1 JSON unit state carries a player-control flag only from producers that sent one, and a state without it is not evidence of AI control. Schema-v1 protobuf stores only `is_player`, so conversion sets `player_control_recorded` on a unit whose every state carried the flag. A reader of the conversion alone then treats a state without player control as AI, as the JSON reader does. Other units, and recordings converted before the field existed, keep the reading for recordings without the flag. [Schema](../pkg/schemas/protobuf/v1/ocap.proto) · [Telemetry](../internal/storage/player_positions.go)
 
 ## Browser Caching
 

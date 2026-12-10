@@ -113,7 +113,19 @@ The schemas in [pkg/schemas](pkg/schemas) are the source. Regenerate Go with `pr
 go generate ./pkg/schemas/...
 ```
 
-Regenerate the affected TypeScript binding with the `ts-proto` version in its header. The decoders import [v1](ui/src/data/decoders/generated/ocap.pb.ts) or [v2](ui/src/data/decoders/generated/v2/ocap_v2.ts). Preserve the decoder-facing shapes and verify the generated diff and `playback-delivery` case. See the [open generation evidence](docs/context-evidence.md#open-evidence) for recovering the exact TypeScript options.
+Regenerate the affected TypeScript binding with the `ts-proto` version in its header, 2.12.0, and its default options. The decoders import [v1](ui/src/data/decoders/generated/ocap.pb.ts) or [v2](ui/src/data/decoders/generated/v2/ocap_v2.ts):
+
+```bash
+npm install --prefix "$TMPDIR/ts-proto" ts-proto@2.12.0
+plugin="$TMPDIR/ts-proto/node_modules/.bin/protoc-gen-ts_proto"  # protoc-gen-ts_proto.cmd on Windows
+mkdir -p "$TMPDIR/ts-out"
+protoc --plugin=protoc-gen-ts_proto="$plugin" --ts_proto_out="$TMPDIR/ts-out" -I pkg/schemas/protobuf/v1 ocap.proto
+cp "$TMPDIR/ts-out/ocap.ts" ui/src/data/decoders/generated/ocap.pb.ts
+protoc --plugin=protoc-gen-ts_proto="$plugin" --ts_proto_out="$TMPDIR/ts-out" -I pkg/schemas/protobuf/v2 ocap_v2.proto
+cp "$TMPDIR/ts-out/ocap_v2.ts" ui/src/data/decoders/generated/v2/ocap_v2.ts
+```
+
+With protoc 25.1 and protoc-gen-go 1.36.11, both schemas regenerate byte for byte, except the protoc version that the v2 TypeScript header records (3.19.1). Keep the header of a binding you did not change. Preserve the decoder-facing shapes and verify the generated diff and `playback-delivery` case.
 
 Preserve field numbers, wire types, defaults, and field presence for stored recordings. Check the affected recording versions and every writer and decoder using the changed field.
 

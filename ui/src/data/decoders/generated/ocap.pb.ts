@@ -155,6 +155,13 @@ export interface EntityDef {
   isPlayer: boolean;
   vehicleClass: string;
   framesFired: FiredFrame[];
+  /**
+   * Set when every recorded state of the unit carried its player-control
+   * flag, so a state with is_player false was under AI control. Unset in
+   * recordings converted before this field and for sources without the flag:
+   * there a false is_player may only mean that control was not recorded.
+   */
+  playerControlRecorded: boolean;
 }
 
 /** FiredFrame represents a projectile fired at a specific frame */
@@ -682,6 +689,7 @@ function createBaseEntityDef(): EntityDef {
     isPlayer: false,
     vehicleClass: "",
     framesFired: [],
+    playerControlRecorded: false,
   };
 }
 
@@ -719,6 +727,9 @@ export const EntityDef: MessageFns<EntityDef> = {
     }
     for (const v of message.framesFired) {
       FiredFrame.encode(v!, writer.uint32(90).fork()).join();
+    }
+    if (message.playerControlRecorded !== false) {
+      writer.uint32(96).bool(message.playerControlRecorded);
     }
     return writer;
   },
@@ -818,6 +829,14 @@ export const EntityDef: MessageFns<EntityDef> = {
           message.framesFired.push(FiredFrame.decode(reader, reader.uint32()));
           continue;
         }
+        case 12: {
+          if (tag !== 96) {
+            break;
+          }
+
+          message.playerControlRecorded = reader.bool();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -864,6 +883,11 @@ export const EntityDef: MessageFns<EntityDef> = {
         : globalThis.Array.isArray(object?.frames_fired)
         ? object.frames_fired.map((e: any) => FiredFrame.fromJSON(e))
         : [],
+      playerControlRecorded: isSet(object.playerControlRecorded)
+        ? globalThis.Boolean(object.playerControlRecorded)
+        : isSet(object.player_control_recorded)
+        ? globalThis.Boolean(object.player_control_recorded)
+        : false,
     };
   },
 
@@ -902,6 +926,9 @@ export const EntityDef: MessageFns<EntityDef> = {
     if (message.framesFired?.length) {
       obj.framesFired = message.framesFired.map((e) => FiredFrame.toJSON(e));
     }
+    if (message.playerControlRecorded !== false) {
+      obj.playerControlRecorded = message.playerControlRecorded;
+    }
     return obj;
   },
 
@@ -921,6 +948,7 @@ export const EntityDef: MessageFns<EntityDef> = {
     message.isPlayer = object.isPlayer ?? false;
     message.vehicleClass = object.vehicleClass ?? "";
     message.framesFired = object.framesFired?.map((e) => FiredFrame.fromPartial(e)) || [];
+    message.playerControlRecorded = object.playerControlRecorded ?? false;
     return message;
   },
 };
