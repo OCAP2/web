@@ -16,17 +16,17 @@ func addPlayerCombat(manifest *storage.Manifest, owners map[uint32]*server.Opera
 	if manifest == nil {
 		return
 	}
-	shotsSeen := make(map[uint32]bool)
+	countedUnits := make(map[uint32]bool)
 	for _, entity := range manifest.Entities {
 		player := owners[entity.ID]
 		if player == nil || entity.Type != "unit" {
 			continue
 		}
-		if !entity.HasFramesFired || shotsSeen[entity.ID] {
+		if !entity.HasFramesFired || countedUnits[entity.ID] {
 			continue
 		}
-		shotsSeen[entity.ID] = true
 		addShots(observedCombat(player), len(entity.FramesFired))
+		countedUnits[entity.ID] = true
 	}
 
 	for _, event := range manifest.Events {
@@ -36,7 +36,7 @@ func addPlayerCombat(manifest *storage.Manifest, owners map[uint32]*server.Opera
 		}
 		switch event.Type {
 		case "projectile":
-			if !shotsSeen[event.SourceID] {
+			if !event.ProjectileHasFireLine {
 				addShots(observedCombat(player), 1)
 			}
 		case "hit":

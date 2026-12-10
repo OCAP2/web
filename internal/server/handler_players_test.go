@@ -26,8 +26,8 @@ type recordingIndexer struct {
 	err   error
 }
 
-func (r *recordingIndexer) IndexPlayersFor(_ context.Context, _ int64, filename string) error {
-	r.calls = append(r.calls, filename)
+func (r *recordingIndexer) IndexPlayersFor(_ context.Context, op Operation) error {
+	r.calls = append(r.calls, op.Filename)
 	return r.err
 }
 
@@ -280,12 +280,12 @@ func TestPlayerHandlers(t *testing.T) {
 }
 
 func TestIndexPlayers(t *testing.T) {
-	(&Handler{}).indexPlayers(t.Context(), 1, "no indexer")
+	(&Handler{}).indexPlayers(t.Context(), Operation{ID: 1, Filename: "no indexer"})
 
 	indexer := &recordingIndexer{err: errors.New("manifest unreadable")}
 	h := &Handler{}
 	WithPlayerIndexer(indexer)(h)
-	h.indexPlayers(t.Context(), 1, "failing")
+	h.indexPlayers(t.Context(), Operation{ID: 1, Filename: "failing"})
 	assert.Equal(t, []string{"failing"}, indexer.calls, "a failure is logged, not returned")
 }
 

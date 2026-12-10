@@ -5,6 +5,7 @@ import { ApiClient, ApiError } from "../../data/apiClient";
 import { playerPath } from "../../data/players";
 import type { ArchiveStatistics, MissionStatistics, PlayerMission, StatisticsAsset, StatisticsCount, StatisticsWeapon, WorldInfo } from "../../data/types";
 import { useI18n } from "../../hooks/useLocale";
+import { useCustomize } from "../../hooks/useCustomize";
 import type { useI18n as useI18nHook } from "../../hooks/useLocale";
 import { ArrowLeftIcon } from "../../components/Icons";
 import { formatDuration as formatRecordedDuration } from "../recording-selector/helpers";
@@ -447,6 +448,8 @@ interface MissionReportProps extends TranslationProps {
 
 function MissionReport(props: MissionReportProps): JSX.Element {
   const { t } = props;
+  const customize = useCustomize();
+  const hideKillCount = () => customize().disableKillCount === true;
   const mission = () => props.mission;
   const players = () => [...mission().players].sort((a, b) => a.name.localeCompare(b.name));
   const commanders = () => players().filter((player) => player.participation?.commander);
@@ -512,7 +515,7 @@ function MissionReport(props: MissionReportProps): JSX.Element {
       <section class={styles.section} aria-labelledby="mission-weapons-title">
         <SectionHeading id="mission-weapons-title" label={t("statistics_weapons")} />
         <p class={styles.note}>{t("statistics_distance_note")}</p>
-        <WeaponTable weapons={mission().weapons} formatNumber={props.formatNumber} formatDistance={props.formatDistance} showPlayers t={t} />
+        <WeaponTable weapons={mission().weapons} formatNumber={props.formatNumber} formatDistance={props.formatDistance} showPlayers={!hideKillCount()} t={t} />
       </section>
 
       <section class={styles.section} aria-labelledby="mission-assets-title">
@@ -534,13 +537,11 @@ function MissionReport(props: MissionReportProps): JSX.Element {
                 <th scope="col" class={styles.number}>{t("statistics_distance_traveled")}</th>
                 <th scope="col" class={styles.number}>{t("statistics_shots")}</th>
                 <th scope="col" class={styles.number}>{t("statistics_hits")}</th>
-                <th scope="col" class={styles.number}>{t("statistics_kills")}</th>
-                <th scope="col" class={styles.number}>{t("statistics_deaths")}</th>
+                <Show when={!hideKillCount()}><th scope="col" class={styles.number}>{t("statistics_kills")}</th><th scope="col" class={styles.number}>{t("statistics_deaths")}</th></Show>
                 <th scope="col" class={styles.number}>{t("statistics_team_hits")}</th>
-                <th scope="col" class={styles.number}>{t("statistics_team_kills")}</th>
-                <th scope="col" class={styles.number}>{t("player_vehicle_kills")}</th>
+                <Show when={!hideKillCount()}><th scope="col" class={styles.number}>{t("statistics_team_kills")}</th><th scope="col" class={styles.number}>{t("player_vehicle_kills")}</th></Show>
               </tr></thead>
-              <tbody><For each={players()}>{(player) => <MissionPlayerRow player={player} t={t} formatNumber={props.formatNumber} formatDistance={props.formatDistance} />}</For></tbody>
+              <tbody><For each={players()}>{(player) => <MissionPlayerRow player={player} t={t} formatNumber={props.formatNumber} formatDistance={props.formatDistance} hideKillCount={hideKillCount()} />}</For></tbody>
             </table>
           </div>
         </Show>
@@ -549,7 +550,7 @@ function MissionReport(props: MissionReportProps): JSX.Element {
   );
 }
 
-function MissionPlayerRow(props: { player: PlayerMission; t: Translate; formatNumber: (value: number) => string; formatDistance: (distance?: number) => string }): JSX.Element {
+function MissionPlayerRow(props: { player: PlayerMission; t: Translate; formatNumber: (value: number) => string; formatDistance: (distance?: number) => string; hideKillCount: boolean }): JSX.Element {
   const playerName = () => safeDisplayName(props.player.name, props.t("statistics_unavailable"));
   const playTime = () => props.player.participation?.playTimeSeconds;
   return (
@@ -562,11 +563,9 @@ function MissionPlayerRow(props: { player: PlayerMission; t: Translate; formatNu
       <td class={styles.number}>{props.formatDistance(props.player.participation?.distanceTraveledMeters)}</td>
       <td class={styles.number}>{props.player.combat?.shots == null ? "—" : props.formatNumber(props.player.combat.shots)}</td>
       <td class={styles.number}>{props.player.combat ? props.formatNumber(props.player.combat.hits) : "—"}</td>
-      <td class={styles.number}>{props.formatNumber(props.player.kills)}</td>
-      <td class={styles.number}>{props.formatNumber(props.player.deaths)}</td>
+      <Show when={!props.hideKillCount}><td class={styles.number}>{props.formatNumber(props.player.kills)}</td><td class={styles.number}>{props.formatNumber(props.player.deaths)}</td></Show>
       <td class={styles.number}>{props.player.combat ? props.formatNumber(props.player.combat.teamHits) : "—"}</td>
-      <td class={styles.number}>{props.formatNumber(props.player.teamKills)}</td>
-      <td class={styles.number}>{props.formatNumber(props.player.vehicleKills)}</td>
+      <Show when={!props.hideKillCount}><td class={styles.number}>{props.formatNumber(props.player.teamKills)}</td><td class={styles.number}>{props.formatNumber(props.player.vehicleKills)}</td></Show>
     </tr>
   );
 }

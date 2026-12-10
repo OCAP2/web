@@ -715,6 +715,18 @@ describe("RecordingSelector", () => {
     await findByTestId("loading-screen");
   });
 
+  it("does not launch a selected recording when Enter is pressed on its statistics link", async () => {
+    const { findByTestId, queryByTestId } = renderPage();
+    fireEvent.click(await findByTestId("recording-1"));
+    await findByTestId("launch-button");
+    const link = screen.getByRole("link", { name: "Mission statistics" });
+    link.focus();
+    expect(document.activeElement).toBe(link);
+    expect(fireEvent.keyDown(link, { key: "Enter" })).toBe(true);
+    expect(queryByTestId("loading-screen")).toBeNull();
+    expect(link.getAttribute("href")).toBe("/statistics?mission=1");
+  });
+
   it("focuses search on / key", async () => {
     const { findByTestId, getByTestId } = renderPage();
     await findByTestId("recording-1");

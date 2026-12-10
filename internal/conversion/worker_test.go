@@ -73,6 +73,13 @@ func (m *mockRepo) UpdateMissionDuration(ctx context.Context, id int64, duration
 	return nil
 }
 
+func (m *mockRepo) FillMissingMissionDuration(_ context.Context, id int64, duration float64) error {
+	if m.duration[id] <= 0 {
+		m.duration[id] = duration
+	}
+	return nil
+}
+
 func (m *mockRepo) UpdateSchemaVersion(ctx context.Context, id int64, version uint32) error {
 	m.schemaVersion[id] = version
 	return nil
@@ -493,6 +500,10 @@ func (m *errorMockRepo) UpdateMissionDuration(ctx context.Context, id int64, dur
 	}
 	m.duration[id] = duration
 	return nil
+}
+
+func (m *errorMockRepo) FillMissingMissionDuration(ctx context.Context, id int64, duration float64) error {
+	return m.UpdateMissionDuration(ctx, id, duration)
 }
 
 func (m *errorMockRepo) UpdateSchemaVersion(ctx context.Context, id int64, version uint32) error {
@@ -1264,7 +1275,8 @@ func TestComputeStatsFor_UnconvertedJSONRecording(t *testing.T) {
 	worker := NewWorker(repo, Config{DataDir: dir})
 
 	// No protobuf directory exists, so this only passes via the JSON fallback.
-	assert.NoError(t, worker.ComputeStatsFor(context.Background(), 42, "unconverted"))
+	assert.NoError(t, worker.ComputeStatsFor(context.Background(), server.Operation{ID: 42, Filename: "unconverted", StorageFormat: "json"}))
+	assert.Equal(t, 101.0, repo.duration[42])
 
 	stats, ok := repo.stats[42]
 	assert.True(t, ok, "stats should be stored for an unconverted recording")
@@ -1282,11 +1294,96 @@ func TestComputeStatsFor_MissingFileReturnsError(t *testing.T) {
 	repo := newMockRepo()
 	worker := NewWorker(repo, Config{DataDir: t.TempDir()})
 
-	err := worker.ComputeStatsFor(context.Background(), 7, "does_not_exist")
+	err := worker.ComputeStatsFor(context.Background(), server.Operation{ID: 7, Filename: "does_not_exist"})
 
 	assert.Error(t, err)
 	_, ok := repo.stats[7]
 	assert.False(t, ok, "no stats should be stored when the manifest cannot be read")
+}
+
+func TestMissingMissionDurationWriteFailureLeavesIndexRetryable(t *testing.T) {
+	dir := t.TempDir()
+	writeRecording(t, dir, "unconverted", `{"missionName":"Unconverted","captureDelay":1,"endFrame":3599,"entities":[],"events":[]}`)
+	repo := newErrorMockRepo()
+	repo.updateDurationErr = fmt.Errorf("duration write failed")
+	worker := NewWorker(repo, Config{DataDir: dir})
+	op := server.Operation{ID: 1, Filename: "unconverted", StorageFormat: "json"}
+	require.ErrorContains(t, worker.ComputeStatsFor(t.Context(), op), "fill missing mission duration: duration write failed")
+}
+
+func TestJSONUploadAndBackfillRepairMissingMissionDuration(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	for _, path := range []string{dataDir, filepath.Join(dir, "markers"), filepath.Join(dir, "ammo")} {
+		require.NoError(t, os.Mkdir(path, 0o755))
+	}
+	repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, repo.Close()) })
+	markers, err := server.NewRepoMarker(filepath.Join(dir, "markers"))
+	require.NoError(t, err)
+	ammo, err := server.NewRepoAmmo(filepath.Join(dir, "ammo"))
+	require.NoError(t, err)
+	worker := NewWorker(repo, Config{DataDir: dataDir})
+	const secret = "synthetic-test-secret"
+	srv := fuego.NewServer(fuego.WithoutStartupMessages(), fuego.WithoutAutoGroupTags(), fuego.WithSecurity(server.OpenAPISecuritySchemes))
+	setting := server.Setting{PrefixURL: "/archive", Secret: secret, Data: dataDir}
+	server.NewHandler(srv, repo, markers, ammo, setting, server.WithStatsComputer(worker))
+
+	const oneHour = `{"missionName":"One hour","captureDelay":1,"endFrame":3599,"entities":[],"events":[]}`
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	for key, value := range map[string]string{
+		"secret": secret, "filename": "uploaded.json", "worldName": "altis",
+		"missionName": "One hour", "missionDuration": "0",
+	} {
+		require.NoError(t, form.WriteField(key, value))
+	}
+	part, err := form.CreateFormFile("file", "uploaded.json")
+	require.NoError(t, err)
+	_, err = io.WriteString(part, oneHour)
+	require.NoError(t, err)
+	require.NoError(t, form.Close())
+	req := httptest.NewRequest(http.MethodPost, "/archive/api/v1/operations/add", &body)
+	req.Header.Set("Content-Type", form.FormDataContentType())
+	res := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(res, req)
+	require.Equal(t, http.StatusOK, res.Code, res.Body.String())
+	uploaded, err := repo.Select(ctx, server.Filter{})
+	require.NoError(t, err)
+	require.Len(t, uploaded, 1)
+	require.Equal(t, "json", uploaded[0].StorageFormat)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		mission, err := repo.MissionStatistics(ctx, uploaded[0].ID)
+		if assert.NoError(c, err) {
+			assert.True(c, mission.IndexReady)
+			assert.Equal(c, 3600.0, mission.MissionDuration)
+		}
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Older rows can already have dashboard stats. The index sweep still repairs
+	// their duration, while a positive duration supplied on upload is preserved.
+	for name, duration := range map[string]float64{"old": 0, "supplied": 42.5} {
+		writeRecording(t, dataDir, name, oneHour)
+		op := server.Operation{
+			WorldName: "altis", MissionName: "One hour", MissionDuration: duration, Filename: name,
+			Date: "2026-01-01", StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted,
+		}
+		require.NoError(t, repo.Store(ctx, &op))
+		require.NoError(t, repo.UpdateOperationStats(ctx, op.ID, 0, 0, 0, nil))
+	}
+	worker.BackfillStats(ctx)
+	archive, err := repo.ArchiveStatistics(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 3, archive.IndexedRecordings)
+	assert.Equal(t, 7242.5, archive.DurationSeconds)
+
+	// A stale job that saw a missing duration must also preserve the value.
+	require.NoError(t, repo.FillMissingMissionDuration(ctx, uploaded[0].ID, 99))
+	mission, err := repo.MissionStatistics(ctx, uploaded[0].ID)
+	require.NoError(t, err)
+	assert.Equal(t, 3600.0, mission.MissionDuration)
 }
 
 type stubEngine struct {

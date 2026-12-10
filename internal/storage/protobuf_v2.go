@@ -21,6 +21,8 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 		endFrame--
 	}
 	m := &Manifest{Version: p.Version, EndFrame: endFrame, ChunkSize: p.ChunkSize, CaptureDelayMs: p.CaptureDelayMs, ChunkCount: p.ChunkCount, SnapshotUnitIDs: p.SnapshotUnitIds}
+	soldierIDs := make(map[uint32]struct{}, len(p.Soldiers))
+	fireLines := make(map[nativeFireLine]int)
 	if p.World != nil {
 		m.WorldName = p.World.WorldName
 	}
@@ -31,6 +33,11 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 		m.AddonVersion = p.Mission.AddonVersion
 	}
 	for _, s := range p.Soldiers {
+		soldierIDs[s.Id] = struct{}{}
+		for _, line := range s.FramesFired {
+			key := nativeFireLine{s.Id, line.GetFrameNum(), line.GetWeapon(), line.GetMagazine(), v2Point(line.GetStartPos()), v2Point(line.GetEndPos())}
+			fireLines[key]++
+		}
 		m.Entities = append(m.Entities, EntityDef{ID: s.Id, Type: "unit", Name: s.Name, Side: v2Side(s.Side), Group: s.GroupName, Role: s.Role, StartFrame: s.StartFrame, EndFrame: s.EndFrame, IsPlayer: s.IsPlayer, PlayerUID: s.PlayerUid, FramesFired: firedFramesV2(s.FramesFired), HasFramesFired: len(s.FramesFired) > 0})
 	}
 	for _, v := range p.Vehicles {
@@ -48,7 +55,8 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 			evt.Weapon = cmp.Or(strings.TrimSpace(k.WeaponName), k.EventText)
 			evt.Distance = k.Distance
 			if k.KillerIsVehicle {
-				evt.SourceID = k.KillerVehicleId
+				evt.SourceVehicleID = k.KillerVehicleId
+				evt.SourceID = mountedSourceID(k.KillerSoldierId, k.KillerVehicleId, soldierIDs)
 			}
 			if k.VictimIsVehicle {
 				evt.TargetID = k.VictimVehicleId
@@ -61,7 +69,8 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 			evt.Weapon = cmp.Or(strings.TrimSpace(k.WeaponName), k.EventText)
 			evt.Distance = k.Distance
 			if k.ShooterIsVehicle {
-				evt.SourceID = k.ShooterVehicleId
+				evt.SourceVehicleID = k.ShooterVehicleId
+				evt.SourceID = mountedSourceID(k.ShooterSoldierId, k.ShooterVehicleId, soldierIDs)
 			}
 			if k.VictimIsVehicle {
 				evt.TargetID = k.VictimVehicleId
@@ -71,7 +80,9 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 			// from hit/killed events so conversion never counts a projectile
 			// once as fired and again for each resulting hit.
 			evt.Type = "projectile"
-			evt.SourceID = e.GetProjectile().FirerId
+			projectile := e.GetProjectile()
+			evt.SourceID = projectile.FirerId
+			evt.ProjectileHasFireLine = matchProjectileFireLine(e.FrameNum, projectile, fireLines)
 		case e.GetGeneral() != nil:
 			g := e.GetGeneral()
 			evt.Type = g.Name
@@ -111,6 +122,42 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 		m.Events = append(m.Events, evt)
 	}
 	return m, nil
+}
+
+func mountedSourceID(soldierID, vehicleID uint32, soldierIDs map[uint32]struct{}) uint32 {
+	// Legacy v2 scalar IDs do not distinguish an absent soldier ID from zero.
+	if _, exists := soldierIDs[soldierID]; soldierID != 0 && exists {
+		return soldierID
+	}
+	return vehicleID
+}
+
+type nativeFireLine struct {
+	soldier, frame   uint32
+	weapon, magazine string
+	start, end       [3]float32
+}
+
+func v2Point(p *pb.Position3D) [3]float32 {
+	return [3]float32{p.GetX(), p.GetY(), p.GetZ()}
+}
+
+// Match the fire line produced by ingestion for a bullet with a trajectory.
+// Consume one match per projectile so multiple shots on one frame count.
+func matchProjectileFireLine(frame uint32, p *pb.ProjectileEvent, fireLines map[nativeFireLine]int) bool {
+	if p.SimulationType != "shotBullet" || len(p.Trajectory) < 2 {
+		return false
+	}
+	end := p.Trajectory[len(p.Trajectory)-1].GetPosition()
+	if len(p.Hits) > 0 {
+		end = p.Hits[len(p.Hits)-1].GetPosition()
+	}
+	key := nativeFireLine{p.FirerId, frame, p.Weapon, p.Magazine, v2Point(p.Trajectory[0].GetPosition()), v2Point(end)}
+	if fireLines[key] == 0 {
+		return false
+	}
+	fireLines[key]--
+	return true
 }
 
 func firedFramesV2(frames []*pb.FiredFrame) []FiredFrame {

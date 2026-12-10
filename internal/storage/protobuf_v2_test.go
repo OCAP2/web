@@ -111,6 +111,59 @@ func TestGetManifestV2_PlayerShotsAndProjectileEvents(t *testing.T) {
 	assert.Equal(t, "hit", m.Events[1].Type, "a hit must remain separate from observed shots")
 }
 
+func TestGetManifestV2_MatchesOnlyTheCorrespondingFireLine(t *testing.T) {
+	shot := &pbv2.ProjectileEvent{
+		FirerId: 7, Weapon: "Rifle", Magazine: "Belt", SimulationType: "shotBullet",
+		Trajectory: []*pbv2.TrajectoryPoint{{}, {Position: &pbv2.Position3D{X: 50}}},
+	}
+	engine := writeV2Manifest(t, t.TempDir(), "rec", &pbv2.Manifest{
+		Version: 2,
+		Soldiers: []*pbv2.SoldierDef{{Id: 7, FramesFired: []*pbv2.FiredFrame{{
+			FrameNum: 2, Weapon: "Rifle", Magazine: "Belt", EndPos: &pbv2.Position3D{X: 50},
+		}}}},
+		Events: []*pbv2.Event{
+			{FrameNum: 2, Event: &pbv2.Event_Projectile{Projectile: shot}},
+			{FrameNum: 2, Event: &pbv2.Event_Projectile{Projectile: shot}},
+		},
+	})
+	manifest := getV2(t, engine, "rec")
+	require.Len(t, manifest.Events, 2)
+	assert.True(t, manifest.Events[0].ProjectileHasFireLine)
+	assert.False(t, manifest.Events[1].ProjectileHasFireLine)
+}
+
+func TestGetManifestV2_MountedSourceFallsBackToVehicleWhenActorIsMissing(t *testing.T) {
+	engine := writeV2Manifest(t, t.TempDir(), "rec", &pbv2.Manifest{
+		Version:  2,
+		Soldiers: []*pbv2.SoldierDef{{Id: 0}},
+		Events: []*pbv2.Event{{Event: &pbv2.Event_Hit{Hit: &pbv2.HitEvent{
+			ShooterVehicleId: 11, ShooterIsVehicle: true, VictimSoldierId: 4,
+		}}}},
+	})
+
+	manifest := getV2(t, engine, "rec")
+
+	require.Len(t, manifest.Events, 1)
+	assert.Equal(t, uint32(11), manifest.Events[0].SourceID)
+	assert.Equal(t, uint32(11), manifest.Events[0].SourceVehicleID)
+}
+
+func TestGetManifestV2_MountedSourcePreservesKnownSoldierID(t *testing.T) {
+	engine := writeV2Manifest(t, t.TempDir(), "rec", &pbv2.Manifest{
+		Version:  2,
+		Soldiers: []*pbv2.SoldierDef{{Id: 3}},
+		Events: []*pbv2.Event{{Event: &pbv2.Event_Hit{Hit: &pbv2.HitEvent{
+			ShooterSoldierId: 3, ShooterVehicleId: 11, ShooterIsVehicle: true, VictimSoldierId: 4,
+		}}}},
+	})
+
+	manifest := getV2(t, engine, "rec")
+
+	require.Len(t, manifest.Events, 1)
+	assert.Equal(t, uint32(3), manifest.Events[0].SourceID)
+	assert.Equal(t, uint32(11), manifest.Events[0].SourceVehicleID)
+}
+
 // A frame count of zero means no frames were captured. It must not be
 // decremented, or the unsigned subtraction wraps to a huge end frame and
 // playback probes chunks that do not exist.
@@ -161,6 +214,7 @@ func TestGetManifestV2_Events(t *testing.T) {
 	engine := writeV2Manifest(t, dir, "rec", &pbv2.Manifest{
 		Version:    2,
 		FrameCount: 100,
+		Soldiers:   []*pbv2.SoldierDef{{Id: 1}, {Id: 2}, {Id: 3}, {Id: 4}},
 		Events: []*pbv2.Event{
 			{FrameNum: 1, Event: &pbv2.Event_Kill{Kill: &pbv2.KillEvent{
 				KillerSoldierId: 1, VictimSoldierId: 2, WeaponName: "M16A4", EventText: "Player 1 killed Player 2", Distance: 210.5,
@@ -204,10 +258,12 @@ func TestGetManifestV2_Events(t *testing.T) {
 	assert.Equal(t, "M16A4", kill.Weapon)
 	assert.InDelta(t, 210.5, kill.Distance, 1e-5)
 
-	// Vehicle flags swap the id to the vehicle side of the pair.
+	// Mounted events retain the soldier as the source for player attribution
+	// while preserving the vehicle identity separately.
 	killVeh := m.Events[1]
 	assert.Equal(t, "killed", killVeh.Type)
-	assert.Equal(t, uint32(9), killVeh.SourceID)
+	assert.Equal(t, uint32(1), killVeh.SourceID)
+	assert.Equal(t, uint32(9), killVeh.SourceVehicleID)
 	assert.Equal(t, uint32(8), killVeh.TargetID)
 
 	hit := m.Events[2]
@@ -218,7 +274,8 @@ func TestGetManifestV2_Events(t *testing.T) {
 
 	hitVeh := m.Events[3]
 	assert.Equal(t, "hit", hitVeh.Type)
-	assert.Equal(t, uint32(11), hitVeh.SourceID)
+	assert.Equal(t, uint32(3), hitVeh.SourceID)
+	assert.Equal(t, uint32(11), hitVeh.SourceVehicleID)
 	assert.Equal(t, uint32(12), hitVeh.TargetID)
 
 	general := m.Events[4]

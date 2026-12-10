@@ -275,16 +275,70 @@ func TestIndexPlayersFor(t *testing.T) {
 
 	repo := newMockRepo()
 	w := NewWorker(repo, Config{DataDir: dir})
-	require.NoError(t, w.IndexPlayersFor(t.Context(), 7, "synthetic"))
+	op := server.Operation{ID: 7, Filename: "synthetic"}
+	require.NoError(t, w.IndexPlayersFor(t.Context(), op))
 	assert.Len(t, repo.players[7], 2)
 
-	assert.ErrorContains(t, w.IndexPlayersFor(t.Context(), 8, "missing"), "read manifest for players")
+	assert.ErrorContains(t, w.IndexPlayersFor(t.Context(), server.Operation{ID: 8, Filename: "missing"}), "read manifest for players")
 
 	failing := newErrorMockRepo()
 	failing.replacePlayersErr = errors.New("index boom")
 	w = NewWorker(failing, Config{DataDir: dir})
-	assert.ErrorContains(t, w.IndexPlayersFor(t.Context(), 7, "synthetic"), "index boom")
-	assert.ErrorContains(t, w.ComputeStatsFor(t.Context(), 7, "synthetic"), "index players")
+	assert.ErrorContains(t, w.IndexPlayersFor(t.Context(), op), "index boom")
+	assert.ErrorContains(t, w.ComputeStatsFor(t.Context(), op), "index players")
+}
+
+func TestStorePlayerIndexHonorsCancellation(t *testing.T) {
+	dir := t.TempDir()
+	w := NewWorker(newMockRepo(), Config{DataDir: dir})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := w.storePlayerIndex(ctx, server.Operation{ID: 1, Filename: "unused"}, &storage.Manifest{SnapshotUnitIDs: []uint32{7}}, false)
+	require.ErrorIs(t, err, context.Canceled, "cancellation while reading declared medical snapshots stops indexing")
+
+	// The movement reader also honors cancellation while streaming a JSON
+	// manifest, even when there are no medical snapshot sidecars to read first.
+	data := []byte(`{"endFrame":10,"captureDelay":1,"entities":[{"id":1,"type":"unit","name":"Walker","isPlayer":1,"startFrameNum":0,"positions":[]}]}`)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "walk.json"), data, 0o600))
+	ctx, cancel = context.WithCancel(t.Context())
+	cancel()
+	manifest := &storage.Manifest{
+		CaptureDelayMs: 1000,
+		EndFrame:       10,
+		Entities:       []storage.EntityDef{{ID: 1, Type: "unit", Name: "Walker", IsPlayer: true}},
+	}
+	err = w.storePlayerIndex(ctx, server.Operation{ID: 2, Filename: "walk"}, manifest, true)
+	require.ErrorIs(t, err, context.Canceled, "cancellation in movement sampling is propagated")
+}
+
+func TestStorePlayerIndexInitializesMovementOnlyParticipation(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte(`{"endFrame":10,"captureDelay":1,"entities":[{"id":1,"type":"unit","name":"Walker","isPlayer":1,"startFrameNum":2,"positions":[[[0,0,0],0,1,0,"Walker",1],[[0,0,0],0,1,0,"Walker",1],[[0,0,0],0,1,0,"Walker",1],[[0,0,0],0,1,0,"Walker",1],[[0,0,0],0,1,0,"Walker",1],[[3,4,0],0,1,0,"Walker",1]]}]}`)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "walk.json"), data, 0o600))
+	repo := newMockRepo()
+	w := NewWorker(repo, Config{DataDir: dir})
+	manifest := &storage.Manifest{
+		CaptureDelayMs: 1000,
+		EndFrame:       10,
+		Entities:       []storage.EntityDef{{ID: 1, Type: "unit", Name: "Walker", IsPlayer: true, StartFrame: 2, EndFrame: 1}},
+	}
+	players := computePlayers(manifest)
+	require.Nil(t, players[0].Participation, "invalid slot lifetime contributes no participation")
+	require.NoError(t, w.storePlayerIndex(t.Context(), server.Operation{ID: 3, Filename: "walk"}, manifest, true))
+	require.Len(t, repo.players[3], 1)
+	require.NotNil(t, repo.players[3][0].Participation)
+	require.NotNil(t, repo.players[3][0].Participation.DistanceTraveledMeters)
+	assert.Equal(t, 5.0, *repo.players[3][0].Participation.DistanceTraveledMeters)
+	require.NotNil(t, repo.players[3][0].Participation.PlayTimeSeconds)
+	assert.Equal(t, 6.0, *repo.players[3][0].Participation.PlayTimeSeconds)
+
+	// With only one sampled frame in range, control-state playtime is still
+	// useful even though there is not enough position data to measure distance.
+	manifest.EndFrame = 6
+	require.NoError(t, w.storePlayerIndex(t.Context(), server.Operation{ID: 4, Filename: "walk"}, manifest, true))
+	require.NotNil(t, repo.players[4][0].Participation)
+	assert.Nil(t, repo.players[4][0].Participation.DistanceTraveledMeters)
+	require.NotNil(t, repo.players[4][0].Participation.PlayTimeSeconds)
 }
 
 func TestConvertOperationIndexesPlayers(t *testing.T) {
@@ -351,7 +405,7 @@ func TestReadManifestSources(t *testing.T) {
 	assert.False(t, fromJSON)
 	assert.Empty(t, m.MissionAuthor, "v1 Protobuf does not contain author credits")
 	require.Contains(t, m.SnapshotUnitIDs, uint32(4))
-	require.NoError(t, w.IndexPlayersFor(t.Context(), 5, "snapshots"))
+	require.NoError(t, w.IndexPlayersFor(t.Context(), server.Operation{ID: 5, Filename: "snapshots"}))
 	assert.Equal(t, &server.PlayerMedical{Samples: 2, Incapacitations: 1}, repo.players[5][0].Medical)
 
 	writeRecording(t, dir, "unconverted", uidRecording)
@@ -401,7 +455,7 @@ func TestPlayerIndexRetriesMissingSidecar(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(native, "manifest.pb"), data, 0o644))
 
 	w := NewWorker(repo, Config{DataDir: dir})
-	require.NoError(t, w.IndexPlayersFor(ctx, op.ID, op.Filename))
+	require.NoError(t, w.IndexPlayersFor(ctx, *op))
 	profile, err := repo.GetPlayerProfile(ctx, "", "Viper")
 	require.NoError(t, err)
 	require.Len(t, profile.AuthoredRecordings, 1)
@@ -540,7 +594,7 @@ func TestPlayerIndexReadsPositionsFromProtobufWhenJSONIsBroken(t *testing.T) {
 		StorageFormat: "protobuf", ConversionStatus: server.ConversionStatusCompleted,
 	}
 	require.NoError(t, repo.Store(ctx, op))
-	require.NoError(t, worker.IndexPlayersFor(ctx, op.ID, op.Filename))
+	require.NoError(t, worker.IndexPlayersFor(ctx, *op))
 	report, err := repo.MissionStatistics(ctx, op.ID)
 	require.NoError(t, err)
 	assert.True(t, report.IndexReady)
@@ -562,7 +616,7 @@ func TestPlayerIndexUsesLegacyEntityBoundsForSlotTime(t *testing.T) {
 	}`)
 	repo := newMockRepo()
 	worker := NewWorker(repo, Config{DataDir: dir})
-	require.NoError(t, worker.IndexPlayersFor(t.Context(), 1, "legacy"))
+	require.NoError(t, worker.IndexPlayersFor(t.Context(), server.Operation{ID: 1, Filename: "legacy"}))
 	require.Len(t, repo.players[1], 1)
 	participation := repo.players[1][0].Participation
 	require.NotNil(t, participation)
@@ -602,7 +656,7 @@ func TestStatsBackfillRetriesPlayerIndexWithoutRestart(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		worker := NewWorker(repo, Config{DataDir: dir, Interval: 5 * time.Minute})
+		worker := NewWorker(repo, Config{DataDir: dir, Interval: -time.Second})
 		go worker.StartStatsBackfill(ctx)
 		select {
 		case <-repo.indexed:

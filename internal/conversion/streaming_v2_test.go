@@ -6,6 +6,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/OCAP2/extension/v5/pkg/core"
+	"github.com/OCAP2/web/internal/ingestion"
+	"github.com/OCAP2/web/internal/server"
 	"github.com/OCAP2/web/internal/storage"
 	pb "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
 	"github.com/stretchr/testify/require"
@@ -25,11 +28,112 @@ func TestNativeV2SurvivesLegacyConversionAndStatsBackfill(t *testing.T) {
 	require.NoError(t, w.ConvertOne(context.Background(), 1, "native"))
 	require.Equal(t, "completed", repo.status[1])
 	require.Empty(t, repo.format)
-	require.NoError(t, w.ComputeStatsFor(context.Background(), 1, "native"))
+	require.NoError(t, w.ComputeStatsFor(context.Background(), server.Operation{ID: 1, Filename: "native"}))
 	require.Equal(t, "1", repo.stats[1][0])
 	require.Equal(t, "1", repo.stats[1][1])
 	require.Error(t, storage.NewProtobufEngine(dir).Convert(context.Background(), "unused.json.gz", output))
 	after, err := os.ReadFile(manifestPath)
 	require.NoError(t, err)
 	require.Equal(t, data, after)
+}
+
+func TestNativePlayerIndexRepairsTemporaryJSONFallback(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	const filename = "native-fallback"
+	const uid = "76561190000000001"
+	output := filepath.Join(dir, filename)
+	flusher, err := ingestion.NewChunkFlusher(output, 10)
+	require.NoError(t, err)
+	session := ingestion.NewSession()
+	session.SetMission(&core.Mission{MissionName: "Native stats", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+	session.SetChunkFlusher(flusher)
+	session.HandleAddSoldier(core.Soldier{ID: 1, UnitName: "Yethe", Side: "WEST", IsPlayer: true, PlayerUID: uid})
+	session.HandleSoldierState(core.SoldierState{
+		SoldierID: 1, UnitName: "Yethe", Side: "WEST", IsPlayer: true, CaptureFrame: 0,
+	})
+	require.NoError(t, session.WriteJSONGzNamed(dir, filename))
+	require.NoError(t, session.Finalize(output))
+	manifest := filepath.Join(output, "manifest.pb")
+	missing := filepath.Join(output, "manifest-unavailable.pb")
+	require.NoError(t, os.Rename(manifest, missing))
+
+	repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, repo.Close()) })
+	op := server.Operation{
+		WorldName: "altis", MissionName: "Native stats", Filename: filename, Date: "2026-01-01",
+		MissionDuration: 1, StorageFormat: "protobuf", SchemaVersion: uint32(storage.SchemaVersionV2),
+		ConversionStatus: server.ConversionStatusCompleted,
+	}
+	require.NoError(t, repo.Store(ctx, &op))
+
+	worker := NewWorker(repo, Config{DataDir: dir})
+	worker.BackfillStats(ctx)
+	mission, err := repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	require.False(t, mission.IndexReady)
+	require.Len(t, mission.Players, 1)
+	require.Empty(t, mission.Players[0].UID)
+	pending, err := repo.SelectPlayerIndexBackfill(ctx)
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+	require.Equal(t, op.ID, pending[0].ID)
+
+	require.NoError(t, os.Rename(missing, manifest))
+	worker.BackfillStats(ctx)
+	mission, err = repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	require.True(t, mission.IndexReady)
+	require.Len(t, mission.Players, 1)
+	require.Equal(t, uid, mission.Players[0].UID)
+	_, err = repo.GetPlayerProfile(ctx, "", "Yethe")
+	require.ErrorIs(t, err, server.ErrNotFound)
+	pending, err = repo.SelectPlayerIndexBackfill(ctx)
+	require.NoError(t, err)
+	require.Empty(t, pending)
+}
+
+func TestNativeCombatCountsRawAndDerivedShotsAndAttributesMountedHits(t *testing.T) {
+	dir := t.TempDir()
+	const filename = "mounted-combat"
+	output := filepath.Join(dir, filename)
+	flusher, err := ingestion.NewChunkFlusher(output, 10)
+	require.NoError(t, err)
+	session := ingestion.NewSession()
+	session.SetMission(&core.Mission{MissionName: "Native combat", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+	session.SetChunkFlusher(flusher)
+	session.HandleAddSoldier(core.Soldier{ID: 1, UnitName: "Yethe", Side: "WEST", IsPlayer: true})
+	session.HandleAddSoldier(core.Soldier{ID: 2, UnitName: "Target", Side: "EAST"})
+	session.HandleAddVehicle(core.Vehicle{ID: 3, ClassName: "Mounted weapon", OcapType: "vehicle"})
+	session.HandleProjectileEvent(core.ProjectileEvent{
+		FirerObjectID: 1, VehicleObjectID: new(uint16(3)), CaptureFrame: 1,
+		WeaponDisplay: "Mounted MG", MagazineDisplay: "Belt", SimulationType: "shotBullet",
+		Trajectory: []core.TrajectoryPoint{{FrameNum: 1}, {FrameNum: 3, Position: core.Position3D{X: 100}}},
+		Hits: []core.ProjectileHit{{
+			CaptureFrame: 2, Position: core.Position3D{X: 75}, SoldierID: new(uint16(2)),
+		}},
+	})
+	session.HandleProjectileEvent(core.ProjectileEvent{
+		FirerObjectID: 1, CaptureFrame: 1, SimulationType: "shotGrenade",
+	})
+	session.HandleProjectileEvent(core.ProjectileEvent{
+		FirerObjectID: 1, CaptureFrame: 1, SimulationType: "shotBullet",
+		Trajectory: []core.TrajectoryPoint{{FrameNum: 1}},
+	})
+	require.NoError(t, session.Finalize(output))
+
+	manifest, err := storage.NewProtobufEngine(dir).GetManifest(t.Context(), filename)
+	require.NoError(t, err)
+	players, owners := computePlayersWithOwners(manifest)
+	require.Len(t, players, 1)
+	require.NotNil(t, players[0].Combat)
+	require.NotNil(t, players[0].Combat.Shots)
+	require.Equal(t, 3, *players[0].Combat.Shots)
+	require.Equal(t, 1, players[0].Combat.Hits)
+	stats := buildIndexedMissionStatistics(manifest, owners)
+	require.Len(t, stats.Weapons, 1)
+	require.Len(t, stats.Weapons[0].Players, 1)
+	require.Equal(t, "Yethe", stats.Weapons[0].Players[0].Name)
+	require.Equal(t, 1, stats.Weapons[0].Players[0].Hits)
 }

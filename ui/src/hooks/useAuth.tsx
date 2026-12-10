@@ -38,6 +38,11 @@ export function AuthProvider(props: { children: JSX.Element }): JSX.Element {
   const [authMode, setAuthMode] = createSignal<string>("public");
   const api = new ApiClient();
 
+  // The dashboard mounts while auth configuration is loading. Install the
+  // callback token before its protected requests can start.
+  const params = new URLSearchParams(window.location.search);
+  const hadToken = api.consumeAuthToken(params);
+
   onMount(async () => {
     // Fetch auth config first
     try {
@@ -47,15 +52,10 @@ export function AuthProvider(props: { children: JSX.Element }): JSX.Element {
       // Default to public if endpoint fails
     }
 
-    // Read query params from Steam callback redirect
-    const params = new URLSearchParams(window.location.search);
-
     const error = params.get("auth_error");
     if (error) {
       setAuthError(AUTH_ERROR_MESSAGES[error] ?? "Authentication failed.");
     }
-
-    const hadToken = api.consumeAuthToken(params);
 
     // Clean auth params from URL and restore pre-login path
     if (params.has("auth_error") || params.has("auth_token")) {

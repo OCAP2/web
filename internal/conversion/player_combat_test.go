@@ -57,8 +57,8 @@ func TestAddPlayerCombatCombinesShotsAcrossRespawns(t *testing.T) {
 			{ID: 3, Type: "unit", HasFramesFired: true, FramesFired: []storage.FiredFrame{{FrameNum: 4}, {FrameNum: 5}}},
 		},
 		Events: []storage.Event{
-			{Type: "projectile", SourceID: 0},
-			{Type: "projectile", SourceID: 4},
+			{Type: "projectile", SourceID: 0, FrameNum: 2, ProjectileHasFireLine: true},
+			{Type: "projectile", SourceID: 4, FrameNum: 4},
 			{Type: "hit", SourceID: 0, TargetID: 9},
 			{Type: "killed", SourceID: 0, TargetID: 9},
 			{Type: "connected"},
@@ -72,10 +72,35 @@ func TestAddPlayerCombatCombinesShotsAcrossRespawns(t *testing.T) {
 	assert.Nil(t, player.Combat.LongestKillDistance, "an omitted distance is not a measurement")
 }
 
+func TestAddPlayerCombatDeduplicatesOverlappingShotObservations(t *testing.T) {
+	player := &server.OperationPlayer{Name: "Nosey"}
+	manifest := &storage.Manifest{
+		Entities: []storage.EntityDef{{ID: 1, Type: "unit", HasFramesFired: true, FramesFired: []storage.FiredFrame{
+			{FrameNum: 10}, {FrameNum: 20},
+		}}},
+		Events: []storage.Event{
+			{Type: "projectile", SourceID: 1, FrameNum: 10, ProjectileHasFireLine: true},
+			{Type: "projectile", SourceID: 1, FrameNum: 10}, // Raw-only shot on the same frame.
+		},
+	}
+
+	addPlayerCombat(manifest, map[uint32]*server.OperationPlayer{1: player}, nil)
+
+	require.NotNil(t, player.Combat)
+	require.NotNil(t, player.Combat.Shots)
+	assert.Equal(t, 3, *player.Combat.Shots, "two fire lines and one raw-only projectile count once each")
+}
+
 func TestAddPlayerCombatKeepsShotsUnknownWithoutEvidence(t *testing.T) {
 	player := &server.OperationPlayer{Name: "Nosey"}
 	addPlayerCombat(&storage.Manifest{Entities: []storage.EntityDef{{ID: 7, Type: "unit", IsPlayer: true}}}, map[uint32]*server.OperationPlayer{7: player}, nil)
 	assert.Nil(t, player.Combat, "absence of shots, hits and kills is unknown, not measured zero")
+}
+
+func TestAddPlayerCombatIgnoresNilManifest(t *testing.T) {
+	player := &server.OperationPlayer{}
+	addPlayerCombat(nil, map[uint32]*server.OperationPlayer{1: player}, nil)
+	assert.Nil(t, player.Combat)
 }
 
 func TestBuildIndexedMissionStatisticsWeightsDistancesAndCountsVehicles(t *testing.T) {
@@ -149,6 +174,56 @@ func TestBuildIndexedMissionStatisticsTracksPlayerWeaponEvents(t *testing.T) {
 	}, stats.Weapons[0].Players)
 }
 
+func TestMountedHitAttributesToKnownPlayer(t *testing.T) {
+	player := &server.OperationPlayer{Name: "Nosey", UID: "76561198000000000"}
+	manifest := &storage.Manifest{
+		Entities: []storage.EntityDef{{ID: 3, Type: "unit", Side: "WEST"}},
+		Events: []storage.Event{{
+			Type: "hit", SourceID: 3, SourceVehicleID: 11, TargetID: 4, Weapon: "Mounted MG",
+		}},
+	}
+	owners := map[uint32]*server.OperationPlayer{3: player}
+	addPlayerCombat(manifest, owners, map[uint32]string{3: "WEST", 4: "EAST"})
+	stats := buildIndexedMissionStatistics(manifest, owners)
+
+	require.NotNil(t, player.Combat)
+	assert.Equal(t, 1, player.Combat.Hits)
+	require.Len(t, stats.Weapons, 1)
+	assert.Equal(t, []server.IndexedWeaponPlayer{{
+		Name: "Nosey", PlayerKey: server.PlayerKey(player.UID, player.Name), Hits: 1,
+	}}, stats.Weapons[0].Players)
+}
+
+func TestBuildIndexedMissionStatisticsUsesStableNamesAndTieBreakers(t *testing.T) {
+	first := &server.OperationPlayer{UID: "uid-a", Name: "Same"}
+	second := &server.OperationPlayer{UID: "uid-b", Name: "Same"}
+	manifest := &storage.Manifest{
+		Entities: []storage.EntityDef{
+			{Type: "vehicle", Name: "Zulu", VehicleClass: "car"},
+			{Type: "vehicle", Name: "Alpha", VehicleClass: "truck"},
+			{Type: "vehicle", Name: "Alpha", VehicleClass: "car"},
+		},
+		Events: []storage.Event{
+			{Type: "hit", Weapon: "zulu", SourceID: 1, TargetID: 9},
+			{Type: "hit", Weapon: "Alpha", SourceID: 2, TargetID: 9},
+			{Type: "hit", Weapon: "ALPHA", SourceID: 1, TargetID: 9},
+		},
+	}
+	stats := buildIndexedMissionStatistics(manifest, map[uint32]*server.OperationPlayer{1: first, 2: second})
+	require.Len(t, stats.Weapons, 2)
+	assert.Equal(t, "ALPHA", stats.Weapons[0].Name, "case-insensitive name collisions retain the lexically smallest spelling")
+	assert.Equal(t, []server.IndexedWeaponPlayer{
+		{Name: "Same", PlayerKey: server.PlayerKey("uid-a", "Same"), Hits: 1},
+		{Name: "Same", PlayerKey: server.PlayerKey("uid-b", "Same"), Hits: 1},
+	}, stats.Weapons[0].Players, "same display names sort by stable player key")
+	assert.Equal(t, "zulu", stats.Weapons[1].Name)
+	assert.Equal(t, []server.StatisticsAsset{
+		{Name: "Alpha", ClassName: "car", Count: 1},
+		{Name: "Alpha", ClassName: "truck", Count: 1},
+		{Name: "Zulu", ClassName: "car", Count: 1},
+	}, stats.Assets, "assets sort by name and then class")
+}
+
 func TestComputePlayersIncludesSlotLifetimeAndNamedCommanderRole(t *testing.T) {
 	manifest := &storage.Manifest{
 		CaptureDelayMs: 1000,
@@ -175,4 +250,20 @@ func TestComputePlayersIncludesSlotLifetimeAndNamedCommanderRole(t *testing.T) {
 	require.NotNil(t, byName["Vehicle Crew"].Participation)
 	assert.False(t, byName["Vehicle Crew"].Participation.Commander, "generic vehicle commander roles do not indicate mission leadership")
 	assert.Empty(t, computePlayers(&storage.Manifest{CaptureDelayMs: 0}))
+}
+
+func TestAddPlayerParticipationClampsAndSortsIntervals(t *testing.T) {
+	player := &server.OperationPlayer{}
+	manifest := &storage.Manifest{
+		CaptureDelayMs: 1000,
+		EndFrame:       5,
+		Entities: []storage.EntityDef{
+			{ID: 1, Type: "unit", StartFrame: 0, EndFrame: 8},
+			{ID: 2, Type: "unit", StartFrame: 0, EndFrame: 3},
+		},
+	}
+	addPlayerParticipation(manifest, map[uint32]*server.OperationPlayer{1: player, 2: player})
+	require.NotNil(t, player.Participation)
+	require.NotNil(t, player.Participation.PlayTimeSeconds)
+	assert.Equal(t, 6.0, *player.Participation.PlayTimeSeconds, "overlapping intervals include both endpoints only once")
 }

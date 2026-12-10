@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -845,6 +846,68 @@ func TestReplaceOperationPlayersErrors(t *testing.T) {
 	}
 }
 
+func TestReplaceOperationPlayersRejectsNonFiniteMetricsAtomically(t *testing.T) {
+	nonFinite := math.Inf(1)
+	for _, tt := range []struct {
+		name    string
+		stats   IndexedMissionStatistics
+		players []OperationPlayer
+	}{
+		{
+			name:  "weapon aggregate",
+			stats: IndexedMissionStatistics{Weapons: []IndexedWeapon{{Name: "Test weapon", HitDistanceTotal: nonFinite}}},
+		},
+		{
+			name: "player participation",
+			players: []OperationPlayer{
+				{Name: "First replacement"},
+				{Name: "Invalid replacement", Participation: &PlayerParticipation{DistanceTraveledMeters: &nonFinite}},
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := newPlayersRepo(t)
+			ctx := t.Context()
+			id := storePlayerOp(t, repo, "op", "Op", "altis", "2026-01-01")
+			stats := IndexedMissionStatistics{Weapons: []IndexedWeapon{{Name: "Original weapon", Hits: 3}}}
+			require.NoError(t, repo.ReplaceOperationPlayers(ctx, id, "Original author", false, stats, []OperationPlayer{{Name: "Original player"}}))
+
+			err := repo.ReplaceOperationPlayers(ctx, id, "Replacement author", true, tt.stats, tt.players)
+			require.ErrorContains(t, err, "unsupported value: +Inf")
+			mission, err := repo.MissionStatistics(ctx, id)
+			require.NoError(t, err)
+			assert.True(t, mission.IndexReady)
+			assert.Equal(t, "Original author", mission.Author)
+			require.Len(t, mission.Weapons, 1)
+			assert.Equal(t, "Original weapon", mission.Weapons[0].Name)
+			require.Len(t, mission.Players, 1)
+			assert.Equal(t, "Original player", mission.Players[0].Name)
+		})
+	}
+}
+
+func TestPlayerProfileRejectsInvalidPersistedMetrics(t *testing.T) {
+	for _, tt := range []struct {
+		name, metrics, wantErr string
+	}{
+		{"combat", `{"hits":"invalid"}`, "PlayerCombat.hits"},
+		{"participation", `{"participation":{"playTimeSeconds":"invalid"}}`, "PlayerParticipation.playTimeSeconds"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := newPlayersRepo(t)
+			ctx := t.Context()
+			id := storePlayerOp(t, repo, "op", "Op", "altis", "2026-01-01")
+			require.NoError(t, repo.ReplaceOperationPlayers(ctx, id, "", false, IndexedMissionStatistics{}, []OperationPlayer{{Name: "Pilot"}}))
+			_, err := repo.db.ExecContext(ctx, `UPDATE operation_players SET combat_json = ? WHERE operation_id = ?`, tt.metrics, id)
+			require.NoError(t, err)
+
+			profile, err := repo.GetPlayerProfile(ctx, "", "Pilot")
+			require.ErrorContains(t, err, tt.wantErr)
+			assert.Nil(t, profile)
+		})
+	}
+}
+
 func TestPlayerQueriesFailures(t *testing.T) {
 	t.Run("closed database", func(t *testing.T) {
 		repo := newPlayersRepo(t)
@@ -892,6 +955,27 @@ func TestPlayerQueriesFailures(t *testing.T) {
 		_, err = repo.GetPlayerProfile(t.Context(), "", "ghost")
 		assert.ErrorContains(t, err, "converting NULL to string")
 	})
+
+	for _, tt := range []struct {
+		name, mutation, wantErr string
+	}{
+		{"mission rows unavailable", "DROP TABLE operation_players", "operation_players"},
+		{"author credits unavailable",
+			"DROP INDEX idx_operations_mission_author; ALTER TABLE operations DROP COLUMN mission_author_key",
+			"mission_author_key"},
+		{"invalid credited player count", "UPDATE operations SET player_count = 'invalid'", "converting driver.Value"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := newPlayersRepo(t)
+			ctx := t.Context()
+			id := storePlayerOp(t, repo, "op", "Op", "altis", "2026-01-01")
+			require.NoError(t, repo.ReplaceOperationPlayers(ctx, id, "Pilot", false, IndexedMissionStatistics{}, []OperationPlayer{{Name: "Pilot"}}))
+			mustExec(t, repo.db, tt.mutation)
+			profile, err := repo.GetPlayerProfile(ctx, "", "Pilot")
+			require.ErrorContains(t, err, tt.wantErr)
+			assert.Nil(t, profile)
+		})
+	}
 
 	for _, table := range []string{"operation_players", "operation_player_names"} {
 		t.Run("delete from "+table+" fails before the recording is removed", func(t *testing.T) {

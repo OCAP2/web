@@ -12,7 +12,7 @@ import (
 // CurrentPlayerIndexRevision is stored on each operation when its players were
 // last indexed. Bump it when the indexed fields change so every completed
 // recording is indexed again once.
-const CurrentPlayerIndexRevision = 7
+const CurrentPlayerIndexRevision = 8
 
 // OperationPlayer is one player's part in one recording. A player is
 // identified by Steam UID when the recording has one and by in-game name

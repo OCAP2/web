@@ -27,6 +27,7 @@ type OperationRepo interface {
 	UpdateConversionStatus(ctx context.Context, id int64, status string) error
 	UpdateStorageFormat(ctx context.Context, id int64, format string) error
 	UpdateMissionDuration(ctx context.Context, id int64, duration float64) error
+	FillMissingMissionDuration(ctx context.Context, id int64, duration float64) error
 	UpdateSchemaVersion(ctx context.Context, id int64, version uint32) error
 	UpdateChunkCount(ctx context.Context, id int64, count int) error
 	UpdateOperationStats(ctx context.Context, id int64, playerCount, killCount, playerKillCount int, sideComposition server.SideComposition) error
@@ -64,8 +65,8 @@ func DefaultConfig() Config {
 
 // NewWorker creates a new conversion worker
 func NewWorker(repo OperationRepo, cfg Config) *Worker {
-	if cfg.Interval == 0 {
-		cfg.Interval = 5 * time.Minute
+	if cfg.Interval <= 0 {
+		cfg.Interval = DefaultConfig().Interval
 	}
 	if cfg.BatchSize == 0 {
 		cfg.BatchSize = 1
@@ -241,9 +242,11 @@ func (w *Worker) convertOperation(ctx context.Context, op server.Operation) erro
 		slog.Warn("failed to read manifest for duration", "error", err)
 	} else {
 		// Calculate duration: (endFrame + 1) * captureDelayMs / 1000 (to seconds)
-		durationSeconds := float64(manifest.EndFrame+1) * float64(manifest.CaptureDelayMs) / 1000.0
+		durationSeconds := recordingDuration(manifest)
 		if err := w.repo.UpdateMissionDuration(ctx, op.ID, durationSeconds); err != nil {
 			slog.Warn("failed to update mission duration", "error", err)
+		} else {
+			op.MissionDuration = durationSeconds
 		}
 		if err := w.repo.UpdateChunkCount(ctx, op.ID, int(manifest.ChunkCount)); err != nil {
 			slog.Warn("failed to update chunk count", "error", err)
@@ -256,7 +259,7 @@ func (w *Worker) convertOperation(ctx context.Context, op server.Operation) erro
 		}
 		// The v1 protobuf manifest has no Steam UIDs, so players are indexed
 		// from the JSON source instead.
-		if err := w.IndexPlayersFor(ctx, op.ID, op.Filename); err != nil {
+		if err := w.IndexPlayersFor(ctx, op); err != nil {
 			slog.Warn("failed to index operation players", "error", err)
 		}
 	}
@@ -287,7 +290,8 @@ func (w *Worker) keepAsJSON(ctx context.Context, op server.Operation, refused er
 	if err := w.repo.UpdateStorageFormat(ctx, op.ID, "json"); err != nil {
 		return fmt.Errorf("update storage format: %w", err)
 	}
-	if err := w.storeStats(ctx, op.ID, op.Filename, manifest, true); err != nil {
+	op.StorageFormat = "json"
+	if err := w.storeStats(ctx, op, manifest, true); err != nil {
 		slog.Warn("failed to store stats for JSON recording", "operation_id", op.ID, "error", err)
 	}
 	if err := w.repo.UpdateConversionStatus(ctx, op.ID, server.ConversionStatusCompleted); err != nil {
@@ -616,39 +620,52 @@ func (w *Worker) readManifest(ctx context.Context, filename string) (*storage.Ma
 //
 // This also works on unconverted recordings so deployments with conversion
 // switched off still get dashboard statistics and player profiles.
-func (w *Worker) ComputeStatsFor(ctx context.Context, id int64, filename string) error {
-	manifest, fromJSON, err := w.readManifest(ctx, filename)
+func (w *Worker) ComputeStatsFor(ctx context.Context, op server.Operation) error {
+	manifest, fromJSON, err := w.readManifest(ctx, op.Filename)
 	if err != nil {
 		return fmt.Errorf("read manifest for stats: %w", err)
 	}
-	return w.storeStats(ctx, id, filename, manifest, fromJSON)
+	return w.storeStats(ctx, op, manifest, fromJSON)
 }
 
 // storeStats stores the dashboard stats and the player index derived from
 // manifest.
-func (w *Worker) storeStats(ctx context.Context, id int64, filename string, manifest *storage.Manifest, fromJSON bool) error {
+func (w *Worker) storeStats(ctx context.Context, op server.Operation, manifest *storage.Manifest, fromJSON bool) error {
 	playerCount, killCount, playerKillCount, sides := computeStats(manifest)
-	if err := w.repo.UpdateOperationStats(ctx, id, playerCount, killCount, playerKillCount, sides); err != nil {
+	if err := w.repo.UpdateOperationStats(ctx, op.ID, playerCount, killCount, playerKillCount, sides); err != nil {
 		return fmt.Errorf("store stats: %w", err)
 	}
-	return w.storePlayerIndex(ctx, id, filename, manifest, fromJSON)
+	return w.storePlayerIndex(ctx, op, manifest, fromJSON)
 }
 
 // IndexPlayersFor indexes the players of one operation for player search and
 // profiles.
-func (w *Worker) IndexPlayersFor(ctx context.Context, id int64, filename string) error {
-	manifest, fromJSON, err := w.readManifest(ctx, filename)
+func (w *Worker) IndexPlayersFor(ctx context.Context, op server.Operation) error {
+	manifest, fromJSON, err := w.readManifest(ctx, op.Filename)
 	if err != nil {
 		return fmt.Errorf("read manifest for players: %w", err)
 	}
-	return w.storePlayerIndex(ctx, id, filename, manifest, fromJSON)
+	return w.storePlayerIndex(ctx, op, manifest, fromJSON)
 }
 
-func (w *Worker) storePlayerIndex(ctx context.Context, id int64, filename string, manifest *storage.Manifest, fromJSON bool) error {
+func recordingDuration(manifest *storage.Manifest) float64 {
+	return (float64(manifest.EndFrame) + 1) * float64(manifest.CaptureDelayMs) / 1000
+}
+
+func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, manifest *storage.Manifest, fromJSON bool) error {
+	// A temporary legacy copy of a native recording may lack Steam identities.
+	incomplete := op.StorageFormat == "protobuf" && op.SchemaVersion >= uint32(storage.SchemaVersionV2) &&
+		manifest.Version < uint32(storage.SchemaVersionV2)
+	if fromJSON && !incomplete && op.MissionDuration <= 0 && manifest.CaptureDelayMs > 0 {
+		if err := w.repo.FillMissingMissionDuration(ctx, op.ID, recordingDuration(manifest)); err != nil {
+			return fmt.Errorf("fill missing mission duration: %w", err)
+		}
+	}
+
 	// Legacy JSON already includes its snapshots. Missing declared Protobuf
 	// sidecars leave the rest of the player index usable while a retry waits.
+	filename := op.Filename
 	protobuf := storage.NewProtobufEngine(w.dataDir)
-	incomplete := false
 	for _, unitID := range manifest.SnapshotUnitIDs {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -709,7 +726,7 @@ func (w *Worker) storePlayerIndex(ctx context.Context, id int64, filename string
 		players[i].Participation = participationByPlayer[server.PlayerKey(players[i].UID, players[i].Name)]
 	}
 	statistics := buildIndexedMissionStatistics(manifest, owners)
-	if err := w.repo.ReplaceOperationPlayers(ctx, id, manifest.MissionAuthor, incomplete, statistics, players); err != nil {
+	if err := w.repo.ReplaceOperationPlayers(ctx, op.ID, manifest.MissionAuthor, incomplete, statistics, players); err != nil {
 		return fmt.Errorf("index players: %w", err)
 	}
 	return nil
@@ -728,7 +745,7 @@ func (w *Worker) backfillPlayerIndex(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := w.IndexPlayersFor(ctx, op.ID, op.Filename); err != nil {
+		if err := w.IndexPlayersFor(ctx, op); err != nil {
 			slog.Debug("skipping player index backfill", "operation_id", op.ID, "error", err)
 			continue
 		}
@@ -768,7 +785,7 @@ func (w *Worker) backfillStats(ctx context.Context) {
 		default:
 		}
 
-		if err := w.ComputeStatsFor(ctx, op.ID, op.Filename); err != nil {
+		if err := w.ComputeStatsFor(ctx, op); err != nil {
 			slog.Debug("skipping stats backfill", "operation_id", op.ID, "error", err)
 			continue
 		}

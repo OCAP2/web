@@ -194,6 +194,45 @@ func TestPlayerLeaderboardReportsStaleCoverage(t *testing.T) {
 	assert.Equal(t, 1, page.Total)
 }
 
+func TestPlayerLeaderboardMatchesExactTagsWithUnicodeCaseFolding(t *testing.T) {
+	repo := newPlayersRepo(t)
+	storeLeaderboardPlayer(t, repo, "first", "First", "2026-01-01", "  Évac ", []OperationPlayer{{Name: "Pilot"}})
+	storeLeaderboardPlayer(t, repo, "second", "Second", "2026-01-02", "évac", []OperationPlayer{{Name: "Pilot"}})
+	storeLeaderboardPlayer(t, repo, "third", "Third", "2026-01-03", "Évacuation", []OperationPlayer{{Name: "Medic"}})
+	handler := &Handler{repoOperation: repo}
+
+	page, err := handler.GetPlayerLeaderboard(leaderboardContext(nil, " ÉVAC", "évac", "retired"))
+	require.NoError(t, err)
+	assert.Equal(t, 2, page.Recordings)
+	assert.Equal(t, 2, page.IndexedRecordings)
+	assert.Equal(t, 1, page.Total)
+	require.Len(t, page.Players, 1)
+	assert.Equal(t, "Pilot", page.Players[0].Name)
+	assert.Equal(t, 2, page.Players[0].Missions)
+}
+
+func TestPlayerLeaderboardRejectsIncompleteQueryResults(t *testing.T) {
+	for _, tt := range []struct {
+		name, mutation, wantErr string
+	}{
+		{"recording counts unavailable", "DROP TABLE operations", "no such table: operations"},
+		{"player query unavailable", "DROP TABLE operation_players", "no such table: operation_players"},
+		{"malformed combat JSON", `UPDATE operation_players SET combat_json = '{' WHERE name = 'Second'`, "malformed JSON"},
+		{"invalid persisted hit count", `UPDATE operation_players SET combat_json = '{"hits":1.5}' WHERE name = 'Second'`, "converting driver.Value"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := newPlayersRepo(t)
+			storeLeaderboardPlayer(t, repo, "first", "First", "2026-01-01", "COOP", []OperationPlayer{{Name: "First"}})
+			storeLeaderboardPlayer(t, repo, "second", "Second", "2026-01-02", "COOP", []OperationPlayer{{Name: "Second"}})
+			mustExec(t, repo.db, tt.mutation)
+			handler := &Handler{repoOperation: repo}
+			page, err := handler.GetPlayerLeaderboard(leaderboardContext(nil, "coop"))
+			require.ErrorContains(t, err, tt.wantErr)
+			assert.Nil(t, page)
+		})
+	}
+}
+
 func TestPlayerLeaderboardRejectsInvalidQuery(t *testing.T) {
 	repo := newPlayersRepo(t)
 	storeLeaderboardPlayer(t, repo, "one", "One", "2026-01-01", "MOD", []OperationPlayer{{Name: "Alice"}})
@@ -214,8 +253,9 @@ func TestPlayerLeaderboardRejectsInvalidQuery(t *testing.T) {
 		})
 	}
 	t.Run("unknown tag", func(t *testing.T) {
-		_, err := handler.GetPlayerLeaderboard(leaderboardContext(nil, "UNKNOWN"))
+		page, err := handler.GetPlayerLeaderboard(leaderboardContext(nil, "UNKNOWN"))
 		require.NoError(t, err)
+		assert.Equal(t, &PlayerLeaderboardPage{Players: []PlayerLeaderboardEntry{}}, page)
 	})
 }
 
@@ -250,6 +290,20 @@ func TestPlayerLeaderboardSorts(t *testing.T) {
 		assert.True(t, compareString("Alpha", "Bravo", "asc"))
 		assert.False(t, compareString("Bravo", "Alpha", "asc"))
 		assert.True(t, compareString("Bravo", "Alpha", "desc"))
+	})
+	t.Run("ascending numeric sort", func(t *testing.T) {
+		items := []PlayerLeaderboardEntry{withCombat, noCombat}
+		sortLeaderboard(items, "kills", "asc")
+		assert.Equal(t, "Alpha", items[0].Name)
+	})
+	t.Run("case and recency break ties within an identity", func(t *testing.T) {
+		upper := PlayerLeaderboardEntry{PlayerSummary: PlayerSummary{Name: "ALPHA", UID: "one", LastPlayed: "2026-01-01"}}
+		lower := PlayerLeaderboardEntry{PlayerSummary: PlayerSummary{Name: "Alpha", UID: "one", LastPlayed: "2026-01-01"}}
+		newer := lower
+		newer.LastPlayed = "2026-01-02"
+		items := []PlayerLeaderboardEntry{lower, upper, newer}
+		sortLeaderboard(items, "name", "asc")
+		assert.Equal(t, []PlayerLeaderboardEntry{upper, newer, lower}, items)
 	})
 	t.Run("all-missing ratios sort consistently", func(t *testing.T) {
 		left := PlayerLeaderboardEntry{PlayerSummary: PlayerSummary{Name: "Bravo"}}

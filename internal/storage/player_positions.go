@@ -127,6 +127,7 @@ func (e *ProtobufEngine) ReadPlayerPositionSamples(ctx context.Context, filename
 	positions := make([]PlayerPosition, 0)
 	activeFrames := make(map[string]map[uint32]struct{})
 	hasPlayerStates := make(map[string]bool)
+	v2States := make(map[uint32]*pbv2.SoldierState)
 	units := playerMovementUnits(manifest, entityOwners)
 	chunksDir := filepath.Join(e.dataDir, filename, "chunks")
 	for index := uint32(0); index < manifest.ChunkCount; index++ {
@@ -146,25 +147,7 @@ func (e *ProtobufEngine) ReadPlayerPositionSamples(ctx context.Context, filename
 			if err := proto.Unmarshal(data, &chunk); err != nil {
 				return nil, fmt.Errorf("decode movement chunk %d: %w", index, err)
 			}
-			for _, frame := range chunk.Frames {
-				for _, state := range frame.Soldiers {
-					unit, ok := units[state.Id]
-					owner := entityOwners[state.Id]
-					if !ok || frame.FrameNum < unit.StartFrame || frame.FrameNum > unit.EndFrame {
-						continue
-					}
-					if state.IsPlayer {
-						hasPlayerStates[owner] = true
-						addActivePlayerFrame(activeFrames, owner, frame.FrameNum)
-					}
-					if state.Position != nil && isPlayerMovementSample(manifest, unit.StartFrame, frame.FrameNum) {
-						positions = append(positions, PlayerPosition{
-							EntityID: state.Id, Frame: frame.FrameNum, StartFrame: unit.StartFrame,
-							X: float64(state.Position.X), Y: float64(state.Position.Y),
-						})
-					}
-				}
-			}
+			positions = collectV2MovementSamples(&chunk, manifest, units, entityOwners, v2States, positions, activeFrames, hasPlayerStates)
 			continue
 		}
 		var chunk pbv1.Chunk
@@ -192,6 +175,46 @@ func (e *ProtobufEngine) ReadPlayerPositionSamples(ctx context.Context, filename
 		}
 	}
 	return movementStatistics(manifest, entityOwners, positions, activeFrames, hasPlayerStates), nil
+}
+
+// collectV2MovementSamples expands the state changes in a native v2 chunk
+// across its timeline. Chunks contain sparse updates and a seed at each
+// boundary, so the latest soldier state applies until the next update.
+func collectV2MovementSamples(chunk *pbv2.Chunk, manifest *Manifest, units map[uint32]EntityDef, entityOwners map[uint32]string, states map[uint32]*pbv2.SoldierState, positions []PlayerPosition, activeFrames map[string]map[uint32]struct{}, hasPlayerStates map[string]bool) []PlayerPosition {
+	updates := make(map[uint32][]*pbv2.SoldierState)
+	for _, frame := range chunk.Frames {
+		updates[frame.FrameNum] = append(updates[frame.FrameNum], frame.Soldiers...)
+	}
+	end := uint64(chunk.StartFrame) + uint64(chunk.FrameCount)
+	if end > uint64(manifest.EndFrame)+1 {
+		end = uint64(manifest.EndFrame) + 1
+	}
+	for frame := uint64(chunk.StartFrame); frame < end; frame++ {
+		frameNum := uint32(frame)
+		for _, state := range updates[frameNum] {
+			if _, ok := units[state.Id]; ok {
+				states[state.Id] = state
+			}
+		}
+		for id, state := range states {
+			unit := units[id]
+			if frameNum < unit.StartFrame || frameNum > unit.EndFrame {
+				continue
+			}
+			owner := entityOwners[id]
+			hasPlayerStates[owner] = true
+			if state.IsPlayer {
+				addActivePlayerFrame(activeFrames, owner, frameNum)
+			}
+			if state.Position != nil && isPlayerMovementSample(manifest, unit.StartFrame, frameNum) {
+				positions = append(positions, PlayerPosition{
+					EntityID: id, Frame: frameNum, StartFrame: unit.StartFrame,
+					X: float64(state.Position.X), Y: float64(state.Position.Y),
+				})
+			}
+		}
+	}
+	return positions
 }
 
 func playerMovementUnits(manifest *Manifest, entityOwners map[uint32]string) map[uint32]EntityDef {

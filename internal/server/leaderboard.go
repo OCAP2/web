@@ -85,20 +85,16 @@ func (h *Handler) GetPlayerLeaderboard(c fuego.Context[any, PlayerLeaderboardPar
 		return nil, err
 	}
 	defer tx.Rollback()
-	tags, unknownTag, err := normalizeLeaderboardTags(ctx, tx, c.QueryParamArr("tag"))
-	if err != nil {
-		return nil, err
-	}
 	page := &PlayerLeaderboardPage{Players: []PlayerLeaderboardEntry{}}
-	if unknownTag {
-		return page, nil
-	}
-	filter, args := leaderboardRecordingsFilter(tags)
+	filter, args := leaderboardRecordingsFilter(c.QueryParamArr("tag"))
 	countArgs := append([]any{CurrentPlayerIndexRevision}, args...)
 	if err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*), COUNT(CASE WHEN o.player_index_revision = ? THEN 1 END)
 		FROM operations o WHERE `+filter, countArgs...).Scan(&page.Recordings, &page.IndexedRecordings); err != nil {
 		return nil, err
+	}
+	if page.Recordings == 0 {
+		return page, nil
 	}
 	players, err := playerLeaderboard(ctx, tx, query, filter, args)
 	if err != nil {
@@ -116,67 +112,21 @@ func badLeaderboardRequest(detail string) error {
 	return fuego.BadRequestError{Err: fmt.Errorf("%s", detail), Detail: detail}
 }
 
-func normalizeLeaderboardTags(ctx context.Context, tx *sql.Tx, requested []string) ([]string, bool, error) {
-	if len(requested) == 0 {
-		return nil, false, nil
-	}
-	knownRows, err := tx.QueryContext(ctx,
-		`SELECT DISTINCT tag FROM operations
-		 WHERE conversion_status = ? AND TRIM(tag) != '' ORDER BY LOWER(tag), tag`,
-		ConversionStatusCompleted)
-	if err != nil {
-		return nil, false, err
-	}
-	defer knownRows.Close()
-
-	known := make(map[string][]string)
-	for knownRows.Next() {
-		var tag string
-		if err := knownRows.Scan(&tag); err != nil {
-			return nil, false, err
-		}
-		known[NameKey(tag)] = append(known[NameKey(tag)], strings.TrimSpace(tag))
-	}
-	if err := knownRows.Err(); err != nil {
-		return nil, false, err
-	}
-
-	normalized := make([]string, 0, len(requested))
-	seen := make(map[string]bool, len(requested))
-	hasFilter := false
-	for _, raw := range requested {
-		key := NameKey(raw)
-		if key == "" {
-			continue
-		}
-		hasFilter = true
-		for _, tag := range known[key] {
-			if seen[tag] {
-				continue
-			}
-			normalized = append(normalized, tag)
-			seen[tag] = true
-		}
-	}
-	return normalized, hasFilter && len(normalized) == 0, nil
-}
-
 func leaderboardRecordingsFilter(tags []string) (string, []any) {
-	var filter strings.Builder
-	filter.WriteString("o.conversion_status = ?")
+	filter := "o.conversion_status = ?"
 	args := []any{ConversionStatusCompleted}
-	if len(tags) > 0 {
-		filter.WriteString(" AND TRIM(o.tag) IN (")
-		for i, tag := range tags {
-			if i > 0 {
-				filter.WriteByte(',')
-			}
-			filter.WriteByte('?')
-			args = append(args, tag)
+	seen := make(map[string]bool, len(tags))
+	for _, tag := range tags {
+		key := NameKey(tag)
+		if key != "" && !seen[key] {
+			seen[key] = true
+			args = append(args, key)
 		}
-		filter.WriteByte(')')
 	}
-	return filter.String(), args
+	if len(args) > 1 {
+		filter += " AND ocap_fold(TRIM(o.tag)) IN (" + strings.Repeat("?,", len(args)-2) + "?)"
+	}
+	return filter, args
 }
 
 func playerLeaderboard(ctx context.Context, tx *sql.Tx, query, filter string, args []any) ([]PlayerLeaderboardEntry, error) {

@@ -663,6 +663,18 @@ describe("ApiClient", () => {
       client.getSteamLoginUrl();
       expect(sessionStorage.getItem("ocap_return_to")).toBeNull();
     });
+
+    it("keeps a protected prefixed destination when sign-in starts at the prefixed root", () => {
+      sessionStorage.setItem("ocap_return_to", "/archive/op/1/weapons");
+      new ApiClient("/archive/").getSteamLoginUrl("/archive/");
+      expect(sessionStorage.getItem("ocap_return_to")).toBe("/archive/op/1/weapons");
+    });
+
+    it("keeps the queued destination when the prefixed root has no trailing slash", () => {
+      sessionStorage.setItem("ocap_return_to", "/archive/op/1/weapons");
+      new ApiClient("/archive/").getSteamLoginUrl("/archive");
+      expect(sessionStorage.getItem("ocap_return_to")).toBe("/archive/op/1/weapons");
+    });
   });
 
   // ─── popReturnTo ───

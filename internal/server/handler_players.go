@@ -162,12 +162,12 @@ func (h *Handler) GetPlayerProfile(c fuego.Context[any, PlayerProfileParams]) (*
 }
 
 // indexPlayers adds a saved recording to player search when an indexer is
-// set. A failure only delays it to the next startup backfill.
-func (h *Handler) indexPlayers(ctx context.Context, id int64, filename string) {
+// set. A failure leaves it eligible for the next backfill.
+func (h *Handler) indexPlayers(ctx context.Context, op Operation) {
 	if h.playerIndexer == nil {
 		return
 	}
-	if err := h.playerIndexer.IndexPlayersFor(ctx, id, filename); err != nil {
-		slog.Warn("failed to index recording players", "operation_id", id, "error", err)
+	if err := h.playerIndexer.IndexPlayersFor(ctx, op); err != nil {
+		slog.Warn("failed to index recording players", "operation_id", op.ID, "error", err)
 	}
 }

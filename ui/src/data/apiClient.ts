@@ -554,7 +554,10 @@ export class ApiClient {
   // ─── Auth methods ───
 
   getSteamLoginUrl(returnTo?: string): string {
-    if (returnTo) {
+    const rootPath = `${this.baseUrl || ""}/`;
+    const returnPath = returnTo?.split(/[?#]/, 1)[0];
+    const isRootReturn = returnPath === rootPath || returnPath === rootPath.replace(/\/$/, "") || returnPath === "/";
+    if (returnTo && (!isRootReturn || !sessionStorage.getItem("ocap_return_to"))) {
       sessionStorage.setItem("ocap_return_to", returnTo);
     }
     return `${this.baseUrl}/api/v1/auth/steam`;

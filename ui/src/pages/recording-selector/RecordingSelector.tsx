@@ -180,6 +180,9 @@ export function RecordingSelector(): JSX.Element {
 
   // Keyboard shortcuts
   const handleKeydown = (e: KeyboardEvent) => {
+    const target = e.target;
+    if (e.key !== "Escape" && target instanceof Element &&
+      target.closest("a, button, input, select, textarea, summary, [contenteditable]:not([contenteditable='false'])")) return;
     if (e.key === "/" && document.activeElement !== searchRef) {
       e.preventDefault();
       searchRef!.focus();

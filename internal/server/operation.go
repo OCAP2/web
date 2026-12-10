@@ -1163,6 +1163,14 @@ func (r *RepoOperation) UpdateMissionDuration(ctx context.Context, id int64, dur
 	return err
 }
 
+// FillMissingMissionDuration repairs uploads without replacing a duration
+// already supplied by a producer or recorded by another indexing job.
+func (r *RepoOperation) FillMissingMissionDuration(ctx context.Context, id int64, duration float64) error {
+	_, err := r.db.ExecContext(ctx,
+		`UPDATE operations SET mission_duration = ? WHERE id = ? AND mission_duration <= 0`, duration, id)
+	return err
+}
+
 // UpdateChunkCount updates the chunk count for an operation
 func (r *RepoOperation) UpdateChunkCount(ctx context.Context, id int64, count int) error {
 	_, err := r.db.ExecContext(ctx,

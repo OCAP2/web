@@ -5,6 +5,7 @@ import { ApiClient, ApiError } from "../../data/apiClient";
 import { playerKey } from "../../data/players";
 import type { PlayerLeaderboardEntry, PlayerLeaderboardSort, PlayerMission, PlayerProfile, PlayerRef, PlayerSummary, PlayersSummary, Side } from "../../data/types";
 import { useI18n } from "../../hooks/useLocale";
+import { useCustomize } from "../../hooks/useCustomize";
 import { SIDE_COLORS_UI, SIDE_LABELS } from "../../config/sideColors";
 import { SearchIcon } from "../../components/Icons";
 import { formatDistance } from "../recording-playback/movement";
@@ -17,6 +18,7 @@ const PLAYER_RESULTS = 50;
 const LEADERBOARD_PAGE_SIZE = 50;
 type LeaderboardSort = PlayerLeaderboardSort;
 type LeaderboardPlayer = PlayerLeaderboardEntry;
+const KILL_DERIVED_SORTS: LeaderboardSort[] = ["kills", "deaths", "teamKills", "vehicleKills", "killRate", "kd", "killsPerMission"];
 
 const profileTabs = [
   { id: "player-activity", label: "player_activity" },
@@ -92,6 +94,8 @@ function lastRequests(): (key: string) => () => boolean {
  */
 export function PlayersPage(): JSX.Element {
   const { t } = useI18n();
+  const customize = useCustomize();
+  const hideKillCount = () => customize().disableKillCount === true;
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
   const api = new ApiClient();
@@ -129,6 +133,10 @@ export function PlayersPage(): JSX.Element {
     const state = profile();
     return state?.status === "ready" ? state.profile : undefined;
   };
+
+  createEffect(on(hideKillCount, (hidden) => {
+    if (hidden && KILL_DERIVED_SORTS.includes(leaderboardSort())) setLeaderboardSort("missions");
+  }));
 
   onMount(() => {
     void api.getPlayersSummary().then(setPlayerSummary).catch(() => undefined);
@@ -244,7 +252,7 @@ export function PlayersPage(): JSX.Element {
                 <div><strong>{summary().players.toLocaleString()}</strong><span>{t("player_unique")}</span></div>
                 <div><strong>{summary().recordings.toLocaleString()}</strong><span>{t("player_indexed_recordings")}</span></div>
                 <div><strong>{summary().participations.toLocaleString()}</strong><span>{t("player_participations")}</span></div>
-                <div><strong>{summary().kills.toLocaleString()} / {summary().deaths.toLocaleString()}</strong><span>{t("player_kills_deaths")}</span></div>
+                <Show when={!hideKillCount()}><div><strong>{summary().kills.toLocaleString()} / {summary().deaths.toLocaleString()}</strong><span>{t("player_kills_deaths")}</span></div></Show>
               </div>
             )}
           </Show>
@@ -277,7 +285,7 @@ export function PlayersPage(): JSX.Element {
                         >
                           <span class={styles.listName}>{displayPlayerName(player.name, t("statistics_unavailable"))}</span>
                           <span class={styles.listMeta}>
-                            {t("players_missions_count", { count: player.missions })} · {player.kills}/{player.deaths}
+                            {t("players_missions_count", { count: player.missions })}{!hideKillCount() ? ` · ${player.kills}/${player.deaths}` : ""}
                           </span>
                         </button>
                       </li>
@@ -306,6 +314,7 @@ export function PlayersPage(): JSX.Element {
             onSort={sortBy}
             onToggleTag={toggleTag}
             onPage={setLeaderboardPage}
+            hideKillCount={hideKillCount()}
           />}>
             <Match when={profile()?.status === "loading"}>
               <div class={styles.hint}>{t("loading")}</div>
@@ -317,7 +326,7 @@ export function PlayersPage(): JSX.Element {
               <div class={styles.hint} data-testid="player-failed">{t("player_load_failed")}</div>
             </Match>
             <Match when={readyProfile()}>
-              {(p) => <ProfileView profile={p()} worldName={worldName} onOpen={openRecording} />}
+              {(p) => <ProfileView profile={p()} worldName={worldName} onOpen={openRecording} hideKillCount={hideKillCount()} />}
             </Match>
           </Switch>
         </main>
@@ -342,6 +351,7 @@ function PlayerRoster(props: {
   onSort: (sort: LeaderboardSort) => void;
   onToggleTag: (tag: string) => void;
   onPage: (page: number) => void;
+  hideKillCount: boolean;
 }): JSX.Element {
   const { t, locale } = useI18n();
   const pageCount = () => Math.max(1, Math.ceil(props.total / LEADERBOARD_PAGE_SIZE));
@@ -412,14 +422,14 @@ function PlayerRoster(props: {
                 {heading(t("statistics_shots"), "shots")}
                 {heading(t("statistics_hits"), "hits")}
                 {heading(t("player_accuracy"), "accuracy")}
-                {heading(t("profile_kills"), "kills")}
-                {heading(t("player_kill_rate"), "killRate")}
-                {heading(t("profile_deaths"), "deaths")}
-                {heading(t("player_kd"), "kd")}
+                <Show when={!props.hideKillCount}>{heading(t("profile_kills"), "kills")}</Show>
+                <Show when={!props.hideKillCount}>{heading(t("player_kill_rate"), "killRate")}</Show>
+                <Show when={!props.hideKillCount}>{heading(t("profile_deaths"), "deaths")}</Show>
+                <Show when={!props.hideKillCount}>{heading(t("player_kd"), "kd")}</Show>
                 {heading(t("statistics_team_hits"), "teamHits")}
-                {heading(t("player_team_kills"), "teamKills")}
-                {heading(t("player_vehicle_kills"), "vehicleKills")}
-                {heading(t("player_kills_per_mission"), "killsPerMission")}
+                <Show when={!props.hideKillCount}>{heading(t("player_team_kills"), "teamKills")}</Show>
+                <Show when={!props.hideKillCount}>{heading(t("player_vehicle_kills"), "vehicleKills")}</Show>
+                <Show when={!props.hideKillCount}>{heading(t("player_kills_per_mission"), "killsPerMission")}</Show>
               </tr>
             </thead>
             <tbody>
@@ -433,14 +443,14 @@ function PlayerRoster(props: {
                     <td class={styles.num}>{number(player.combat?.shots)}</td>
                     <td class={styles.num}>{number(player.combat?.hits)}</td>
                     <td class={styles.num}>{percentage(player.accuracy)}</td>
-                    <td class={styles.num}>{number(player.kills)}</td>
-                    <td class={styles.num}>{percentage(player.killRate)}</td>
-                    <td class={styles.num}>{number(player.deaths)}</td>
-                    <td class={styles.num}>{number(player.kd, 2)}</td>
+                    <Show when={!props.hideKillCount}><td class={styles.num}>{number(player.kills)}</td></Show>
+                    <Show when={!props.hideKillCount}><td class={styles.num}>{percentage(player.killRate)}</td></Show>
+                    <Show when={!props.hideKillCount}><td class={styles.num}>{number(player.deaths)}</td></Show>
+                    <Show when={!props.hideKillCount}><td class={styles.num}>{number(player.kd, 2)}</td></Show>
                     <td class={styles.num}>{number(player.combat?.teamHits)}</td>
-                    <td class={styles.num}>{number(player.teamKills)}</td>
-                    <td class={styles.num}>{number(player.vehicleKills)}</td>
-                    <td class={styles.num}>{number(player.killsPerMission, 2)}</td>
+                    <Show when={!props.hideKillCount}><td class={styles.num}>{number(player.teamKills)}</td></Show>
+                    <Show when={!props.hideKillCount}><td class={styles.num}>{number(player.vehicleKills)}</td></Show>
+                    <Show when={!props.hideKillCount}><td class={styles.num}>{number(player.killsPerMission, 2)}</td></Show>
                   </tr>
                 )}
               </For>
@@ -465,6 +475,7 @@ function ProfileView(props: {
   profile: PlayerProfile;
   worldName: (name: string) => string;
   onOpen: (mission: Pick<PlayerMission, "operationId" | "filename" | "missionName" | "worldName" | "missionDuration">) => void;
+  hideKillCount: boolean;
 }): JSX.Element {
   const { t, locale } = useI18n();
   const location = useLocation();
@@ -505,10 +516,12 @@ function ProfileView(props: {
     const combatCount = combatMissions().length;
     const shotCount = shotMissions().length;
     return [
-      { label: t("profile_kills"), value: totals().kills, count: recordings().length },
-      { label: t("profile_deaths"), value: totals().deaths, count: recordings().length },
-      { label: t("player_vehicle_kills"), value: totals().vehicleKills, count: recordings().length },
-      { label: t("player_team_kills"), value: totals().teamKills, count: recordings().length },
+      ...(!props.hideKillCount ? [
+        { label: t("profile_kills"), value: totals().kills, count: recordings().length },
+        { label: t("profile_deaths"), value: totals().deaths, count: recordings().length },
+        { label: t("player_vehicle_kills"), value: totals().vehicleKills, count: recordings().length },
+        { label: t("player_team_kills"), value: totals().teamKills, count: recordings().length },
+      ] : []),
       { label: t("statistics_shots"), value: shotMissions().reduce((sum, mission) => sum + (mission.combat?.shots ?? 0), 0), count: shotCount },
       { label: t("statistics_hits"), value: combatMissions().reduce((sum, mission) => sum + (mission.combat?.hits ?? 0), 0), count: combatCount },
       { label: t("statistics_team_hits"), value: combatMissions().reduce((sum, mission) => sum + (mission.combat?.teamHits ?? 0), 0), count: combatCount },
@@ -552,7 +565,7 @@ function ProfileView(props: {
   const authoredDuration = () => authored().reduce((sum, mission) => sum + Math.max(0, mission.missionDuration || 0), 0);
   const stats = () => [
     { label: t("player_missions"), value: String(props.profile.missions) },
-    { label: t("player_kd"), value: killDeathRatio(props.profile.kills, props.profile.deaths) },
+      ...(!props.hideKillCount ? [{ label: t("player_kd"), value: killDeathRatio(props.profile.kills, props.profile.deaths) }] : []),
     { label: t("player_recording_time"), value: formatHours(recordingMinutes), note: t("player_recording_time_note") },
     ...(observedTime().length ? [{ label: t("statistics_play_time"), value: formatHours(Math.round(observedTime().reduce((sum, seconds) => sum + seconds, 0) / 60)) }] : []),
     ...(observedDistance().length ? [{ label: t("statistics_distance_traveled"), value: measuredDistance(observedDistance().reduce((sum, meters) => sum + meters, 0)) }] : []),
@@ -642,8 +655,8 @@ function ProfileView(props: {
         <div class={styles.sectionTitle}>{t("player_recordings")}</div>
         <div class={styles.tableScroll}>
           <table class={styles.table}>
-            <thead><tr><th>{t("date")}</th><th>{t("recording")}</th><th>{t("map")}</th><th>{t("player_side")}</th><th>{t("player_role")}</th><th class={styles.num}>{t("profile_kills")}</th><th class={styles.num}>{t("profile_deaths")}</th></tr></thead>
-            <tbody><For each={recordings()}>{(mission) => <RecordingRow mission={mission} worldName={props.worldName} onOpen={props.onOpen} />}</For></tbody>
+            <thead><tr><th>{t("date")}</th><th>{t("recording")}</th><th>{t("map")}</th><th>{t("player_side")}</th><th>{t("player_role")}</th><Show when={!props.hideKillCount}><th class={styles.num}>{t("profile_kills")}</th><th class={styles.num}>{t("profile_deaths")}</th></Show></tr></thead>
+            <tbody><For each={recordings()}>{(mission) => <RecordingRow mission={mission} worldName={props.worldName} onOpen={props.onOpen} hideKillCount={props.hideKillCount} />}</For></tbody>
           </table>
         </div>
       </ProfilePanel>
@@ -712,7 +725,7 @@ function ProfileView(props: {
                   <th scope="col" class={styles.num}>{t("statistics_shots")}</th>
                   <th scope="col" class={styles.num}>{t("statistics_hits")}</th>
                   <th scope="col" class={styles.num}>{t("statistics_team_hits")}</th>
-                  <th scope="col" class={styles.num}>{t("player_longest_kill")}</th>
+                  <Show when={!props.hideKillCount}><th scope="col" class={styles.num}>{t("player_longest_kill")}</th></Show>
                 </tr>
               </thead>
               <tbody>
@@ -727,7 +740,7 @@ function ProfileView(props: {
                       <td class={styles.num}>{mission.combat?.shots?.toLocaleString(locale()) ?? "—"}</td>
                       <td class={styles.num}>{mission.combat?.hits.toLocaleString(locale()) ?? "—"}</td>
                       <td class={styles.num}>{mission.combat?.teamHits.toLocaleString(locale()) ?? "—"}</td>
-                      <td class={styles.num}>{mission.combat?.longestKillDistance != null ? formatDistance(mission.combat.longestKillDistance) : "—"}</td>
+                      <Show when={!props.hideKillCount}><td class={styles.num}>{mission.combat?.longestKillDistance != null ? formatDistance(mission.combat.longestKillDistance) : "—"}</td></Show>
                     </tr>
                   )}
                 </For>
@@ -778,7 +791,7 @@ function CountBars(props: { entries: [string, number][]; empty: string }): JSX.E
   );
 }
 
-function RecordingRow(props: { mission: PlayerMission; worldName: (name: string) => string; onOpen: (mission: Pick<PlayerMission, "operationId" | "filename" | "missionName" | "worldName" | "missionDuration">) => void }): JSX.Element {
+function RecordingRow(props: { mission: PlayerMission; worldName: (name: string) => string; onOpen: (mission: Pick<PlayerMission, "operationId" | "missionName" | "filename" | "worldName" | "missionDuration">) => void; hideKillCount: boolean }): JSX.Element {
   const { t } = useI18n();
   return (
       <tr class={styles.row} data-testid={`player-recording-${props.mission.operationId}`} title={t("player_open_recording")} onClick={() => props.onOpen(props.mission)}>
@@ -787,8 +800,7 @@ function RecordingRow(props: { mission: PlayerMission; worldName: (name: string)
       <td>{props.worldName(props.mission.worldName)}</td>
       <td style={{ color: sideColor(props.mission.side) }}>{props.mission.side ? sideLabel(props.mission.side) : ""}</td>
       <td>{props.mission.role}</td>
-      <td class={styles.num}>{props.mission.kills}</td>
-      <td class={styles.num}>{props.mission.deaths}</td>
+      <Show when={!props.hideKillCount}><td class={styles.num}>{props.mission.kills}</td><td class={styles.num}>{props.mission.deaths}</td></Show>
     </tr>
   );
 }

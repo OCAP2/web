@@ -2,11 +2,13 @@ import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { render, cleanup, fireEvent, screen, within } from "@solidjs/testing-library";
 import { Router, Route, useLocation } from "@solidjs/router";
 import { I18nProvider } from "../../../hooks/useLocale";
+import { CustomizeProvider } from "../../../hooks/useCustomize";
 import { PlayersPage } from "..";
 import { buildActivityMonths, PLAYER_SEARCH_DEBOUNCE_MS, killDeathRatio } from "../PlayersPage";
 import type { PlayerProfile, PlayerSummary } from "../../../data/types";
 
 const VIPER_UID = "76561190000000005";
+let disableKillCount = false;
 
 const players: PlayerSummary[] = [
   { name: "Nosey", missions: 3, kills: 5, deaths: 1, lastPlayed: "2024-05-01" },
@@ -65,6 +67,8 @@ function mockServer(options: ServerOptions = {}) {
     const routed = options.route?.(url);
     if (routed) return routed;
     switch (url.pathname) {
+      case "/api/v1/customize":
+        return Promise.resolve(json({ enabled: false, disableKillCount }));
       case "/api/v1/players": {
         const q = (url.searchParams.get("q") ?? "").toLowerCase();
         return Promise.resolve(json(players.filter((p) => p.name.toLowerCase().includes(q))));
@@ -112,7 +116,7 @@ function RouteStub() {
 function renderPage(path = "/players") {
   window.history.replaceState(null, "", path);
   return render(() => (
-    <Router root={(p) => <I18nProvider locale="en">{p.children}</I18nProvider>}>
+    <Router root={(p) => <I18nProvider locale="en"><CustomizeProvider>{p.children}</CustomizeProvider></I18nProvider>}>
       <Route path="/players" component={PlayersPage} />
       <Route path="/" component={RouteStub} />
       <Route path="/recording/:id/:name" component={RouteStub} />
@@ -121,11 +125,23 @@ function renderPage(path = "/players") {
 }
 
 describe("PlayersPage", () => {
-  beforeEach(() => mockServer());
+  beforeEach(() => { disableKillCount = false; mockServer(); });
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
     window.history.replaceState(null, "", "/");
+  });
+
+  it("hides personal kill counts and kill rankings when the privacy setting is enabled", async () => {
+    disableKillCount = true;
+    mockServer();
+    renderPage("/players?name=Nosey");
+    const card = await screen.findByTestId("player-profile");
+    await vi.waitFor(() => expect(within(card).queryByText("K/D")).toBeNull());
+    expect(screen.queryByText("5 / 2")).toBeNull();
+    expect(within(card).queryByRole("columnheader", { name: "Kills" })).toBeNull();
+    expect(within(card).queryByRole("columnheader", { name: "Deaths" })).toBeNull();
+    expect(within(card).queryByText("Longest kill")).toBeNull();
   });
 
   it("lists the most active players before a search", async () => {

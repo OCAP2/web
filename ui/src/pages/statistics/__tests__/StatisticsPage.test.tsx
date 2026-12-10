@@ -3,9 +3,11 @@ import { cleanup, fireEvent, render, screen, within } from "@solidjs/testing-lib
 import { Route, Router } from "@solidjs/router";
 import type { ArchiveStatistics, MissionStatistics } from "../../../data/types";
 import { I18nProvider } from "../../../hooks/useLocale";
+import { CustomizeProvider } from "../../../hooks/useCustomize";
 import { buildStatisticsTimeline, StatisticsPage } from "../StatisticsPage";
 
 const rawUid = "76561190000000001";
+let disableKillCount = false;
 
 const archive: ArchiveStatistics = {
   recordings: 3,
@@ -82,6 +84,7 @@ function json(data: unknown, status = 200): Response {
 function mockServer({ archiveStatus = 200, missionStatus = 200, archiveData = archive }: { archiveStatus?: number; missionStatus?: number; archiveData?: ArchiveStatistics } = {}) {
   globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
     const url = new URL(String(input), "http://localhost");
+    if (url.pathname === "/api/v1/customize") return Promise.resolve(json({ enabled: false, disableKillCount }));
     if (url.pathname === "/api/v1/statistics") return Promise.resolve(json(archiveData, archiveStatus));
     if (url.pathname === "/api/v1/operations/7/statistics") return Promise.resolve(json(mission, missionStatus));
     if (url.pathname === "/api/v1/worlds") return Promise.resolve(json([{ name: "altis", displayName: "Altis Island" }]));
@@ -92,7 +95,7 @@ function mockServer({ archiveStatus = 200, missionStatus = 200, archiveData = ar
 function renderPage(path = "/statistics") {
   window.history.replaceState(null, "", path);
   return render(() => (
-    <Router root={(props) => <I18nProvider locale="en">{props.children}</I18nProvider>}>
+    <Router root={(props) => <I18nProvider locale="en"><CustomizeProvider>{props.children}</CustomizeProvider></I18nProvider>}>
       <Route path="/statistics" component={StatisticsPage} />
       <Route path="/recording/:id/:name" component={() => <div data-testid="replay-route" />} />
     </Router>
@@ -100,7 +103,7 @@ function renderPage(path = "/statistics") {
 }
 
 describe("StatisticsPage", () => {
-  beforeEach(() => mockServer());
+  beforeEach(() => { disableKillCount = false; mockServer(); });
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
@@ -137,6 +140,19 @@ describe("StatisticsPage", () => {
     expect(report.textContent).toContain("Command roles");
     expect(within(report).getByRole("status").textContent).toContain("Indexing is incomplete");
     expect(within(report).getByText("Viper · Hits 4 · Kills 3")).toBeDefined();
+  });
+
+  it("keeps aggregate mission totals and hides named personal kill counts when configured", async () => {
+    disableKillCount = true;
+    mockServer();
+    renderPage("/statistics?mission=7");
+    const report = await screen.findByTestId("mission-statistics");
+    const roster = within(report).getByRole("region", { name: "Player roster" });
+    await vi.waitFor(() => expect(within(roster).queryByRole("columnheader", { name: "Kills" })).toBeNull());
+    const summary = within(report).getByRole("region", { name: "Mission summary" });
+    expect(summary.textContent).toContain("Kills");
+    expect(within(report).queryByText("Viper · Hits 4 · Kills 3")).toBeNull();
+    expect(within(roster).queryByRole("columnheader", { name: "Deaths" })).toBeNull();
   });
 
   it("expands, pages and searches the full archive ranking", async () => {

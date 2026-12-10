@@ -137,10 +137,10 @@ func (r *RepoOperation) ArchiveStatistics(ctx context.Context) (*ArchiveStatisti
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var op archiveOperation
 		if err := rows.Scan(&op.id, &op.world, &op.date, &op.duration, &op.author, &op.statistics, &op.revision); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		result.Recordings++
@@ -155,19 +155,11 @@ func (r *RepoOperation) ArchiveStatistics(ctx context.Context) (*ArchiveStatisti
 		}
 		var indexed IndexedMissionStatistics
 		if err := json.Unmarshal([]byte(op.statistics), &indexed); err != nil {
-			rows.Close()
 			return nil, fmt.Errorf("decode statistics for operation %d: %w", op.id, err)
 		}
-		if err := mergeIndexedStatistics(weapons, assets, indexed); err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("aggregate statistics for operation %d: %w", op.id, err)
-		}
+		mergeIndexedStatistics(weapons, assets, indexed)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
 		return nil, err
 	}
 
@@ -179,6 +171,7 @@ func (r *RepoOperation) ArchiveStatistics(ctx context.Context) (*ArchiveStatisti
 	if err != nil {
 		return nil, err
 	}
+	defer playerRows.Close()
 	for playerRows.Next() {
 		var opID int64
 		var key, role, group string
@@ -186,7 +179,6 @@ func (r *RepoOperation) ArchiveStatistics(ctx context.Context) (*ArchiveStatisti
 		var combatData []byte
 		if err := playerRows.Scan(&opID, &key, &role, &group, &kills, &teamKills, &deaths,
 			&medicalSamples, &incapacitations, &combatData); err != nil {
-			playerRows.Close()
 			return nil, err
 		}
 		players[key] = struct{}{}
@@ -203,7 +195,6 @@ func (r *RepoOperation) ArchiveStatistics(ctx context.Context) (*ArchiveStatisti
 		if len(combatData) > 0 {
 			combat, err := decodePlayerCombat(combatData)
 			if err != nil {
-				playerRows.Close()
 				return nil, fmt.Errorf("decode combat stats for operation %d: %w", opID, err)
 			}
 			if combat != nil {
@@ -218,10 +209,6 @@ func (r *RepoOperation) ArchiveStatistics(ctx context.Context) (*ArchiveStatisti
 		}
 	}
 	if err := playerRows.Err(); err != nil {
-		playerRows.Close()
-		return nil, err
-	}
-	if err := playerRows.Close(); err != nil {
 		return nil, err
 	}
 	result.Players = len(players)
@@ -270,9 +257,7 @@ func (r *RepoOperation) MissionStatistics(ctx context.Context, id int64) (*Missi
 	}
 	weaponMap := map[string]*weaponAccumulator{}
 	assetMap := map[string]*assetAccumulator{}
-	if err := mergeIndexedStatistics(weaponMap, assetMap, indexed); err != nil {
-		return nil, fmt.Errorf("decode statistics for operation %d: %w", id, err)
-	}
+	mergeIndexedStatistics(weaponMap, assetMap, indexed)
 	result.Weapons = sortedStatisticsWeapons(weaponMap)
 	shooters := make(map[string][]IndexedWeaponPlayer, len(indexed.Weapons))
 	for _, weapon := range indexed.Weapons {
@@ -291,28 +276,21 @@ func (r *RepoOperation) MissionStatistics(ctx context.Context, id int64) (*Missi
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	for rows.Next() {
 		player, err := scanPlayerMission(rows)
 		if err != nil {
-			rows.Close()
 			return nil, err
 		}
 		result.Players = append(result.Players, player)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return result, nil
 }
 
-func mergeIndexedStatistics(weapons map[string]*weaponAccumulator, assets map[string]*assetAccumulator, indexed IndexedMissionStatistics) error {
+func mergeIndexedStatistics(weapons map[string]*weaponAccumulator, assets map[string]*assetAccumulator, indexed IndexedMissionStatistics) {
 	for _, weapon := range indexed.Weapons {
 		key := strings.ToLower(strings.TrimSpace(weapon.Name))
 		if key == "" {
@@ -346,7 +324,6 @@ func mergeIndexedStatistics(weapons map[string]*weaponAccumulator, assets map[st
 		}
 		acc.count += asset.Count
 	}
-	return nil
 }
 
 func addStatisticsCount(counts map[string]*countAccumulator, name string, n int) {

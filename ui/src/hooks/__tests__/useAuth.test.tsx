@@ -158,6 +158,25 @@ describe("useAuth", () => {
     dispatchEventSpy.mockRestore();
   });
 
+  it("restores a protected statistics bookmark after a prefixed Steam callback", async () => {
+    const bookmark = "/archive/statistics?mission=1&view=weapons";
+    mockConsumeAuthToken.mockReturnValue(true);
+    mockPopReturnTo.mockReturnValue(bookmark);
+    const replaceStateSpy = vi.spyOn(window.history, "replaceState");
+    Object.defineProperty(window, "location", {
+      value: { ...window.location, search: "?auth_token=jwt123", href: window.location.origin + "/archive/?auth_token=jwt123", pathname: "/archive/" },
+      writable: true,
+      configurable: true,
+    });
+
+    const { findByTestId } = renderAuth(() => {
+      expect(mockConsumeAuthToken).toHaveBeenCalledWith(new URLSearchParams("auth_token=jwt123"));
+    });
+    await findByTestId("authenticated");
+    expect(replaceStateSpy).toHaveBeenCalledWith({}, "", bookmark);
+    replaceStateSpy.mockRestore();
+  });
+
   it("reads auth_error from URL and sets authError signal", async () => {
     Object.defineProperty(window, "location", {
       value: { ...window.location, search: "?auth_error=steam_error", href: window.location.origin + "/?auth_error=steam_error", pathname: "/" },

@@ -36,11 +36,15 @@ type Event struct {
 	ObjectType string  `json:"objectType,omitempty"`
 	UnitName   string  `json:"unitName,omitempty"`
 	Side       string  `json:"side,omitempty"`
+	// SourceVehicleID retains the vehicle involved in a mounted hit or kill
+	// while SourceID continues to identify the soldier when ingestion knows it.
+	SourceVehicleID uint32 `json:"sourceVehicleId,omitempty"`
 	// PlayerUID is the Steam UID of a connected or disconnected player, when
 	// the recording has one.
 	PlayerUID string `json:"playerUid,omitempty"`
-	// Shooter ownership for projectile events in native v2 recordings. These
-	// are retained as events so shot counts can distinguish absent evidence.
+	// ProjectileHasFireLine marks a native v2 projectile already counted in
+	// its soldier's FramesFired.
+	ProjectileHasFireLine bool `json:"-"`
 }
 
 // EntityDef defines an entity's metadata

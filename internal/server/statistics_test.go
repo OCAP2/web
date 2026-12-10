@@ -1,8 +1,11 @@
 package server
 
 import (
+	"database/sql"
+	"errors"
 	"testing"
 
+	"github.com/mattn/go-sqlite3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -155,12 +158,169 @@ func floatPointer(value float64) *float64 { return &value }
 
 func TestStatisticsDistanceAveragesAreWeightedBySampleCount(t *testing.T) {
 	acc := map[string]*weaponAccumulator{}
-	require.NoError(t, mergeIndexedStatistics(acc, map[string]*assetAccumulator{}, IndexedMissionStatistics{Weapons: []IndexedWeapon{
+	mergeIndexedStatistics(acc, map[string]*assetAccumulator{}, IndexedMissionStatistics{Weapons: []IndexedWeapon{
 		{Name: "MX", HitDistanceCount: 3, HitDistanceTotal: 90},
 		{Name: "MX", HitDistanceCount: 1, HitDistanceTotal: 100},
-	}}))
+	}})
 	weapons := sortedStatisticsWeapons(acc)
 	require.Len(t, weapons, 1)
 	require.NotNil(t, weapons[0].AverageHitDistance)
 	assert.Equal(t, 47.5, *weapons[0].AverageHitDistance)
+}
+
+func TestStatisticsOrderingTieBreakersAndEmptyLabels(t *testing.T) {
+	weapons := map[string]*weaponAccumulator{
+		"z": {name: "Zulu", hits: 2},
+		"a": {name: "Alpha", hits: 2},
+		"b": {name: "Bravo", kills: 1},
+		"c": {name: "Charlie", hits: 3},
+	}
+	assert.Equal(t, []string{"Bravo", "Charlie", "Alpha", "Zulu"}, weaponNames(sortedStatisticsWeapons(weapons)))
+
+	assets := map[string]*assetAccumulator{
+		"z": {name: "Zulu", className: "B", count: 1},
+		"a": {name: "Alpha", className: "Z", count: 1},
+		"b": {name: "Alpha", className: "A", count: 1},
+	}
+	assert.Equal(t, []StatisticsAsset{
+		{Name: "Alpha", ClassName: "A", Count: 1},
+		{Name: "Alpha", ClassName: "Z", Count: 1},
+		{Name: "Zulu", ClassName: "B", Count: 1},
+	}, sortedStatisticsAssets(assets))
+
+	counts := map[string]*countAccumulator{
+		"z": {name: "Zulu", count: 1}, "a": {name: "Alpha", count: 1},
+	}
+	assert.Equal(t, []StatisticsCount{{Name: "Alpha", Count: 1}, {Name: "Zulu", Count: 1}}, sortedStatisticsCounts(counts, true))
+
+	mergedWeapons := map[string]*weaponAccumulator{}
+	mergedAssets := map[string]*assetAccumulator{}
+	mergeIndexedStatistics(mergedWeapons, mergedAssets, IndexedMissionStatistics{
+		Weapons: []IndexedWeapon{{Name: "  "}, {Name: "MX", HitDistanceCount: 0, KillDistanceCount: 0}},
+		Assets:  []StatisticsAsset{{}, {Name: "Truck"}},
+	})
+	require.Len(t, mergedWeapons, 1)
+	require.Len(t, mergedAssets, 1)
+	assert.Nil(t, sortedStatisticsWeapons(mergedWeapons)[0].AverageHitDistance)
+	assert.Nil(t, sortedStatisticsWeapons(mergedWeapons)[0].AverageKillDistance)
+}
+
+func weaponNames(weapons []StatisticsWeapon) []string {
+	names := make([]string, len(weapons))
+	for i, weapon := range weapons {
+		names[i] = weapon.Name
+	}
+	return names
+}
+
+func TestStatisticsMonthRejectsUnsupportedDates(t *testing.T) {
+	assert.Equal(t, "", statisticsMonth(""))
+	assert.Equal(t, "", statisticsMonth("not-a-date"))
+}
+
+func TestStatisticsDatabaseFailuresAreReturned(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	require.NoError(t, err)
+	repo := &RepoOperation{db: db}
+	_, err = repo.ArchiveStatistics(t.Context())
+	assert.Error(t, err, "archive query should report a missing schema")
+	_, err = repo.MissionStatistics(t.Context(), 1)
+	assert.Error(t, err, "mission query should report a missing schema")
+	require.NoError(t, db.Close())
+	_, err = repo.ArchiveStatistics(t.Context())
+	assert.Error(t, err, "archive should report a failed read transaction")
+	_, err = repo.MissionStatistics(t.Context(), 1)
+	assert.Error(t, err, "mission should report a failed read transaction")
+}
+
+func TestStatisticsReturnsPlayerQueryFailure(t *testing.T) {
+	repo := newPlayersRepo(t)
+	id := storePlayerOp(t, repo, "missing-index-table", "Mission", "Altis", "2026-02-01")
+	mustExec(t, repo.db, "DROP TABLE operation_players")
+	archive, err := repo.ArchiveStatistics(t.Context())
+	require.ErrorContains(t, err, "no such table: operation_players")
+	assert.Nil(t, archive)
+	mission, err := repo.MissionStatistics(t.Context(), id)
+	require.ErrorContains(t, err, "no such table: operation_players")
+	assert.Nil(t, mission)
+}
+
+// Keep the temporary view and its read function on the same connection as
+// the repository's queries to exercise row errors through SQLite.
+func installStatisticsReadFailure(t *testing.T, repo *RepoOperation, read func(int64) (any, error), view string) {
+	t.Helper()
+	repo.db.SetMaxOpenConns(1)
+	conn, err := repo.db.Conn(t.Context())
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.Raw(func(driverConn any) error {
+		return driverConn.(*sqlite3.SQLiteConn).RegisterFunc("stats_read", read, false)
+	}))
+	_, err = conn.ExecContext(t.Context(), view)
+	require.NoError(t, err)
+}
+
+func TestArchiveStatisticsReturnsScanAndIterationErrors(t *testing.T) {
+	for _, test := range []struct {
+		name, wantErr string
+		read          func(int64) (any, error)
+	}{
+		{name: "scan", wantErr: "converting driver.Value type float64", read: func(int64) (any, error) { return 1.5, nil }},
+		{name: "iteration", wantErr: "synthetic archive read failure", read: func(id int64) (any, error) {
+			if id == 2 {
+				return nil, errors.New("synthetic archive read failure")
+			}
+			return id, nil
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			repo := newPlayersRepo(t)
+			storePlayerOp(t, repo, "first", "First", "Altis", "2026-02-01")
+			storePlayerOp(t, repo, "second", "Second", "Altis", "2026-02-02")
+			installStatisticsReadFailure(t, repo, test.read, `CREATE TEMP VIEW operations AS
+				SELECT id, world_name, date, mission_duration, mission_author,
+					statistics_json, stats_read(id) AS player_index_revision, conversion_status
+				FROM main.operations`)
+			archive, err := repo.ArchiveStatistics(t.Context())
+			require.ErrorContains(t, err, test.wantErr)
+			assert.Nil(t, archive)
+		})
+	}
+}
+
+func TestStatisticsReturnsPlayerRowErrors(t *testing.T) {
+	for _, test := range []struct {
+		name, wantErr string
+		read          func(int64) (any, error)
+	}{
+		{name: "scan", wantErr: "converting driver.Value type float64", read: func(int64) (any, error) { return 1.5, nil }},
+		{name: "iteration", wantErr: "synthetic player read failure", read: func(kills int64) (any, error) {
+			if kills == 2 {
+				return nil, errors.New("synthetic player read failure")
+			}
+			return kills, nil
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			repo := newPlayersRepo(t)
+			id := storePlayerOp(t, repo, "mission", "Mission", "Altis", "2026-02-01")
+			require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "", false, IndexedMissionStatistics{}, []OperationPlayer{
+				{Name: "Alpha", Kills: 1}, {Name: "Bravo", Kills: 2},
+			}))
+			// Give both queries their read order without a sort which would
+			// evaluate the failing row during the initial SQLite step.
+			mustExec(t, repo.db, `CREATE INDEX stats_by_name ON operation_players(operation_id, name_key, player_key);
+				CREATE INDEX stats_by_role ON operation_players(operation_id, role, group_name, player_key)`)
+			installStatisticsReadFailure(t, repo, test.read, `CREATE TEMP VIEW operation_players AS
+				SELECT operation_id, player_key, name_key, player_uid, name, side, role, group_name,
+					stats_read(kills) AS kills, vehicle_kills, team_kills, deaths, medical_samples, incapacitations, combat_json
+				FROM main.operation_players`)
+			archive, err := repo.ArchiveStatistics(t.Context())
+			require.ErrorContains(t, err, test.wantErr)
+			assert.Nil(t, archive)
+			mission, err := repo.MissionStatistics(t.Context(), id)
+			require.ErrorContains(t, err, test.wantErr)
+			assert.Nil(t, mission)
+		})
+	}
 }

@@ -65,14 +65,14 @@ type ConversionTrigger interface {
 // never be converted. Conversion writes them as part of its own manifest read,
 // so this is only wired up when conversion is disabled.
 type StatsComputer interface {
-	ComputeStatsFor(ctx context.Context, id int64, filename string) error
+	ComputeStatsFor(ctx context.Context, op Operation) error
 }
 
 // PlayerIndexer indexes the players of one recording for player search and
 // profiles. Uploads are indexed with their stats or by conversion; this covers
 // streamed recordings, which neither touches.
 type PlayerIndexer interface {
-	IndexPlayersFor(ctx context.Context, id int64, filename string) error
+	IndexPlayersFor(ctx context.Context, op Operation) error
 }
 
 type Handler struct {
@@ -598,12 +598,11 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 		// dash for the player count. Async so a large recording does not hold the
 		// upload response open; the row is already usable without it.
 		if h.statsComputer != nil {
-			id, filename := op.ID, op.Filename
-			go func() {
-				if err := h.statsComputer.ComputeStatsFor(context.Background(), id, filename); err != nil {
-					slog.Warn("failed to compute stats after upload", "operation_id", id, "error", err)
+			go func(op Operation) {
+				if err := h.statsComputer.ComputeStatsFor(context.Background(), op); err != nil {
+					slog.Warn("failed to compute stats after upload", "operation_id", op.ID, "error", err)
 				}
-			}()
+			}(op)
 		}
 	}
 

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	pbv1 "github.com/OCAP2/web/pkg/schemas/protobuf/v1"
+	pbv2 "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -33,4 +35,11 @@ func TestJSONManifestPreservesFramesFiredPresence(t *testing.T) {
 			assert.Len(t, manifest.Entities[2].FramesFired, 1)
 		})
 	}
+}
+
+func TestProtobufFiredFramesSkipNilEntries(t *testing.T) {
+	assert.Equal(t, []FiredFrame{{FrameNum: 4, PosX: 1, PosY: 2, PosZ: 3}},
+		firedFramesV1([]*pbv1.FiredFrame{nil, {FrameNum: 4, PosX: 1, PosY: 2, PosZ: 3}}))
+	assert.Equal(t, []FiredFrame{{FrameNum: 4}},
+		firedFramesV2([]*pbv2.FiredFrame{nil, {FrameNum: 4}}))
 }
