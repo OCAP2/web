@@ -1,8 +1,14 @@
 package server
 
 import (
+	"bytes"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"testing"
 
 	"github.com/mattn/go-sqlite3"
@@ -323,4 +329,83 @@ func TestStatisticsReturnsPlayerRowErrors(t *testing.T) {
 			assert.Nil(t, mission)
 		})
 	}
+}
+
+func TestUploadRejectsNonFiniteDurationAndStatisticsToleratesBadRows(t *testing.T) {
+	s := newRedactionServer(t)
+
+	for _, raw := range []string{"+Inf", "-Inf", "NaN", "-10"} {
+		t.Run("reject "+raw, func(t *testing.T) {
+			var body bytes.Buffer
+			form := multipart.NewWriter(&body)
+			for k, v := range map[string]string{
+				"secret": redactionSecret, "filename": "bad_dur.json", "worldName": "altis",
+				"missionName": "Bad Duration", "missionDuration": raw,
+			} {
+				require.NoError(t, form.WriteField(k, v))
+			}
+			part, err := form.CreateFormFile("file", "bad_dur.json")
+			require.NoError(t, err)
+			_, err = part.Write([]byte(`{"worldName":"altis","missionName":"Bad Duration","events":[]}`))
+			require.NoError(t, err)
+			require.NoError(t, form.Close())
+
+			req := httptest.NewRequest(http.MethodPost, "/ocap/api/v1/operations/add", &body)
+			req.Header.Set("Content-Type", form.FormDataContentType())
+			rec := s.serve(req)
+			assert.Equal(t, http.StatusBadRequest, rec.Code, "duration %q must be rejected", raw)
+		})
+	}
+
+	// Simulate pre-existing rows with valid and non-finite (+Inf / negative) durations.
+	goodID := storePlayerOp(t, s.repo, "good_dur", "Good Duration", "altis", "2026-02-01")
+	require.NoError(t, s.repo.UpdateMissionDuration(t.Context(), goodID, 120))
+	badID := storePlayerOp(t, s.repo, "inf_dur", "Inf Duration", "altis", "2026-02-02")
+	mustExec(t, s.repo.db, "UPDATE operations SET mission_duration = 9e999 WHERE id = "+strconv.FormatInt(badID, 10))
+	require.NoError(t, s.repo.ReplaceOperationPlayers(t.Context(), badID, "", false, IndexedMissionStatistics{}, []OperationPlayer{
+		{Name: "Viper", Kills: 1},
+	}))
+
+	archiveRec := s.get("/ocap/api/v1/statistics", "")
+	require.Equal(t, http.StatusOK, archiveRec.Code)
+	var archive ArchiveStatistics
+	require.NoError(t, json.Unmarshal(archiveRec.Body.Bytes(), &archive))
+	assert.Equal(t, 120.0, archive.DurationSeconds)
+
+	missionRec := s.get("/ocap/api/v1/operations/"+strconv.FormatInt(badID, 10)+"/statistics", "")
+	require.Equal(t, http.StatusOK, missionRec.Code)
+	var mission MissionStatistics
+	require.NoError(t, json.Unmarshal(missionRec.Body.Bytes(), &mission))
+	assert.Equal(t, 0.0, mission.MissionDuration)
+	require.Len(t, mission.Players, 1)
+	assert.Equal(t, 0.0, mission.Players[0].MissionDuration)
+}
+
+func TestOperationsFilenameQueryIsUnambiguousForNumericFilenames(t *testing.T) {
+	s := newRedactionServer(t)
+
+	// Insert ID 73 with a different filename and ID 80 whose stored filename is "73".
+	mustExec(t, s.repo.db, `
+		INSERT INTO operations (id, world_name, mission_name, mission_duration, filename, date, tag, storage_format, conversion_status)
+		VALUES (73, 'altis', 'Operation 73', 600, 'other_op', '2026-02-01', 'TvT', 'json', 'completed'),
+		       (80, 'stratis', 'Numeric Filename', 900, '73', '2026-02-02', 'Coop', 'json', 'completed')`)
+	require.NoError(t, s.repo.ReplaceOperationPlayers(t.Context(), 80, "Author 80", false, IndexedMissionStatistics{}, []OperationPlayer{
+		{Name: "Alpha", Kills: 2},
+	}))
+
+	rec := s.get("/ocap/api/v1/operations?filename=73", "")
+	require.Equal(t, http.StatusOK, rec.Code)
+	var ops []Operation
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &ops))
+	require.Len(t, ops, 1)
+	assert.Equal(t, int64(80), ops[0].ID)
+	assert.Equal(t, "73", ops[0].Filename)
+
+	statsRec := s.get("/ocap/api/v1/operations/"+strconv.FormatInt(ops[0].ID, 10)+"/statistics", "")
+	require.Equal(t, http.StatusOK, statsRec.Code)
+	var stats MissionStatistics
+	require.NoError(t, json.Unmarshal(statsRec.Body.Bytes(), &stats))
+	assert.Equal(t, int64(80), stats.OperationID)
+	assert.Equal(t, "Author 80", stats.Author)
+	assert.True(t, stats.IndexReady)
 }

@@ -23,6 +23,7 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 	m := &Manifest{Version: p.Version, EndFrame: endFrame, ChunkSize: p.ChunkSize, CaptureDelayMs: p.CaptureDelayMs, ChunkCount: p.ChunkCount, SnapshotUnitIDs: p.SnapshotUnitIds}
 	soldierIDs := make(map[uint32]struct{}, len(p.Soldiers))
 	fireLines := make(map[nativeFireLine]int)
+	mountedHits := collectMountedProjectileHits(p.Events)
 	if p.World != nil {
 		m.WorldName = p.World.WorldName
 	}
@@ -70,7 +71,7 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 			evt.Distance = k.Distance
 			if k.ShooterIsVehicle {
 				evt.SourceVehicleID = k.ShooterVehicleId
-				evt.SourceID = mountedSourceID(k.ShooterSoldierId, k.ShooterVehicleId, soldierIDs)
+				evt.SourceID = mountedHitSourceID(e.FrameNum, k, soldierIDs, mountedHits)
 			}
 			if k.VictimIsVehicle {
 				evt.TargetID = k.VictimVehicleId
@@ -130,6 +131,78 @@ func mountedSourceID(soldierID, vehicleID uint32, soldierIDs map[uint32]struct{}
 		return soldierID
 	}
 	return vehicleID
+}
+
+type mountedProjectileHit struct {
+	frame           uint32
+	shooterSoldier  uint32
+	shooterVehicle  uint32
+	victimID        uint32
+	victimIsVehicle bool
+	weapon          string
+	magazine        string
+}
+
+// collectMountedProjectileHits indexes raw projectile hits so derived HitEvents
+// can recover a known mounted shooter whose soldier ID is zero without treating
+// every legacy zero scalar as a known actor.
+func collectMountedProjectileHits(events []*pb.Event) map[mountedProjectileHit]int {
+	hits := make(map[mountedProjectileHit]int)
+	for _, e := range events {
+		proj := e.GetProjectile()
+		if proj == nil || len(proj.Hits) == 0 {
+			continue
+		}
+		weapon := cmp.Or(proj.Muzzle, proj.Weapon)
+		for _, h := range proj.Hits {
+			victimID := h.GetSoldierId()
+			victimIsVehicle := h.GetHitVehicle()
+			if victimIsVehicle {
+				victimID = h.GetVehicleId()
+			}
+			key := mountedProjectileHit{
+				frame:           h.GetFrameNum(),
+				shooterSoldier:  proj.FirerId,
+				shooterVehicle:  proj.VehicleId,
+				victimID:        victimID,
+				victimIsVehicle: victimIsVehicle,
+				weapon:          weapon,
+				magazine:        proj.Magazine,
+			}
+			hits[key]++
+		}
+	}
+	return hits
+}
+
+func mountedHitSourceID(frame uint32, hit *pb.HitEvent, soldierIDs map[uint32]struct{}, mountedHits map[mountedProjectileHit]int) uint32 {
+	if _, exists := soldierIDs[hit.ShooterSoldierId]; exists {
+		if hit.ShooterSoldierId != 0 || consumeMountedProjectileHit(frame, hit, mountedHits) {
+			return hit.ShooterSoldierId
+		}
+	}
+	return hit.ShooterVehicleId
+}
+
+func consumeMountedProjectileHit(frame uint32, hit *pb.HitEvent, mountedHits map[mountedProjectileHit]int) bool {
+	victimID := hit.VictimSoldierId
+	if hit.VictimIsVehicle {
+		victimID = hit.VictimVehicleId
+	}
+	key := mountedProjectileHit{
+		frame:           frame,
+		shooterSoldier:  hit.ShooterSoldierId,
+		shooterVehicle:  hit.ShooterVehicleId,
+		victimID:        victimID,
+		victimIsVehicle: hit.VictimIsVehicle,
+		weapon:          hit.WeaponName,
+		magazine:        hit.WeaponMagazine,
+	}
+	if mountedHits[key] == 0 {
+		return false
+	}
+	mountedHits[key]--
+	return true
 }
 
 type nativeFireLine struct {

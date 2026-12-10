@@ -164,6 +164,51 @@ func TestGetManifestV2_MountedSourcePreservesKnownSoldierID(t *testing.T) {
 	assert.Equal(t, uint32(11), manifest.Events[0].SourceVehicleID)
 }
 
+func TestGetManifestV2_MountedZeroSoldierDistinguishesKnownFromAbsent(t *testing.T) {
+	engine := writeV2Manifest(t, t.TempDir(), "rec", &pbv2.Manifest{
+		Version:  2,
+		Soldiers: []*pbv2.SoldierDef{{Id: 0, Name: "Gunner0"}, {Id: 4, Name: "Victim"}},
+		Vehicles: []*pbv2.VehicleDef{{Id: 11, Name: "IFV"}, {Id: 12, Name: "Truck"}},
+		Events: []*pbv2.Event{
+			// Known mounted soldier 0 firing at soldier 4 and vehicle 12.
+			{FrameNum: 1, Event: &pbv2.Event_Projectile{Projectile: &pbv2.ProjectileEvent{
+				FirerId: 0, VehicleId: 11, Weapon: "Autocannon", Magazine: "HE", SimulationType: "shotBullet",
+				Trajectory: []*pbv2.TrajectoryPoint{{FrameNum: 1}, {FrameNum: 2, Position: &pbv2.Position3D{X: 10}}},
+				Hits: []*pbv2.ProjectileHit{
+					{FrameNum: 2, SoldierId: 4, HitSoldier: true, Position: &pbv2.Position3D{X: 10}},
+					{FrameNum: 3, VehicleId: 12, HitVehicle: true, Position: &pbv2.Position3D{X: 12}},
+				},
+			}}},
+			{FrameNum: 2, Event: &pbv2.Event_Hit{Hit: &pbv2.HitEvent{
+				ShooterSoldierId: 0, ShooterVehicleId: 11, ShooterIsVehicle: true,
+				VictimSoldierId: 4, WeaponName: "Autocannon", WeaponMagazine: "HE",
+			}}},
+			{FrameNum: 3, Event: &pbv2.Event_Hit{Hit: &pbv2.HitEvent{
+				ShooterSoldierId: 0, ShooterVehicleId: 11, ShooterIsVehicle: true,
+				VictimVehicleId: 12, VictimIsVehicle: true, WeaponName: "Autocannon", WeaponMagazine: "HE",
+			}}},
+			// Legacy absent shooter (zero scalar with no matching projectile): must stay vehicle 11.
+			{FrameNum: 5, Event: &pbv2.Event_Hit{Hit: &pbv2.HitEvent{
+				ShooterSoldierId: 0, ShooterVehicleId: 11, ShooterIsVehicle: true,
+				VictimSoldierId: 4, WeaponName: "Autocannon", WeaponMagazine: "HE",
+			}}},
+			{FrameNum: 6, Event: &pbv2.Event_Kill{Kill: &pbv2.KillEvent{
+				KillerSoldierId: 0, KillerVehicleId: 11, KillerIsVehicle: true, VictimSoldierId: 4,
+			}}},
+		},
+	})
+
+	manifest := getV2(t, engine, "rec")
+
+	require.Len(t, manifest.Events, 5)
+	assert.Equal(t, uint32(0), manifest.Events[1].SourceID, "derived hit from projectile with FirerId 0 credits soldier 0")
+	assert.Equal(t, uint32(11), manifest.Events[1].SourceVehicleID)
+	assert.Equal(t, uint32(0), manifest.Events[2].SourceID, "derived vehicle hit from projectile with FirerId 0 credits soldier 0")
+	assert.Equal(t, uint32(12), manifest.Events[2].TargetID)
+	assert.Equal(t, uint32(11), manifest.Events[3].SourceID, "unmatched zero shooter falls back to vehicle 11")
+	assert.Equal(t, uint32(11), manifest.Events[4].SourceID, "legacy vehicle kill with zero soldier ID falls back to vehicle 11")
+}
+
 // A frame count of zero means no frames were captured. It must not be
 // decremented, or the unsigned subtraction wraps to a huge end frame and
 // playback probes chunks that do not exist.

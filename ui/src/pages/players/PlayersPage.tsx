@@ -5,7 +5,7 @@ import { ApiClient, ApiError } from "../../data/apiClient";
 import { playerKey } from "../../data/players";
 import type { PlayerLeaderboardEntry, PlayerLeaderboardSort, PlayerMission, PlayerProfile, PlayerRef, PlayerSummary, PlayersSummary, Side } from "../../data/types";
 import { useI18n } from "../../hooks/useLocale";
-import { useCustomize } from "../../hooks/useCustomize";
+import { useCustomize, useCustomizeReady } from "../../hooks/useCustomize";
 import { SIDE_COLORS_UI, SIDE_LABELS } from "../../config/sideColors";
 import { SearchIcon } from "../../components/Icons";
 import { formatDistance } from "../recording-playback/movement";
@@ -95,7 +95,8 @@ function lastRequests(): (key: string) => () => boolean {
 export function PlayersPage(): JSX.Element {
   const { t } = useI18n();
   const customize = useCustomize();
-  const hideKillCount = () => customize().disableKillCount === true;
+  const customizeReady = useCustomizeReady();
+  const hideKillCount = () => !customizeReady() || customize().disableKillCount === true;
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
   const api = new ApiClient();
@@ -134,9 +135,8 @@ export function PlayersPage(): JSX.Element {
     return state?.status === "ready" ? state.profile : undefined;
   };
 
-  createEffect(on(hideKillCount, (hidden) => {
-    if (hidden && KILL_DERIVED_SORTS.includes(leaderboardSort())) setLeaderboardSort("missions");
-  }));
+  const effectiveLeaderboardSort = (): LeaderboardSort =>
+    hideKillCount() && KILL_DERIVED_SORTS.includes(leaderboardSort()) ? "missions" : leaderboardSort();
 
   onMount(() => {
     void api.getPlayersSummary().then(setPlayerSummary).catch(() => undefined);
@@ -154,14 +154,14 @@ export function PlayersPage(): JSX.Element {
   }));
 
   let leaderboardRequest = 0;
-  createEffect(on([query, selectedTags, leaderboardPage, leaderboardSort, leaderboardDir], () => {
+  createEffect(on([query, selectedTags, leaderboardPage, effectiveLeaderboardSort, leaderboardDir], () => {
     const request = ++leaderboardRequest;
     setLeaderboardLoading(true);
     setLeaderboardFailed(false);
     void api.getPlayerLeaderboard({
       query: query(),
       tags: selectedTags(),
-      sort: leaderboardSort(),
+      sort: effectiveLeaderboardSort(),
       dir: leaderboardDir(),
       limit: LEADERBOARD_PAGE_SIZE,
       offset: leaderboardPage() * LEADERBOARD_PAGE_SIZE,
@@ -222,7 +222,7 @@ export function PlayersPage(): JSX.Element {
 
   const sortBy = (sort: LeaderboardSort) => batch(() => {
     setLeaderboardPage(0);
-    if (leaderboardSort() === sort) {
+    if (effectiveLeaderboardSort() === sort) {
       setLeaderboardDir((direction) => direction === "asc" ? "desc" : "asc");
       return;
     }
@@ -308,7 +308,7 @@ export function PlayersPage(): JSX.Element {
             failed={leaderboardFailed()}
             tags={recordingTags()}
             selectedTags={selectedTags()}
-            sort={leaderboardSort()}
+            sort={effectiveLeaderboardSort()}
             direction={leaderboardDir()}
             onSelect={selectPlayer}
             onSort={sortBy}

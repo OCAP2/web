@@ -1417,7 +1417,8 @@ describe("ApiClient", () => {
           ...window.location,
           pathname: "/recording/7/mission",
           search: "?t=100",
-          get href() { return "http://localhost/recording/7/mission?t=100"; },
+          hash: "#mission-weapons-title",
+          get href() { return "http://localhost/recording/7/mission?t=100#mission-weapons-title"; },
           set href(v: string) { hrefSetter(v); },
         },
         writable: true,
@@ -1427,7 +1428,7 @@ describe("ApiClient", () => {
       const client = new ApiClient("/aar/");
       await expect(client.getRecordingData("test")).rejects.toMatchObject({ status: 401 });
 
-      expect(sessionStorage.getItem("ocap_return_to")).toBe("/recording/7/mission?t=100");
+      expect(sessionStorage.getItem("ocap_return_to")).toBe("/recording/7/mission?t=100#mission-weapons-title");
       expect(hrefSetter).toHaveBeenCalledWith("/");
     });
 

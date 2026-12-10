@@ -144,6 +144,12 @@ func entityDefFromJSON(em map[string]interface{}) EntityDef {
 	return def
 }
 
+// HasJSONSource reports whether a regular-file JSON copy (.json.gz or .json)
+// exists for filename.
+func (e *JSONEngine) HasJSONSource(filename string) bool {
+	return len(e.jsonPaths(filename)) > 0
+}
+
 // jsonPaths returns existing regular-file JSON candidates for filename,
 // gzipped first and plain second. Directories (such as a separate recording
 // keyed "<filename>.json") are ignored.

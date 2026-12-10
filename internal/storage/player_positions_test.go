@@ -259,7 +259,7 @@ func TestReadPlayerPositionSamplesFromProtobufV1(t *testing.T) {
 	frames := append(v1MovementFrames(1), &pbv1.Frame{
 		FrameNum: 15, Entities: []*pbv1.EntityState{{EntityId: 1, IsPlayer: true, PosX: 9}, {EntityId: 99}},
 	})
-	writeMovementProtobuf(t, filepath.Join(dir, "recording"), manifest, &pbv1.Chunk{Frames: frames})
+	writeMovementProtobuf(t, filepath.Join(dir, "recording"), manifest, &pbv1.Chunk{Index: 0, StartFrame: 0, FrameCount: 11, Frames: frames})
 	storageManifest, err := NewProtobufEngine(dir).GetManifest(context.Background(), "recording")
 	require.NoError(t, err)
 
@@ -325,22 +325,190 @@ func TestReadPlayerPositionSamplesOmitsIncompleteChunkData(t *testing.T) {
 }
 
 func TestMovementTotalsCountsOverlappingRespawnSlotsOnce(t *testing.T) {
-	manifest := &Manifest{EndFrame: 10, CaptureDelayMs: 1000,
-		Entities: []EntityDef{
-			{ID: 1, Type: "unit", StartFrame: 0},
-			{ID: 2, Type: "unit", StartFrame: 3},
-		}}
+	// Test through the real JSON reader: slot 1 starts at frame 0 (sampled at
+	// 0, 5, 10) and replacement slot 2 starts at frame 3 (sampled at 3, 8,
+	// moving 5 m). Interleaving samples must not erase slot 2's 5 m segment.
+	dir := t.TempDir()
+	slot1 := make([]any, 11)
+	for f := 0; f <= 10; f++ {
+		slot1[f] = []any{[]any{float64(f * 20), 0.0, 0.0}, 0, 1, 0, "Walker", 1}
+	}
+	slot2 := make([]any, 8)
+	for f := 0; f < 8; f++ {
+		slot2[f] = []any{[]any{float64(f), 0.0, 0.0}, 0, 1, 0, "Walker", 1}
+	}
+	recording := map[string]any{
+		"worldName": "altis", "missionName": "Respawn Overlap", "endFrame": 10, "captureDelay": 1,
+		"entities": []any{
+			map[string]any{"id": 1, "type": "unit", "name": "Walker", "side": "WEST", "isPlayer": 1, "startFrameNum": 0, "positions": slot1},
+			map[string]any{"id": 2, "type": "unit", "name": "Walker", "side": "WEST", "isPlayer": 1, "startFrameNum": 3, "positions": slot2},
+		},
+	}
+	data, err := json.Marshal(recording)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "overlap.json"), data, 0o600))
+	engine := NewJSONEngine(dir)
+	manifest, err := engine.StreamManifest(t.Context(), "overlap")
+	require.NoError(t, err)
+
+	stats, err := engine.ReadPlayerPositionSamples(t.Context(), "overlap", manifest, map[uint32]string{1: "uid:1", 2: "uid:1"})
+	require.NoError(t, err)
+	assert.True(t, stats["uid:1"].HasDistance)
+	assert.Equal(t, 5.0, stats["uid:1"].DistanceTraveledMeters)
+
+	// Earlier non-overlapping movement before respawn is preserved, and equal-start
+	// slots tie-break deterministically by lower entity ID.
+	m2 := &Manifest{EndFrame: 15, CaptureDelayMs: 1000, Entities: []EntityDef{
+		{ID: 1, Type: "unit", StartFrame: 0},
+		{ID: 2, Type: "unit", StartFrame: 0},
+		{ID: 3, Type: "unit", StartFrame: 8},
+	}}
 	positions := []PlayerPosition{
 		{EntityID: 1, Frame: 0, StartFrame: 0, X: 0},
-		{EntityID: 1, Frame: 5, StartFrame: 0, X: 100},
-		{EntityID: 2, Frame: 5, StartFrame: 3, X: 5},
-		{EntityID: 1, Frame: 10, StartFrame: 0, X: 200},
-		{EntityID: 2, Frame: 10, StartFrame: 3, X: 10},
+		{EntityID: 1, Frame: 5, StartFrame: 0, X: 10},
+		{EntityID: 1, Frame: 10, StartFrame: 0, X: 110},
+		{EntityID: 2, Frame: 0, StartFrame: 0, X: 0},
+		{EntityID: 2, Frame: 5, StartFrame: 0, X: 30}, // loses to entity 1 (same start, higher ID)
+		{EntityID: 3, Frame: 8, StartFrame: 8, X: 0},
+		{EntityID: 3, Frame: 13, StartFrame: 8, X: 5},
 	}
+	assert.Equal(t, map[string]float64{"uid:1": 15}, movementTotals(m2, map[uint32]string{1: "uid:1", 2: "uid:1", 3: "uid:1"}, positions))
+}
 
-	distance := movementTotals(manifest, map[uint32]string{1: "uid:1", 2: "uid:1"}, positions)
+func TestReadPlayerPositionSamplesRejectsTruncatedAndMismatchedChunks(t *testing.T) {
+	for _, version := range []uint32{1, 2} {
+		t.Run("v"+string(rune('0'+version)), func(t *testing.T) {
+			manifest := &Manifest{
+				Version: version, EndFrame: 10, ChunkSize: 11, ChunkCount: 1, CaptureDelayMs: 1000,
+				Entities: []EntityDef{{ID: 1, Type: "unit", IsPlayer: true, StartFrame: 0, EndFrame: 10}},
+			}
+			cases := []struct {
+				name  string
+				bytes []byte
+			}{
+				{name: "zero-byte chunk", bytes: []byte{}},
+				{name: "wrong index", bytes: mustMarshalChunk(t, version, 1, 0, 11)},
+				{name: "wrong start frame", bytes: mustMarshalChunk(t, version, 0, 5, 11)},
+				{name: "truncated frame count", bytes: mustMarshalChunk(t, version, 0, 0, 5)},
+				{name: "oversized frame count", bytes: mustMarshalChunk(t, version, 0, 0, 20)},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					dir := t.TempDir()
+					chunkPath := filepath.Join(dir, "rec", "chunks", "0000.pb")
+					require.NoError(t, os.MkdirAll(filepath.Dir(chunkPath), 0o700))
+					require.NoError(t, os.WriteFile(chunkPath, tc.bytes, 0o600))
+					_, err := NewProtobufEngine(dir).ReadPlayerPositionSamples(t.Context(), "rec", manifest, map[uint32]string{1: "uid:1"})
+					require.ErrorIs(t, err, ErrIncompletePlayerPositionData)
+				})
+			}
+		})
+	}
+}
 
-	assert.Equal(t, map[string]float64{"uid:1": 5}, distance)
+func TestReadPlayerTelemetryCollectsEventFrameSidesAcrossFormats(t *testing.T) {
+	t.Run("JSON without player movement still collects combat event sides", func(t *testing.T) {
+		dir := t.TempDir()
+		data := []byte(`{
+			"worldName":"altis", "missionName":"SideSwitch", "endFrame":5, "captureDelay":1,
+			"entities":[
+				{"id":1,"type":"unit","name":"Switcher","side":"WEST","isPlayer":0,"startFrameNum":0,"positions":[
+					[[0,0],0,1,0,"Switcher",0,0,"Alpha","WEST"],
+					[[1,0],0,1,0,"Switcher",0,0,"Alpha","EAST"],
+					[[2,0],0,1,0,"Switcher",0,0,"Alpha","EAST"]
+				]},
+				{"id":2,"type":"unit","name":"Target","side":"WEST","isPlayer":0,"startFrameNum":0,"positions":[
+					[[5,0],0,1,0,"Target",0,0,"Bravo","WEST"],
+					[[5,0],0,1,0,"Target",0,0,"Bravo","WEST"],
+					[[5,0],0,1,0,"Target",0,0,"Bravo","WEST"]
+				]},
+				{"id":99,"type":"unit","name":"Bystander","side":"CIV","isPlayer":0,"startFrameNum":0,"positions":[]}
+			],
+			"events":[[0,"connected","Switcher"],[2,"hit",2,[1,"MX"],5],[2,"killed",2,[1,"MX"],5]]
+		}`)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "switch.json"), data, 0o600))
+		engine := NewJSONEngine(dir)
+		emptyJSON, err := engine.ReadPlayerTelemetry(t.Context(), "switch", nil, nil)
+		require.NoError(t, err)
+		assert.Empty(t, emptyJSON.Movement)
+		manifest, err := engine.StreamManifest(t.Context(), "switch")
+		require.NoError(t, err)
+		telemetry, err := engine.ReadPlayerTelemetry(t.Context(), "switch", manifest, nil)
+		require.NoError(t, err)
+		assert.Equal(t, "EAST", telemetry.EventSides[2][1])
+		assert.Equal(t, "WEST", telemetry.EventSides[2][2])
+	})
+
+	t.Run("Protobuf v1 and v2 collect combat event sides without player movement", func(t *testing.T) {
+		dir := t.TempDir()
+		v1Manifest := &pbv1.Manifest{
+			Version: 1, EndFrame: 2, ChunkSize: 3, ChunkCount: 1, CaptureDelayMs: 1000,
+			Entities: []*pbv1.EntityDef{
+				{Id: 1, Type: pbv1.EntityType_ENTITY_TYPE_UNIT, Name: "Switcher", Side: pbv1.Side_SIDE_WEST, StartFrame: 0, EndFrame: 2},
+				{Id: 2, Type: pbv1.EntityType_ENTITY_TYPE_UNIT, Name: "Target", Side: pbv1.Side_SIDE_WEST, StartFrame: 0, EndFrame: 2},
+			},
+			Events: []*pbv1.Event{{FrameNum: 2, Type: "killed", SourceId: 1, TargetId: 2, Weapon: "MX"}},
+		}
+		v1Chunk := &pbv1.Chunk{Index: 0, StartFrame: 0, FrameCount: 3, Frames: []*pbv1.Frame{
+			{FrameNum: 2, Entities: []*pbv1.EntityState{{EntityId: 1, Side: "EAST"}, {EntityId: 2, Side: "WEST"}}},
+		}}
+		writeMovementProtobuf(t, filepath.Join(dir, "v1"), v1Manifest, v1Chunk)
+		engine := NewProtobufEngine(dir)
+		m1, err := engine.GetManifest(t.Context(), "v1")
+		require.NoError(t, err)
+		t1, err := engine.ReadPlayerTelemetry(t.Context(), "v1", m1, nil)
+		require.NoError(t, err)
+		assert.Equal(t, "EAST", t1.EventSides[2][1])
+		assert.Equal(t, "WEST", t1.EventSides[2][2])
+
+		v2Dir := filepath.Join(dir, "v2")
+		require.NoError(t, os.MkdirAll(filepath.Join(v2Dir, "chunks"), 0o700))
+		v2Manifest, err := proto.Marshal(&pbv2.Manifest{
+			Version: 2, FrameCount: 3, ChunkSize: 10, ChunkCount: 1, CaptureDelayMs: 1000,
+			Soldiers: []*pbv2.SoldierDef{
+				{Id: 1, Name: "Switcher", Side: pbv2.Side_SIDE_WEST, StartFrame: 0, EndFrame: 2},
+				{Id: 2, Name: "Target", Side: pbv2.Side_SIDE_WEST, StartFrame: 0, EndFrame: 2},
+			},
+			Events: []*pbv2.Event{
+				{FrameNum: 2, Event: &pbv2.Event_Kill{Kill: &pbv2.KillEvent{KillerSoldierId: 1, VictimSoldierId: 2, WeaponName: "MX"}}},
+				{FrameNum: 9, Event: &pbv2.Event_Hit{Hit: &pbv2.HitEvent{ShooterSoldierId: 1, VictimSoldierId: 2}}}, // out of bounds frame ignored
+			},
+		})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(v2Dir, "manifest.pb"), v2Manifest, 0o600))
+		v2Chunk, err := proto.Marshal(&pbv2.Chunk{Index: 0, StartFrame: 0, FrameCount: 10, Frames: []*pbv2.Frame{
+			{FrameNum: 1, Soldiers: []*pbv2.SoldierState{{Id: 1, Side: "EAST"}, {Id: 2, Side: "WEST"}}},
+		}})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(v2Dir, "chunks", "0000.pb"), v2Chunk, 0o600))
+		m2, err := engine.GetManifest(t.Context(), "v2")
+		require.NoError(t, err)
+		t2, err := engine.ReadPlayerTelemetry(t.Context(), "v2", m2, nil)
+		require.NoError(t, err)
+		assert.Equal(t, "EAST", t2.EventSides[2][1], "sparse v2 side switch at frame 1 carries forward to frame 2")
+		assert.Equal(t, "WEST", t2.EventSides[2][2])
+
+		// Empty telemetry shortcut when neither movement nor combat events exist.
+		emptyTelemetry, err := engine.ReadPlayerTelemetry(t.Context(), "v2", &Manifest{EndFrame: 2}, nil)
+		require.NoError(t, err)
+		assert.Empty(t, emptyTelemetry.Movement)
+		assert.Empty(t, emptyTelemetry.EventSides)
+	})
+}
+
+func mustMarshalChunk(t *testing.T, version, index, start, frameCount uint32) []byte {
+	t.Helper()
+	var (
+		data []byte
+		err  error
+	)
+	if version >= 2 {
+		data, err = proto.Marshal(&pbv2.Chunk{Index: index, StartFrame: start, FrameCount: frameCount})
+	} else {
+		data, err = proto.Marshal(&pbv1.Chunk{Index: index, StartFrame: start, FrameCount: frameCount})
+	}
+	require.NoError(t, err)
+	return data
 }
 
 func jsonPositions(start, end uint32) []any {

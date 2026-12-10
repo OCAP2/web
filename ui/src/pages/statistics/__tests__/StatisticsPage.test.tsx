@@ -155,6 +155,51 @@ describe("StatisticsPage", () => {
     expect(within(roster).queryByRole("columnheader", { name: "Deaths" })).toBeNull();
   });
 
+  it("hides personal kill counts while /customize is delayed and when it fails", async () => {
+    let resolveCustomize!: (response: Response) => void;
+    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname === "/api/v1/customize") {
+        return new Promise<Response>((resolve) => { resolveCustomize = resolve; });
+      }
+      if (url.pathname === "/api/v1/operations/7/statistics") return Promise.resolve(json(mission));
+      if (url.pathname === "/api/v1/worlds") return Promise.resolve(json([{ name: "altis", displayName: "Altis Island" }]));
+      return Promise.resolve(json({}, 404));
+    });
+
+    renderPage("/statistics?mission=7");
+    const report = await screen.findByTestId("mission-statistics");
+    const roster = within(report).getByRole("region", { name: "Player roster" });
+
+    // Before /customize resolves, named personal kill counts must stay hidden.
+    expect(within(report).queryByText("Viper · Hits 4 · Kills 3")).toBeNull();
+    expect(within(roster).queryByRole("columnheader", { name: "Kills" })).toBeNull();
+    expect(within(roster).queryByRole("columnheader", { name: "Deaths" })).toBeNull();
+
+    // Resolving with disableKillCount: true keeps them hidden.
+    resolveCustomize(json({ enabled: false, disableKillCount: true }));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(within(report).queryByText("Viper · Hits 4 · Kills 3")).toBeNull();
+    expect(within(roster).queryByRole("columnheader", { name: "Kills" })).toBeNull();
+
+    // If /customize fails, personal kill counts stay hidden.
+    cleanup();
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname === "/api/v1/customize") return Promise.reject(new Error("customize unavailable"));
+      if (url.pathname === "/api/v1/operations/7/statistics") return Promise.resolve(json(mission));
+      if (url.pathname === "/api/v1/worlds") return Promise.resolve(json([]));
+      return Promise.resolve(json({}, 404));
+    });
+    renderPage("/statistics?mission=7");
+    const failedReport = await screen.findByTestId("mission-statistics");
+    await vi.waitFor(() => expect(errSpy).toHaveBeenCalled());
+    expect(within(failedReport).queryByText("Viper · Hits 4 · Kills 3")).toBeNull();
+    const failedRoster = within(failedReport).getByRole("region", { name: "Player roster" });
+    expect(within(failedRoster).queryByRole("columnheader", { name: "Kills" })).toBeNull();
+  });
+
   it("expands, pages and searches the full archive ranking", async () => {
     mockServer({
       archiveData: {

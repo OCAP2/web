@@ -391,6 +391,7 @@ func scanPlayerMission(row interface{ Scan(...any) error }) (PlayerMission, erro
 	if err != nil {
 		return m, err
 	}
+	m.MissionDuration = finiteDuration(m.MissionDuration)
 	if medical.Samples > 0 {
 		m.Medical = &medical
 	}

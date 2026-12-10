@@ -38,6 +38,17 @@ type PlayerPositionStatistics struct {
 	HasPlayerControlStates bool
 }
 
+// EventSides maps frame -> entityID -> recorded side for units involved in
+// hit or killed events. Missing entries fall back to the unit's spawn side.
+type EventSides map[uint32]map[uint32]string
+
+// PlayerTelemetry holds player movement/control statistics and event-frame unit
+// sides sampled together in a single streaming pass over the recording.
+type PlayerTelemetry struct {
+	Movement   map[string]PlayerPositionStatistics
+	EventSides EventSides
+}
+
 // ReadPlayerPositionSamples reads only the roughly five-second position samples
 // for player entity IDs in entityOwners. Missing or incomplete chunk data yields
 // no movement totals. JSON is streamed entity by entity.
@@ -45,14 +56,31 @@ func (e *JSONEngine) ReadPlayerPositionSamples(ctx context.Context, filename str
 	if !movementSamplingAvailable(manifest, entityOwners) {
 		return map[string]PlayerPositionStatistics{}, nil
 	}
+	telemetry, err := e.ReadPlayerTelemetry(ctx, filename, manifest, entityOwners)
+	if err != nil {
+		return nil, err
+	}
+	return telemetry.Movement, nil
+}
+
+// ReadPlayerTelemetry streams a JSON recording once to collect player movement,
+// active control frames, and event-frame unit sides for hit and killed events.
+func (e *JSONEngine) ReadPlayerTelemetry(ctx context.Context, filename string, manifest *Manifest, entityOwners map[uint32]string) (PlayerTelemetry, error) {
+	wantMovement := movementSamplingAvailable(manifest, entityOwners)
+	wantedByEntity, _ := wantedCombatSides(manifest)
+	if !wantMovement && len(wantedByEntity) == 0 {
+		return PlayerTelemetry{Movement: map[string]PlayerPositionStatistics{}}, nil
+	}
 	positions := make([]PlayerPosition, 0)
 	activeFrames := make(map[string]map[uint32]struct{})
 	hasPlayerStates := make(map[string]bool)
+	eventSides := make(EventSides)
 	var firstErr error
 	for _, path := range e.jsonPaths(filename) {
 		positions = positions[:0]
 		clear(activeFrames)
 		clear(hasPlayerStates)
+		clear(eventSides)
 		reader, err := OpenStreamingJSONReader(path)
 		if err != nil {
 			if firstErr == nil {
@@ -66,9 +94,13 @@ func (e *JSONEngine) ReadPlayerPositionSamples(ctx context.Context, filename str
 				if err := ctx.Err(); err != nil {
 					return err
 				}
+				if getString(entity, "type") != "unit" {
+					return nil
+				}
 				id := getUint32(entity, "id")
-				owner, ok := entityOwners[id]
-				if !ok || getString(entity, "type") != "unit" {
+				owner, isOwned := entityOwners[id]
+				wantedFrames := wantedByEntity[id]
+				if (!wantMovement || !isOwned) && len(wantedFrames) == 0 {
 					return nil
 				}
 				start := getUint32(entity, "startFrameNum")
@@ -78,6 +110,12 @@ func (e *JSONEngine) ReadPlayerPositionSamples(ctx context.Context, filename str
 				}
 				return parser.visitEntityPositions(raw, start, "unit", func(pos EntityPosition) error {
 					if pos.FrameNum < start || pos.FrameNum > manifest.EndFrame {
+						return nil
+					}
+					if _, wantSide := wantedFrames[pos.FrameNum]; wantSide && pos.Side != "" {
+						recordEventSide(eventSides, pos.FrameNum, id, pos.Side)
+					}
+					if !wantMovement || !isOwned {
 						return nil
 					}
 					if pos.HasPlayerFlag {
@@ -102,63 +140,95 @@ func (e *JSONEngine) ReadPlayerPositionSamples(ctx context.Context, filename str
 			err = closeErr
 		}
 		if err == nil {
-			return movementStatistics(manifest, entityOwners, positions, activeFrames, hasPlayerStates), nil
+			movement := map[string]PlayerPositionStatistics{}
+			if wantMovement {
+				movement = movementStatistics(manifest, entityOwners, positions, activeFrames, hasPlayerStates)
+			}
+			return PlayerTelemetry{Movement: movement, EventSides: eventSides}, nil
 		}
 		if firstErr == nil {
 			firstErr = err
 		}
 	}
 	if firstErr != nil {
-		return nil, firstErr
+		return PlayerTelemetry{}, firstErr
 	}
-	return map[string]PlayerPositionStatistics{}, nil
+	return PlayerTelemetry{Movement: map[string]PlayerPositionStatistics{}}, nil
 }
 
 // ReadPlayerPositionSamples reads player states one protobuf chunk at a time.
 // The raw chunk is authoritative, and every declared chunk must be readable
 // before movement totals are reported.
 func (e *ProtobufEngine) ReadPlayerPositionSamples(ctx context.Context, filename string, manifest *Manifest, entityOwners map[uint32]string) (map[string]PlayerPositionStatistics, error) {
-	if !movementSamplingAvailable(manifest, entityOwners) || manifest.ChunkCount == 0 {
-		if movementSamplingAvailable(manifest, entityOwners) && manifest.ChunkCount == 0 {
-			return nil, ErrIncompletePlayerPositionData
-		}
+	if !movementSamplingAvailable(manifest, entityOwners) {
 		return map[string]PlayerPositionStatistics{}, nil
+	}
+	telemetry, err := e.ReadPlayerTelemetry(ctx, filename, manifest, entityOwners)
+	if err != nil {
+		return nil, err
+	}
+	return telemetry.Movement, nil
+}
+
+// ReadPlayerTelemetry reads protobuf chunks once to collect player movement,
+// active control frames, and event-frame unit sides for hit and killed events.
+// Every declared chunk is validated for identity and frame range before results
+// are returned.
+func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename string, manifest *Manifest, entityOwners map[uint32]string) (PlayerTelemetry, error) {
+	wantMovement := movementSamplingAvailable(manifest, entityOwners)
+	wantedByEntity, wantedByFrame := wantedCombatSides(manifest)
+	if !wantMovement && len(wantedByEntity) == 0 {
+		return PlayerTelemetry{Movement: map[string]PlayerPositionStatistics{}}, nil
+	}
+	if manifest.ChunkCount == 0 {
+		return PlayerTelemetry{}, ErrIncompletePlayerPositionData
 	}
 	positions := make([]PlayerPosition, 0)
 	activeFrames := make(map[string]map[uint32]struct{})
 	hasPlayerStates := make(map[string]bool)
+	eventSides := make(EventSides)
 	v2States := make(map[uint32]*pbv2.SoldierState)
 	units := playerMovementUnits(manifest, entityOwners)
+	trackedUnits := trackedTelemetryUnits(manifest, units, wantedByEntity)
 	chunksDir := filepath.Join(e.dataDir, filename, "chunks")
 	for index := uint32(0); index < manifest.ChunkCount; index++ {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return PlayerTelemetry{}, err
 		}
 		path := filepath.Join(chunksDir, fmt.Sprintf("%04d.pb", index))
 		data, err := readMovementChunk(path)
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil, fmt.Errorf("movement chunk %d: %w", index, ErrIncompletePlayerPositionData)
+			return PlayerTelemetry{}, fmt.Errorf("movement chunk %d: %w", index, ErrIncompletePlayerPositionData)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("read movement chunk %d: %w", index, err)
+			return PlayerTelemetry{}, fmt.Errorf("read movement chunk %d: %w", index, err)
 		}
 		if manifest.Version >= 2 {
 			var chunk pbv2.Chunk
 			if err := proto.Unmarshal(data, &chunk); err != nil {
-				return nil, fmt.Errorf("decode movement chunk %d: %w", index, err)
+				return PlayerTelemetry{}, fmt.Errorf("decode movement chunk %d: %w", index, err)
 			}
-			positions = collectV2MovementSamples(&chunk, manifest, units, entityOwners, v2States, positions, activeFrames, hasPlayerStates)
+			if err := validateMovementChunk(index, data, chunk.Index, chunk.StartFrame, chunk.FrameCount, manifest); err != nil {
+				return PlayerTelemetry{}, err
+			}
+			positions = collectV2TelemetrySamples(&chunk, manifest, units, trackedUnits, entityOwners, wantedByFrame, v2States, positions, activeFrames, hasPlayerStates, eventSides)
 			continue
 		}
 		var chunk pbv1.Chunk
 		if err := proto.Unmarshal(data, &chunk); err != nil {
-			return nil, fmt.Errorf("decode movement chunk %d: %w", index, err)
+			return PlayerTelemetry{}, fmt.Errorf("decode movement chunk %d: %w", index, err)
+		}
+		if err := validateMovementChunk(index, data, chunk.Index, chunk.StartFrame, chunk.FrameCount, manifest); err != nil {
+			return PlayerTelemetry{}, err
 		}
 		for _, frame := range chunk.Frames {
 			for _, state := range frame.Entities {
+				if _, wantSide := wantedByEntity[state.EntityId][frame.FrameNum]; wantSide && state.Side != "" {
+					recordEventSide(eventSides, frame.FrameNum, state.EntityId, state.Side)
+				}
 				unit, ok := units[state.EntityId]
 				owner := entityOwners[state.EntityId]
-				if !ok || frame.FrameNum < unit.StartFrame || frame.FrameNum > unit.EndFrame {
+				if !wantMovement || !ok || frame.FrameNum < unit.StartFrame || frame.FrameNum > unit.EndFrame {
 					continue
 				}
 				if state.IsPlayer {
@@ -174,17 +244,40 @@ func (e *ProtobufEngine) ReadPlayerPositionSamples(ctx context.Context, filename
 			}
 		}
 	}
-	return movementStatistics(manifest, entityOwners, positions, activeFrames, hasPlayerStates), nil
+	movement := map[string]PlayerPositionStatistics{}
+	if wantMovement {
+		movement = movementStatistics(manifest, entityOwners, positions, activeFrames, hasPlayerStates)
+	}
+	return PlayerTelemetry{Movement: movement, EventSides: eventSides}, nil
 }
 
-// collectV2MovementSamples expands the state changes in a native v2 chunk
+func validateMovementChunk(index uint32, data []byte, chunkIndex, startFrame, frameCount uint32, manifest *Manifest) error {
+	if len(data) == 0 || chunkIndex != index || frameCount == 0 {
+		return fmt.Errorf("movement chunk %d: %w", index, ErrIncompletePlayerPositionData)
+	}
+	if manifest.ChunkSize > 0 {
+		expectedStart := uint64(index) * uint64(manifest.ChunkSize)
+		totalFrames := uint64(manifest.EndFrame) + 1
+		expectedFrames := uint64(manifest.ChunkSize)
+		if expectedStart < totalFrames && totalFrames-expectedStart < expectedFrames {
+			expectedFrames = totalFrames - expectedStart
+		}
+		if uint64(startFrame) != expectedStart || uint64(frameCount) < expectedFrames || uint64(frameCount) > uint64(manifest.ChunkSize) {
+			return fmt.Errorf("movement chunk %d: %w", index, ErrIncompletePlayerPositionData)
+		}
+	}
+	return nil
+}
+
+// collectV2TelemetrySamples expands the state changes in a native v2 chunk
 // across its timeline. Chunks contain sparse updates and a seed at each
 // boundary, so the latest soldier state applies until the next update.
-func collectV2MovementSamples(chunk *pbv2.Chunk, manifest *Manifest, units map[uint32]EntityDef, entityOwners map[uint32]string, states map[uint32]*pbv2.SoldierState, positions []PlayerPosition, activeFrames map[string]map[uint32]struct{}, hasPlayerStates map[string]bool) []PlayerPosition {
+func collectV2TelemetrySamples(chunk *pbv2.Chunk, manifest *Manifest, units, trackedUnits map[uint32]EntityDef, entityOwners map[uint32]string, wantedByFrame map[uint32]map[uint32]struct{}, states map[uint32]*pbv2.SoldierState, positions []PlayerPosition, activeFrames map[string]map[uint32]struct{}, hasPlayerStates map[string]bool, eventSides EventSides) []PlayerPosition {
 	updates := make(map[uint32][]*pbv2.SoldierState)
 	for _, frame := range chunk.Frames {
 		updates[frame.FrameNum] = append(updates[frame.FrameNum], frame.Soldiers...)
 	}
+	wantMovement := movementSamplingAvailable(manifest, entityOwners)
 	end := uint64(chunk.StartFrame) + uint64(chunk.FrameCount)
 	if end > uint64(manifest.EndFrame)+1 {
 		end = uint64(manifest.EndFrame) + 1
@@ -192,13 +285,21 @@ func collectV2MovementSamples(chunk *pbv2.Chunk, manifest *Manifest, units map[u
 	for frame := uint64(chunk.StartFrame); frame < end; frame++ {
 		frameNum := uint32(frame)
 		for _, state := range updates[frameNum] {
-			if _, ok := units[state.Id]; ok {
+			if _, ok := trackedUnits[state.Id]; ok {
 				states[state.Id] = state
 			}
 		}
+		for id := range wantedByFrame[frameNum] {
+			if state := states[id]; state != nil && state.Side != "" {
+				recordEventSide(eventSides, frameNum, id, state.Side)
+			}
+		}
+		if !wantMovement {
+			continue
+		}
 		for id, state := range states {
-			unit := units[id]
-			if frameNum < unit.StartFrame || frameNum > unit.EndFrame {
+			unit, ok := units[id]
+			if !ok || frameNum < unit.StartFrame || frameNum > unit.EndFrame {
 				continue
 			}
 			owner := entityOwners[id]
@@ -215,6 +316,66 @@ func collectV2MovementSamples(chunk *pbv2.Chunk, manifest *Manifest, units map[u
 		}
 	}
 	return positions
+}
+
+func wantedCombatSides(manifest *Manifest) (map[uint32]map[uint32]struct{}, map[uint32]map[uint32]struct{}) {
+	byEntity := make(map[uint32]map[uint32]struct{})
+	byFrame := make(map[uint32]map[uint32]struct{})
+	if manifest == nil {
+		return byEntity, byFrame
+	}
+	units := make(map[uint32]EntityDef, len(manifest.Entities))
+	for _, entity := range manifest.Entities {
+		if entity.Type == "unit" {
+			entity.EndFrame = min(entity.EndFrame, manifest.EndFrame)
+			units[entity.ID] = entity
+		}
+	}
+	for _, event := range manifest.Events {
+		if event.Type != "hit" && event.Type != "killed" {
+			continue
+		}
+		for _, id := range []uint32{event.SourceID, event.TargetID} {
+			unit, ok := units[id]
+			if !ok || event.FrameNum < unit.StartFrame || event.FrameNum > unit.EndFrame {
+				continue
+			}
+			if byEntity[id] == nil {
+				byEntity[id] = make(map[uint32]struct{})
+			}
+			byEntity[id][event.FrameNum] = struct{}{}
+			if byFrame[event.FrameNum] == nil {
+				byFrame[event.FrameNum] = make(map[uint32]struct{})
+			}
+			byFrame[event.FrameNum][id] = struct{}{}
+		}
+	}
+	return byEntity, byFrame
+}
+
+func trackedTelemetryUnits(manifest *Manifest, playerUnits map[uint32]EntityDef, wantedByEntity map[uint32]map[uint32]struct{}) map[uint32]EntityDef {
+	tracked := make(map[uint32]EntityDef, len(playerUnits)+len(wantedByEntity))
+	for id, unit := range playerUnits {
+		tracked[id] = unit
+	}
+	for _, entity := range manifest.Entities {
+		if entity.Type == "unit" {
+			if _, ok := wantedByEntity[entity.ID]; ok {
+				entity.EndFrame = min(entity.EndFrame, manifest.EndFrame)
+				tracked[entity.ID] = entity
+			}
+		}
+	}
+	return tracked
+}
+
+func recordEventSide(sides EventSides, frame, entityID uint32, side string) {
+	atFrame := sides[frame]
+	if atFrame == nil {
+		atFrame = make(map[uint32]string)
+		sides[frame] = atFrame
+	}
+	atFrame[entityID] = side
 }
 
 func playerMovementUnits(manifest *Manifest, entityOwners map[uint32]string) map[uint32]EntityDef {
@@ -276,56 +437,90 @@ func calculateMovementTotals(manifest *Manifest, entityOwners map[uint32]string,
 	}
 
 	type point struct {
-		frame    uint32
+		frame uint32
+		start uint32
+		x, y  float64
+	}
+	type segment struct {
+		from, to uint32
 		start    uint32
 		entityID uint32
-		x, y     float64
+		distance float64
 	}
-	byPlayer := make(map[string]map[uint32]point)
+
+	byPlayerUnit := make(map[string]map[uint32]map[uint32]point)
 	for _, position := range positions {
 		owner := owners[position.EntityID]
 		if owner == "" {
 			continue
 		}
-		points := byPlayer[owner]
+		units := byPlayerUnit[owner]
+		if units == nil {
+			units = make(map[uint32]map[uint32]point)
+			byPlayerUnit[owner] = units
+		}
+		points := units[position.EntityID]
 		if points == nil {
 			points = make(map[uint32]point)
-			byPlayer[owner] = points
+			units[position.EntityID] = points
 		}
-		current := point{
-			frame: position.Frame, start: position.StartFrame, entityID: position.EntityID,
+		points[position.Frame] = point{
+			frame: position.Frame, start: position.StartFrame,
 			x: position.X, y: position.Y,
-		}
-		if previous, ok := points[position.Frame]; !ok || current.start > previous.start || (current.start == previous.start && current.entityID < previous.entityID) {
-			points[position.Frame] = current
 		}
 	}
 
 	result := make(map[string]float64)
 	observed := make(map[string]bool)
 	step := movementSampleStep(manifest.CaptureDelayMs)
-	for owner, points := range byPlayer {
-		frames := make([]int, 0, len(points))
-		for frame := range points {
-			frames = append(frames, int(frame))
-		}
-		sort.Ints(frames)
-		var previous *point
-		hasValidSegment := false
-		for _, frame := range frames {
-			current := points[uint32(frame)]
-			if previous != nil && current.entityID == previous.entityID && current.frame-previous.frame == step {
-				distance := math.Hypot(current.x-previous.x, current.y-previous.y)
+	for owner, units := range byPlayerUnit {
+		var segments []segment
+		for entityID, points := range units {
+			frames := make([]int, 0, len(points))
+			for frame := range points {
+				frames = append(frames, int(frame))
+			}
+			sort.Ints(frames)
+			for i := 1; i < len(frames); i++ {
+				prev := points[uint32(frames[i-1])]
+				curr := points[uint32(frames[i])]
+				if curr.frame-prev.frame != step {
+					continue
+				}
+				distance := math.Hypot(curr.x-prev.x, curr.y-prev.y)
 				if distance <= 400 {
-					result[owner] += distance
-					hasValidSegment = true
+					segments = append(segments, segment{
+						from: prev.frame, to: curr.frame, start: curr.start, entityID: entityID, distance: distance,
+					})
 				}
 			}
-			previous = &current
 		}
-		if !hasValidSegment {
-			delete(result, owner)
-		} else {
+		// Prefer replacement slots (later StartFrame), tie-breaking by lower entityID.
+		sort.Slice(segments, func(i, j int) bool {
+			if segments[i].start != segments[j].start {
+				return segments[i].start > segments[j].start
+			}
+			if segments[i].entityID != segments[j].entityID {
+				return segments[i].entityID < segments[j].entityID
+			}
+			return segments[i].from < segments[j].from
+		})
+		var accepted []segment
+		for _, seg := range segments {
+			overlaps := false
+			for _, kept := range accepted {
+				if seg.from < kept.to && kept.from < seg.to {
+					overlaps = true
+					break
+				}
+			}
+			if overlaps {
+				continue
+			}
+			accepted = append(accepted, seg)
+			result[owner] += seg.distance
+		}
+		if len(accepted) > 0 {
 			observed[owner] = true
 		}
 	}

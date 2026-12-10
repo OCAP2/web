@@ -119,7 +119,7 @@ function redirectToLogin(): void {
   if (here === target || here === target.replace(/\/$/, "") || here === "/") {
     return;
   }
-  sessionStorage.setItem("ocap_return_to", here + window.location.search);
+  sessionStorage.setItem("ocap_return_to", here + window.location.search + window.location.hash);
   window.location.href = target;
 }
 

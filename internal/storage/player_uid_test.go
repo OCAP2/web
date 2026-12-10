@@ -140,6 +140,8 @@ func TestJSONEngineFallsBackFromBrokenGzipToPlainJSON(t *testing.T) {
 
 	// A neighboring recording directory at <filename>.json is ignored.
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "dirneighbor.json"), 0o755))
+	assert.False(t, engine.HasJSONSource("dirneighbor"))
+	assert.True(t, engine.HasJSONSource("fallback"))
 	_, err = engine.StreamManifest(context.Background(), "dirneighbor")
 	assert.EqualError(t, err, "recording not found: dirneighbor")
 }

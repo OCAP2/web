@@ -279,6 +279,7 @@ The recording list is paged on the server. `GET /api/v1/operations` takes these 
 | `world` | Recorded on one of these worlds; repeat or comma-separate |
 | `player` | Recordings a player of this in-game name took part in |
 | `playerUid` | Recordings the player with this Steam UID took part in |
+| `filename` | Exact stored recording filename (unambiguous even for numeric filenames) |
 | `tagExact` | Tag equals, in the same case, as a tag chip in the UI selects |
 | `name`, `tag`, `newer`, `older` | Mission name contains, tag contains, date range |
 
@@ -298,7 +299,7 @@ Player participation time uses observed player-controlled frames when available 
 
 ### Moving statistics consumers to OCAP
 
-- For a newly saved recording, look it up by its stored filename with `GET /api/v1/operations/{filename}`. Use the returned numeric ID with `GET /api/v1/operations/{id}/statistics` and wait for `indexReady: true` before consuming the completed rollups. Both routes use the configured viewer authentication. OCAP indexes recordings on save, backfills at startup, and retries incomplete indexes at the conversion worker interval even when conversion is disabled.
+- For a newly saved recording, look it up unambiguously by its stored filename with `GET /api/v1/operations?filename={storedFilename}` (unlike `GET /api/v1/operations/{id}`, which tries numeric IDs before filenames and can match a different recording when a stored filename is numeric). Use the matching entry's numeric `id` with `GET /api/v1/operations/{id}/statistics` and wait for `indexReady: true` before consuming the completed rollups. Both routes use the configured viewer authentication. OCAP indexes recordings on save, backfills at startup, and retries incomplete indexes at the conversion worker interval even when conversion is disabled.
 - Compare the archive's expected recording filenames and IDs with the paginated `GET /api/v1/operations` results. Check that `indexedRecordings` matches `recordings` in `GET /api/v1/statistics`. Verify representative old and new recordings before switching consumers, especially ones with sparse telemetry or reused player slots.
 - Point the archive page at `/statistics` and player comparisons at `/players`. Existing mission links to `/op/{id}`, `/op/{id}/events` and `/op/{id}/weapons` redirect under the configured prefix. They use the original numeric IDs, so preserve those IDs or map them by filename in the redirecting proxy. `/assorted-data` redirects to the archive summary.
 

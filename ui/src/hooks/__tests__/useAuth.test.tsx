@@ -114,8 +114,9 @@ describe("useAuth", () => {
       value: {
         ...window.location,
         pathname: "/recording/42/my-mission",
-        search: "",
-        get href() { return "http://localhost/recording/42/my-mission"; },
+        search: "?tab=events",
+        hash: "#mission-weapons-title",
+        get href() { return "http://localhost/recording/42/my-mission?tab=events#mission-weapons-title"; },
         set href(v: string) { hrefSetter(v); },
       },
       writable: true,
@@ -131,7 +132,7 @@ describe("useAuth", () => {
 
     authRef.loginWithSteam();
     expect(hrefSetter).toHaveBeenCalledWith("/api/v1/auth/steam");
-    expect(mockGetSteamLoginUrl).toHaveBeenCalledWith("/recording/42/my-mission");
+    expect(mockGetSteamLoginUrl).toHaveBeenCalledWith("/recording/42/my-mission?tab=events#mission-weapons-title");
   });
 
   it("restores saved path after successful auth callback", async () => {
@@ -368,6 +369,24 @@ describe("useAuth", () => {
     expect(authRef.role()).toBeNull();
   });
 
+  it("loginWithPassword restores saved return-to path including query and fragment", async () => {
+    mockPasswordLogin.mockResolvedValue("pw-token");
+    mockGetMe.mockResolvedValue({ authenticated: true, role: "viewer" });
+    mockPopReturnTo.mockReturnValue("/archive/statistics?mission=7#mission-weapons-title");
+
+    const replaceStateSpy = vi.spyOn(window.history, "replaceState");
+    const dispatchEventSpy = vi.spyOn(window, "dispatchEvent");
+
+    let authRef!: Auth;
+    const { findByTestId } = renderAuth((a) => { authRef = a; });
+    await findByTestId("authenticated");
+    await authRef.loginWithPassword("secret123");
+
+    expect(mockPopReturnTo).toHaveBeenCalled();
+    expect(replaceStateSpy).toHaveBeenCalledWith({}, "", "/archive/statistics?mission=7#mission-weapons-title");
+    expect(dispatchEventSpy).toHaveBeenCalledWith(expect.any(PopStateEvent));
+  });
+
   it("loginWithPassword failure sets authError", async () => {
     mockPasswordLogin.mockRejectedValue(new Error("Invalid password"));
 
@@ -386,7 +405,7 @@ describe("useAuth", () => {
     ["unknown", "Authentication failed."],
   ])("displays the error for %s while keeping unrelated query parameters", async (code, message) => {
     Object.defineProperty(window, "location", {
-      value: { ...window.location, search: `?auth_error=${code}&view=list`, href: window.location.origin + `/?auth_error=${code}&view=list`, pathname: "/" },
+      value: { ...window.location, search: `?auth_error=${code}&view=list`, hash: "", href: window.location.origin + `/?auth_error=${code}&view=list`, pathname: "/" },
       writable: true,
       configurable: true,
     });

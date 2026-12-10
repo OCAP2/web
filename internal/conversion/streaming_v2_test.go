@@ -11,6 +11,7 @@ import (
 	"github.com/OCAP2/web/internal/server"
 	"github.com/OCAP2/web/internal/storage"
 	pb "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
@@ -136,4 +137,78 @@ func TestNativeCombatCountsRawAndDerivedShotsAndAttributesMountedHits(t *testing
 	require.Len(t, stats.Weapons[0].Players, 1)
 	require.Equal(t, "Yethe", stats.Weapons[0].Players[0].Name)
 	require.Equal(t, 1, stats.Weapons[0].Players[0].Hits)
+}
+
+func TestNativeCombatCreditsMountedSoldierZeroAndUsesEventFrameSides(t *testing.T) {
+	dir := t.TempDir()
+	const filename = "mounted-zero-and-switch"
+	output := filepath.Join(dir, filename)
+	flusher, err := ingestion.NewChunkFlusher(output, 10)
+	require.NoError(t, err)
+	session := ingestion.NewSession()
+	session.SetMission(&core.Mission{MissionName: "Native Zero", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+	session.SetChunkFlusher(flusher)
+	// Soldier 0 spawns WEST, then switches to EAST at frame 2 before shooting a WEST target.
+	session.HandleAddSoldier(core.Soldier{ID: 0, UnitName: "GunnerZero", Side: "WEST", IsPlayer: true, PlayerUID: "76561190000000099"})
+	session.HandleAddSoldier(core.Soldier{ID: 2, UnitName: "TargetWest", Side: "WEST", IsPlayer: true, PlayerUID: "76561190000000098"})
+	session.HandleAddVehicle(core.Vehicle{ID: 3, ClassName: "Mounted weapon", OcapType: "vehicle"})
+	session.HandleSoldierState(core.SoldierState{CaptureFrame: 0, SoldierID: 0, UnitName: "GunnerZero", Side: "WEST", IsPlayer: true, Position: core.Position3D{X: 0}})
+	session.HandleSoldierState(core.SoldierState{CaptureFrame: 0, SoldierID: 2, UnitName: "TargetWest", Side: "WEST", IsPlayer: true, Position: core.Position3D{X: 50}})
+	session.HandleSoldierState(core.SoldierState{CaptureFrame: 2, SoldierID: 0, UnitName: "GunnerZero", Side: "EAST", IsPlayer: true, Position: core.Position3D{X: 1}})
+	session.HandleProjectileEvent(core.ProjectileEvent{
+		FirerObjectID: 0, VehicleObjectID: new(uint16(3)), CaptureFrame: 2,
+		WeaponDisplay: "Mounted MG", MagazineDisplay: "Belt", SimulationType: "shotBullet",
+		Trajectory: []core.TrajectoryPoint{{FrameNum: 2}, {FrameNum: 4, Position: core.Position3D{X: 50}}},
+		Hits: []core.ProjectileHit{{
+			CaptureFrame: 3, Position: core.Position3D{X: 50}, SoldierID: new(uint16(2)),
+		}},
+	})
+	killer0, victim2 := uint(0), uint(2)
+	session.HandleKillEvent(core.KillEvent{
+		CaptureFrame: 3, KillerSoldierID: &killer0, VictimSoldierID: &victim2,
+		WeaponName: "Mounted MG", Distance: 49,
+	})
+	session.HandleSoldierState(core.SoldierState{CaptureFrame: 5, SoldierID: 0, UnitName: "GunnerZero", Side: "EAST", IsPlayer: true, Position: core.Position3D{X: 2}})
+	require.NoError(t, session.Finalize(output))
+
+	repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+	op := &server.Operation{
+		WorldName: "altis", MissionName: "Native Zero", Filename: filename, Date: "2026-02-02",
+		StorageFormat: "protobuf", SchemaVersion: uint32(storage.SchemaVersionV2), ConversionStatus: server.ConversionStatusCompleted,
+	}
+	require.NoError(t, repo.Store(t.Context(), op))
+	worker := NewWorker(repo, Config{DataDir: dir})
+	require.NoError(t, worker.IndexPlayersFor(t.Context(), *op))
+
+	report, err := repo.MissionStatistics(t.Context(), op.ID)
+	require.NoError(t, err)
+	require.True(t, report.IndexReady)
+	var gunner *server.PlayerMission
+	for i := range report.Players {
+		if report.Players[i].Name == "GunnerZero" {
+			gunner = &report.Players[i]
+		}
+	}
+	require.NotNil(t, gunner)
+	require.NotNil(t, gunner.Combat)
+	require.NotNil(t, gunner.Combat.Shots)
+	assert.Equal(t, 1, *gunner.Combat.Shots)
+	assert.Equal(t, 1, gunner.Combat.Hits, "mounted soldier 0 must be credited with derived hit")
+	assert.Equal(t, 0, gunner.Combat.TeamHits, "WEST->EAST switch before hit is not friendly fire")
+	assert.Equal(t, 1, gunner.Kills)
+	assert.Equal(t, 0, gunner.TeamKills, "WEST->EAST switch before kill is not friendly fire")
+
+	require.Len(t, report.Weapons, 1)
+	assert.Equal(t, 1, report.Weapons[0].Hits)
+	assert.Equal(t, 1, report.Weapons[0].Kills)
+	assert.Equal(t, 0, report.Weapons[0].TeamHits)
+	assert.Equal(t, 0, report.Weapons[0].TeamKills)
+	require.Len(t, report.Weapons[0].Players, 1)
+	assert.Equal(t, "GunnerZero", report.Weapons[0].Players[0].Name)
+	assert.Equal(t, 1, report.Weapons[0].Players[0].Hits)
+	assert.Equal(t, 1, report.Weapons[0].Players[0].Kills)
+	assert.Equal(t, 0, report.Weapons[0].Players[0].TeamHits)
+	assert.Equal(t, 0, report.Weapons[0].Players[0].TeamKills)
 }

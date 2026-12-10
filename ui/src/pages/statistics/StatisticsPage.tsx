@@ -5,7 +5,7 @@ import { ApiClient, ApiError } from "../../data/apiClient";
 import { playerPath } from "../../data/players";
 import type { ArchiveStatistics, MissionStatistics, PlayerMission, StatisticsAsset, StatisticsCount, StatisticsWeapon, WorldInfo } from "../../data/types";
 import { useI18n } from "../../hooks/useLocale";
-import { useCustomize } from "../../hooks/useCustomize";
+import { useCustomize, useCustomizeReady } from "../../hooks/useCustomize";
 import type { useI18n as useI18nHook } from "../../hooks/useLocale";
 import { ArrowLeftIcon } from "../../components/Icons";
 import { formatDuration as formatRecordedDuration } from "../recording-selector/helpers";
@@ -449,7 +449,8 @@ interface MissionReportProps extends TranslationProps {
 function MissionReport(props: MissionReportProps): JSX.Element {
   const { t } = props;
   const customize = useCustomize();
-  const hideKillCount = () => customize().disableKillCount === true;
+  const customizeReady = useCustomizeReady();
+  const hideKillCount = () => !customizeReady() || customize().disableKillCount === true;
   const mission = () => props.mission;
   const players = () => [...mission().players].sort((a, b) => a.name.localeCompare(b.name));
   const commanders = () => players().filter((player) => player.participation?.commander);

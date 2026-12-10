@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -147,7 +148,7 @@ func (r *RepoOperation) ArchiveStatistics(ctx context.Context) (*ArchiveStatisti
 		if op.revision == CurrentPlayerIndexRevision {
 			result.IndexedRecordings++
 		}
-		result.DurationSeconds += op.duration
+		result.DurationSeconds += finiteDuration(op.duration)
 		addStatisticsCount(counts["maps"], op.world, 1)
 		addStatisticsCount(counts["authors"], op.author, 1)
 		if month := statisticsMonth(op.date); month != "" {
@@ -249,6 +250,7 @@ func (r *RepoOperation) MissionStatistics(ctx context.Context, id int64) (*Missi
 		}
 		return nil, err
 	}
+	result.MissionDuration = finiteDuration(result.MissionDuration)
 	result.IndexReady = status == ConversionStatusCompleted && revision == CurrentPlayerIndexRevision
 
 	var indexed IndexedMissionStatistics
@@ -288,6 +290,13 @@ func (r *RepoOperation) MissionStatistics(ctx context.Context, id int64) (*Missi
 		return nil, err
 	}
 	return result, nil
+}
+
+func finiteDuration(duration float64) float64 {
+	if math.IsNaN(duration) || math.IsInf(duration, 0) || duration < 0 {
+		return 0
+	}
+	return duration
 }
 
 func mergeIndexedStatistics(weapons map[string]*weaponAccumulator, assets map[string]*assetAccumulator, indexed IndexedMissionStatistics) {

@@ -219,6 +219,13 @@ describe("PlayersPage", () => {
       expect(current[current.length - 1]?.searchParams.get("offset")).toBe("0");
     });
     expect(requests("/api/v1/players/leaderboard")).toHaveLength(pagedRequests.length + 1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Player" }));
+    await vi.waitFor(() => {
+      const current = requests("/api/v1/players/leaderboard");
+      expect(current[current.length - 1]?.searchParams.get("sort")).toBe("name");
+      expect(current[current.length - 1]?.searchParams.get("dir")).toBe("asc");
+    });
   });
 
   it("uses the UID in links while hiding it from the roster and profile", async () => {
@@ -553,6 +560,32 @@ describe("PlayersPage", () => {
     mockServer({ route: (url) => (url.pathname === "/api/v1/worlds" ? Promise.reject(new Error("offline")) : undefined) });
     renderPage("/players?name=Nosey");
     expect((await screen.findByTestId("player-recording-7")).textContent).toContain("altis");
+  });
+
+  it("hides kill counts and avoids kill-derived ranking while /customize is pending or failed", async () => {
+    let resolveCustomize!: (r: Response) => void;
+    mockServer({
+      route: (url) => (url.pathname === "/api/v1/customize" ? new Promise<Response>((resolve) => { resolveCustomize = resolve; }) : undefined),
+    });
+    renderPage("/players");
+    await screen.findByTestId("player-leaderboard");
+    expect(requests("/api/v1/players/leaderboard")[0].searchParams.get("sort")).toBe("missions");
+    expect(screen.queryByRole("columnheader", { name: /Kills/i })).toBeNull();
+
+    resolveCustomize(json({ enabled: false, disableKillCount: true }));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(screen.queryByRole("columnheader", { name: /Kills/i })).toBeNull();
+
+    cleanup();
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    mockServer({
+      route: (url) => (url.pathname === "/api/v1/customize" ? Promise.reject(new Error("offline")) : undefined),
+    });
+    renderPage("/players");
+    await screen.findByTestId("player-leaderboard");
+    await vi.waitFor(() => expect(errSpy).toHaveBeenCalled());
+    expect(requests("/api/v1/players/leaderboard")[0].searchParams.get("sort")).toBe("missions");
+    expect(screen.queryByRole("columnheader", { name: /Kills/i })).toBeNull();
   });
 
 });

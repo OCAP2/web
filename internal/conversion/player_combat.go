@@ -11,10 +11,15 @@ import (
 
 // addPlayerCombat derives combat observations without replacing indexed kill
 // counts. Event ownership is limited to credited player units; unknown sides
-// never produce a team-hit credit.
-func addPlayerCombat(manifest *storage.Manifest, owners map[uint32]*server.OperationPlayer, unitSide map[uint32]string) {
+// never produce a team-hit credit. Event-frame sides take precedence over spawn
+// sides when available.
+func addPlayerCombat(manifest *storage.Manifest, owners map[uint32]*server.OperationPlayer, unitSide map[uint32]string, eventSideSets ...storage.EventSides) {
 	if manifest == nil {
 		return
+	}
+	var eventSides storage.EventSides
+	if len(eventSideSets) > 0 {
+		eventSides = eventSideSets[0]
 	}
 	countedUnits := make(map[uint32]bool)
 	for _, entity := range manifest.Entities {
@@ -45,9 +50,7 @@ func addPlayerCombat(manifest *storage.Manifest, owners map[uint32]*server.Opera
 			}
 			combat := observedCombat(player)
 			combat.Hits++
-			shooterSide := normalizedSide(unitSide[event.SourceID])
-			victimSide := normalizedSide(unitSide[event.TargetID])
-			if shooterSide != "" && shooterSide == victimSide {
+			if sameKnownSideAtFrame(unitSide, eventSides, event.SourceID, event.TargetID, event.FrameNum) {
 				combat.TeamHits++
 			}
 		case "killed":
@@ -80,6 +83,10 @@ func addShots(combat *server.PlayerCombat, count int) {
 // buildIndexedMissionStatistics folds event and vehicle-definition records into
 // stable, name-sorted values for the mission's statistics endpoint.
 func buildIndexedMissionStatistics(manifest *storage.Manifest, ownerSets ...map[uint32]*server.OperationPlayer) server.IndexedMissionStatistics {
+	return buildIndexedMissionStatisticsWithSides(manifest, nil, ownerSets...)
+}
+
+func buildIndexedMissionStatisticsWithSides(manifest *storage.Manifest, eventSides storage.EventSides, ownerSets ...map[uint32]*server.OperationPlayer) server.IndexedMissionStatistics {
 	weaponByName := make(map[string]*server.IndexedWeapon)
 	weaponPlayers := make(map[string]map[*server.OperationPlayer]*server.IndexedWeaponPlayer)
 	assetCounts := make(map[[2]string]*server.StatisticsAsset)
@@ -115,7 +122,7 @@ func buildIndexedMissionStatistics(manifest *storage.Manifest, ownerSets ...map[
 					addWeaponPlayer(weaponPlayers, weaponKey, shooter).Hits++
 				}
 			}
-			if event.SourceID != event.TargetID && sameKnownSide(unitSides, event.SourceID, event.TargetID) {
+			if event.SourceID != event.TargetID && sameKnownSideAtFrame(unitSides, eventSides, event.SourceID, event.TargetID, event.FrameNum) {
 				weapon.TeamHits++
 				if len(ownerSets) > 0 {
 					if shooter := ownerSets[0][event.SourceID]; shooter != nil {
@@ -129,7 +136,7 @@ func buildIndexedMissionStatistics(manifest *storage.Manifest, ownerSets ...map[
 			}
 		} else {
 			weapon.Kills++
-			isTeamKill := event.SourceID != event.TargetID && sameKnownSide(unitSides, event.SourceID, event.TargetID)
+			isTeamKill := event.SourceID != event.TargetID && sameKnownSideAtFrame(unitSides, eventSides, event.SourceID, event.TargetID, event.FrameNum)
 			if isTeamKill {
 				weapon.TeamKills++
 			}
@@ -206,10 +213,25 @@ func addWeaponPlayer(players map[string]map[*server.OperationPlayer]*server.Inde
 	return item
 }
 
-func sameKnownSide(unitSides map[uint32]string, sourceID, targetID uint32) bool {
-	source, sourceExists := unitSides[sourceID]
-	target, targetExists := unitSides[targetID]
-	return sourceExists && targetExists && source != "" && source == target
+func sideAtFrame(unitSides map[uint32]string, eventSides storage.EventSides, entityID, frameNum uint32) string {
+	if atFrame := eventSides[frameNum]; atFrame != nil {
+		if side := normalizedSide(atFrame[entityID]); side != "" {
+			return side
+		}
+	}
+	return normalizedSide(unitSides[entityID])
+}
+
+func sameKnownSideAtFrame(unitSides map[uint32]string, eventSides storage.EventSides, sourceID, targetID, frameNum uint32) bool {
+	if _, sourceExists := unitSides[sourceID]; !sourceExists {
+		return false
+	}
+	if _, targetExists := unitSides[targetID]; !targetExists {
+		return false
+	}
+	source := sideAtFrame(unitSides, eventSides, sourceID, frameNum)
+	target := sideAtFrame(unitSides, eventSides, targetID, frameNum)
+	return source != "" && source == target
 }
 
 func validDistance(distance float64) bool {

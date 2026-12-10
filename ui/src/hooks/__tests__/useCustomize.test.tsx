@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { render, cleanup } from "@solidjs/testing-library";
-import { CustomizeProvider, useCustomize } from "../useCustomize";
+import { CustomizeProvider, useCustomize, useCustomizeReady } from "../useCustomize";
 import type { CustomizeConfig } from "../../data/apiClient";
 
 // ─── Mock ApiClient ───
@@ -289,5 +289,36 @@ describe("useCustomize", () => {
 
     unmount();
     expect(document.documentElement.style.getPropertyValue("--accent-primary")).toBe("");
+  });
+
+  it("reports ready only after getCustomize resolves and stays false on failure", async () => {
+    let resolveCustomize!: (value: CustomizeConfig) => void;
+    mockGetCustomize.mockReturnValue(new Promise<CustomizeConfig>((r) => { resolveCustomize = r; }));
+
+    function ReadyConsumer() {
+      const ready = useCustomizeReady();
+      return <div data-testid="ready">{String(ready())}</div>;
+    }
+
+    const { getByTestId } = render(() => (
+      <CustomizeProvider>
+        <ReadyConsumer />
+      </CustomizeProvider>
+    ));
+
+    expect(getByTestId("ready").textContent).toBe("false");
+    resolveCustomize({ enabled: false });
+    await vi.waitFor(() => expect(getByTestId("ready").textContent).toBe("true"));
+
+    cleanup();
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    mockGetCustomize.mockRejectedValue(new Error("network down"));
+    const failed = render(() => (
+      <CustomizeProvider>
+        <ReadyConsumer />
+      </CustomizeProvider>
+    ));
+    await vi.waitFor(() => expect(errSpy).toHaveBeenCalled());
+    expect(failed.getByTestId("ready").textContent).toBe("false");
   });
 });

@@ -13,6 +13,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -481,8 +482,8 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 		Tag: r.FormValue("tag") + r.FormValue("type"),
 	}
 	op.MissionDuration, err = strconv.ParseFloat(r.FormValue("missionDuration"), 64)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	if err != nil || math.IsNaN(op.MissionDuration) || math.IsInf(op.MissionDuration, 0) || op.MissionDuration < 0 {
+		http.Error(w, "Invalid missionDuration", http.StatusBadRequest)
 		return
 	}
 

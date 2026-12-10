@@ -409,7 +409,19 @@ func computePlayers(manifest *storage.Manifest) []server.OperationPlayer {
 	return players
 }
 
+type playerRoster struct {
+	players  []*server.OperationPlayer
+	owners   map[uint32]*server.OperationPlayer
+	unitSide map[uint32]string
+	vehicles map[uint32]bool
+}
+
 func computePlayersWithOwners(manifest *storage.Manifest) ([]server.OperationPlayer, map[uint32]*server.OperationPlayer) {
+	roster := buildPlayerRoster(manifest)
+	return applyPlayerStats(manifest, roster, nil), roster.owners
+}
+
+func buildPlayerRoster(manifest *storage.Manifest) playerRoster {
 	var players []*server.OperationPlayer
 	byKey := make(map[string]*server.OperationPlayer)
 	player := func(uid, name, side, role, group string) *server.OperationPlayer {
@@ -509,35 +521,39 @@ func computePlayersWithOwners(manifest *storage.Manifest) ([]server.OperationPla
 		}
 	}
 
+	return playerRoster{players: players, owners: owner, unitSide: unitSide, vehicles: vehicles}
+}
+
+func applyPlayerStats(manifest *storage.Manifest, roster playerRoster, eventSides storage.EventSides) []server.OperationPlayer {
 	for _, evt := range manifest.Events {
 		switch evt.Type {
 		case "killed":
-			if victim := owner[evt.TargetID]; victim != nil {
+			if victim := roster.owners[evt.TargetID]; victim != nil {
 				victim.Deaths++
 			}
-			killer := owner[evt.SourceID]
+			killer := roster.owners[evt.SourceID]
 			if killer == nil || evt.SourceID == evt.TargetID {
 				continue
 			}
-			if vehicles[evt.TargetID] {
+			if roster.vehicles[evt.TargetID] {
 				killer.VehicleKills++
-			} else if victimSide, ok := unitSide[evt.TargetID]; ok {
+			} else if _, ok := roster.unitSide[evt.TargetID]; ok {
 				killer.Kills++
-				if victimSide != "" && victimSide == unitSide[evt.SourceID] {
+				if sameKnownSideAtFrame(roster.unitSide, eventSides, evt.SourceID, evt.TargetID, evt.FrameNum) {
 					killer.TeamKills++
 				}
 			}
 		}
 	}
 
-	addPlayerMedical(manifest.Events, owner)
-	addPlayerCombat(manifest, owner, unitSide)
-	addPlayerParticipation(manifest, owner)
-	result := make([]server.OperationPlayer, len(players))
-	for i, p := range players {
+	addPlayerMedical(manifest.Events, roster.owners)
+	addPlayerCombat(manifest, roster.owners, roster.unitSide, eventSides)
+	addPlayerParticipation(manifest, roster.owners)
+	result := make([]server.OperationPlayer, len(roster.players))
+	for i, p := range roster.players {
 		result[i] = *p
 	}
-	return result, owner
+	return result
 }
 
 func isCommanderRole(role string) bool {
@@ -600,15 +616,19 @@ func addPlayerParticipation(manifest *storage.Manifest, owners map[uint32]*serve
 // readManifest reads an operation's manifest for stats and the player index.
 // Native v2 carries the author and player identities. For v1, stream the JSON
 // whenever it exists: its Protobuf copy lacks Steam UIDs and author credits.
-// Without JSON the v1 Protobuf manifest still identifies players by name.
+// If a JSON copy exists on disk but cannot be read, return that error instead
+// of overwriting the index with degraded v1 Protobuf attribution so a later
+// sweep retries once the source is restored. Without JSON the v1 Protobuf
+// manifest still identifies players by name.
 func (w *Worker) readManifest(ctx context.Context, filename string) (*storage.Manifest, bool, error) {
 	manifest, err := w.engine.GetManifest(ctx, filename)
 	if err != nil || manifest.Version < 2 {
-		streamed, jsonErr := storage.NewJSONEngine(w.dataDir).StreamManifest(ctx, filename)
+		jsonEngine := storage.NewJSONEngine(w.dataDir)
+		streamed, jsonErr := jsonEngine.StreamManifest(ctx, filename)
 		if jsonErr == nil {
 			return streamed, true, nil
 		}
-		if err != nil {
+		if err != nil || jsonEngine.HasJSONSource(filename) {
 			return nil, false, jsonErr
 		}
 	}
@@ -678,54 +698,54 @@ func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, mani
 		}
 		manifest.Events = append(manifest.Events, events...)
 	}
-	players, owners := computePlayersWithOwners(manifest)
-	if manifest.CaptureDelayMs > 0 && len(owners) > 0 {
-		entityOwners := make(map[uint32]string, len(owners))
-		for entityID, player := range owners {
-			entityOwners[entityID] = server.PlayerKey(player.UID, player.Name)
+	roster := buildPlayerRoster(manifest)
+	entityOwners := make(map[uint32]string, len(roster.owners))
+	for entityID, player := range roster.owners {
+		entityOwners[entityID] = server.PlayerKey(player.UID, player.Name)
+	}
+	var telemetry storage.PlayerTelemetry
+	var telemetryErr error
+	if fromJSON {
+		telemetry, telemetryErr = storage.NewJSONEngine(w.dataDir).ReadPlayerTelemetry(ctx, filename, manifest, entityOwners)
+	} else {
+		telemetry, telemetryErr = storage.NewProtobufEngine(w.dataDir).ReadPlayerTelemetry(ctx, filename, manifest, entityOwners)
+	}
+	if telemetryErr != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		var movement map[string]storage.PlayerPositionStatistics
-		var movementErr error
-		if fromJSON {
-			movement, movementErr = storage.NewJSONEngine(w.dataDir).ReadPlayerPositionSamples(ctx, filename, manifest, entityOwners)
-		} else {
-			movement, movementErr = storage.NewProtobufEngine(w.dataDir).ReadPlayerPositionSamples(ctx, filename, manifest, entityOwners)
-		}
-		if movementErr != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			incomplete = true
-			slog.Debug("skipping unavailable player movement", "filename", filename, "error", movementErr)
-		} else {
-			for _, player := range owners {
-				if stats, ok := movement[server.PlayerKey(player.UID, player.Name)]; ok {
-					if stats.HasDistance {
-						if player.Participation == nil {
-							player.Participation = &server.PlayerParticipation{}
-						}
-						distance := stats.DistanceTraveledMeters
-						player.Participation.DistanceTraveledMeters = &distance
+		incomplete = true
+		slog.Debug("skipping unavailable player telemetry", "filename", filename, "error", telemetryErr)
+	}
+	players := applyPlayerStats(manifest, roster, telemetry.EventSides)
+	if telemetryErr == nil {
+		for _, player := range roster.owners {
+			if stats, ok := telemetry.Movement[server.PlayerKey(player.UID, player.Name)]; ok {
+				if stats.HasDistance {
+					if player.Participation == nil {
+						player.Participation = &server.PlayerParticipation{}
 					}
-					if stats.HasPlayerControlStates {
-						if player.Participation == nil {
-							player.Participation = &server.PlayerParticipation{}
-						}
-						playTime := stats.PlayTimeSeconds
-						player.Participation.PlayTimeSeconds = &playTime
+					distance := stats.DistanceTraveledMeters
+					player.Participation.DistanceTraveledMeters = &distance
+				}
+				if stats.HasPlayerControlStates {
+					if player.Participation == nil {
+						player.Participation = &server.PlayerParticipation{}
 					}
+					playTime := stats.PlayTimeSeconds
+					player.Participation.PlayTimeSeconds = &playTime
 				}
 			}
 		}
 	}
-	participationByPlayer := make(map[string]*server.PlayerParticipation, len(owners))
-	for _, player := range owners {
+	participationByPlayer := make(map[string]*server.PlayerParticipation, len(roster.owners))
+	for _, player := range roster.owners {
 		participationByPlayer[server.PlayerKey(player.UID, player.Name)] = player.Participation
 	}
 	for i := range players {
 		players[i].Participation = participationByPlayer[server.PlayerKey(players[i].UID, players[i].Name)]
 	}
-	statistics := buildIndexedMissionStatistics(manifest, owners)
+	statistics := buildIndexedMissionStatisticsWithSides(manifest, telemetry.EventSides, roster.owners)
 	if err := w.repo.ReplaceOperationPlayers(ctx, op.ID, manifest.MissionAuthor, incomplete, statistics, players); err != nil {
 		return fmt.Errorf("index players: %w", err)
 	}

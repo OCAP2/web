@@ -572,39 +572,212 @@ func TestBackfillPlayerIndexFallsBackToPlainJSONForSteamUIDs(t *testing.T) {
 	assert.ErrorIs(t, err, server.ErrNotFound)
 }
 
-func TestPlayerIndexReadsPositionsFromProtobufWhenJSONIsBroken(t *testing.T) {
+func TestPlayerIndexReadsPositionsFromProtobufOnlyAndRetriesBrokenJSON(t *testing.T) {
+	t.Run("intentional protobuf-only recording indexes from protobuf", func(t *testing.T) {
+		dir := t.TempDir()
+		recording := `{
+			"worldName":"altis", "missionName":"Fallback", "captureDelay":5, "endFrame":2,
+			"entities":[{"id":1, "type":"unit", "name":"Walker", "side":"WEST", "isPlayer":1,
+				"positions":[[[10,10],0,1],[[12,10],0,1],[[14,10],0,1]]}]
+		}`
+		writeRecording(t, dir, "pbonly", recording)
+		repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+		ctx := t.Context()
+		worker := NewWorker(repo, Config{DataDir: dir})
+		jsonPath := filepath.Join(dir, "pbonly.json.gz")
+		require.NoError(t, worker.engine.Convert(ctx, jsonPath, filepath.Join(dir, "pbonly")))
+		require.NoError(t, os.Remove(jsonPath))
+
+		op := &server.Operation{
+			Filename: "pbonly", WorldName: "altis", MissionName: "Fallback",
+			StorageFormat: "protobuf", ConversionStatus: server.ConversionStatusCompleted,
+		}
+		require.NoError(t, repo.Store(ctx, op))
+		require.NoError(t, worker.IndexPlayersFor(ctx, *op))
+		report, err := repo.MissionStatistics(ctx, op.ID)
+		require.NoError(t, err)
+		assert.True(t, report.IndexReady)
+		require.Len(t, report.Players, 1)
+		participation := report.Players[0].Participation
+		require.NotNil(t, participation)
+		require.NotNil(t, participation.DistanceTraveledMeters)
+		assert.Equal(t, 4.0, *participation.DistanceTraveledMeters)
+		require.NotNil(t, participation.PlayTimeSeconds)
+		assert.Equal(t, 15.0, *participation.PlayTimeSeconds)
+	})
+
+	t.Run("temporarily broken v1 JSON preserves existing attribution and retries on restore", func(t *testing.T) {
+		dir := t.TempDir()
+		recording := `{
+			"worldName":"altis", "missionName":"Rich", "missionAuthor":"Mission Maker",
+			"captureDelay":1, "endFrame":2,
+			"entities":[{"id":1, "type":"unit", "name":"Nosey", "side":"WEST", "isPlayer":1,
+				"playerUid":"76561190000000001", "positions":[[[10,10],0,1,0,"Nosey",1]]}]
+		}`
+		writeRecording(t, dir, "rich", recording)
+		repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+		ctx := t.Context()
+		worker := NewWorker(repo, Config{DataDir: dir})
+		jsonPath := filepath.Join(dir, "rich.json.gz")
+		require.NoError(t, worker.engine.Convert(ctx, jsonPath, filepath.Join(dir, "rich")))
+		goodJSON, err := os.ReadFile(jsonPath)
+		require.NoError(t, err)
+
+		op := &server.Operation{
+			Filename: "rich", WorldName: "altis", MissionName: "Rich",
+			StorageFormat: "protobuf", ConversionStatus: server.ConversionStatusCompleted,
+		}
+		require.NoError(t, repo.Store(ctx, op))
+
+		// First index while JSON is broken: fails instead of publishing degraded empty-author/name-only data.
+		require.NoError(t, os.WriteFile(jsonPath, []byte(`{"entities":[`), 0o600))
+		worker.backfillPlayerIndex(ctx)
+		pending, err := repo.SelectPlayerIndexBackfill(ctx)
+		require.NoError(t, err)
+		require.Len(t, pending, 1, "broken JSON source must stay eligible for retry")
+
+		// Restore JSON and backfill: full author and Steam UID are indexed.
+		require.NoError(t, os.WriteFile(jsonPath, goodJSON, 0o600))
+		worker.backfillPlayerIndex(ctx)
+		report, err := repo.MissionStatistics(ctx, op.ID)
+		require.NoError(t, err)
+		assert.True(t, report.IndexReady)
+		assert.Equal(t, "Mission Maker", report.Author)
+		require.Len(t, report.Players, 1)
+		assert.Equal(t, "76561190000000001", report.Players[0].UID)
+
+		// If JSON breaks during a later re-index, existing richer attribution is preserved.
+		require.NoError(t, os.WriteFile(jsonPath, []byte(`{"entities":[`), 0o600))
+		assert.Error(t, worker.IndexPlayersFor(ctx, *op))
+		report, err = repo.MissionStatistics(ctx, op.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "Mission Maker", report.Author)
+		require.Len(t, report.Players, 1)
+		assert.Equal(t, "76561190000000001", report.Players[0].UID)
+	})
+}
+
+func TestPlayerIndexEventFrameFactionSwitchInJSON(t *testing.T) {
 	dir := t.TempDir()
 	recording := `{
-		"worldName":"altis", "missionName":"Fallback", "captureDelay":5, "endFrame":2,
-		"entities":[{"id":1, "type":"unit", "name":"Walker", "side":"WEST", "isPlayer":1,
-			"positions":[[[10,10],0,1],[[12,10],0,1],[[14,10],0,1]]}]
+		"worldName":"altis", "missionName":"SideSwitch", "captureDelay":1, "endFrame":2,
+		"entities":[
+			{"id":1, "type":"unit", "name":"Switcher", "side":"WEST", "isPlayer":1, "playerUid":"76561190000000011",
+				"positions":[
+					[[0,0],0,1,0,"Switcher",1,0,"Alpha","WEST"],
+					[[1,0],0,1,0,"Switcher",1,0,"Alpha","EAST"],
+					[[2,0],0,1,0,"Switcher",1,0,"Alpha","EAST"]
+				]},
+			{"id":2, "type":"unit", "name":"WestTarget", "side":"WEST", "isPlayer":1, "playerUid":"76561190000000012",
+				"positions":[
+					[[10,0],0,1,0,"WestTarget",1,0,"Bravo","WEST"],
+					[[10,0],0,1,0,"WestTarget",1,0,"Bravo","WEST"],
+					[[10,0],0,1,0,"WestTarget",1,0,"Bravo","WEST"]
+				]},
+			{"id":3, "type":"unit", "name":"EastTarget", "side":"EAST", "isPlayer":1, "playerUid":"76561190000000013",
+				"positions":[
+					[[20,0],0,1,0,"EastTarget",1,0,"Charlie","EAST"],
+					[[20,0],0,1,0,"EastTarget",1,0,"Charlie","EAST"],
+					[[20,0],0,1,0,"EastTarget",1,0,"Charlie","EAST"]
+				]}
+		],
+		"events":[
+			[2, "hit", 2, [1, "MX"], 10],
+			[2, "killed", 2, [1, "MX"], 10],
+			[2, "hit", 3, [1, "MX"], 20],
+			[2, "killed", 3, [1, "MX"], 20]
+		]
 	}`
-	writeRecording(t, dir, "fallback", recording)
+	writeRecording(t, dir, "switch", recording)
+	repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+	op := &server.Operation{
+		Filename: "switch", WorldName: "altis", MissionName: "SideSwitch",
+		StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted,
+	}
+	require.NoError(t, repo.Store(t.Context(), op))
+	worker := NewWorker(repo, Config{DataDir: dir})
+	require.NoError(t, worker.IndexPlayersFor(t.Context(), *op))
+
+	report, err := repo.MissionStatistics(t.Context(), op.ID)
+	require.NoError(t, err)
+	var switcher *server.PlayerMission
+	for i := range report.Players {
+		if report.Players[i].Name == "Switcher" {
+			switcher = &report.Players[i]
+		}
+	}
+	require.NotNil(t, switcher)
+	// After switching WEST -> EAST, hitting/killing WestTarget is enemy combat (0 FF),
+	// while hitting/killing EastTarget is friendly fire (1 team hit, 1 team kill).
+	assert.Equal(t, 2, switcher.Kills)
+	assert.Equal(t, 1, switcher.TeamKills)
+	require.NotNil(t, switcher.Combat)
+	assert.Equal(t, 2, switcher.Combat.Hits)
+	assert.Equal(t, 1, switcher.Combat.TeamHits)
+
+	require.Len(t, report.Weapons, 1)
+	assert.Equal(t, 1, report.Weapons[0].TeamHits)
+	assert.Equal(t, 1, report.Weapons[0].TeamKills)
+}
+
+func TestBackfillRepairsMovementAfterTruncatedChunkIsRestored(t *testing.T) {
+	dir := t.TempDir()
+	recording := `{
+		"worldName":"altis", "missionName":"TruncChunk", "captureDelay":1, "endFrame":10,
+		"entities":[{"id":1, "type":"unit", "name":"Walker", "side":"WEST", "isPlayer":1,
+			"positions":[
+				[[0,0],0,1,0,"Walker",1],[[0,0],0,1,0,"Walker",1],[[0,0],0,1,0,"Walker",1],
+				[[0,0],0,1,0,"Walker",1],[[0,0],0,1,0,"Walker",1],[[1,0],0,1,0,"Walker",1],
+				[[1,0],0,1,0,"Walker",1],[[1,0],0,1,0,"Walker",1],[[1,0],0,1,0,"Walker",1],
+				[[1,0],0,1,0,"Walker",1],[[2,0],0,1,0,"Walker",1]
+			]}]
+	}`
+	writeRecording(t, dir, "trunc", recording)
 	repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, repo.Close()) })
 	ctx := t.Context()
 	worker := NewWorker(repo, Config{DataDir: dir})
-	jsonPath := filepath.Join(dir, "fallback.json.gz")
-	require.NoError(t, worker.engine.Convert(ctx, jsonPath, filepath.Join(dir, "fallback")))
-	require.NoError(t, os.WriteFile(jsonPath, []byte(`{"entities":[`), 0o600))
+	jsonPath := filepath.Join(dir, "trunc.json.gz")
+	require.NoError(t, worker.engine.Convert(ctx, jsonPath, filepath.Join(dir, "trunc")))
+	require.NoError(t, os.Remove(jsonPath))
+
+	chunkPath := filepath.Join(dir, "trunc", "chunks", "0000.pb")
+	goodChunk, err := os.ReadFile(chunkPath)
+	require.NoError(t, err)
+	// Truncate the declared 11-frame chunk to zero bytes.
+	require.NoError(t, os.WriteFile(chunkPath, []byte{}, 0o600))
 
 	op := &server.Operation{
-		Filename: "fallback", WorldName: "altis", MissionName: "Fallback",
+		Filename: "trunc", WorldName: "altis", MissionName: "TruncChunk",
 		StorageFormat: "protobuf", ConversionStatus: server.ConversionStatusCompleted,
 	}
 	require.NoError(t, repo.Store(ctx, op))
-	require.NoError(t, worker.IndexPlayersFor(ctx, *op))
+	worker.backfillPlayerIndex(ctx)
+
 	report, err := repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	assert.False(t, report.IndexReady, "zero-byte chunk must keep index incomplete")
+	pending, err := repo.SelectPlayerIndexBackfill(ctx)
+	require.NoError(t, err)
+	require.Len(t, pending, 1, "incomplete movement index must remain eligible for backfill retry")
+
+	// Restore the chunk and run backfill again: movement is now 2 m and indexReady is true.
+	require.NoError(t, os.WriteFile(chunkPath, goodChunk, 0o600))
+	worker.backfillPlayerIndex(ctx)
+	report, err = repo.MissionStatistics(ctx, op.ID)
 	require.NoError(t, err)
 	assert.True(t, report.IndexReady)
 	require.Len(t, report.Players, 1)
-	participation := report.Players[0].Participation
-	require.NotNil(t, participation)
-	require.NotNil(t, participation.DistanceTraveledMeters)
-	assert.Equal(t, 4.0, *participation.DistanceTraveledMeters)
-	require.NotNil(t, participation.PlayTimeSeconds)
-	assert.Equal(t, 15.0, *participation.PlayTimeSeconds)
+	require.NotNil(t, report.Players[0].Participation)
+	require.NotNil(t, report.Players[0].Participation.DistanceTraveledMeters)
+	assert.Equal(t, 2.0, *report.Players[0].Participation.DistanceTraveledMeters)
 }
 
 func TestPlayerIndexUsesLegacyEntityBoundsForSlotTime(t *testing.T) {

@@ -86,6 +86,7 @@ type Operation struct {
 // Filter selects, orders and pages recordings. Its zero value returns every
 // recording in id order, which is what clients that do not page rely on.
 type Filter struct {
+	Filename  string   `query:"filename" description:"Exact stored recording filename"`
 	Name      string   `query:"name" description:"Mission name contains"`
 	Older     string   `query:"older" description:"Recorded on or before this date (YYYY-MM-DD)"`
 	Newer     string   `query:"newer" description:"Recorded on or after this date (YYYY-MM-DD)"`
@@ -937,6 +938,10 @@ func (f Filter) where() (string, []any) {
 		for _, w := range f.Worlds {
 			args = append(args, strings.ToLower(w))
 		}
+	}
+	if f.Filename != "" {
+		clauses = append(clauses, `filename = ?`)
+		args = append(args, f.Filename)
 	}
 	if f.TagExact != "" {
 		clauses = append(clauses, `tag = ?`)

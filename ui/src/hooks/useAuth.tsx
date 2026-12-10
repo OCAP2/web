@@ -43,6 +43,17 @@ export function AuthProvider(props: { children: JSX.Element }): JSX.Element {
   const params = new URLSearchParams(window.location.search);
   const hadToken = api.consumeAuthToken(params);
 
+  const restoreReturnTo = (): boolean => {
+    const returnTo = api.popReturnTo();
+    if (!returnTo || returnTo === "/") {
+      return false;
+    }
+    // replaceState + popstate triggers the SolidJS router to re-evaluate
+    window.history.replaceState({}, "", returnTo);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    return true;
+  };
+
   onMount(async () => {
     // Fetch auth config first
     try {
@@ -61,14 +72,9 @@ export function AuthProvider(props: { children: JSX.Element }): JSX.Element {
     if (params.has("auth_error") || params.has("auth_token")) {
       params.delete("auth_error");
       params.delete("auth_token");
-      const returnTo = hadToken ? api.popReturnTo() : null;
-      if (returnTo && returnTo !== "/") {
-        // replaceState + popstate triggers the SolidJS router to re-evaluate
-        window.history.replaceState({}, "", returnTo);
-        window.dispatchEvent(new PopStateEvent("popstate"));
-      } else {
+      if (!hadToken || !restoreReturnTo()) {
         const qs = params.toString();
-        window.history.replaceState({}, "", window.location.pathname + (qs ? "?" + qs : ""));
+        window.history.replaceState({}, "", window.location.pathname + (qs ? "?" + qs : "") + window.location.hash);
       }
     }
 
@@ -100,6 +106,9 @@ export function AuthProvider(props: { children: JSX.Element }): JSX.Element {
       setSteamId(state.steamId ?? null);
       setSteamName(state.steamName ?? null);
       setSteamAvatar(state.steamAvatar ?? null);
+      if (state.authenticated) {
+        restoreReturnTo();
+      }
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : "Login failed");
     }
@@ -108,7 +117,7 @@ export function AuthProvider(props: { children: JSX.Element }): JSX.Element {
   const loginWithSteam = () => {
     setAuthError(null);
     window.location.href = api.getSteamLoginUrl(
-      window.location.pathname + window.location.search,
+      window.location.pathname + window.location.search + window.location.hash,
     );
   };
 

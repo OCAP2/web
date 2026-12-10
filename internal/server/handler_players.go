@@ -56,6 +56,7 @@ func queryInt(c queryParams, name string, max int) (int, error) {
 // operationFilter reads and validates the recording list query.
 func (h *Handler) operationFilter(c fuego.Context[any, Filter]) (Filter, error) {
 	f := Filter{
+		Filename:  c.QueryParam("filename"),
 		Name:      c.QueryParam("name"),
 		Older:     c.QueryParam("older"),
 		Newer:     c.QueryParam("newer"),
