@@ -340,7 +340,7 @@ func TestPlayerAndSummaryRouteAccess(t *testing.T) {
 	t.Cleanup(func() { assert.NoError(t, repo.Close()) })
 	id := storePlayerOp(t, repo, "summary", "Synthetic", "altis", "2026-01-01")
 	require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "Synthetic maker", false, IndexedMissionStatistics{}, []OperationPlayer{
-		{Name: "Nosey"}, {UID: "76561190000000001", Name: "Viper"},
+		{Name: "Nosey", Kills: 4}, {UID: "76561190000000001", Name: "Viper"},
 	}))
 
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "markers"), 0o755))
@@ -421,6 +421,14 @@ func TestPlayerAndSummaryRouteAccess(t *testing.T) {
 	require.Len(t, leaderboard.Players, 1)
 	assert.Equal(t, 1, leaderboard.Total)
 	assert.Equal(t, "Nosey", leaderboard.Players[0].Name)
+	// Measured zero counts are reported, and four kills without a death are
+	// a K/D of 4, as the profile shows it.
+	var page struct{ Players []json.RawMessage }
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page))
+	require.Len(t, page.Players, 1)
+	for field, want := range map[string]string{"kills": "4", "deaths": "0", "teamKills": "0", "vehicleKills": "0", "kd": "4"} {
+		assert.JSONEq(t, want, string(mustField(t, page.Players[0], field)), field)
+	}
 
 	for path, location := range map[string]string{
 		"/ocap/assorted-data":               "/ocap/statistics",
@@ -443,7 +451,7 @@ func TestPlayerAndSummaryRouteAccess(t *testing.T) {
 
 	rec = get("/ocap/api/v1/players/summary", viewer)
 	require.Equal(t, http.StatusOK, rec.Code)
-	assert.JSONEq(t, `{"players":2,"recordings":1,"participations":2,"kills":0,"deaths":0}`, rec.Body.String())
+	assert.JSONEq(t, `{"players":2,"recordings":1,"participations":2,"kills":4,"deaths":0}`, rec.Body.String())
 
 	rec = get("/ocap/api/v1/players/profile?name=Nosey", viewer)
 	require.Equal(t, http.StatusOK, rec.Code)
@@ -457,7 +465,7 @@ func TestPlayerAndSummaryRouteAccess(t *testing.T) {
 
 	rec = get("/ocap/api/v1/players?q=76561190000000001", viewer)
 	require.Equal(t, http.StatusOK, rec.Code)
-	assert.JSONEq(t, `[{"uid":"76561190000000001","name":"Viper","missions":1,"kills":0,"deaths":0,"lastPlayed":"2026-01-01"}]`, rec.Body.String())
+	assert.JSONEq(t, `[{"uid":"76561190000000001","name":"Viper","missions":1,"kills":0,"deaths":0,"lastPlayed":"2026-01-01","teamKills":0,"vehicleKills":0}]`, rec.Body.String())
 
 	assert.Equal(t, http.StatusNotFound, get("/ocap/api/v1/players/profile?name=nobody", viewer).Code)
 	assert.Equal(t, http.StatusBadRequest, get("/ocap/api/v1/players/profile", viewer).Code)

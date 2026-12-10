@@ -18,7 +18,8 @@ func TestAddPlayerMedicalCountsObservedTransitions(t *testing.T) {
 		{FrameNum: 30, Type: "medicalSnapshot", Message: `{"unitId":1,"diffOf":20,"unset":["ace.unconscious"]}`},
 		{FrameNum: 40, Type: "medicalSnapshot", Message: `{"unitId":1,"diffOf":30,"set":{"vanilla":{"incapacitated":true}}}`},
 		{FrameNum: 50, Type: "medicalSnapshot", Message: `{"unitId":1,"diffOf":0,"set":{"ace":{"unconscious":true}}}`},
-		// A second event at one frame is one observed sample. The later value is used.
+		// Two submissions at one frame are one observed sample. Both name
+		// frame 0, so the later one sets the frame's state.
 		{FrameNum: 50, Type: "medicalSnapshot", Message: `{"unitId":1,"diffOf":0,"set":{"ace":{"unconscious":false}}}`},
 		// A full keyframe may use the vanilla lifeState string instead of the bool.
 		{FrameNum: 60, Type: "medicalSnapshot", Message: `{"unitId":1,"vanilla":{"lifeState":"INCAPACITATED"}}`},
@@ -27,6 +28,26 @@ func TestAddPlayerMedicalCountsObservedTransitions(t *testing.T) {
 	addPlayerMedical(events, owners)
 
 	require.Equal(t, &server.PlayerMedical{Samples: 7, Incapacitations: 3}, player.Medical)
+}
+
+func TestAddPlayerMedicalAppliesSameFrameDiffsInRecordedOrder(t *testing.T) {
+	player := &server.OperationPlayer{}
+	events := []storage.Event{
+		{FrameNum: 4, Type: "medicalSnapshot", Message: `{"unitId":1,"ace":{"unconscious":false,"heartRate":70}}`},
+		{FrameNum: 5, Type: "medicalSnapshot", Message: `{"unitId":1,"diffOf":4,"set":{"ace":{"unconscious":true}}}`},
+		// Capture is slower than medical sampling: the second frame-5
+		// submission diffs against the first one at the same frame.
+		{FrameNum: 5, Type: "medicalSnapshot", Message: `{"unitId":1,"diffOf":5,"set":{"ace":{"heartRate":40}}}`},
+		{FrameNum: 6, Type: "medicalSnapshot", Message: `{"unitId":1,"diffOf":5,"set":{"ace":{"heartRate":45}}}`},
+		{FrameNum: 7, Type: "medicalSnapshot", Message: `{"unitId":1,"diffOf":6,"set":{"ace":{"unconscious":false}}}`},
+		// An unresolvable submission leaves the frame's earlier one observed.
+		{FrameNum: 7, Type: "medicalSnapshot", Message: `{"unitId":1,"diffOf":3,"set":{"ace":{"unconscious":true}}}`},
+		{FrameNum: 8, Type: "medicalSnapshot", Message: `{"unitId":1,"diffOf":7,"set":{"ace":{"unconscious":true}}}`},
+	}
+
+	addPlayerMedical(events, map[uint32]*server.OperationPlayer{1: player})
+
+	require.Equal(t, &server.PlayerMedical{Samples: 5, Incapacitations: 2}, player.Medical)
 }
 
 func TestAddPlayerMedicalUsesTheNamedDiffBase(t *testing.T) {

@@ -35,6 +35,8 @@ type PlayerLeaderboardParams struct {
 
 // PlayerLeaderboardEntry keeps the established player summary fields and
 // adds ratios derived from the observations that are available for this player.
+// KD is always present: kills per death, counting no deaths as one, as the
+// player profile shows it.
 type PlayerLeaderboardEntry struct {
 	PlayerSummary
 	Accuracy        *float64 `json:"accuracy,omitempty"`
@@ -196,7 +198,7 @@ func playerLeaderboard(ctx context.Context, tx *sql.Tx, query, filter string, ar
 			}
 			entry.Combat = &combat
 		}
-		entry.KD = ratio(float64(entry.Kills), float64(entry.Deaths), 1)
+		entry.KD = ratio(float64(entry.Kills), math.Max(float64(entry.Deaths), 1), 1)
 		entry.KillsPerMission = ratio(float64(entry.Kills), float64(entry.Missions), 1)
 		entry.PlayerSummary = PlayerSummary{UID: uid, Name: name, Missions: entry.Missions, Kills: entry.Kills,
 			Deaths: entry.Deaths, LastPlayed: entry.LastPlayed, TeamKills: entry.TeamKills,

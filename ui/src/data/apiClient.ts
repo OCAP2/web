@@ -123,6 +123,17 @@ function redirectToLogin(): void {
   window.location.href = target;
 }
 
+/**
+ * Redirect to sign in on a 401 to a request sent under the current auth state.
+ * A request sent before a later sign-in, such as one started on the sign-in
+ * page, answers for a state that no longer applies.
+ */
+function redirectIfSessionExpired(err: unknown, generation: number): void {
+  if (err instanceof ApiError && err.status === 401 && generation === authGeneration) {
+    redirectToLogin();
+  }
+}
+
 // ─── Raw server response shape (snake_case from Go JSON tags) ───
 
 interface RawRecording {
@@ -228,8 +239,14 @@ const TOKEN_KEY = "ocap_token";
 
 let authToken: string | null = sessionStorage.getItem(TOKEN_KEY);
 
+// Advances whenever the token changes. A failed request compares it with its
+// value when the request was sent, so a 401 answering an earlier sign-in state
+// is not mistaken for an expired session.
+let authGeneration = 0;
+
 export function setAuthToken(token: string | null): void {
   authToken = token;
+  authGeneration++;
   if (token) {
     sessionStorage.setItem(TOKEN_KEY, token);
   } else {
@@ -856,25 +873,23 @@ export class ApiClient {
 
   /** The viewer-flow GET behind fetchJson, for callers that read headers. */
   private async fetchViewer(url: string): Promise<Response> {
+    const generation = authGeneration;
     try {
       return await this.request(url, { cache: "no-store" });
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        redirectToLogin();
-      }
+      redirectIfSessionExpired(err, generation);
       throw err;
     }
   }
 
   /** Same shape as fetchJson but for binary payloads (gzipped JSON, protobuf). */
   private async fetchBuffer(url: string): Promise<ArrayBuffer> {
+    const generation = authGeneration;
     try {
       const response = await this.request(url);
       return await response.arrayBuffer();
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        redirectToLogin();
-      }
+      redirectIfSessionExpired(err, generation);
       throw err;
     }
   }

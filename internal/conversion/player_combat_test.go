@@ -33,7 +33,7 @@ func TestAddPlayerCombatUsesOnlyAttributableEvidence(t *testing.T) {
 		},
 	}
 
-	addPlayerCombat(manifest, owners, map[uint32]string{1: "west", 2: "WEST"})
+	addPlayerCombat(manifest, owners, map[uint32]string{1: "west", 2: "WEST"}, storage.PlayerTelemetry{})
 
 	require.NotNil(t, one.Combat)
 	require.NotNil(t, one.Combat.Shots)
@@ -64,7 +64,7 @@ func TestAddPlayerCombatCombinesShotsAcrossRespawns(t *testing.T) {
 			{Type: "connected"},
 		},
 	}
-	addPlayerCombat(manifest, map[uint32]*server.OperationPlayer{0: player, 3: player, 4: player}, nil)
+	addPlayerCombat(manifest, map[uint32]*server.OperationPlayer{0: player, 3: player, 4: player}, nil, storage.PlayerTelemetry{})
 	require.NotNil(t, player.Combat)
 	require.NotNil(t, player.Combat.Shots)
 	assert.Equal(t, 4, *player.Combat.Shots)
@@ -84,7 +84,7 @@ func TestAddPlayerCombatDeduplicatesOverlappingShotObservations(t *testing.T) {
 		},
 	}
 
-	addPlayerCombat(manifest, map[uint32]*server.OperationPlayer{1: player}, nil)
+	addPlayerCombat(manifest, map[uint32]*server.OperationPlayer{1: player}, nil, storage.PlayerTelemetry{})
 
 	require.NotNil(t, player.Combat)
 	require.NotNil(t, player.Combat.Shots)
@@ -93,13 +93,13 @@ func TestAddPlayerCombatDeduplicatesOverlappingShotObservations(t *testing.T) {
 
 func TestAddPlayerCombatKeepsShotsUnknownWithoutEvidence(t *testing.T) {
 	player := &server.OperationPlayer{Name: "Nosey"}
-	addPlayerCombat(&storage.Manifest{Entities: []storage.EntityDef{{ID: 7, Type: "unit", IsPlayer: true}}}, map[uint32]*server.OperationPlayer{7: player}, nil)
+	addPlayerCombat(&storage.Manifest{Entities: []storage.EntityDef{{ID: 7, Type: "unit", IsPlayer: true}}}, map[uint32]*server.OperationPlayer{7: player}, nil, storage.PlayerTelemetry{})
 	assert.Nil(t, player.Combat, "absence of shots, hits and kills is unknown, not measured zero")
 }
 
 func TestAddPlayerCombatIgnoresNilManifest(t *testing.T) {
 	player := &server.OperationPlayer{}
-	addPlayerCombat(nil, map[uint32]*server.OperationPlayer{1: player}, nil)
+	addPlayerCombat(nil, map[uint32]*server.OperationPlayer{1: player}, nil, storage.PlayerTelemetry{})
 	assert.Nil(t, player.Combat)
 }
 
@@ -183,7 +183,7 @@ func TestMountedHitAttributesToKnownPlayer(t *testing.T) {
 		}},
 	}
 	owners := map[uint32]*server.OperationPlayer{3: player}
-	addPlayerCombat(manifest, owners, map[uint32]string{3: "WEST", 4: "EAST"})
+	addPlayerCombat(manifest, owners, map[uint32]string{3: "WEST", 4: "EAST"}, storage.PlayerTelemetry{})
 	stats := buildIndexedMissionStatistics(manifest, owners)
 
 	require.NotNil(t, player.Combat)

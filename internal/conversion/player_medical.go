@@ -56,45 +56,47 @@ func addPlayerMedical(events []storage.Event, owners map[uint32]*server.Operatio
 	previousKnownByUnit := make(map[uint32]bool)
 
 	for i := 0; i < len(snapshots); {
-		j := i + 1
-		for j < len(snapshots) && snapshots[j].unitID == snapshots[i].unitID && snapshots[j].frame == snapshots[i].frame {
-			j++
-		}
-		snapshot := snapshots[j-1]
-		player := owners[snapshot.unitID]
-
-		states := statesByUnit[snapshot.unitID]
+		unitID, frame := snapshots[i].unitID, snapshots[i].frame
+		states := statesByUnit[unitID]
 		if states == nil {
 			states = make(map[uint32]observedMedicalState)
-			statesByUnit[snapshot.unitID] = states
+			statesByUnit[unitID] = states
 		}
-		var state observedMedicalState
-		_, isDiff := snapshot.payload["diffOf"]
-		if isDiff {
-			baseFrame, ok := readUint32(snapshot.payload["diffOf"])
-			base, found := states[baseFrame]
-			if !ok || !found {
-				i = j
+		// The addon diffs against its preceding submission, which shares the
+		// capture frame when capture is slower than medical sampling. Apply a
+		// frame's submissions in recorded order, then count the frame once.
+		observed := false
+		for ; i < len(snapshots) && snapshots[i].unitID == unitID && snapshots[i].frame == frame; i++ {
+			payload := snapshots[i].payload
+			if _, isDiff := payload["diffOf"]; !isDiff {
+				states[frame] = decodeMedicalKeyframe(payload)
+				observed = true
 				continue
 			}
-			state = applyMedicalDiff(base, snapshot.payload)
-		} else {
-			state = decodeMedicalKeyframe(snapshot.payload)
+			baseFrame, ok := readUint32(payload["diffOf"])
+			base, found := states[baseFrame]
+			if !ok || !found {
+				continue
+			}
+			states[frame] = applyMedicalDiff(base, payload)
+			observed = true
 		}
-		states[snapshot.frame] = state
+		if !observed {
+			continue
+		}
 
-		isIncapacitated, isKnown := incapacitated(state)
+		isIncapacitated, isKnown := incapacitated(states[frame])
 		if isKnown {
+			player := owners[unitID]
 			if player.Medical == nil {
 				player.Medical = &server.PlayerMedical{}
 			}
 			player.Medical.Samples++
-			if wasIncapacitated, found := previousKnownByUnit[snapshot.unitID]; found && !wasIncapacitated && isIncapacitated {
+			if wasIncapacitated, found := previousKnownByUnit[unitID]; found && !wasIncapacitated && isIncapacitated {
 				player.Medical.Incapacitations++
 			}
-			previousKnownByUnit[snapshot.unitID] = isIncapacitated
+			previousKnownByUnit[unitID] = isIncapacitated
 		}
-		i = j
 	}
 }
 

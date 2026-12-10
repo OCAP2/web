@@ -127,6 +127,14 @@ is one; for a native v2 recording without it, the server converts the protobuf
 recording to v1 JSON on request. Each conversion holds the whole mission in
 memory, so the server runs one at a time and queues the rest.
 
+A soldier deletion is placed by its capture frame. The extension buffers states
+and deletions separately, so a deletion can arrive after states captured later;
+those states mean the player returned, and the deletion opens a disconnected
+gap instead of ending the soldier. In v2 the gap starts with a break state, a
+soldier state that carries only its ID, at the frame after the deletion. In the
+v1 copy and download each frame of the gap is an empty unit position row, which
+keeps the dense frame index. Playback and statistics treat both as absence.
+
 An end-mission acknowledgement is sent only after the recording and operation
 are saved. Direct v2 output is already finalized and needs no conversion job.
 If v2 writing fails, the v1 JSON becomes the operation's source and follows the

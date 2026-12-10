@@ -396,6 +396,35 @@ func TestUploadRejectsNonFiniteDurationAndStatisticsToleratesBadRows(t *testing.
 	var ops []Operation
 	require.NoError(t, json.Unmarshal(opsRec.Body.Bytes(), &ops))
 	require.Len(t, ops, 2)
+
+	// The duration sort and its page cursor read the bad row as the zero it
+	// reports, so the second page continues with it in either direction.
+	for dir, want := range map[string][]int64{"desc": {goodID, badID}, "asc": {badID, goodID}} {
+		t.Run("duration pages "+dir, func(t *testing.T) {
+			path := "/ocap/api/v1/operations?sort=duration&dir=" + dir + "&limit=1"
+			first := s.get(path, "")
+			require.Equal(t, http.StatusOK, first.Code)
+			assert.Equal(t, "2", first.Header().Get(totalCountHeader))
+			var page []Operation
+			require.NoError(t, json.Unmarshal(first.Body.Bytes(), &page))
+			require.Len(t, page, 1)
+			cursor := first.Header().Get(nextCursorHeader)
+			require.NotEmpty(t, cursor)
+
+			second := s.get(path+"&after="+cursor, "")
+			require.Equal(t, http.StatusOK, second.Code)
+			var next []Operation
+			require.NoError(t, json.Unmarshal(second.Body.Bytes(), &next))
+			require.Len(t, next, 1)
+			assert.Equal(t, want, []int64{page[0].ID, next[0].ID})
+		})
+	}
+
+	// A duration fill repairs the bad row as it would a missing one.
+	require.NoError(t, s.repo.FillMissingMissionDuration(t.Context(), badID, 30))
+	repaired, err := s.repo.GetByID(t.Context(), strconv.FormatInt(badID, 10))
+	require.NoError(t, err)
+	assert.Equal(t, 30.0, repaired.MissionDuration)
 }
 
 func TestOperationsFilenameQueryIsUnambiguousForNumericFilenames(t *testing.T) {

@@ -52,7 +52,8 @@ type PlayersSummary struct {
 }
 
 // PlayerSummary is one player in a search result. UID is empty for a player
-// identified by name; Name is the one used in their latest recording.
+// identified by name; Name is the one used in their latest recording. Kill
+// and death counts are always measured, so a zero is reported as one.
 type PlayerSummary struct {
 	UID          string        `json:"uid,omitempty"`
 	Name         string        `json:"name"`
@@ -60,8 +61,8 @@ type PlayerSummary struct {
 	Kills        int           `json:"kills"`
 	Deaths       int           `json:"deaths"`
 	LastPlayed   string        `json:"lastPlayed"`
-	TeamKills    int           `json:"teamKills,omitempty"`
-	VehicleKills int           `json:"vehicleKills,omitempty"`
+	TeamKills    int           `json:"teamKills"`
+	VehicleKills int           `json:"vehicleKills"`
 	Combat       *PlayerCombat `json:"combat,omitempty"`
 }
 

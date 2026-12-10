@@ -5,21 +5,23 @@ import { I18nProvider } from "../../../hooks/useLocale";
 import { CustomizeProvider } from "../../../hooks/useCustomize";
 import { PlayersPage } from "..";
 import { buildActivityMonths, PLAYER_SEARCH_DEBOUNCE_MS, killDeathRatio } from "../PlayersPage";
-import type { PlayerProfile, PlayerSummary } from "../../../data/types";
+import type { PlayerLeaderboardEntry, PlayerProfile, PlayerSummary } from "../../../data/types";
 
 const VIPER_UID = "76561190000000005";
 let disableKillCount = false;
 
 const players: PlayerSummary[] = [
-  { name: "Nosey", missions: 3, kills: 5, deaths: 1, lastPlayed: "2024-05-01" },
-  { name: "Nomad", missions: 1, kills: 0, deaths: 2, lastPlayed: "2024-04-01" },
-  { uid: VIPER_UID, name: "Viper", missions: 2, kills: 4, deaths: 0, lastPlayed: "2024-06-01" },
+  { name: "Nosey", missions: 3, kills: 5, deaths: 1, lastPlayed: "2024-05-01", teamKills: 0, vehicleKills: 0 },
+  { name: "Nomad", missions: 1, kills: 0, deaths: 2, lastPlayed: "2024-04-01", teamKills: 0, vehicleKills: 0 },
+  { uid: VIPER_UID, name: "Viper", missions: 2, kills: 4, deaths: 0, lastPlayed: "2024-06-01", teamKills: 0, vehicleKills: 0 },
 ];
 
-const leaderboardPlayers = [
-  { ...players[0], combat: { shots: 10, hits: 4, teamHits: 1 }, teamKills: 1, vehicleKills: 0, accuracy: 40, killRate: 50, kd: 5, killsPerMission: 1.67 },
-  { ...players[1], combat: { hits: 0, teamHits: 0 }, teamKills: 0, vehicleKills: 0 },
-  { ...players[2], combat: { shots: 20, hits: 6, teamHits: 2 }, teamKills: 0, vehicleKills: 1, accuracy: 30, killRate: 20, kd: 4, killsPerMission: 2 },
+// The shape the server sends: measured zero counts and K/D are always present,
+// ratios without a denominator are omitted.
+const leaderboardPlayers: PlayerLeaderboardEntry[] = [
+  { ...players[0], combat: { shots: 10, hits: 4, teamHits: 1 }, teamKills: 1, accuracy: 40, killRate: 50, kd: 5, killsPerMission: 1.67 },
+  { ...players[1], combat: { hits: 0, teamHits: 0 }, kd: 0, killsPerMission: 0 },
+  { ...players[2], combat: { shots: 20, hits: 6, teamHits: 2 }, vehicleKills: 1, accuracy: 30, killRate: 20, kd: 4, killsPerMission: 2 },
 ];
 
 const profile: PlayerProfile = {
@@ -155,6 +157,26 @@ describe("PlayersPage", () => {
     expect(row.textContent).toContain("1.67");
     expect(within(row).queryByText(VIPER_UID)).toBeNull();
     expect(requests("/api/v1/players/leaderboard")[0].searchParams.get("limit")).toBe("50");
+  });
+
+  it("shows measured zero counts and the profile's K/D on the leaderboard", async () => {
+    renderPage();
+    const cells = (name: string) => Array.from(screen.getByTestId("leaderboard-player-" + name).querySelectorAll("td"), (cell) => cell.textContent);
+    await screen.findByTestId("leaderboard-player-Viper");
+    // Columns: missions, shots, hits, accuracy, kills, kill rate, deaths, K/D,
+    // team hits, team kills, vehicle kills, kills per mission.
+    const viper = cells("Viper");
+    expect(viper[7]).toBe(killDeathRatio(4, 0));
+    expect(viper[7]).toBe("4.00");
+    expect(viper[9]).toBe("0");
+    expect(viper[10]).toBe("1");
+    const nomad = cells("Nomad");
+    // Missing data is still distinguished from a measured zero.
+    expect(nomad[1]).toBe("No data");
+    expect(nomad[3]).toBe("No data");
+    expect(nomad[7]).toBe("0.00");
+    expect(nomad[9]).toBe("0");
+    expect(nomad[10]).toBe("0");
   });
 
   it("filters and pages the full leaderboard and requests server-side sorting", async () => {

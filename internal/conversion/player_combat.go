@@ -9,18 +9,29 @@ import (
 	"github.com/OCAP2/web/internal/storage"
 )
 
+// creditedPlayer is the player credited with what a unit did at frame: its
+// owner, unless the recording shows no player controlled the unit then, as
+// for AI fire before a player took over the slot.
+func creditedPlayer(owners map[uint32]*server.OperationPlayer, control storage.PlayerControl, entityID, frame uint32) *server.OperationPlayer {
+	player := owners[entityID]
+	if player == nil {
+		return nil
+	}
+	if controlled, known := control.At(entityID, frame); known && !controlled {
+		return nil
+	}
+	return player
+}
+
 // addPlayerCombat derives combat observations without replacing indexed kill
-// counts. Event ownership is limited to credited player units; unknown sides
-// never produce a team-hit credit. Event-frame sides take precedence over spawn
-// sides when available.
-func addPlayerCombat(manifest *storage.Manifest, owners map[uint32]*server.OperationPlayer, unitSide map[uint32]string, eventSideSets ...storage.EventSides) {
+// counts. Event ownership is limited to credited player units under player
+// control; unknown sides never produce a team-hit credit. Event-frame sides
+// take precedence over spawn sides when available.
+func addPlayerCombat(manifest *storage.Manifest, owners map[uint32]*server.OperationPlayer, unitSide map[uint32]string, telemetry storage.PlayerTelemetry) {
 	if manifest == nil {
 		return
 	}
-	var eventSides storage.EventSides
-	if len(eventSideSets) > 0 {
-		eventSides = eventSideSets[0]
-	}
+	eventSides := telemetry.EventSides
 	countedUnits := make(map[uint32]bool)
 	for _, entity := range manifest.Entities {
 		player := owners[entity.ID]
@@ -30,12 +41,20 @@ func addPlayerCombat(manifest *storage.Manifest, owners map[uint32]*server.Opera
 		if !entity.HasFramesFired || countedUnits[entity.ID] {
 			continue
 		}
-		addShots(observedCombat(player), len(entity.FramesFired))
 		countedUnits[entity.ID] = true
+		// A fire log measures the unit's shots, even none; the player's are
+		// those fired under player control.
+		shots := 0
+		for _, fired := range entity.FramesFired {
+			if creditedPlayer(owners, telemetry.Control, entity.ID, fired.FrameNum) != nil {
+				shots++
+			}
+		}
+		addShots(observedCombat(player), shots)
 	}
 
 	for _, event := range manifest.Events {
-		player := owners[event.SourceID]
+		player := creditedPlayer(owners, telemetry.Control, event.SourceID, event.FrameNum)
 		if player == nil {
 			continue
 		}
@@ -83,10 +102,18 @@ func addShots(combat *server.PlayerCombat, count int) {
 // buildIndexedMissionStatistics folds event and vehicle-definition records into
 // stable, name-sorted values for the mission's statistics endpoint.
 func buildIndexedMissionStatistics(manifest *storage.Manifest, ownerSets ...map[uint32]*server.OperationPlayer) server.IndexedMissionStatistics {
-	return buildIndexedMissionStatisticsWithSides(manifest, nil, ownerSets...)
+	return buildIndexedMissionStatisticsWithTelemetry(manifest, storage.PlayerTelemetry{}, ownerSets...)
 }
 
-func buildIndexedMissionStatisticsWithSides(manifest *storage.Manifest, eventSides storage.EventSides, ownerSets ...map[uint32]*server.OperationPlayer) server.IndexedMissionStatistics {
+// buildIndexedMissionStatisticsWithTelemetry credits a player in a weapon's
+// breakdown only for what their unit did under player control. The weapon's
+// own totals count every event.
+func buildIndexedMissionStatisticsWithTelemetry(manifest *storage.Manifest, telemetry storage.PlayerTelemetry, ownerSets ...map[uint32]*server.OperationPlayer) server.IndexedMissionStatistics {
+	eventSides := telemetry.EventSides
+	var owners map[uint32]*server.OperationPlayer
+	if len(ownerSets) > 0 {
+		owners = ownerSets[0]
+	}
 	weaponByName := make(map[string]*server.IndexedWeapon)
 	weaponPlayers := make(map[string]map[*server.OperationPlayer]*server.IndexedWeaponPlayer)
 	assetCounts := make(map[[2]string]*server.StatisticsAsset)
@@ -115,19 +142,19 @@ func buildIndexedMissionStatisticsWithSides(manifest *storage.Manifest, eventSid
 		} else if name < weapon.Name {
 			weapon.Name = name
 		}
+		var shooter *server.OperationPlayer
+		if event.SourceID != event.TargetID {
+			shooter = creditedPlayer(owners, telemetry.Control, event.SourceID, event.FrameNum)
+		}
 		if event.Type == "hit" {
 			weapon.Hits++
-			if event.SourceID != event.TargetID && len(ownerSets) > 0 {
-				if shooter := ownerSets[0][event.SourceID]; shooter != nil {
-					addWeaponPlayer(weaponPlayers, weaponKey, shooter).Hits++
-				}
+			if shooter != nil {
+				addWeaponPlayer(weaponPlayers, weaponKey, shooter).Hits++
 			}
 			if event.SourceID != event.TargetID && sameKnownSideAtFrame(unitSides, eventSides, event.SourceID, event.TargetID, event.FrameNum) {
 				weapon.TeamHits++
-				if len(ownerSets) > 0 {
-					if shooter := ownerSets[0][event.SourceID]; shooter != nil {
-						addWeaponPlayer(weaponPlayers, weaponKey, shooter).TeamHits++
-					}
+				if shooter != nil {
+					addWeaponPlayer(weaponPlayers, weaponKey, shooter).TeamHits++
 				}
 			}
 			if validDistance(float64(event.Distance)) {
@@ -140,13 +167,11 @@ func buildIndexedMissionStatisticsWithSides(manifest *storage.Manifest, eventSid
 			if isTeamKill {
 				weapon.TeamKills++
 			}
-			if event.SourceID != event.TargetID && len(ownerSets) > 0 {
-				if killer := ownerSets[0][event.SourceID]; killer != nil {
-					weaponPlayer := addWeaponPlayer(weaponPlayers, weaponKey, killer)
-					weaponPlayer.Kills++
-					if isTeamKill {
-						weaponPlayer.TeamKills++
-					}
+			if shooter != nil {
+				weaponPlayer := addWeaponPlayer(weaponPlayers, weaponKey, shooter)
+				weaponPlayer.Kills++
+				if isTeamKill {
+					weaponPlayer.TeamKills++
 				}
 			}
 			if validDistance(float64(event.Distance)) {

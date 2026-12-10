@@ -419,7 +419,7 @@ type playerRoster struct {
 
 func computePlayersWithOwners(manifest *storage.Manifest) ([]server.OperationPlayer, map[uint32]*server.OperationPlayer) {
 	roster := buildPlayerRoster(manifest)
-	return applyPlayerStats(manifest, roster, nil), roster.owners
+	return applyPlayerStats(manifest, roster, storage.PlayerTelemetry{}), roster.owners
 }
 
 func buildPlayerRoster(manifest *storage.Manifest) playerRoster {
@@ -525,14 +525,17 @@ func buildPlayerRoster(manifest *storage.Manifest) playerRoster {
 	return playerRoster{players: players, owners: owner, unitSide: unitSide, vehicles: vehicles}
 }
 
-func applyPlayerStats(manifest *storage.Manifest, roster playerRoster, eventSides storage.EventSides) []server.OperationPlayer {
+// applyPlayerStats credits each player with what their units did under player
+// control. A death counts against the unit's owner, since a dead unit is no
+// longer reported as player-controlled.
+func applyPlayerStats(manifest *storage.Manifest, roster playerRoster, telemetry storage.PlayerTelemetry) []server.OperationPlayer {
 	for _, evt := range manifest.Events {
 		switch evt.Type {
 		case "killed":
 			if victim := roster.owners[evt.TargetID]; victim != nil {
 				victim.Deaths++
 			}
-			killer := roster.owners[evt.SourceID]
+			killer := creditedPlayer(roster.owners, telemetry.Control, evt.SourceID, evt.FrameNum)
 			if killer == nil || evt.SourceID == evt.TargetID {
 				continue
 			}
@@ -540,7 +543,7 @@ func applyPlayerStats(manifest *storage.Manifest, roster playerRoster, eventSide
 				killer.VehicleKills++
 			} else if _, ok := roster.unitSide[evt.TargetID]; ok {
 				killer.Kills++
-				if sameKnownSideAtFrame(roster.unitSide, eventSides, evt.SourceID, evt.TargetID, evt.FrameNum) {
+				if sameKnownSideAtFrame(roster.unitSide, telemetry.EventSides, evt.SourceID, evt.TargetID, evt.FrameNum) {
 					killer.TeamKills++
 				}
 			}
@@ -548,7 +551,7 @@ func applyPlayerStats(manifest *storage.Manifest, roster playerRoster, eventSide
 	}
 
 	addPlayerMedical(manifest.Events, roster.owners)
-	addPlayerCombat(manifest, roster.owners, roster.unitSide, eventSides)
+	addPlayerCombat(manifest, roster.owners, roster.unitSide, telemetry)
 	addPlayerParticipation(manifest, roster.owners)
 	result := make([]server.OperationPlayer, len(roster.players))
 	for i, p := range roster.players {
@@ -674,22 +677,22 @@ func recordingDuration(manifest *storage.Manifest) float64 {
 }
 
 func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, manifest *storage.Manifest, fromJSON bool) error {
-	// A converted v1 recording whose existing index already carries author or
-	// Steam UID attribution must not be downgraded to a v1 protobuf fallback
-	// while its JSON source is temporarily absent; keep the existing index and
-	// leave the operation eligible for retry when the JSON returns.
-	if !fromJSON && manifest.Version < uint32(storage.SchemaVersionV2) {
+	// A temporary legacy copy of a native recording may lack Steam identities.
+	incomplete := op.StorageFormat == "protobuf" && op.SchemaVersion >= uint32(storage.SchemaVersionV2) &&
+		manifest.Version < uint32(storage.SchemaVersionV2)
+	// Neither a native recording's legacy copy nor a converted v1 recording's
+	// protobuf without its JSON source reproduces author or Steam UID
+	// attribution. While the richer source is unreadable, keep an existing
+	// index that carries it and leave the operation eligible for retry.
+	if incomplete || (!fromJSON && manifest.Version < uint32(storage.SchemaVersionV2)) {
 		hasRicher, err := w.repo.HasRicherAttribution(ctx, op.ID)
 		if err != nil {
 			return fmt.Errorf("check existing attribution: %w", err)
 		}
 		if hasRicher {
-			return fmt.Errorf("json source unavailable for %s with existing richer attribution", op.Filename)
+			return fmt.Errorf("richer source unavailable for %s; keeping its existing attribution", op.Filename)
 		}
 	}
-	// A temporary legacy copy of a native recording may lack Steam identities.
-	incomplete := op.StorageFormat == "protobuf" && op.SchemaVersion >= uint32(storage.SchemaVersionV2) &&
-		manifest.Version < uint32(storage.SchemaVersionV2)
 	if fromJSON && !incomplete && op.MissionDuration <= 0 && manifest.CaptureDelayMs > 0 {
 		if err := w.repo.FillMissingMissionDuration(ctx, op.ID, recordingDuration(manifest)); err != nil {
 			return fmt.Errorf("fill missing mission duration: %w", err)
@@ -731,7 +734,7 @@ func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, mani
 		incomplete = true
 		slog.Debug("skipping unavailable player telemetry", "filename", filename, "error", telemetryErr)
 	}
-	players := applyPlayerStats(manifest, roster, telemetry.EventSides)
+	players := applyPlayerStats(manifest, roster, telemetry)
 	if telemetryErr == nil {
 		for _, player := range roster.owners {
 			if stats, ok := telemetry.Movement[server.PlayerKey(player.UID, player.Name)]; ok {
@@ -759,7 +762,7 @@ func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, mani
 	for i := range players {
 		players[i].Participation = participationByPlayer[server.PlayerKey(players[i].UID, players[i].Name)]
 	}
-	statistics := buildIndexedMissionStatisticsWithSides(manifest, telemetry.EventSides, roster.owners)
+	statistics := buildIndexedMissionStatisticsWithTelemetry(manifest, telemetry, roster.owners)
 	if err := w.repo.ReplaceOperationPlayers(ctx, op.ID, manifest.MissionAuthor, incomplete, statistics, players); err != nil {
 		return fmt.Errorf("index players: %w", err)
 	}

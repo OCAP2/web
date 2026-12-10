@@ -49,11 +49,44 @@ type PlayerPositionStatistics struct {
 // hit or killed events. Missing entries fall back to the unit's spawn side.
 type EventSides map[uint32]map[uint32]string
 
-// PlayerTelemetry holds player movement/control statistics and event-frame unit
-// sides sampled together in a single streaming pass over the recording.
+// FrameRange is an inclusive span of frames.
+type FrameRange struct {
+	Start, End uint32
+}
+
+// PlayerControl maps a player unit's entity ID to the ascending frame ranges in
+// which a player controlled it. A unit without any controlled frame is absent.
+type PlayerControl map[uint32][]FrameRange
+
+// add records that a player controlled the unit at frame. Frames of one unit
+// arrive in ascending order.
+func (c PlayerControl) add(entityID, frame uint32) {
+	ranges := c[entityID]
+	if n := len(ranges); n > 0 && frame <= ranges[n-1].End+1 {
+		ranges[n-1].End = max(ranges[n-1].End, frame)
+		return
+	}
+	c[entityID] = append(ranges, FrameRange{Start: frame, End: frame})
+}
+
+// At reports whether a player controlled the unit at frame. known is false
+// when the recording has no control state for the unit.
+func (c PlayerControl) At(entityID, frame uint32) (controlled, known bool) {
+	ranges, known := c[entityID]
+	if !known {
+		return false, false
+	}
+	i := sort.Search(len(ranges), func(i int) bool { return ranges[i].End >= frame })
+	return i < len(ranges) && ranges[i].Start <= frame, true
+}
+
+// PlayerTelemetry holds player movement/control statistics, the frames each
+// player unit was under player control, and event-frame unit sides sampled
+// together in a single streaming pass over the recording.
 type PlayerTelemetry struct {
 	Movement   map[string]PlayerPositionStatistics
 	EventSides EventSides
+	Control    PlayerControl
 }
 
 // ReadPlayerPositionSamples reads only the roughly five-second position samples
@@ -82,12 +115,14 @@ func (e *JSONEngine) ReadPlayerTelemetry(ctx context.Context, filename string, m
 	activeFrames := make(map[string]map[uint32]struct{})
 	hasPlayerStates := make(map[string]bool)
 	eventSides := make(EventSides)
+	control := make(PlayerControl)
 	var firstErr error
 	for _, path := range e.jsonPaths(filename) {
 		positions = positions[:0]
 		clear(activeFrames)
 		clear(hasPlayerStates)
 		clear(eventSides)
+		clear(control)
 		reader, err := OpenStreamingJSONReader(path)
 		if err != nil {
 			if firstErr == nil {
@@ -116,7 +151,15 @@ func (e *JSONEngine) ReadPlayerTelemetry(ctx context.Context, filename string, m
 					return nil
 				}
 				var stint playerControlStint
+				var previous uint32
+				visited := false
 				return parser.visitEntityPositions(raw, start, "unit", func(pos EntityPosition) error {
+					// An empty row is a disconnected frame, as a native break
+					// state is: control after it starts a new stint.
+					if visited && pos.FrameNum != previous+1 {
+						stint.active = false
+					}
+					previous, visited = pos.FrameNum, true
 					if pos.FrameNum < start || pos.FrameNum > manifest.EndFrame {
 						return nil
 					}
@@ -133,6 +176,7 @@ func (e *JSONEngine) ReadPlayerTelemetry(ctx context.Context, filename string, m
 							return nil
 						}
 						addActivePlayerFrame(activeFrames, owner, pos.FrameNum)
+						control.add(id, pos.FrameNum)
 						if !stint.active {
 							stint.id++
 							stint.start = pos.FrameNum
@@ -167,7 +211,7 @@ func (e *JSONEngine) ReadPlayerTelemetry(ctx context.Context, filename string, m
 			if wantMovement {
 				movement = movementStatistics(manifest, entityOwners, positions, activeFrames, hasPlayerStates)
 			}
-			return PlayerTelemetry{Movement: movement, EventSides: eventSides}, nil
+			return PlayerTelemetry{Movement: movement, EventSides: eventSides, Control: control}, nil
 		}
 		if firstErr == nil {
 			firstErr = err
@@ -213,6 +257,7 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 	activeFrames := make(map[string]map[uint32]struct{})
 	hasPlayerStates := make(map[string]bool)
 	eventSides := make(EventSides)
+	control := make(PlayerControl)
 	v2States := make(map[uint32]*pbv2.SoldierState)
 	units := playerMovementUnits(manifest, entityOwners)
 	trackedUnits := trackedTelemetryUnits(manifest, units, wantedByEntity)
@@ -237,7 +282,7 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 			if err := validateMovementChunk(index, data, chunk.Index, chunk.StartFrame, chunk.FrameCount, manifest); err != nil {
 				return PlayerTelemetry{}, err
 			}
-			positions = collectV2TelemetrySamples(&chunk, manifest, units, trackedUnits, entityOwners, wantedByFrame, v2States, stints, positions, activeFrames, hasPlayerStates, eventSides)
+			positions = collectV2TelemetrySamples(&chunk, manifest, units, trackedUnits, entityOwners, wantedByFrame, v2States, stints, positions, activeFrames, hasPlayerStates, eventSides, control)
 			continue
 		}
 		var chunk pbv1.Chunk
@@ -261,6 +306,7 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 					v1HasControl[state.EntityId] = true
 					hasPlayerStates[owner] = true
 					addActivePlayerFrame(activeFrames, owner, frame.FrameNum)
+					control.add(state.EntityId, frame.FrameNum)
 					st := stints[state.EntityId]
 					if !st.active {
 						st.id++
@@ -297,7 +343,7 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 	if wantMovement {
 		movement = movementStatistics(manifest, entityOwners, positions, activeFrames, hasPlayerStates)
 	}
-	return PlayerTelemetry{Movement: movement, EventSides: eventSides}, nil
+	return PlayerTelemetry{Movement: movement, EventSides: eventSides, Control: control}, nil
 }
 
 func validateMovementChunk(index uint32, data []byte, chunkIndex, startFrame, frameCount uint32, manifest *Manifest) error {
@@ -322,7 +368,7 @@ func validateMovementChunk(index uint32, data []byte, chunkIndex, startFrame, fr
 // across its timeline. Chunks contain sparse updates and a seed at each
 // boundary, so the latest soldier state applies until the next update or a
 // disconnect break.
-func collectV2TelemetrySamples(chunk *pbv2.Chunk, manifest *Manifest, units, trackedUnits map[uint32]EntityDef, entityOwners map[uint32]string, wantedByFrame map[uint32]map[uint32]struct{}, states map[uint32]*pbv2.SoldierState, stints map[uint32]playerControlStint, positions []PlayerPosition, activeFrames map[string]map[uint32]struct{}, hasPlayerStates map[string]bool, eventSides EventSides) []PlayerPosition {
+func collectV2TelemetrySamples(chunk *pbv2.Chunk, manifest *Manifest, units, trackedUnits map[uint32]EntityDef, entityOwners map[uint32]string, wantedByFrame map[uint32]map[uint32]struct{}, states map[uint32]*pbv2.SoldierState, stints map[uint32]playerControlStint, positions []PlayerPosition, activeFrames map[string]map[uint32]struct{}, hasPlayerStates map[string]bool, eventSides EventSides, control PlayerControl) []PlayerPosition {
 	updates := make(map[uint32][]*pbv2.SoldierState)
 	for _, frame := range chunk.Frames {
 		updates[frame.FrameNum] = append(updates[frame.FrameNum], frame.Soldiers...)
@@ -384,6 +430,7 @@ func collectV2TelemetrySamples(chunk *pbv2.Chunk, manifest *Manifest, units, tra
 				continue
 			}
 			addActivePlayerFrame(activeFrames, owner, frameNum)
+			control.add(id, frameNum)
 			st := stints[id]
 			if !st.active {
 				st.id++

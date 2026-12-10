@@ -2065,8 +2065,8 @@ describe("RecordingSelector (server paging)", () => {
 
 describe("RecordingSelector (player search)", () => {
   const players: PlayerSummary[] = [
-    { name: "Nosey", missions: 3, kills: 5, deaths: 1, lastPlayed: "2024-05-01" },
-    { name: "Nomad", missions: 1, kills: 0, deaths: 2, lastPlayed: "2024-04-01" },
+    { name: "Nosey", missions: 3, kills: 5, deaths: 1, lastPlayed: "2024-05-01", teamKills: 0, vehicleKills: 0 },
+    { name: "Nomad", missions: 1, kills: 0, deaths: 2, lastPlayed: "2024-04-01", teamKills: 0, vehicleKills: 0 },
   ];
 
   function playerRequests(): URL[] {
@@ -2098,7 +2098,7 @@ describe("RecordingSelector (player search)", () => {
 
   it("opens a suggested player with a Steam UID by it", async () => {
     mockFetchWith(mockRecordings, {
-      players: [{ uid: "76561190000000005", name: "Viper", missions: 2, kills: 4, deaths: 0, lastPlayed: "2024-06-01" }],
+      players: [{ uid: "76561190000000005", name: "Viper", missions: 2, kills: 4, deaths: 0, lastPlayed: "2024-06-01", teamKills: 0, vehicleKills: 0 }],
     });
     renderPage();
     await screen.findByTestId("recording-1");

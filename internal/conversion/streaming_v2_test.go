@@ -1,8 +1,11 @@
 package conversion
 
 import (
+	"compress/gzip"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -243,6 +246,21 @@ func TestNativeTelemetryExcludesAIMovementBeforeTakeoverAndIncludesReconnectAfte
 			Lifestate: 1, Position: core.Position3D{X: float64(100 + (f-6)*2)},
 		})
 	}
+	// Soldier 1 fires and hits as AI at frame 2 and kills as AI at frame 3,
+	// before the player takes it over, then hits once more under player control.
+	session.HandleAddSoldier(core.Soldier{ID: 3, UnitName: "Target", Side: "EAST"})
+	session.HandleAddSoldier(core.Soldier{ID: 4, UnitName: "Victim", Side: "EAST"})
+	shoot := func(frame core.Frame) {
+		session.HandleProjectileEvent(core.ProjectileEvent{
+			FirerObjectID: 1, CaptureFrame: frame, WeaponDisplay: "Rifle", SimulationType: "shotBullet",
+			Trajectory: []core.TrajectoryPoint{{FrameNum: frame, Position: core.Position3D{X: 40}}, {FrameNum: frame, Position: core.Position3D{X: 90}}},
+			Hits:       []core.ProjectileHit{{CaptureFrame: frame, Position: core.Position3D{X: 90}, SoldierID: new(uint16(3))}},
+		})
+	}
+	shoot(2)
+	aiKiller, aiVictim := uint(1), uint(4)
+	session.HandleKillEvent(core.KillEvent{CaptureFrame: 3, KillerSoldierID: &aiKiller, VictimSoldierID: &aiVictim, WeaponName: "Rifle", Distance: 50})
+	shoot(8)
 	takeoverDel, err := json.Marshal(map[string]any{"ID": 1, "Frame": 12})
 	require.NoError(t, err)
 	require.NoError(t, session.HandleMessage(streaming.Envelope{Type: streaming.TypeDeleteSoldier, Payload: takeoverDel}))
@@ -293,6 +311,19 @@ func TestNativeTelemetryExcludesAIMovementBeforeTakeoverAndIncludesReconnectAfte
 	require.NotNil(t, takeover.Participation.DistanceTraveledMeters)
 	assert.Equal(t, 6.0, *takeover.Participation.PlayTimeSeconds)
 	assert.Equal(t, 10.0, *takeover.Participation.DistanceTraveledMeters, "AI movement before takeover must not be credited to player")
+	require.NotNil(t, takeover.Combat)
+	require.NotNil(t, takeover.Combat.Shots)
+	assert.Equal(t, 1, *takeover.Combat.Shots, "the AI shot before the takeover is not the player's")
+	assert.Equal(t, 1, takeover.Combat.Hits, "the AI hit before the takeover is not the player's")
+	assert.Equal(t, 0, takeover.Kills, "the AI kill before the takeover is not the player's")
+	require.Len(t, report.Weapons, 1)
+	rifle := report.Weapons[0]
+	assert.Equal(t, 2, rifle.Hits, "weapon totals keep every hit")
+	assert.Equal(t, 1, rifle.Kills, "weapon totals keep every kill")
+	require.Len(t, rifle.Players, 1)
+	assert.Equal(t, "Takeover", rifle.Players[0].Name)
+	assert.Equal(t, 1, rifle.Players[0].Hits)
+	assert.Equal(t, 0, rifle.Players[0].Kills)
 
 	reconnector := byName["Reconnector"]
 	require.NotNil(t, reconnector.Participation)
@@ -330,4 +361,245 @@ func TestNativeTelemetryExcludesAIMovementBeforeTakeoverAndIncludesReconnectAfte
 			assert.Equal(t, 150.0, tel.Movement["uid:102"].DistanceTraveledMeters)
 		})
 	}
+}
+
+// nativePresence reads a soldier from a native recording as the playback
+// decoder does: a state carries forward within its chunk until a break state,
+// inside the soldier's manifest lifespan.
+func nativePresence(t *testing.T, output string, id uint32) map[uint32]bool {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(output, "manifest.pb"))
+	require.NoError(t, err)
+	var manifest pb.Manifest
+	require.NoError(t, proto.Unmarshal(data, &manifest))
+	var def *pb.SoldierDef
+	for _, soldier := range manifest.Soldiers {
+		if soldier.Id == id {
+			def = soldier
+		}
+	}
+	require.NotNil(t, def)
+	present := make(map[uint32]bool)
+	for index := uint32(0); index < manifest.ChunkCount; index++ {
+		data, err := os.ReadFile(filepath.Join(output, "chunks", fmt.Sprintf("%04d.pb", index)))
+		require.NoError(t, err)
+		var chunk pb.Chunk
+		require.NoError(t, proto.Unmarshal(data, &chunk))
+		updates := make(map[uint32]*pb.SoldierState)
+		for _, frame := range chunk.Frames {
+			for _, state := range frame.Soldiers {
+				if state.Id == id {
+					updates[frame.FrameNum] = state
+				}
+			}
+		}
+		shown := false
+		for frame := chunk.StartFrame; frame < chunk.StartFrame+chunk.FrameCount; frame++ {
+			if state, ok := updates[frame]; ok {
+				shown = state.Position != nil
+			}
+			if shown && frame >= def.StartFrame && frame <= def.EndFrame {
+				present[frame] = true
+			}
+		}
+	}
+	return present
+}
+
+// v1Presence reads a unit from a v1 JSON recording as the JSON decoder does: a
+// row without coordinates is a frame the unit is absent.
+func v1Presence(t *testing.T, recording map[string]any, id uint32) map[uint32]bool {
+	t.Helper()
+	present := make(map[uint32]bool)
+	for _, raw := range recording["entities"].([]any) {
+		entity, _ := raw.(map[string]any)
+		if entity["type"] != "unit" || entity["id"] != float64(id) {
+			continue
+		}
+		require.NotContains(t, entity, "endFrameNum", "a returned unit is not ended at its disconnect")
+		start := uint32(entity["startFrameNum"].(float64))
+		for i, row := range entity["positions"].([]any) {
+			if cells, _ := row.([]any); len(cells) > 0 {
+				if _, ok := cells[0].([]any); ok {
+					present[start+uint32(i)] = true
+				}
+			}
+		}
+	}
+	return present
+}
+
+func readV1Copy(t *testing.T, path string) map[string]any {
+	t.Helper()
+	file, err := os.Open(path)
+	require.NoError(t, err)
+	defer file.Close()
+	reader, err := gzip.NewReader(file)
+	require.NoError(t, err)
+	var recording map[string]any
+	require.NoError(t, json.NewDecoder(reader).Decode(&recording))
+	return recording
+}
+
+// The extension buffers states and deletions separately, so a disconnect can
+// arrive before or after the states of the player's return. Either way native
+// playback, the v1 copy, the v1 download and statistics agree: absent during
+// the gap, present after the return.
+func TestNativeReconnectGapAgreesAcrossPlaybackV1AndStatistics(t *testing.T) {
+	want := make(map[uint32]bool)
+	for frame := uint32(0); frame <= 30; frame++ {
+		if frame <= 5 || frame >= 20 {
+			want[frame] = true
+		}
+	}
+	for name, lateDelete := range map[string]bool{"delete before return": false, "delete after return": true} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			const filename = "reconnect-gap"
+			const uid = "76561190000000103"
+			output := filepath.Join(dir, filename)
+			// Chunk size 10 flushes the disconnect's chunk before a late delete.
+			flusher, err := ingestion.NewChunkFlusher(output, 10)
+			require.NoError(t, err)
+			session := ingestion.NewSession()
+			session.SetMission(&core.Mission{MissionName: "Reconnect gap", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+			session.SetChunkFlusher(flusher)
+			session.HandleAddSoldier(core.Soldier{ID: 1, UnitName: "Reconnector", Side: "WEST", IsPlayer: true, PlayerUID: uid})
+			state := func(frame core.Frame) {
+				session.HandleSoldierState(core.SoldierState{
+					CaptureFrame: frame, SoldierID: 1, UnitName: "Reconnector", Side: "WEST", IsPlayer: true,
+					Lifestate: 1, Position: core.Position3D{X: float64(frame)},
+				})
+			}
+			disconnect := func() {
+				// One-based frame 6 is playback frame 5.
+				payload, err := json.Marshal(map[string]any{"ID": 1, "Frame": 6})
+				require.NoError(t, err)
+				require.NoError(t, session.HandleMessage(streaming.Envelope{Type: streaming.TypeDeleteSoldier, Payload: payload}))
+			}
+			state(0)
+			state(5)
+			if !lateDelete {
+				disconnect()
+			}
+			state(20)
+			state(25)
+			state(30)
+			if lateDelete {
+				disconnect()
+			}
+			require.NoError(t, session.WriteJSONGzNamed(dir, filename))
+			require.NoError(t, session.Finalize(output))
+
+			assert.Equal(t, want, nativePresence(t, output, 1), "native playback")
+			assert.Equal(t, want, v1Presence(t, readV1Copy(t, filepath.Join(dir, filename+".json.gz")), 1), "v1 copy")
+			exported, err := ingestion.ExportV2AsV1JSON(ctx, output)
+			require.NoError(t, err)
+			exportedJSON, err := json.Marshal(exported)
+			require.NoError(t, err)
+			var download map[string]any
+			require.NoError(t, json.Unmarshal(exportedJSON, &download))
+			assert.Equal(t, want, v1Presence(t, download, 1), "v1 download")
+
+			repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+			op := &server.Operation{
+				WorldName: "altis", MissionName: "Reconnect gap", Filename: filename, Date: "2026-02-04",
+				StorageFormat: "protobuf", SchemaVersion: uint32(storage.SchemaVersionV2), ConversionStatus: server.ConversionStatusCompleted,
+			}
+			require.NoError(t, repo.Store(ctx, op))
+			require.NoError(t, NewWorker(repo, Config{DataDir: dir}).IndexPlayersFor(ctx, *op))
+			report, err := repo.MissionStatistics(ctx, op.ID)
+			require.NoError(t, err)
+			require.Len(t, report.Players, 1)
+			participation := report.Players[0].Participation
+			require.NotNil(t, participation)
+			require.NotNil(t, participation.PlayTimeSeconds)
+			require.NotNil(t, participation.DistanceTraveledMeters)
+			// 6 frames before the gap and 11 after it, at one second each;
+			// 5 m and then 10 m, with no leg across the gap.
+			assert.Equal(t, 17.0, *participation.PlayTimeSeconds, "native statistics")
+			assert.Equal(t, 15.0, *participation.DistanceTraveledMeters, "native statistics")
+
+			exportDir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(exportDir, "download.json"), exportedJSON, 0o600))
+			for source, location := range map[string][2]string{"v1 copy": {dir, filename}, "v1 download": {exportDir, "download"}} {
+				engine := storage.NewJSONEngine(location[0])
+				manifest, err := engine.StreamManifest(ctx, location[1])
+				require.NoError(t, err)
+				telemetry, err := engine.ReadPlayerTelemetry(ctx, location[1], manifest, map[uint32]string{1: "uid:" + uid})
+				require.NoError(t, err)
+				assert.Equal(t, 17.0, telemetry.Movement["uid:"+uid].PlayTimeSeconds, source)
+				assert.Equal(t, 15.0, telemetry.Movement["uid:"+uid].DistanceTraveledMeters, source)
+			}
+		})
+	}
+}
+
+// An archived native recording indexed with Steam UIDs keeps that index while
+// its manifest is unreadable: the upgrade sweep must not replace it with the
+// v1 copy, which carries no soldier UIDs, and finishes once the manifest is back.
+func TestNativePlayerIndexKeepsUIDIndexWhileManifestIsUnavailable(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	const filename = "native-outage"
+	const uid = "76561190000000004"
+	output := filepath.Join(dir, filename)
+	flusher, err := ingestion.NewChunkFlusher(output, 10)
+	require.NoError(t, err)
+	session := ingestion.NewSession()
+	session.SetMission(&core.Mission{MissionName: "Native outage", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+	session.SetChunkFlusher(flusher)
+	session.HandleAddSoldier(core.Soldier{ID: 1, UnitName: "Yethe", Side: "WEST", IsPlayer: true, PlayerUID: uid})
+	session.HandleSoldierState(core.SoldierState{SoldierID: 1, UnitName: "Yethe", Side: "WEST", IsPlayer: true, CaptureFrame: 0})
+	require.NoError(t, session.WriteJSONGzNamed(dir, filename))
+	require.NoError(t, session.Finalize(output))
+
+	dbPath := filepath.Join(dir, "operations.db")
+	repo, err := server.NewRepoOperation(dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+	op := server.Operation{
+		WorldName: "altis", MissionName: "Native outage", Filename: filename, Date: "2026-01-01",
+		MissionDuration: 1, StorageFormat: "protobuf", SchemaVersion: uint32(storage.SchemaVersionV2),
+		ConversionStatus: server.ConversionStatusCompleted,
+	}
+	require.NoError(t, repo.Store(ctx, &op))
+	worker := NewWorker(repo, Config{DataDir: dir})
+	require.NoError(t, worker.ComputeStatsFor(ctx, op))
+	assertUIDIndex := func(ready bool) {
+		t.Helper()
+		profile, err := repo.GetPlayerProfile(ctx, uid, "")
+		require.NoError(t, err)
+		assert.Equal(t, uid, profile.UID)
+		mission, err := repo.MissionStatistics(ctx, op.ID)
+		require.NoError(t, err)
+		assert.Equal(t, ready, mission.IndexReady)
+		require.Len(t, mission.Players, 1)
+		assert.Equal(t, uid, mission.Players[0].UID, "the roster keeps the Steam UID, not a name-only player")
+		_, err = repo.GetPlayerProfile(ctx, "", "Yethe")
+		require.ErrorIs(t, err, server.ErrNotFound)
+		pending, err := repo.SelectPlayerIndexBackfill(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, !ready, len(pending) == 1, "an outage leaves the recording to retry")
+	}
+	assertUIDIndex(true)
+
+	// An index revision bump sweeps the archive while the manifest is unreadable.
+	db, err := sql.Open("sqlite3", dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, db.Close()) })
+	_, err = db.ExecContext(ctx, `UPDATE operations SET player_index_revision = 1, stats_revision = 0 WHERE id = ?`, op.ID)
+	require.NoError(t, err)
+	manifest := filepath.Join(output, "manifest.pb")
+	aside := filepath.Join(output, "manifest-unavailable.pb")
+	require.NoError(t, os.Rename(manifest, aside))
+	worker.BackfillStats(ctx)
+	assertUIDIndex(false)
+
+	require.NoError(t, os.Rename(aside, manifest))
+	worker.BackfillStats(ctx)
+	assertUIDIndex(true)
 }

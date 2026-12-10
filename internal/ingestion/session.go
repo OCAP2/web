@@ -365,13 +365,40 @@ func (s *Session) HandleSoldierState(state core.SoldierState) {
 	}
 }
 
+// deleteSoldier records a soldier deletion at its capture frame. The extension
+// buffers states and deletions separately, so a deletion can arrive after
+// states captured later. Those states mean the soldier returned: the deletion
+// opens a disconnected gap instead of ending the soldier.
+func (s *Session) deleteSoldier(rec *soldierRecord, id uint16, frame core.Frame) {
+	rec.deleteFrames = append(rec.deleteFrames, frame)
+	var resume core.Frame
+	returned := false
+	for _, st := range rec.States {
+		if st.CaptureFrame > frame && (!returned || st.CaptureFrame < resume) {
+			resume, returned = st.CaptureFrame, true
+		}
+	}
+	if !returned {
+		rec.Soldier.DeleteFrame = frame
+		rec.deleted = true
+		return
+	}
+	s.addDisconnectBreak(id, frame, resume)
+}
+
 // clearSoldierDeletion ends a disconnected gap when the same soldier ID resumes
-// after an earlier deletion, emitting a position-less break state at
-// deleteFrame+1 so sparse v2 readers do not carry forward across the gap.
+// after an earlier deletion.
 func (s *Session) clearSoldierDeletion(rec *soldierRecord, id uint16, resumeFrame core.Frame) {
 	deleteFrame := rec.Soldier.DeleteFrame
 	rec.deleted = false
 	rec.Soldier.DeleteFrame = 0
+	s.addDisconnectBreak(id, deleteFrame, resumeFrame)
+}
+
+// addDisconnectBreak writes a position-less break state at deleteFrame+1 so
+// sparse v2 readers do not carry the last state across the gap. A chunk that
+// was already flushed is amended.
+func (s *Session) addDisconnectBreak(id uint16, deleteFrame, resumeFrame core.Frame) {
 	if s.chunkFlusher != nil && resumeFrame > deleteFrame+1 {
 		s.recordChunkError(s.chunkFlusher.AddSoldierState(uint32(deleteFrame+1), &pbv2.SoldierState{
 			Id: uint32(id),
@@ -822,14 +849,12 @@ func (s *Session) entitiesToV1() []any {
 			if i+1 < len(rec.States) {
 				end = rec.States[i+1].CaptureFrame - 1
 			}
-			var gapPos []any
 			for f := st.CaptureFrame; f <= end; f++ {
+				// An empty row keeps the dense frame index while the unit is
+				// disconnected. Readers treat it as absent rather than repeating
+				// the last position across the gap.
 				if f > st.CaptureFrame && soldierDeletedAt(rec, f) {
-					if gapPos == nil {
-						gapPos = append([]any(nil), pos...)
-						gapPos[5] = 0
-					}
-					positions = append(positions, gapPos)
+					positions = append(positions, []any{})
 					continue
 				}
 				positions = append(positions, pos)

@@ -722,8 +722,9 @@ export interface PlayerSummary {
   deaths: number;
   lastPlayed: string;
   combat?: PlayerCombatStats;
-  teamKills?: number;
-  vehicleKills?: number;
+  /** Measured counts: zero is reported, never omitted. */
+  teamKills: number;
+  vehicleKills: number;
 }
 
 export type PlayerLeaderboardSort = "name" | "missions" | "shots" | "hits" | "kills" | "deaths"
@@ -741,7 +742,8 @@ export interface PlayerLeaderboardQuery {
 export interface PlayerLeaderboardEntry extends PlayerSummary {
   accuracy?: number;
   killRate?: number;
-  kd?: number;
+  /** Kills per death, counting no deaths as one, as the profile shows it. */
+  kd: number;
   killsPerMission?: number;
 }
 

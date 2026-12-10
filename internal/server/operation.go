@@ -132,10 +132,15 @@ var operationSorts = map[string]operationSort{
 		value: func(op Operation) any { return op.MissionName },
 	},
 	"duration": {
-		column: "mission_duration", bound: "?",
+		column: finiteDurationSQL, bound: "?",
 		value: func(op Operation) any { return op.MissionDuration },
 	},
 }
+
+// finiteDurationSQL is mission_duration as finiteDuration reads it. A legacy
+// row may hold a negative, infinite or missing duration, which counts as zero,
+// so the sort order and a page cursor's value agree.
+const finiteDurationSQL = `CASE WHEN mission_duration >= 0 AND mission_duration < 9e999 THEN mission_duration ELSE 0 END`
 
 // ErrInvalidCursor is returned for an After that no page produced.
 var ErrInvalidCursor = errors.New("invalid page cursor")
@@ -1175,7 +1180,7 @@ func (r *RepoOperation) UpdateMissionDuration(ctx context.Context, id int64, dur
 // already supplied by a producer or recorded by another indexing job.
 func (r *RepoOperation) FillMissingMissionDuration(ctx context.Context, id int64, duration float64) error {
 	_, err := r.db.ExecContext(ctx,
-		`UPDATE operations SET mission_duration = ? WHERE id = ? AND mission_duration <= 0`, duration, id)
+		`UPDATE operations SET mission_duration = ? WHERE id = ? AND `+finiteDurationSQL+` <= 0`, duration, id)
 	return err
 }
 

@@ -1455,6 +1455,75 @@ describe("ApiClient", () => {
       expect(hrefSetter).not.toHaveBeenCalled();
       expect(sessionStorage.getItem("ocap_return_to")).toBeNull();
     });
+
+    function setLocation(pathname: string, search: string, hrefSetter: (v: string) => void): void {
+      Object.defineProperty(window, "location", {
+        value: {
+          ...window.location,
+          pathname,
+          search,
+          hash: "",
+          get href() { return `http://localhost${pathname}${search}`; },
+          set href(v: string) { hrefSetter(v); },
+        },
+        writable: true,
+        configurable: true,
+      });
+    }
+
+    function deferredUnauthorized(): () => void {
+      let respond!: () => void;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(() => new Promise((resolve) => {
+          respond = () => resolve({
+            ok: false,
+            status: 401,
+            statusText: "Unauthorized",
+            text: () => Promise.resolve(""),
+            arrayBuffer: () => Promise.reject(new Error("should not read body")),
+          });
+        })),
+      );
+      return () => respond();
+    }
+
+    it.each([
+      ["fetchJson", (client: ApiClient) => client.getRecordings()],
+      ["fetchBuffer", (client: ApiClient) => client.getRecordingData("test")],
+    ])("ignores a delayed 401 from before a password sign-in (%s)", async (_, load) => {
+      sessionStorage.removeItem("ocap_return_to");
+      const hrefSetter = vi.fn();
+      setLocation("/ocap/", "", hrefSetter);
+      const respond = deferredUnauthorized();
+
+      // The sign-in page starts an unauthenticated request...
+      const pending = load(new ApiClient("/ocap/"));
+      // ...then password sign-in succeeds and restores the bookmark.
+      setAuthToken("fresh-jwt");
+      setLocation("/ocap/statistics", "?mission=7", hrefSetter);
+      respond();
+
+      await expect(pending).rejects.toMatchObject({ status: 401 });
+      expect(hrefSetter).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem("ocap_return_to")).toBeNull();
+      expect(getAuthToken()).toBe("fresh-jwt");
+    });
+
+    it("redirects a delayed 401 when the session it was sent with expired", async () => {
+      sessionStorage.removeItem("ocap_return_to");
+      setAuthToken("expired-jwt");
+      const hrefSetter = vi.fn();
+      setLocation("/ocap/statistics", "?mission=7", hrefSetter);
+      const respond = deferredUnauthorized();
+
+      const pending = new ApiClient("/ocap/").getRecordings();
+      respond();
+
+      await expect(pending).rejects.toMatchObject({ status: 401 });
+      expect(sessionStorage.getItem("ocap_return_to")).toBe("/ocap/statistics?mission=7");
+      expect(hrefSetter).toHaveBeenCalledWith("/");
+    });
   });
 
   // ─── Error body parsing (apiErrorFromResponse) ───

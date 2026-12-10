@@ -669,3 +669,50 @@ func TestReadPlayerPositionSamplesExcludesAIMovementAndSplitsControlStints(t *te
 		}, stats["name:latestart"])
 	})
 }
+
+// An empty v1 row is a disconnected frame, as a native break state is: control
+// after it is a new stint, so no movement leg spans the gap even when it is
+// exactly one sample step long.
+func TestJSONTelemetryStartsANewStintAfterADisconnectedRow(t *testing.T) {
+	dir := t.TempDir()
+	// A 2.5 s capture delay samples every second frame.
+	data := []byte(`{
+		"endFrame": 4, "captureDelay": 2.5,
+		"entities": [{
+			"id": 1, "type": "unit", "name": "Reconnector", "isPlayer": 1,
+			"positions": [
+				[[0, 0], 0, 1, 0, "Reconnector", 1],
+				[],
+				[[100, 0], 0, 1, 0, "Reconnector", 1],
+				[[101, 0], 0, 1, 0, "Reconnector", 1],
+				[[102, 0], 0, 1, 0, "Reconnector", 1]
+			]
+		}]
+	}`)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "gap.json"), data, 0o600))
+	engine := NewJSONEngine(dir)
+	manifest, err := engine.StreamManifest(t.Context(), "gap")
+	require.NoError(t, err)
+	telemetry, err := engine.ReadPlayerTelemetry(t.Context(), "gap", manifest, map[uint32]string{1: "name:reconnector"})
+	require.NoError(t, err)
+	assert.Equal(t, PlayerPositionStatistics{
+		HasPlayerControlStates: true, PlayTimeSeconds: 10, HasDistance: true, DistanceTraveledMeters: 2,
+	}, telemetry.Movement["name:reconnector"])
+	assert.Equal(t, PlayerControl{1: {{Start: 0, End: 0}, {Start: 2, End: 4}}}, telemetry.Control)
+}
+
+func TestPlayerControlRanges(t *testing.T) {
+	control := make(PlayerControl)
+	for _, frame := range []uint32{3, 4, 4, 5, 9, 10} {
+		control.add(7, frame)
+	}
+	assert.Equal(t, PlayerControl{7: {{Start: 3, End: 5}, {Start: 9, End: 10}}}, control)
+	for frame, want := range map[uint32]bool{2: false, 3: true, 5: true, 6: false, 9: true, 10: true, 11: false} {
+		controlled, known := control.At(7, frame)
+		assert.True(t, known)
+		assert.Equal(t, want, controlled, "frame %d", frame)
+	}
+	controlled, known := control.At(8, 3)
+	assert.False(t, controlled)
+	assert.False(t, known, "a unit without control state is unknown")
+}
