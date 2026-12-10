@@ -19,14 +19,16 @@ import (
 
 	"github.com/OCAP2/extension/v5/pkg/core"
 	"github.com/OCAP2/web/internal/redact"
+	pbv2 "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
 )
 
 // soldierRecord tracks a soldier and their accumulated states/events.
 type soldierRecord struct {
-	deleted     bool
-	Soldier     core.Soldier
-	States      []core.SoldierState
-	FiredEvents []core.FiredEvent
+	deleted      bool
+	deleteFrames []core.Frame
+	Soldier      core.Soldier
+	States       []core.SoldierState
+	FiredEvents  []core.FiredEvent
 	// bulletFireLines is populated at write time from session.projectiles.
 	bulletFireLines []core.ProjectileEvent
 }
@@ -312,6 +314,12 @@ func (s *Session) Finalize(outputDir string) error {
 // HandleAddSoldier registers a new soldier entity.
 func (s *Session) HandleAddSoldier(sol core.Soldier) {
 	if rec := s.soldiers[sol.ID]; rec != nil {
+		if rec.deleted && sol.JoinFrame > rec.Soldier.DeleteFrame {
+			s.clearSoldierDeletion(rec, sol.ID, sol.JoinFrame)
+		}
+		if len(rec.States) > 0 && rec.Soldier.JoinFrame < sol.JoinFrame {
+			sol.JoinFrame = rec.Soldier.JoinFrame
+		}
 		if rec.Soldier.IsPlayer {
 			sol.IsPlayer = true
 			if rec.Soldier.UnitName != "" {
@@ -332,6 +340,9 @@ func (s *Session) HandleSoldierState(state core.SoldierState) {
 		rec = &soldierRecord{Soldier: core.Soldier{ID: state.SoldierID, JoinFrame: state.CaptureFrame}}
 		s.soldiers[state.SoldierID] = rec
 	}
+	if rec.deleted && state.CaptureFrame > rec.Soldier.DeleteFrame {
+		s.clearSoldierDeletion(rec, state.SoldierID, state.CaptureFrame)
+	}
 	rec.States = append(rec.States, state)
 	if rec.Soldier.Side == "" {
 		rec.Soldier.Side = state.Side
@@ -351,6 +362,20 @@ func (s *Session) HandleSoldierState(state core.SoldierState) {
 
 	if s.chunkFlusher != nil {
 		s.recordChunkError(s.chunkFlusher.AddSoldierState(uint32(state.CaptureFrame), SoldierStateToProto(state)))
+	}
+}
+
+// clearSoldierDeletion ends a disconnected gap when the same soldier ID resumes
+// after an earlier deletion, emitting a position-less break state at
+// deleteFrame+1 so sparse v2 readers do not carry forward across the gap.
+func (s *Session) clearSoldierDeletion(rec *soldierRecord, id uint16, resumeFrame core.Frame) {
+	deleteFrame := rec.Soldier.DeleteFrame
+	rec.deleted = false
+	rec.Soldier.DeleteFrame = 0
+	if s.chunkFlusher != nil && resumeFrame > deleteFrame+1 {
+		s.recordChunkError(s.chunkFlusher.AddSoldierState(uint32(deleteFrame+1), &pbv2.SoldierState{
+			Id: uint32(id),
+		}))
 	}
 }
 
@@ -797,7 +822,16 @@ func (s *Session) entitiesToV1() []any {
 			if i+1 < len(rec.States) {
 				end = rec.States[i+1].CaptureFrame - 1
 			}
+			var gapPos []any
 			for f := st.CaptureFrame; f <= end; f++ {
+				if f > st.CaptureFrame && soldierDeletedAt(rec, f) {
+					if gapPos == nil {
+						gapPos = append([]any(nil), pos...)
+						gapPos[5] = 0
+					}
+					positions = append(positions, gapPos)
+					continue
+				}
 				positions = append(positions, pos)
 			}
 		}

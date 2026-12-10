@@ -23,10 +23,17 @@ var ErrIncompletePlayerPositionData = errors.New("incomplete player position dat
 // totals without retaining a recording's full set of entity states.
 type PlayerPosition struct {
 	EntityID   uint32
+	Stint      uint32
 	Frame      uint32
 	StartFrame uint32
 	X          float64
 	Y          float64
+}
+
+type playerControlStint struct {
+	id     uint32
+	start  uint32
+	active bool
 }
 
 // PlayerPositionStatistics contains only movement and control time with
@@ -108,6 +115,7 @@ func (e *JSONEngine) ReadPlayerTelemetry(ctx context.Context, filename string, m
 				if !ok {
 					return nil
 				}
+				var stint playerControlStint
 				return parser.visitEntityPositions(raw, start, "unit", func(pos EntityPosition) error {
 					if pos.FrameNum < start || pos.FrameNum > manifest.EndFrame {
 						return nil
@@ -120,9 +128,24 @@ func (e *JSONEngine) ReadPlayerTelemetry(ctx context.Context, filename string, m
 					}
 					if pos.HasPlayerFlag {
 						hasPlayerStates[owner] = true
-					}
-					if pos.IsPlayer {
+						if !pos.IsPlayer {
+							stint.active = false
+							return nil
+						}
 						addActivePlayerFrame(activeFrames, owner, pos.FrameNum)
+						if !stint.active {
+							stint.id++
+							stint.start = pos.FrameNum
+							stint.active = true
+						}
+						if !pos.hasCoordinates || !isPlayerMovementSample(manifest, stint.start, pos.FrameNum) {
+							return nil
+						}
+						positions = append(positions, PlayerPosition{
+							EntityID: id, Stint: stint.id, Frame: pos.FrameNum, StartFrame: stint.start,
+							X: float64(pos.PosX), Y: float64(pos.PosY),
+						})
+						return nil
 					}
 					if !pos.hasCoordinates || !isPlayerMovementSample(manifest, start, pos.FrameNum) {
 						return nil
@@ -184,6 +207,9 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 		return PlayerTelemetry{}, ErrIncompletePlayerPositionData
 	}
 	positions := make([]PlayerPosition, 0)
+	v1FallbackPositions := make([]PlayerPosition, 0)
+	v1HasControl := make(map[uint32]bool)
+	stints := make(map[uint32]playerControlStint)
 	activeFrames := make(map[string]map[uint32]struct{})
 	hasPlayerStates := make(map[string]bool)
 	eventSides := make(EventSides)
@@ -211,7 +237,7 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 			if err := validateMovementChunk(index, data, chunk.Index, chunk.StartFrame, chunk.FrameCount, manifest); err != nil {
 				return PlayerTelemetry{}, err
 			}
-			positions = collectV2TelemetrySamples(&chunk, manifest, units, trackedUnits, entityOwners, wantedByFrame, v2States, positions, activeFrames, hasPlayerStates, eventSides)
+			positions = collectV2TelemetrySamples(&chunk, manifest, units, trackedUnits, entityOwners, wantedByFrame, v2States, stints, positions, activeFrames, hasPlayerStates, eventSides)
 			continue
 		}
 		var chunk pbv1.Chunk
@@ -232,16 +258,39 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 					continue
 				}
 				if state.IsPlayer {
+					v1HasControl[state.EntityId] = true
 					hasPlayerStates[owner] = true
 					addActivePlayerFrame(activeFrames, owner, frame.FrameNum)
-				}
-				if isPlayerMovementSample(manifest, unit.StartFrame, frame.FrameNum) {
-					positions = append(positions, PlayerPosition{
-						EntityID: state.EntityId, Frame: frame.FrameNum, StartFrame: unit.StartFrame,
-						X: float64(state.PosX), Y: float64(state.PosY),
-					})
+					st := stints[state.EntityId]
+					if !st.active {
+						st.id++
+						st.start = frame.FrameNum
+						st.active = true
+						stints[state.EntityId] = st
+					}
+					if isPlayerMovementSample(manifest, st.start, frame.FrameNum) {
+						positions = append(positions, PlayerPosition{
+							EntityID: state.EntityId, Stint: st.id, Frame: frame.FrameNum, StartFrame: st.start,
+							X: float64(state.PosX), Y: float64(state.PosY),
+						})
+					}
+				} else {
+					st := stints[state.EntityId]
+					st.active = false
+					stints[state.EntityId] = st
+					if isPlayerMovementSample(manifest, unit.StartFrame, frame.FrameNum) {
+						v1FallbackPositions = append(v1FallbackPositions, PlayerPosition{
+							EntityID: state.EntityId, Frame: frame.FrameNum, StartFrame: unit.StartFrame,
+							X: float64(state.PosX), Y: float64(state.PosY),
+						})
+					}
 				}
 			}
+		}
+	}
+	for _, pos := range v1FallbackPositions {
+		if !v1HasControl[pos.EntityID] {
+			positions = append(positions, pos)
 		}
 	}
 	movement := map[string]PlayerPositionStatistics{}
@@ -271,8 +320,9 @@ func validateMovementChunk(index uint32, data []byte, chunkIndex, startFrame, fr
 
 // collectV2TelemetrySamples expands the state changes in a native v2 chunk
 // across its timeline. Chunks contain sparse updates and a seed at each
-// boundary, so the latest soldier state applies until the next update.
-func collectV2TelemetrySamples(chunk *pbv2.Chunk, manifest *Manifest, units, trackedUnits map[uint32]EntityDef, entityOwners map[uint32]string, wantedByFrame map[uint32]map[uint32]struct{}, states map[uint32]*pbv2.SoldierState, positions []PlayerPosition, activeFrames map[string]map[uint32]struct{}, hasPlayerStates map[string]bool, eventSides EventSides) []PlayerPosition {
+// boundary, so the latest soldier state applies until the next update or a
+// disconnect break.
+func collectV2TelemetrySamples(chunk *pbv2.Chunk, manifest *Manifest, units, trackedUnits map[uint32]EntityDef, entityOwners map[uint32]string, wantedByFrame map[uint32]map[uint32]struct{}, states map[uint32]*pbv2.SoldierState, stints map[uint32]playerControlStint, positions []PlayerPosition, activeFrames map[string]map[uint32]struct{}, hasPlayerStates map[string]bool, eventSides EventSides) []PlayerPosition {
 	updates := make(map[uint32][]*pbv2.SoldierState)
 	for _, frame := range chunk.Frames {
 		updates[frame.FrameNum] = append(updates[frame.FrameNum], frame.Soldiers...)
@@ -284,10 +334,33 @@ func collectV2TelemetrySamples(chunk *pbv2.Chunk, manifest *Manifest, units, tra
 	}
 	for frame := uint64(chunk.StartFrame); frame < end; frame++ {
 		frameNum := uint32(frame)
-		for _, state := range updates[frameNum] {
-			if _, ok := trackedUnits[state.Id]; ok {
-				states[state.Id] = state
+		// Break carry-forward right after a unit's recorded EndFrame so
+		// already-stored recordings with an earlier disconnect deletion do not
+		// carry across the disconnected gap while still allowing later resumed
+		// states for the same ID to register.
+		for id := range states {
+			if unit, ok := units[id]; ok && frameNum == unit.EndFrame+1 {
+				delete(states, id)
+				st := stints[id]
+				st.active = false
+				stints[id] = st
 			}
+		}
+		for _, state := range updates[frameNum] {
+			if _, ok := trackedUnits[state.Id]; !ok {
+				continue
+			}
+			if isV2DisconnectBreak(state) {
+				if owner, ok := entityOwners[state.Id]; ok && wantMovement {
+					hasPlayerStates[owner] = true
+				}
+				delete(states, state.Id)
+				st := stints[state.Id]
+				st.active = false
+				stints[state.Id] = st
+				continue
+			}
+			states[state.Id] = state
 		}
 		for id := range wantedByFrame[frameNum] {
 			if state := states[id]; state != nil && state.Side != "" {
@@ -299,23 +372,40 @@ func collectV2TelemetrySamples(chunk *pbv2.Chunk, manifest *Manifest, units, tra
 		}
 		for id, state := range states {
 			unit, ok := units[id]
-			if !ok || frameNum < unit.StartFrame || frameNum > unit.EndFrame {
+			if !ok || frameNum < unit.StartFrame {
 				continue
 			}
 			owner := entityOwners[id]
 			hasPlayerStates[owner] = true
-			if state.IsPlayer {
-				addActivePlayerFrame(activeFrames, owner, frameNum)
+			if !state.IsPlayer {
+				st := stints[id]
+				st.active = false
+				stints[id] = st
+				continue
 			}
-			if state.Position != nil && isPlayerMovementSample(manifest, unit.StartFrame, frameNum) {
+			addActivePlayerFrame(activeFrames, owner, frameNum)
+			st := stints[id]
+			if !st.active {
+				st.id++
+				st.start = frameNum
+				st.active = true
+				stints[id] = st
+			}
+			if state.Position != nil && isPlayerMovementSample(manifest, st.start, frameNum) {
 				positions = append(positions, PlayerPosition{
-					EntityID: id, Frame: frameNum, StartFrame: unit.StartFrame,
+					EntityID: id, Stint: st.id, Frame: frameNum, StartFrame: st.start,
 					X: float64(state.Position.X), Y: float64(state.Position.Y),
 				})
 			}
 		}
 	}
 	return positions
+}
+
+func isV2DisconnectBreak(state *pbv2.SoldierState) bool {
+	return !state.IsPlayer && state.Position == nil && state.Lifestate == 0 && state.Side == "" &&
+		state.Name == "" && state.VehicleId == 0 && !state.InVehicle && state.Bearing == 0 &&
+		state.GroupName == "" && state.Role == "" && state.Scores == nil
 }
 
 func wantedCombatSides(manifest *Manifest) (map[uint32]map[uint32]struct{}, map[uint32]map[uint32]struct{}) {
@@ -441,6 +531,10 @@ func calculateMovementTotals(manifest *Manifest, entityOwners map[uint32]string,
 		start uint32
 		x, y  float64
 	}
+	type stintKey struct {
+		entityID uint32
+		stint    uint32
+	}
 	type segment struct {
 		from, to uint32
 		start    uint32
@@ -448,21 +542,22 @@ func calculateMovementTotals(manifest *Manifest, entityOwners map[uint32]string,
 		distance float64
 	}
 
-	byPlayerUnit := make(map[string]map[uint32]map[uint32]point)
+	byPlayerStint := make(map[string]map[stintKey]map[uint32]point)
 	for _, position := range positions {
 		owner := owners[position.EntityID]
 		if owner == "" {
 			continue
 		}
-		units := byPlayerUnit[owner]
-		if units == nil {
-			units = make(map[uint32]map[uint32]point)
-			byPlayerUnit[owner] = units
+		stints := byPlayerStint[owner]
+		if stints == nil {
+			stints = make(map[stintKey]map[uint32]point)
+			byPlayerStint[owner] = stints
 		}
-		points := units[position.EntityID]
+		key := stintKey{entityID: position.EntityID, stint: position.Stint}
+		points := stints[key]
 		if points == nil {
 			points = make(map[uint32]point)
-			units[position.EntityID] = points
+			stints[key] = points
 		}
 		points[position.Frame] = point{
 			frame: position.Frame, start: position.StartFrame,
@@ -473,9 +568,9 @@ func calculateMovementTotals(manifest *Manifest, entityOwners map[uint32]string,
 	result := make(map[string]float64)
 	observed := make(map[string]bool)
 	step := movementSampleStep(manifest.CaptureDelayMs)
-	for owner, units := range byPlayerUnit {
+	for owner, stints := range byPlayerStint {
 		var segments []segment
-		for entityID, points := range units {
+		for key, points := range stints {
 			frames := make([]int, 0, len(points))
 			for frame := range points {
 				frames = append(frames, int(frame))
@@ -490,7 +585,7 @@ func calculateMovementTotals(manifest *Manifest, entityOwners map[uint32]string,
 				distance := math.Hypot(curr.x-prev.x, curr.y-prev.y)
 				if distance <= 400 {
 					segments = append(segments, segment{
-						from: prev.frame, to: curr.frame, start: curr.start, entityID: entityID, distance: distance,
+						from: prev.frame, to: curr.frame, start: curr.start, entityID: key.entityID, distance: distance,
 					})
 				}
 			}

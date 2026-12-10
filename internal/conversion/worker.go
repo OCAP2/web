@@ -32,6 +32,7 @@ type OperationRepo interface {
 	UpdateChunkCount(ctx context.Context, id int64, count int) error
 	UpdateOperationStats(ctx context.Context, id int64, playerCount, killCount, playerKillCount int, sideComposition server.SideComposition) error
 	ReplaceOperationPlayers(ctx context.Context, id int64, missionAuthor string, incomplete bool, statistics server.IndexedMissionStatistics, players []server.OperationPlayer) error
+	HasRicherAttribution(ctx context.Context, id int64) (bool, error)
 	SelectPlayerIndexBackfill(ctx context.Context) ([]server.Operation, error)
 }
 
@@ -673,6 +674,19 @@ func recordingDuration(manifest *storage.Manifest) float64 {
 }
 
 func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, manifest *storage.Manifest, fromJSON bool) error {
+	// A converted v1 recording whose existing index already carries author or
+	// Steam UID attribution must not be downgraded to a v1 protobuf fallback
+	// while its JSON source is temporarily absent; keep the existing index and
+	// leave the operation eligible for retry when the JSON returns.
+	if !fromJSON && manifest.Version < uint32(storage.SchemaVersionV2) {
+		hasRicher, err := w.repo.HasRicherAttribution(ctx, op.ID)
+		if err != nil {
+			return fmt.Errorf("check existing attribution: %w", err)
+		}
+		if hasRicher {
+			return fmt.Errorf("json source unavailable for %s with existing richer attribution", op.Filename)
+		}
+	}
 	// A temporary legacy copy of a native recording may lack Steam identities.
 	incomplete := op.StorageFormat == "protobuf" && op.SchemaVersion >= uint32(storage.SchemaVersionV2) &&
 		manifest.Version < uint32(storage.SchemaVersionV2)

@@ -994,6 +994,7 @@ func (*RepoOperation) scan(ctx context.Context, rows *sql.Rows) ([]Operation, er
 		if err != nil {
 			return nil, err
 		}
+		o.MissionDuration = finiteDuration(o.MissionDuration)
 		o.SideComposition = unmarshalSideComposition(sideRaw)
 		ops = append(ops, o)
 	}
@@ -1017,6 +1018,7 @@ func (r *RepoOperation) GetByID(ctx context.Context, id string) (*Operation, err
 	if err != nil {
 		return nil, err
 	}
+	op.MissionDuration = finiteDuration(op.MissionDuration)
 	op.SideComposition = unmarshalSideComposition(sideRaw)
 	return &op, nil
 }
@@ -1035,6 +1037,7 @@ func (r *RepoOperation) GetByFilename(ctx context.Context, filename string) (*Op
 	if err != nil {
 		return nil, err
 	}
+	op.MissionDuration = finiteDuration(op.MissionDuration)
 	op.SideComposition = unmarshalSideComposition(sideRaw)
 	return &op, nil
 }

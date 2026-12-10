@@ -108,6 +108,10 @@ func (m *mockRepo) ReplaceOperationPlayers(ctx context.Context, id int64, missio
 	return nil
 }
 
+func (m *mockRepo) HasRicherAttribution(ctx context.Context, id int64) (bool, error) {
+	return false, nil
+}
+
 func (m *mockRepo) SelectPlayerIndexBackfill(ctx context.Context) ([]server.Operation, error) {
 	return nil, nil
 }
@@ -447,6 +451,7 @@ type errorMockRepo struct {
 	updateChunkCountErr      error
 	updateOperationStatsErr  error
 	replacePlayersErr        error
+	hasRicherAttributionErr  error
 	statsBackfill            []server.Operation
 	failStatusUpdateOnID     int64  // only fail for this ID
 	failStatusUpdateAfter    string // only fail when setting this status
@@ -536,6 +541,10 @@ func (m *errorMockRepo) SelectStatsBackfill(ctx context.Context) ([]server.Opera
 
 func (m *errorMockRepo) ReplaceOperationPlayers(ctx context.Context, id int64, missionAuthor string, incomplete bool, statistics server.IndexedMissionStatistics, players []server.OperationPlayer) error {
 	return m.replacePlayersErr
+}
+
+func (m *errorMockRepo) HasRicherAttribution(ctx context.Context, id int64) (bool, error) {
+	return false, m.hasRicherAttributionErr
 }
 
 func (m *errorMockRepo) SelectPlayerIndexBackfill(ctx context.Context) ([]server.Operation, error) {

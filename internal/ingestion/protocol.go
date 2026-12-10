@@ -49,6 +49,7 @@ func (s *Session) HandleMessage(env streaming.Envelope) error {
 			if r := s.soldiers[deletion.ID]; r != nil {
 				r.Soldier.DeleteFrame = deletion.Frame
 				r.deleted = true
+				r.deleteFrames = append(r.deleteFrames, deletion.Frame)
 			}
 		} else if r := s.vehicles[deletion.ID]; r != nil {
 			r.Vehicle.DeleteFrame = deletion.Frame

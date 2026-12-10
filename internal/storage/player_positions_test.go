@@ -234,7 +234,8 @@ func TestReadPlayerPositionSamplesSkipsMissingCoordinatesAndUnknownControl(t *te
 			]},
 			{"id": 2, "type": "unit", "isPlayer": 1, "positions": [
 				[[35, 40], 0, 1, 0, "Runner", true],
-				[[36, 40], 0, 1, 0, "Runner", false]
+				[[36, 40], 0, 1, 0, "Runner", true],
+				[[136, 40], 0, 1, 0, "Runner", false]
 			]}
 		]
 	}`)
@@ -246,7 +247,7 @@ func TestReadPlayerPositionSamplesSkipsMissingCoordinatesAndUnknownControl(t *te
 	require.NoError(t, err)
 	assert.NotContains(t, stats, "walker")
 	assert.Equal(t, PlayerPositionStatistics{
-		HasPlayerControlStates: true, PlayTimeSeconds: 5, HasDistance: true, DistanceTraveledMeters: 1,
+		HasPlayerControlStates: true, PlayTimeSeconds: 10, HasDistance: true, DistanceTraveledMeters: 1,
 	}, stats["runner"])
 }
 
@@ -539,4 +540,132 @@ func writeMovementProtobuf(t *testing.T, dir string, manifest *pbv1.Manifest, ch
 	data, err = proto.Marshal(chunk)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "chunks", "0000.pb"), data, 0o600))
+}
+
+func TestReadPlayerPositionSamplesExcludesAIMovementAndSplitsControlStints(t *testing.T) {
+	t.Run("json breaks segments across AI takeover and release", func(t *testing.T) {
+		dir := t.TempDir()
+		// AI moves 0 -> 100 m (frames 0..2), player takes over and moves 100 -> 110 m
+		// (frames 3..4), releases to AI (frame 5 at 200 m), resumes at 300 -> 305 m (frames 6..7).
+		data := []byte(`{
+			"endFrame": 7, "captureDelay": 5,
+			"entities": [{
+				"id": 1, "type": "unit", "name": "Driver", "isPlayer": 1,
+				"positions": [
+					[[0, 0], 0, 1, 0, "AI", 0],
+					[[50, 0], 0, 1, 0, "AI", 0],
+					[[100, 0], 0, 1, 0, "AI", 0],
+					[[100, 0], 0, 1, 0, "Driver", 1],
+					[[110, 0], 0, 1, 0, "Driver", 1],
+					[[200, 0], 0, 1, 0, "AI", 0],
+					[[300, 0], 0, 1, 0, "Driver", 1],
+					[[305, 0], 0, 1, 0, "Driver", 1]
+				]
+			}]
+		}`)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "ai_takeover.json"), data, 0o600))
+		engine := NewJSONEngine(dir)
+		manifest, err := engine.StreamManifest(t.Context(), "ai_takeover")
+		require.NoError(t, err)
+		stats, err := engine.ReadPlayerPositionSamples(t.Context(), "ai_takeover", manifest, map[uint32]string{1: "name:driver"})
+		require.NoError(t, err)
+		assert.Equal(t, PlayerPositionStatistics{
+			HasPlayerControlStates: true,
+			PlayTimeSeconds:        20,
+			HasDistance:            true,
+			DistanceTraveledMeters: 15, // 10 m + 5 m; AI legs (100 m, 90 m, 100 m) excluded
+		}, stats["name:driver"])
+	})
+
+	t.Run("v1 protobuf excludes AI movement when control flags are present and keeps legacy fallback", func(t *testing.T) {
+		dir := t.TempDir()
+		manifest := &pbv1.Manifest{
+			Version: 1, EndFrame: 3, ChunkSize: 4, ChunkCount: 1, CaptureDelayMs: 5000,
+			Entities: []*pbv1.EntityDef{
+				{Id: 1, Type: pbv1.EntityType_ENTITY_TYPE_UNIT, Name: "Taken", IsPlayer: true, StartFrame: 0, EndFrame: 3},
+				{Id: 2, Type: pbv1.EntityType_ENTITY_TYPE_UNIT, Name: "Legacy", IsPlayer: true, StartFrame: 0, EndFrame: 3},
+			},
+		}
+		frames := []*pbv1.Frame{
+			{FrameNum: 0, Entities: []*pbv1.EntityState{
+				{EntityId: 1, IsPlayer: false, PosX: 0},
+				{EntityId: 2, IsPlayer: false, PosX: 0},
+			}},
+			{FrameNum: 1, Entities: []*pbv1.EntityState{
+				{EntityId: 1, IsPlayer: false, PosX: 100},
+				{EntityId: 2, IsPlayer: false, PosX: 2},
+			}},
+			{FrameNum: 2, Entities: []*pbv1.EntityState{
+				{EntityId: 1, IsPlayer: true, PosX: 100},
+				{EntityId: 2, IsPlayer: false, PosX: 4},
+			}},
+			{FrameNum: 3, Entities: []*pbv1.EntityState{
+				{EntityId: 1, IsPlayer: true, PosX: 110},
+				{EntityId: 2, IsPlayer: false, PosX: 6},
+			}},
+		}
+		writeMovementProtobuf(t, filepath.Join(dir, "v1_ai"), manifest, &pbv1.Chunk{Index: 0, StartFrame: 0, FrameCount: 4, Frames: frames})
+		engine := NewProtobufEngine(dir)
+		storageManifest, err := engine.GetManifest(t.Context(), "v1_ai")
+		require.NoError(t, err)
+		stats, err := engine.ReadPlayerPositionSamples(t.Context(), "v1_ai", storageManifest, map[uint32]string{
+			1: "name:taken", 2: "name:legacy",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, PlayerPositionStatistics{
+			HasPlayerControlStates: true, PlayTimeSeconds: 10, HasDistance: true, DistanceTraveledMeters: 10,
+		}, stats["name:taken"])
+		assert.Equal(t, PlayerPositionStatistics{
+			HasPlayerControlStates: false, PlayTimeSeconds: 0, HasDistance: true, DistanceTraveledMeters: 6,
+		}, stats["name:legacy"])
+	})
+
+	t.Run("v2 protobuf breaks carry-forward at stored EndFrame and includes resumed states", func(t *testing.T) {
+		dir := t.TempDir()
+		// Simulate an already-stored v2 file where EndFrame remained at the
+		// earlier disconnect frame 5 while states resumed on frames 20..30.
+		manifest := &pbv2.Manifest{
+			Version: 2, FrameCount: 31, ChunkSize: 31, ChunkCount: 1, CaptureDelayMs: 1000,
+			Soldiers: []*pbv2.SoldierDef{
+				{Id: 1, Name: "Reconnector", IsPlayer: true, StartFrame: 0, EndFrame: 5},
+				{Id: 2, Name: "LateStart", IsPlayer: true, StartFrame: 2, EndFrame: 3},
+			},
+		}
+		recordingDir := filepath.Join(dir, "stored_reconnect")
+		require.NoError(t, os.MkdirAll(filepath.Join(recordingDir, "chunks"), 0o700))
+		mData, err := proto.Marshal(manifest)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(recordingDir, "manifest.pb"), mData, 0o600))
+		var frames []*pbv2.Frame
+		for f := uint32(0); f <= 5; f++ {
+			soldiers := []*pbv2.SoldierState{{Id: 1, IsPlayer: true, Lifestate: 1, Position: &pbv2.Position3D{X: float32(f * 10)}}}
+			if f == 0 {
+				soldiers = append(soldiers, &pbv2.SoldierState{Id: 2, IsPlayer: true, Lifestate: 1, Position: &pbv2.Position3D{X: 10}})
+			}
+			frames = append(frames, &pbv2.Frame{FrameNum: f, Soldiers: soldiers})
+		}
+		for f := uint32(20); f <= 30; f++ {
+			frames = append(frames, &pbv2.Frame{
+				FrameNum: f,
+				Soldiers: []*pbv2.SoldierState{{Id: 1, IsPlayer: true, Lifestate: 1, Position: &pbv2.Position3D{X: float32(50 + (f-20)*10)}}},
+			})
+		}
+		cData, err := proto.Marshal(&pbv2.Chunk{Index: 0, StartFrame: 0, FrameCount: 31, Frames: frames})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(recordingDir, "chunks", "0000.pb"), cData, 0o600))
+
+		engine := NewProtobufEngine(dir)
+		storageManifest, err := engine.GetManifest(t.Context(), "stored_reconnect")
+		require.NoError(t, err)
+		stats, err := engine.ReadPlayerPositionSamples(t.Context(), "stored_reconnect", storageManifest, map[uint32]string{
+			1: "name:reconnector", 2: "name:latestart",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, PlayerPositionStatistics{
+			HasPlayerControlStates: true, PlayTimeSeconds: 17, HasDistance: true, DistanceTraveledMeters: 150,
+		}, stats["name:reconnector"])
+		assert.Equal(t, PlayerPositionStatistics{
+			HasPlayerControlStates: true, PlayTimeSeconds: 2,
+		}, stats["name:latestart"])
+	})
 }

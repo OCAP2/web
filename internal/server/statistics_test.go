@@ -360,9 +360,12 @@ func TestUploadRejectsNonFiniteDurationAndStatisticsToleratesBadRows(t *testing.
 	// Simulate pre-existing rows with valid and non-finite (+Inf / negative) durations.
 	goodID := storePlayerOp(t, s.repo, "good_dur", "Good Duration", "altis", "2026-02-01")
 	require.NoError(t, s.repo.UpdateMissionDuration(t.Context(), goodID, 120))
+	require.NoError(t, s.repo.ReplaceOperationPlayers(t.Context(), goodID, "", false, IndexedMissionStatistics{}, []OperationPlayer{
+		{Name: "Pat", Kills: 1},
+	}))
 	badID := storePlayerOp(t, s.repo, "inf_dur", "Inf Duration", "altis", "2026-02-02")
 	mustExec(t, s.repo.db, "UPDATE operations SET mission_duration = 9e999 WHERE id = "+strconv.FormatInt(badID, 10))
-	require.NoError(t, s.repo.ReplaceOperationPlayers(t.Context(), badID, "", false, IndexedMissionStatistics{}, []OperationPlayer{
+	require.NoError(t, s.repo.ReplaceOperationPlayers(t.Context(), badID, "Pat", false, IndexedMissionStatistics{}, []OperationPlayer{
 		{Name: "Viper", Kills: 1},
 	}))
 
@@ -379,6 +382,20 @@ func TestUploadRejectsNonFiniteDurationAndStatisticsToleratesBadRows(t *testing.
 	assert.Equal(t, 0.0, mission.MissionDuration)
 	require.Len(t, mission.Players, 1)
 	assert.Equal(t, 0.0, mission.Players[0].MissionDuration)
+
+	profileRec := s.get("/ocap/api/v1/players/profile?name=Pat", "")
+	require.Equal(t, http.StatusOK, profileRec.Code)
+	var profile PlayerProfile
+	require.NoError(t, json.Unmarshal(profileRec.Body.Bytes(), &profile))
+	require.Len(t, profile.AuthoredRecordings, 1)
+	assert.Equal(t, badID, profile.AuthoredRecordings[0].OperationID)
+	assert.Equal(t, 0.0, profile.AuthoredRecordings[0].MissionDuration)
+
+	opsRec := s.get("/ocap/api/v1/operations", "")
+	require.Equal(t, http.StatusOK, opsRec.Code)
+	var ops []Operation
+	require.NoError(t, json.Unmarshal(opsRec.Body.Bytes(), &ops))
+	require.Len(t, ops, 2)
 }
 
 func TestOperationsFilenameQueryIsUnambiguousForNumericFilenames(t *testing.T) {

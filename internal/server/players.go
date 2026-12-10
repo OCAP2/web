@@ -255,6 +255,20 @@ func (r *RepoOperation) PlayersSummary(ctx context.Context) (*PlayersSummary, er
 	return &summary, nil
 }
 
+// HasRicherAttribution reports whether an operation's existing index already
+// carries author or Steam UID attribution that a schema-v1 protobuf fallback
+// cannot reproduce.
+func (r *RepoOperation) HasRicherAttribution(ctx context.Context, id int64) (bool, error) {
+	var has bool
+	err := r.db.QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM operations WHERE id = ? AND mission_author != ''
+			UNION ALL
+			SELECT 1 FROM operation_players WHERE operation_id = ? AND player_uid != ''
+		)`, id, id).Scan(&has)
+	return has, err
+}
+
 // SelectPlayerIndexBackfill returns completed operations whose players were
 // never indexed, or were indexed by an older revision.
 func (r *RepoOperation) SelectPlayerIndexBackfill(ctx context.Context) ([]Operation, error) {
@@ -453,6 +467,7 @@ func authoredRecordings(ctx context.Context, tx *sql.Tx, key string) ([]PlayerAu
 		if err := rows.Scan(&m.OperationID, &m.MissionName, &m.WorldName, &m.Date, &m.Tag, &m.Filename, &m.MissionDuration, &m.PlayerCount); err != nil {
 			return nil, err
 		}
+		m.MissionDuration = finiteDuration(m.MissionDuration)
 		result = append(result, m)
 	}
 	return result, rows.Err()

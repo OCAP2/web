@@ -616,7 +616,7 @@ function ProfileView(props: {
       </div>
 
       <ProfilePanel tab="player-activity" active={activeTab()}>
-        <div class={styles.sectionHeading}><h3>{t("player_activity")}</h3><span>{t("player_missions_count", { count: props.profile.missions })}</span></div>
+        <div class={styles.sectionHeading}><h3>{t("player_activity")}</h3><span>{t("players_missions_count", { count: props.profile.missions })}</span></div>
         <div class={styles.activitySummary}>
           <div class={styles.chartCard}>
             <h4>{t("player_activity_by_month")}</h4>
@@ -624,7 +624,7 @@ function ProfileView(props: {
               <div class={styles.monthChart} role="list" aria-label={t("player_activity_by_month")}>
                 <For each={activityByMonth()}>
                   {([month, count]) => (
-                    <div class={styles.monthColumn} role="listitem" aria-label={`${month}: ${t("player_missions_count", { count })}`}>
+                    <div class={styles.monthColumn} role="listitem" aria-label={`${month}: ${t("players_missions_count", { count })}`}>
                       <span class={styles.monthValue}>{count}</span>
                       <span class={styles.monthBar} style={{ height: `${Math.max(8, count / Math.max(...activityByMonth().map((entry) => entry[1])) * 92)}%` }} />
                       <span class={styles.monthLabel}>{monthLabel(month)}</span>
@@ -687,7 +687,7 @@ function ProfileView(props: {
       </ProfilePanel>
 
       <ProfilePanel tab="player-medical" active={activeTab()}>
-        <div class={styles.sectionHeading}><h3>{t("player_medical")}</h3><span>{t("player_missions_count", { count: medicalMissions().length })} / {t("player_missions_count", { count: recordings().length })}</span></div>
+        <div class={styles.sectionHeading}><h3>{t("player_medical")}</h3><span>{t("players_missions_count", { count: medicalMissions().length })} / {t("players_missions_count", { count: recordings().length })}</span></div>
         <p class={styles.emptyNote}>{t("player_medical_note")}</p>
         <Show when={medicalMissions().length > 0} fallback={<p class={styles.emptyNote}>{t("player_medical_unavailable")}</p>}>
           <div class={styles.stats}>
@@ -698,7 +698,7 @@ function ProfileView(props: {
       </ProfilePanel>
 
       <ProfilePanel tab="player-other" active={activeTab()}>
-        <div class={styles.sectionHeading}><h3>{t("player_other_stats")}</h3><span>{t("player_missions_count", { count: recordings().length })}</span></div>
+        <div class={styles.sectionHeading}><h3>{t("player_other_stats")}</h3><span>{t("players_missions_count", { count: recordings().length })}</span></div>
         <div class={styles.tableScroll}>
           <table class={styles.table}>
             <thead><tr><th>{t("player_stat")}</th><th class={styles.num}>{t("player_total")}</th><th class={styles.num}>{t("player_average")}</th></tr></thead>

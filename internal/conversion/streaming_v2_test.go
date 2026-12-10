@@ -2,11 +2,13 @@ package conversion
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/OCAP2/extension/v5/pkg/core"
+	"github.com/OCAP2/extension/v5/pkg/streaming"
 	"github.com/OCAP2/web/internal/ingestion"
 	"github.com/OCAP2/web/internal/server"
 	"github.com/OCAP2/web/internal/storage"
@@ -211,4 +213,121 @@ func TestNativeCombatCreditsMountedSoldierZeroAndUsesEventFrameSides(t *testing.
 	assert.Equal(t, 1, report.Weapons[0].Players[0].Kills)
 	assert.Equal(t, 0, report.Weapons[0].Players[0].TeamHits)
 	assert.Equal(t, 0, report.Weapons[0].Players[0].TeamKills)
+}
+
+func TestNativeTelemetryExcludesAIMovementBeforeTakeoverAndIncludesReconnectAfterDisconnect(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	const filename = "ai-and-reconnect"
+	output := filepath.Join(dir, filename)
+	// Chunk size 10 puts chunk boundaries inside the disconnected gap (frame 10)
+	// and right at resume/post-resume (frames 20, 30).
+	flusher, err := ingestion.NewChunkFlusher(output, 10)
+	require.NoError(t, err)
+	session := ingestion.NewSession()
+	session.SetMission(&core.Mission{MissionName: "AI And Reconnect", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+	session.SetChunkFlusher(flusher)
+
+	// Soldier 1: AI moves 0 -> 100 m on frames 0..5, player takes over on frames 6..11 moving 100 -> 110 m,
+	// then disconnects at frame 11 (1-based frame 12).
+	session.HandleAddSoldier(core.Soldier{ID: 1, UnitName: "Takeover", Side: "WEST", IsPlayer: false, PlayerUID: "76561190000000101"})
+	for f := core.Frame(0); f <= 5; f++ {
+		session.HandleSoldierState(core.SoldierState{
+			CaptureFrame: f, SoldierID: 1, UnitName: "AI", Side: "WEST", IsPlayer: false,
+			Lifestate: 1, Position: core.Position3D{X: float64(f * 20)},
+		})
+	}
+	for f := core.Frame(6); f <= 11; f++ {
+		session.HandleSoldierState(core.SoldierState{
+			CaptureFrame: f, SoldierID: 1, UnitName: "Takeover", Side: "WEST", IsPlayer: true,
+			Lifestate: 1, Position: core.Position3D{X: float64(100 + (f-6)*2)},
+		})
+	}
+	takeoverDel, err := json.Marshal(map[string]any{"ID": 1, "Frame": 12})
+	require.NoError(t, err)
+	require.NoError(t, session.HandleMessage(streaming.Envelope{Type: streaming.TypeDeleteSoldier, Payload: takeoverDel}))
+
+	// Soldier 2: plays frames 0..5 (0 -> 50 m), disconnects via TypeDeleteSoldier at
+	// frame 5 (1-based frame 6), then resumes state updates on frames 20..30 (50 -> 150 m)
+	// without a new add_soldier message.
+	session.HandleAddSoldier(core.Soldier{ID: 2, UnitName: "Reconnector", Side: "WEST", IsPlayer: true, PlayerUID: "76561190000000102"})
+	for f := core.Frame(0); f <= 5; f++ {
+		session.HandleSoldierState(core.SoldierState{
+			CaptureFrame: f, SoldierID: 2, UnitName: "Reconnector", Side: "WEST", IsPlayer: true,
+			Lifestate: 1, Position: core.Position3D{X: float64(f * 10)},
+		})
+	}
+	deletePayload, err := json.Marshal(map[string]any{"ID": 2, "Frame": 6})
+	require.NoError(t, err)
+	require.NoError(t, session.HandleMessage(streaming.Envelope{Type: streaming.TypeDeleteSoldier, Payload: deletePayload}))
+	for f := core.Frame(20); f <= 30; f++ {
+		session.HandleSoldierState(core.SoldierState{
+			CaptureFrame: f, SoldierID: 2, UnitName: "Reconnector", Side: "WEST", IsPlayer: true,
+			Lifestate: 1, Position: core.Position3D{X: float64(50 + (f-20)*10)},
+		})
+	}
+	require.NoError(t, session.WriteJSONGzNamed(dir, filename))
+	require.NoError(t, session.Finalize(output))
+
+	repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+	op := &server.Operation{
+		WorldName: "altis", MissionName: "AI And Reconnect", Filename: filename, Date: "2026-02-03",
+		StorageFormat: "protobuf", SchemaVersion: uint32(storage.SchemaVersionV2), ConversionStatus: server.ConversionStatusCompleted,
+	}
+	require.NoError(t, repo.Store(ctx, op))
+	worker := NewWorker(repo, Config{DataDir: dir})
+	require.NoError(t, worker.IndexPlayersFor(ctx, *op))
+
+	report, err := repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	byName := make(map[string]server.PlayerMission)
+	for _, p := range report.Players {
+		byName[p.Name] = p
+	}
+
+	takeover := byName["Takeover"]
+	require.NotNil(t, takeover.Participation)
+	require.NotNil(t, takeover.Participation.PlayTimeSeconds)
+	require.NotNil(t, takeover.Participation.DistanceTraveledMeters)
+	assert.Equal(t, 6.0, *takeover.Participation.PlayTimeSeconds)
+	assert.Equal(t, 10.0, *takeover.Participation.DistanceTraveledMeters, "AI movement before takeover must not be credited to player")
+
+	reconnector := byName["Reconnector"]
+	require.NotNil(t, reconnector.Participation)
+	require.NotNil(t, reconnector.Participation.PlayTimeSeconds)
+	require.NotNil(t, reconnector.Participation.DistanceTraveledMeters)
+	assert.Equal(t, 17.0, *reconnector.Participation.PlayTimeSeconds, "both active intervals (6 s + 11 s) must count without the disconnected gap")
+	assert.Equal(t, 150.0, *reconnector.Participation.DistanceTraveledMeters, "both active intervals (50 m + 100 m) must count")
+
+	// Verify both the written v1 JSON copy and on-demand ExportV2AsV1JSON agree.
+	exported, err := ingestion.ExportV2AsV1JSON(ctx, output)
+	require.NoError(t, err)
+	exportDir := t.TempDir()
+	exportBytes, err := json.Marshal(exported)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(exportDir, "exported.json"), exportBytes, 0o600))
+	for _, tc := range []struct {
+		name string
+		dir  string
+		file string
+	}{
+		{"v1 copy", dir, filename},
+		{"exported v2", exportDir, "exported"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			jEngine := storage.NewJSONEngine(tc.dir)
+			jManifest, err := jEngine.StreamManifest(ctx, tc.file)
+			require.NoError(t, err)
+			tel, err := jEngine.ReadPlayerTelemetry(ctx, tc.file, jManifest, map[uint32]string{
+				1: "uid:101", 2: "uid:102",
+			})
+			require.NoError(t, err)
+			assert.Equal(t, 6.0, tel.Movement["uid:101"].PlayTimeSeconds)
+			assert.Equal(t, 10.0, tel.Movement["uid:101"].DistanceTraveledMeters)
+			assert.Equal(t, 17.0, tel.Movement["uid:102"].PlayTimeSeconds)
+			assert.Equal(t, 150.0, tel.Movement["uid:102"].DistanceTraveledMeters)
+		})
+	}
 }

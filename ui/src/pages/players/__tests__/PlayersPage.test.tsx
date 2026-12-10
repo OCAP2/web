@@ -349,6 +349,13 @@ describe("PlayersPage", () => {
     fireEvent.click(within(card).getByRole("tab", { name: "Activity", selected: true }));
     expect(window.location.hash).toBe("");
     expect(requests("/api/v1/players/profile")).toHaveLength(1);
+    const activity = within(card).getByRole("tabpanel", { name: "Activity" });
+    expect(activity.textContent).toContain("3 missions");
+    expect(activity.textContent).not.toContain("player_missions_count");
+    const monthChart = within(activity).getByRole("list", { name: "Recorded missions by month" });
+    const monthLabels = within(monthChart).getAllByRole("listitem").map((el) => el.getAttribute("aria-label"));
+    expect(monthLabels).toContain("2024-01: 1 missions");
+    expect(monthLabels.every((label) => label !== null && !label.includes("player_missions_count"))).toBe(true);
 
     fireEvent.click(within(card).getByRole("tab", { name: "Mission maker" }));
     const maker = await within(card).findByRole("tabpanel", { name: "Mission maker" });
@@ -358,11 +365,15 @@ describe("PlayersPage", () => {
 
     fireEvent.click(within(card).getByRole("tab", { name: "Medical" }));
     const medical = await within(card).findByRole("tabpanel", { name: "Medical" });
+    expect(medical.textContent).toContain("1 missions / 2 missions");
+    expect(medical.textContent).not.toContain("player_missions_count");
     expect(medical.textContent).toContain("1.0 per measured mission");
     expect(within(card).getAllByRole("tabpanel")).toEqual([medical]);
 
     fireEvent.click(within(card).getByRole("tab", { name: "Combat record" }));
     const combat = await within(card).findByRole("tabpanel", { name: "Combat record" });
+    expect(combat.textContent).toContain("2 missions");
+    expect(combat.textContent).not.toContain("player_missions_count");
     expect(within(combat).getByRole("row", { name: /Kills 3 1\.5/ })).toBeDefined();
     expect(within(combat).getByRole("columnheader", { name: "Average / mission" })).toBeDefined();
     expect(within(card).getAllByRole("tabpanel")).toEqual([combat]);
@@ -423,6 +434,9 @@ describe("PlayersPage", () => {
   it("keeps missing medical tracking distinct from measured zero events", async () => {
     mockServer({ route: (url) => (url.pathname === "/api/v1/players/profile" ? Promise.resolve(json({ ...profile, authoredRecordings: [], recordings: profile.recordings.map(({ medical: _medical, ...mission }) => mission) })) : undefined) });
     renderPage("/players?name=Nosey#player-medical");
+    const medical = await screen.findByRole("tabpanel", { name: "Medical" });
+    expect(medical.textContent).toContain("0 missions / 2 missions");
+    expect(medical.textContent).not.toContain("player_missions_count");
     expect(await screen.findByText("No medical snapshots are available in these recordings.")).toBeDefined();
     fireEvent.click(screen.getByRole("tab", { name: "Mission maker" }));
     expect(await screen.findByText("No recordings are credited to this player by author name.")).toBeDefined();

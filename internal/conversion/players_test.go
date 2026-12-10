@@ -3,6 +3,7 @@ package conversion
 import (
 	"compress/gzip"
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"github.com/OCAP2/web/internal/storage"
 	pbv1 "github.com/OCAP2/web/pkg/schemas/protobuf/v1"
 	pbv2 "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
+	_ "github.com/mattn/go-sqlite3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -841,4 +843,101 @@ func TestStatsBackfillRetriesPlayerIndexWithoutRestart(t *testing.T) {
 		assert.Len(t, repo.players[1], 2)
 		assert.Equal(t, 2, repo.attempts)
 	})
+}
+
+func TestPlayerIndexPreservesRicherAttributionWhenV1JSONTemporarilyAbsent(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "operations.db")
+	repo, err := server.NewRepoOperation(dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+
+	// Create a converted v1 recording whose JSON carries author + Steam UID.
+	const uid = "76561190000000077"
+	jsonPath := filepath.Join(dir, "richer_v1.json.gz")
+	writeRecording(t, dir, "richer_v1", `{
+		"worldName":"altis", "missionName":"Richer V1", "missionAuthor":"MissionMaker",
+		"captureDelay":1, "endFrame":10,
+		"entities":[{"id":1, "type":"unit", "name":"Viper", "side":"WEST", "isPlayer":1, "startFrameNum":0,
+			"positions":[[[0,0],0,1,0,"Viper",1],[[5,0],0,1,0,"Viper",1]], "framesFired":[]}],
+		"events":[[0, "connected", "Viper", "`+uid+`"]]
+	}`)
+	require.NoError(t, storage.NewProtobufEngine(dir).Convert(ctx, jsonPath, filepath.Join(dir, "richer_v1")))
+
+	// Seed a revision-1 index row with the Steam UID and mission author, then move
+	// the JSON file aside before running the upgrade sweep.
+	op := &server.Operation{
+		WorldName: "altis", MissionName: "Richer V1", Filename: "richer_v1", Date: "2026-02-01",
+		MissionDuration: 11, StorageFormat: "protobuf", ConversionStatus: server.ConversionStatusCompleted,
+	}
+	require.NoError(t, repo.Store(ctx, op))
+	require.NoError(t, repo.ReplaceOperationPlayers(ctx, op.ID, "MissionMaker", false, server.IndexedMissionStatistics{}, []server.OperationPlayer{
+		{UID: uid, Name: "Viper", Side: "WEST"},
+	}))
+	db, err := sql.Open("sqlite3", dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, db.Close()) })
+	_, err = db.ExecContext(ctx, `UPDATE operations SET player_index_revision = 1 WHERE id = ?`, op.ID)
+	require.NoError(t, err)
+
+	asidePath := filepath.Join(dir, "richer_v1.aside")
+	require.NoError(t, os.Rename(jsonPath, asidePath))
+
+	// Also add a genuinely protobuf-only v1 recording (no prior UID/author) to
+	// verify it still completes cleanly.
+	pbOnlyJSON := filepath.Join(dir, "pbonly_v1.json.gz")
+	writeRecording(t, dir, "pbonly_v1", `{
+		"worldName":"altis", "missionName":"PB Only", "captureDelay":1, "endFrame":5,
+		"entities":[{"id":1, "type":"unit", "name":"Solo", "side":"WEST", "isPlayer":1, "startFrameNum":0,
+			"positions":[[[0,0],0,1,0,"Solo",1]], "framesFired":[]}],
+		"events":[]
+	}`)
+	require.NoError(t, storage.NewProtobufEngine(dir).Convert(ctx, pbOnlyJSON, filepath.Join(dir, "pbonly_v1")))
+	require.NoError(t, os.Remove(pbOnlyJSON))
+	pbOnlyOp := &server.Operation{
+		WorldName: "altis", MissionName: "PB Only", Filename: "pbonly_v1", Date: "2026-02-02",
+		MissionDuration: 6, StorageFormat: "protobuf", ConversionStatus: server.ConversionStatusCompleted,
+	}
+	require.NoError(t, repo.Store(ctx, pbOnlyOp))
+
+	worker := NewWorker(repo, Config{DataDir: dir})
+	worker.backfillPlayerIndex(ctx)
+
+	// The richer v1 recording kept its author & UID and remained retryable.
+	report, err := repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	assert.False(t, report.IndexReady, "absent JSON must not finalize degraded v1 protobuf over richer index")
+	assert.Equal(t, "MissionMaker", report.Author)
+	require.Len(t, report.Players, 1)
+	assert.Equal(t, uid, report.Players[0].UID)
+	pending, err := repo.SelectPlayerIndexBackfill(ctx)
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+	assert.Equal(t, op.ID, pending[0].ID)
+
+	// The genuinely protobuf-only recording finished cleanly.
+	pbOnlyReport, err := repo.MissionStatistics(ctx, pbOnlyOp.ID)
+	require.NoError(t, err)
+	assert.True(t, pbOnlyReport.IndexReady)
+
+	// Restore the JSON copy and run backfill again: the upgrade now finishes with full attribution.
+	require.NoError(t, os.Rename(asidePath, jsonPath))
+	worker.backfillPlayerIndex(ctx)
+
+	report, err = repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	assert.True(t, report.IndexReady)
+	assert.Equal(t, "MissionMaker", report.Author)
+	require.Len(t, report.Players, 1)
+	assert.Equal(t, uid, report.Players[0].UID)
+	pending, err = repo.SelectPlayerIndexBackfill(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, pending)
+
+	// Exercise HasRicherAttribution error propagation on v1 protobuf fallback.
+	errRepo := &errorMockRepo{hasRicherAttributionErr: errors.New("attribution query failed")}
+	errWorker := NewWorker(errRepo, Config{DataDir: dir})
+	err = errWorker.IndexPlayersFor(ctx, server.Operation{ID: 99, Filename: "pbonly_v1"})
+	require.ErrorContains(t, err, "check existing attribution")
 }

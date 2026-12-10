@@ -27,7 +27,7 @@ func (s *Session) seedChunkBoundaries() error {
 		var soldiers []*pb.SoldierState
 		var vehicles []*pb.VehicleState
 		for _, r := range s.soldiers {
-			if (r.deleted || r.Soldier.DeleteFrame > 0) && frame > r.Soldier.DeleteFrame {
+			if soldierDeletedAt(r, frame) {
 				continue
 			}
 			i := sort.Search(len(r.States), func(i int) bool { return r.States[i].CaptureFrame > frame })
@@ -51,4 +51,23 @@ func (s *Session) seedChunkBoundaries() error {
 		}
 	}
 	return nil
+}
+
+// soldierDeletedAt reports whether a soldier is deleted/disconnected at frame:
+// either still deleted after DeleteFrame, or inside a disconnected gap between
+// an earlier deletion and resumed state updates.
+func soldierDeletedAt(r *soldierRecord, frame core.Frame) bool {
+	if (r.deleted || r.Soldier.DeleteFrame > 0) && frame > r.Soldier.DeleteFrame {
+		return true
+	}
+	for _, df := range r.deleteFrames {
+		if frame <= df {
+			continue
+		}
+		i := sort.Search(len(r.States), func(i int) bool { return r.States[i].CaptureFrame > df })
+		if i >= len(r.States) || r.States[i].CaptureFrame > frame {
+			return true
+		}
+	}
+	return false
 }
