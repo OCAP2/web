@@ -1,4 +1,4 @@
-import { batch, createContext, createEffect, createSignal, on, onCleanup, onMount, Show, For, useContext } from "solid-js";
+import { createContext, createEffect, createSignal, on, onCleanup, onMount, Show, For, useContext } from "solid-js";
 import type { Accessor, JSX } from "solid-js";
 import { useNavigate } from "@solidjs/router";
 import type { RouteSectionProps } from "@solidjs/router";
@@ -36,7 +36,7 @@ export function useDashboard() {
 export function DashboardLayout(props: RouteSectionProps): JSX.Element {
   const { t, locale, setLocale } = useI18n();
   const customize = useCustomize();
-  const { authenticated, isAdmin, authError, dismissAuthError } = useAuth();
+  const { authenticated, sessionVersion, isAdmin, authError, dismissAuthError } = useAuth();
   const navigate = useNavigate();
   const api = new ApiClient();
   const [summary, setSummary] = createSignal<RecordingsSummary>(EMPTY_SUMMARY);
@@ -57,13 +57,9 @@ export function DashboardLayout(props: RouteSectionProps): JSX.Element {
   // Pages keep what they loaded for the signed-in user. Signing out starts the
   // page again and drops the summary, so none of it stays on screen while the
   // requests for the signed-out state are pending or fail.
-  const [session, setSession] = createSignal(1);
   createEffect(on(authenticated, (signedIn, wasSignedIn) => {
     if (wasSignedIn && !signedIn) {
-      batch(() => {
-        setSummary(EMPTY_SUMMARY);
-        setSession((current) => current + 1);
-      });
+      setSummary(EMPTY_SUMMARY);
     }
   }));
 
@@ -245,7 +241,7 @@ export function DashboardLayout(props: RouteSectionProps): JSX.Element {
             uploading={uploading()}
           />
         </Show>
-        <Show when={session()} keyed>{props.children}</Show>
+        <Show when={sessionVersion() + 1} keyed>{props.children}</Show>
       </div>
     </DashboardContext.Provider>
   );

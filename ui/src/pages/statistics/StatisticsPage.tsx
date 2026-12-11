@@ -187,6 +187,10 @@ function ArchiveReport(props: ArchiveReportProps): JSX.Element {
   const { t } = props;
   const recordings = () => props.archive.recordings;
   const perRecording = (value: number, count: number) => props.formatNumber(count ? value / count : 0, 1);
+  const playerAverage = (value: number) => props.archive.playerRecordings
+    ? t("statistics_average_per_player_recording", { value: perRecording(value, props.archive.playerRecordings) })
+    : t("statistics_unavailable");
+  const rosterCountKnown = () => props.archive.appearances > 0 || recordings() === 0 || props.archive.indexedRecordings === recordings();
   const timeline = () => buildStatisticsTimeline(props.archive.months);
   const maximum = () => Math.max(1, ...timeline().map(({ count }) => count));
   const months = () => new Set(timeline().map(({ name }) => name.slice(0, 4))).size > 1;
@@ -219,8 +223,8 @@ function ArchiveReport(props: ArchiveReportProps): JSX.Element {
         </div>
         <div class={styles.kpis}>
           <Kpi label={t("statistics_recordings")} value={props.formatNumber(props.archive.recordings)} />
-          <Kpi label={t("statistics_players")} value={props.formatNumber(props.archive.players)} />
-          <Kpi label={t("statistics_appearances")} value={props.formatNumber(props.archive.appearances)} note={recordings() ? t("statistics_average_per_recording", { value: perRecording(props.archive.appearances, recordings()) }) : t("statistics_unavailable")} />
+          <Kpi label={t("statistics_players")} value={rosterCountKnown() ? props.formatNumber(props.archive.players) : "—"} />
+          <Kpi label={t("statistics_appearances")} value={rosterCountKnown() ? props.formatNumber(props.archive.appearances) : "—"} note={playerAverage(props.archive.appearances)} />
           <Kpi label={t("statistics_duration")} value={props.formatDuration(props.archive.durationSeconds)} note={recordings() ? t("statistics_average_duration", { value: props.formatDuration(props.archive.durationSeconds / recordings()) }) : t("statistics_unavailable")} />
         </div>
       </section>
@@ -249,8 +253,8 @@ function ArchiveReport(props: ArchiveReportProps): JSX.Element {
           <Kpi label={t("statistics_combat_recordings")} value={props.formatNumber(props.archive.combatRecordings)} />
           <Kpi label={t("statistics_shots")} value={props.archive.shotRecordings > 0 ? props.formatNumber(props.archive.shots) : "—"} note={props.archive.shotRecordings > 0 ? t("statistics_average_per_recording", { value: perRecording(props.archive.shots, props.archive.shotRecordings) }) : t("statistics_unavailable")} />
           <Kpi label={t("statistics_hits")} value={props.archive.combatRecordings ? props.formatNumber(props.archive.hits) : "—"} note={props.archive.combatRecordings ? t("statistics_average_per_recording", { value: perRecording(props.archive.hits, props.archive.combatRecordings) }) : t("statistics_unavailable")} />
-          <Kpi label={t("statistics_kills")} value={props.archive.appearances ? props.formatNumber(props.archive.kills) : "—"} note={props.archive.appearances ? t("statistics_average_per_recording", { value: perRecording(props.archive.kills, props.archive.recordings) }) : t("statistics_unavailable")} />
-          <Kpi label={t("statistics_deaths")} value={props.archive.appearances ? props.formatNumber(props.archive.deaths) : "—"} note={props.archive.appearances ? t("statistics_average_per_recording", { value: perRecording(props.archive.deaths, props.archive.recordings) }) : t("statistics_unavailable")} />
+          <Kpi label={t("statistics_kills")} value={props.archive.appearances ? props.formatNumber(props.archive.kills) : "—"} note={playerAverage(props.archive.kills)} />
+          <Kpi label={t("statistics_deaths")} value={props.archive.appearances ? props.formatNumber(props.archive.deaths) : "—"} note={playerAverage(props.archive.deaths)} />
           <Kpi label={t("statistics_team_hits")} value={props.archive.combatRecordings ? props.formatNumber(props.archive.teamHits) : "—"} />
           <Kpi label={t("statistics_team_kills")} value={props.archive.appearances ? props.formatNumber(props.archive.teamKills) : "—"} />
         </div>
@@ -493,7 +497,7 @@ function MissionReport(props: MissionReportProps): JSX.Element {
           <Show when={mission().tag}><div><dt>{t("tag")}</dt><dd>{mission().tag}</dd></div></Show>
           <div><dt>{t("statistics_mission_author")}</dt><dd>{author()}</dd></div>
           <div><dt>{t("statistics_mission_duration")}</dt><dd>{props.formatDuration(mission().missionDuration)}</dd></div>
-          <div><dt>{t("statistics_players")}</dt><dd>{props.formatNumber(mission().players.length)}</dd></div>
+          <div><dt>{t("statistics_players")}</dt><dd>{mission().players.length || mission().indexReady ? props.formatNumber(mission().players.length) : "—"}</dd></div>
           <Show when={commanders().length > 0}>
             <div>
               <dt>{t("statistics_mission_commanders")}</dt>
@@ -512,10 +516,10 @@ function MissionReport(props: MissionReportProps): JSX.Element {
         <div class={styles.kpis}>
           <Kpi label={t("statistics_shots")} value={players().some((player) => player.combat?.shots != null) ? props.formatNumber(totals().shots) : "—"} />
           <Kpi label={t("statistics_hits")} value={players().some((player) => player.combat) ? props.formatNumber(totals().hits) : "—"} />
-          <Kpi label={t("statistics_kills")} value={props.formatNumber(totals().kills)} />
-          <Kpi label={t("statistics_deaths")} value={props.formatNumber(totals().deaths)} />
+          <Kpi label={t("statistics_kills")} value={mission().players.length ? props.formatNumber(totals().kills) : "—"} />
+          <Kpi label={t("statistics_deaths")} value={mission().players.length ? props.formatNumber(totals().deaths) : "—"} />
           <Kpi label={t("statistics_team_hits")} value={players().some((player) => player.combat) ? props.formatNumber(totals().teamHits) : "—"} />
-          <Kpi label={t("statistics_team_kills")} value={props.formatNumber(totals().teamKills)} />
+          <Kpi label={t("statistics_team_kills")} value={mission().players.length ? props.formatNumber(totals().teamKills) : "—"} />
         </div>
       </section>
 

@@ -11,6 +11,8 @@ import { StatisticsPage } from "../../statistics";
 import { SEARCH_DEBOUNCE_MS } from "../RecordingSelector";
 import type { PlayerSummary, Recording } from "../../../data/types";
 
+const originalWindowLocation = Object.getOwnPropertyDescriptor(window, "location");
+
 // ─── Helpers ───
 
 const mockRecordings: Recording[] = [
@@ -206,7 +208,11 @@ describe("RecordingSelector", () => {
     window.history.replaceState(null, "", "/");
     mockFetchWith(mockRecordings);
   });
-  afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    if (originalWindowLocation) Object.defineProperty(window, "location", originalWindowLocation);
+  });
 
   // ── Rendering ──
 
@@ -1810,6 +1816,8 @@ describe("DashboardLayout (sign-out)", () => {
   };
   const privateRecordings: Recording[] = [{ ...mockRecordings[0], killCount: 7, playerCount: 3 }];
 
+  beforeEach(() => window.history.replaceState(null, "", "/"));
+
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
@@ -1864,6 +1872,59 @@ describe("DashboardLayout (sign-out)", () => {
     } as unknown as Response));
     await vi.waitFor(() => expect(screen.getByText("Could not load statistics")).toBeDefined());
     expect(screen.queryByText("Private Author")).toBeNull();
+  });
+
+  it("reloads statistics after password sign-in while an anonymous request is pending", async () => {
+    let signedIn = false;
+    let statisticsRequests = 0;
+    let authenticatedRequestAuthorization = "";
+    let resolveAnonymousRequest!: (response: Response) => void;
+    const signedInServer = fakeServer(privateRecordings, {
+      route: (url, init) => {
+        if (url.pathname === "/api/v1/auth/config") return Promise.resolve(jsonResponse({ mode: "password" }));
+        if (url.pathname === "/api/v1/auth/me") {
+          return Promise.resolve(jsonResponse({ authenticated: signedIn, role: signedIn ? "viewer" : null }));
+        }
+        if (url.pathname === "/api/v1/auth/password") {
+          signedIn = true;
+          return Promise.resolve(jsonResponse({ token: "viewer-token" }));
+        }
+        if (url.pathname === "/api/v1/statistics") {
+          statisticsRequests += 1;
+          if (!signedIn) return new Promise<Response>((resolve) => { resolveAnonymousRequest = resolve; });
+          authenticatedRequestAuthorization = new Headers(init?.headers).get("Authorization") ?? "";
+          return Promise.resolve(jsonResponse(privateArchive));
+        }
+        return undefined;
+      },
+    });
+    globalThis.fetch = signedInServer;
+    setAuthToken(null);
+    window.history.replaceState(null, "", "/statistics");
+
+    render(() => (
+      <Router root={(p) => <I18nProvider locale="en"><CustomizeProvider><AuthProvider>{p.children}</AuthProvider></CustomizeProvider></I18nProvider>}>
+        <Route path="/" component={DashboardLayout}>
+          <Route path="/statistics" component={StatisticsPage} />
+        </Route>
+      </Router>
+    ));
+
+    await screen.findByText("Loading statistics…");
+    await vi.waitFor(() => expect(screen.getByPlaceholderText("Password")).toBeDefined());
+    fireEvent.input(screen.getByPlaceholderText("Password"), { target: { value: "secret" } });
+    fireEvent.click(screen.getByRole("button", { name: "Unlock" }));
+
+    await screen.findByText("Private Author");
+    expect(statisticsRequests).toBe(2);
+    expect(authenticatedRequestAuthorization).toBe("Bearer viewer-token");
+    expect(screen.getByTitle("Sign out")).toBeDefined();
+    resolveAnonymousRequest({
+      ok: false, status: 401, statusText: "Unauthorized", text: () => Promise.resolve(""),
+    } as unknown as Response);
+    await Promise.resolve();
+    expect(screen.getByText("Private Author")).toBeDefined();
+    expect(screen.queryByText("Could not load statistics")).toBeNull();
   });
 });
 

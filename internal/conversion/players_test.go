@@ -121,6 +121,10 @@ func TestComputePlayers(t *testing.T) {
 	}, computePlayers(manifest))
 
 	assert.Empty(t, computePlayers(&storage.Manifest{}))
+	kills, vehicles, friendly := schema19KillCounts(manifest, buildPlayerRoster(manifest))
+	assert.Equal(t, 3, kills)
+	assert.Equal(t, 1, vehicles)
+	assert.Equal(t, 1, friendly)
 }
 
 // A Steam UID identifies a player under any name. A unit, connection or Zeus
@@ -500,7 +504,8 @@ func TestPlayerIndexRetriesMissingSidecar(t *testing.T) {
 	native := filepath.Join(dir, op.Filename)
 	require.NoError(t, os.MkdirAll(native, 0o755))
 	data, err := proto.Marshal(&pbv2.Manifest{
-		Version: 2, FrameCount: 5, Mission: &pbv2.MissionMeta{Author: "Viper"}, SnapshotUnitIds: []uint32{1},
+		Version: 2, FrameCount: 5, World: &pbv2.WorldMeta{WorldName: "altis"},
+		Mission: &pbv2.MissionMeta{MissionName: "Synthetic snapshots", Author: "Viper"}, SnapshotUnitIds: []uint32{1},
 		Soldiers: []*pbv2.SoldierDef{{Id: 1, Name: "Viper", IsPlayer: true}},
 	})
 	require.NoError(t, err)
@@ -526,6 +531,149 @@ func TestPlayerIndexRetriesMissingSidecar(t *testing.T) {
 	profile, err = repo.GetPlayerProfile(ctx, "", "Viper")
 	require.NoError(t, err)
 	assert.Equal(t, &server.PlayerMedical{Samples: 1}, profile.Recordings[0].Medical)
+}
+
+func TestPlayerIndexKeepsMedicalFiguresDuringSidecarOutage(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	const filename = "medical-retry"
+	native := filepath.Join(dir, filename)
+	require.NoError(t, os.MkdirAll(native, 0o755))
+	data, err := proto.Marshal(&pbv2.Manifest{
+		Version: 2, FrameCount: 2, World: &pbv2.WorldMeta{WorldName: "altis"},
+		Mission: &pbv2.MissionMeta{MissionName: "Medical retry"}, SnapshotUnitIds: []uint32{1, 2},
+		Soldiers: []*pbv2.SoldierDef{
+			{Id: 1, Name: "Medic", Side: pbv2.Side_SIDE_WEST, IsPlayer: true},
+			{Id: 2, Name: "New medic", Side: pbv2.Side_SIDE_WEST, IsPlayer: true},
+		},
+	})
+	require.NoError(t, err)
+	manifestPath := filepath.Join(native, "manifest.pb")
+	require.NoError(t, os.WriteFile(manifestPath, data, 0o600))
+	repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, repo.Close()) }()
+	op := &server.Operation{Filename: filename, WorldName: "altis", MissionName: "Medical retry",
+		StorageFormat: "protobuf", SchemaVersion: 2, ConversionStatus: server.ConversionStatusCompleted}
+	require.NoError(t, repo.Store(ctx, op))
+	sidecar := filepath.Join(native, storage.SnapshotsDirName, "1.pb")
+	require.NoError(t, storage.WritePlayerSnapshots(native, map[uint32][]*pbv1.Event{1: {
+		{Type: "medicalSnapshot", FrameNum: 0, Message: `{"unitId":1,"vanilla":{"incapacitated":false}}`},
+		{Type: "medicalSnapshot", FrameNum: 1, Message: `{"unitId":1,"vanilla":{"incapacitated":true}}`},
+	}, 2: {{Type: "inventorySnapshot"}}}))
+	worker := NewWorker(repo, Config{DataDir: dir})
+	require.NoError(t, worker.IndexPlayersFor(ctx, *op))
+	assertMedical := func(ready bool) {
+		report, err := repo.MissionStatistics(ctx, op.ID)
+		require.NoError(t, err)
+		assert.Equal(t, ready, report.IndexReady)
+		require.Len(t, report.Players, 2)
+		assert.Equal(t, &server.PlayerMedical{Samples: 2, Incapacitations: 1}, report.Players[0].Medical)
+		assert.Nil(t, report.Players[1].Medical)
+	}
+	assertMedical(true)
+
+	require.NoError(t, os.Remove(sidecar))
+	require.NoError(t, storage.WritePlayerSnapshots(native, map[uint32][]*pbv1.Event{2: {
+		{Type: "medicalSnapshot", FrameNum: 0, Message: `{"unitId":2,"vanilla":{"incapacitated":false}}`},
+		{Type: "medicalSnapshot", FrameNum: 1, Message: `{"unitId":2,"vanilla":{"incapacitated":true}}`},
+	}}))
+	require.NoError(t, worker.IndexPlayersFor(ctx, *op))
+	report, err := repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	assert.False(t, report.IndexReady)
+	require.Len(t, report.Players, 2)
+	assert.Equal(t, &server.PlayerMedical{Samples: 2, Incapacitations: 1}, report.Players[0].Medical)
+	assert.Equal(t, &server.PlayerMedical{Samples: 2, Incapacitations: 1}, report.Players[1].Medical,
+		"a readable sidecar contributes even while another player's sidecar is missing")
+
+	require.NoError(t, storage.WritePlayerSnapshots(native, map[uint32][]*pbv1.Event{1: {
+		{Type: "medicalSnapshot", FrameNum: 0, Message: `{"unitId":1,"vanilla":{"incapacitated":false}}`},
+		{Type: "medicalSnapshot", FrameNum: 1, Message: `{"unitId":1,"vanilla":{"incapacitated":true}}`},
+	}, 2: {
+		{Type: "medicalSnapshot", FrameNum: 0, Message: `{"unitId":2,"vanilla":{"incapacitated":false}}`},
+		{Type: "medicalSnapshot", FrameNum: 1, Message: `{"unitId":2,"vanilla":{"incapacitated":true}}`},
+	}}))
+	worker.BackfillStats(ctx)
+	report, err = repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	assert.True(t, report.IndexReady)
+	assert.Equal(t, &server.PlayerMedical{Samples: 2, Incapacitations: 1}, report.Players[0].Medical)
+	assert.Equal(t, &server.PlayerMedical{Samples: 2, Incapacitations: 1}, report.Players[1].Medical)
+}
+
+func TestPlayerIndexRejectsNativeManifestWithTruncatedMetadata(t *testing.T) {
+	assert.False(t, validNativeManifest(server.Operation{}, &storage.Manifest{Version: 2}))
+	world := &pbv2.WorldMeta{WorldName: "altis"}
+	mission := &pbv2.MissionMeta{MissionName: "Native recording", Author: "Maker"}
+	header := &pbv2.Manifest{Version: 2, World: world, Mission: mission, FrameCount: 1, ChunkSize: 300, CaptureDelayMs: 1000, ChunkCount: 1}
+	manifest := proto.CloneOf(header)
+	manifest.Soldiers = []*pbv2.SoldierDef{{Id: 1, Name: "Viper", PlayerUid: "76561190000000001", IsPlayer: true}}
+	complete, err := proto.Marshal(manifest)
+	require.NoError(t, err)
+	chunk, err := proto.Marshal(&pbv2.Chunk{FrameCount: 1, Frames: []*pbv2.Frame{{Soldiers: []*pbv2.SoldierState{
+		{Id: 1, Position: &pbv2.Position3D{}, IsPlayer: true},
+	}}}})
+	require.NoError(t, err)
+
+	for _, test := range []struct {
+		name       string
+		prefix     *pbv2.Manifest
+		nativeOnly bool
+	}{
+		{"zero bytes", &pbv2.Manifest{}, false},
+		{"version only", &pbv2.Manifest{Version: 2}, false},
+		{"world only", &pbv2.Manifest{Version: 2, World: world}, false},
+		{"chunk header without roster", header, false},
+		{"native only", &pbv2.Manifest{Version: 2}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			const filename = "native-truncated"
+			native := filepath.Join(dir, filename)
+			require.NoError(t, os.MkdirAll(filepath.Join(native, "chunks"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(native, "chunks", "0000.pb"), chunk, 0o600))
+			manifestPath := filepath.Join(native, "manifest.pb")
+			require.NoError(t, os.WriteFile(manifestPath, complete, 0o600))
+			if !test.nativeOnly {
+				writeRecording(t, dir, filename, `{"worldName":"altis","missionName":"Native recording","captureDelay":1,"endFrame":0,"entities":[],"events":[]}`)
+			}
+			repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+			op := &server.Operation{Filename: filename, WorldName: "altis", MissionName: "Renamed recording", ChunkCount: 1,
+				StorageFormat: "protobuf", SchemaVersion: 2, ConversionStatus: server.ConversionStatusCompleted}
+			require.NoError(t, repo.Store(ctx, op))
+			worker := NewWorker(repo, Config{DataDir: dir})
+			require.NoError(t, worker.ComputeStatsFor(ctx, *op))
+			op, err = repo.GetByID(ctx, strconv.FormatInt(op.ID, 10))
+			require.NoError(t, err)
+			before, err := repo.MissionStatistics(ctx, op.ID)
+			require.NoError(t, err)
+			require.True(t, before.IndexReady)
+			require.Equal(t, "Maker", before.Author)
+			require.Len(t, before.Players, 1)
+			require.Equal(t, "Viper", before.Players[0].Name)
+
+			prefix, err := proto.Marshal(test.prefix)
+			require.NoError(t, err)
+			require.True(t, bytes.HasPrefix(complete, prefix))
+			require.NoError(t, os.Truncate(manifestPath, int64(len(prefix))))
+			require.Error(t, worker.IndexPlayersFor(ctx, *op))
+			report, err := repo.MissionStatistics(ctx, op.ID)
+			require.NoError(t, err)
+			assert.False(t, report.IndexReady)
+			assert.Equal(t, before.Author, report.Author)
+			assert.Equal(t, before.Players, report.Players)
+
+			require.NoError(t, os.WriteFile(manifestPath, complete, 0o600))
+			worker.BackfillStats(ctx)
+			report, err = repo.MissionStatistics(ctx, op.ID)
+			require.NoError(t, err)
+			assert.Equal(t, before, report)
+		})
+	}
 }
 
 func TestPlayerIndexRetriesTruncatedUnitZeroSidecar(t *testing.T) {
@@ -752,6 +900,9 @@ func TestBackfillKeepsGzipIndexWhilePlainJSONIsRead(t *testing.T) {
 				original, err := os.ReadFile(gzipPath)
 				require.NoError(t, err)
 				worker.BackfillStats(ctx)
+				stored, err := repo.GetByID(ctx, strconv.FormatInt(op.ID, 10))
+				require.NoError(t, err)
+				op = *stored
 				assertIndexed(t, repo, op, true, 1)
 
 				bump(t, db, op)
@@ -777,13 +928,15 @@ func TestBackfillKeepsGzipIndexWhilePlainJSONIsRead(t *testing.T) {
 		repo, db, worker, op, dir := setup(t)
 		require.NoError(t, os.WriteFile(filepath.Join(dir, filename+".json"), []byte(source), 0o600))
 		worker.BackfillStats(ctx)
+		stored, err := repo.GetByID(ctx, strconv.FormatInt(op.ID, 10))
+		require.NoError(t, err)
+		op = *stored
 		assertIndexed(t, repo, op, true, 1)
 
-		// An index stored before sources were recorded is kept while a copy
-		// that lowers its counts is read, as that copy may stand in for a
-		// .json.gz missing for now, and replaced by one that does not.
+		// Stored totals identify this as an incomplete copy, even though its
+		// .json.gz sibling is absent and the database has no source label.
 		bump(t, db, op)
-		_, err := db.ExecContext(ctx, `UPDATE operations SET player_index_source = 0 WHERE id = ?`, op.ID)
+		_, err = db.ExecContext(ctx, `UPDATE operations SET player_index_source = 0 WHERE id = ?`, op.ID)
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(filepath.Join(dir, filename+".json"), []byte(strings.Replace(source, kill, "", 1)), 0o600))
 		worker.BackfillStats(ctx)
@@ -792,6 +945,25 @@ func TestBackfillKeepsGzipIndexWhilePlainJSONIsRead(t *testing.T) {
 		worker.BackfillStats(ctx)
 		assertIndexed(t, repo, op, true, 1)
 	})
+}
+
+func restoreSchema19(t *testing.T, db *sql.DB) {
+	t.Helper()
+	for _, stmt := range []string{
+		`DROP INDEX idx_operations_mission_author`,
+		`ALTER TABLE operations DROP COLUMN mission_author_key`,
+		`ALTER TABLE operations DROP COLUMN mission_author`,
+		`ALTER TABLE operations DROP COLUMN statistics_json`,
+		`ALTER TABLE operations DROP COLUMN player_index_source`,
+		`ALTER TABLE operation_players DROP COLUMN medical_samples`,
+		`ALTER TABLE operation_players DROP COLUMN incapacitations`,
+		`ALTER TABLE operation_players DROP COLUMN combat_json`,
+		`DELETE FROM version WHERE db > 19`,
+		`UPDATE operations SET player_index_revision = 1`,
+	} {
+		_, err := db.ExecContext(t.Context(), stmt)
+		require.NoError(t, err, stmt)
+	}
 }
 
 // TestBackfillAfterUpgradeKeepsCountsWhileGzipIsMissing upgrades a database
@@ -819,26 +991,15 @@ func TestBackfillAfterUpgradeKeepsCountsWhileGzipIsMissing(t *testing.T) {
 		op := server.Operation{Filename: filename, WorldName: "altis", MissionName: "Upgraded", StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted}
 		require.NoError(t, repo.Store(t.Context(), &op))
 		NewWorker(repo, Config{DataDir: dir}).BackfillStats(t.Context())
+		stored, err := repo.GetByID(t.Context(), strconv.FormatInt(op.ID, 10))
+		require.NoError(t, err)
+		op = *stored
 		require.NoError(t, repo.Close())
 
 		db, err := sql.Open("sqlite3", dbPath)
 		require.NoError(t, err)
 		defer func() { require.NoError(t, db.Close()) }()
-		for _, stmt := range []string{
-			`DROP INDEX idx_operations_mission_author`,
-			`ALTER TABLE operations DROP COLUMN mission_author_key`,
-			`ALTER TABLE operations DROP COLUMN mission_author`,
-			`ALTER TABLE operations DROP COLUMN statistics_json`,
-			`ALTER TABLE operations DROP COLUMN player_index_source`,
-			`ALTER TABLE operation_players DROP COLUMN medical_samples`,
-			`ALTER TABLE operation_players DROP COLUMN incapacitations`,
-			`ALTER TABLE operation_players DROP COLUMN combat_json`,
-			`DELETE FROM version WHERE db > 19`,
-			`UPDATE operations SET player_index_revision = 1`,
-		} {
-			_, err := db.ExecContext(t.Context(), stmt)
-			require.NoError(t, err, stmt)
-		}
+		restoreSchema19(t, db)
 		return op
 	}
 	upgrade := func(t *testing.T, dir string) (*server.RepoOperation, *Worker) {
@@ -890,6 +1051,107 @@ func TestBackfillAfterUpgradeKeepsCountsWhileGzipIsMissing(t *testing.T) {
 		worker.BackfillStats(t.Context())
 		assertIndexed(t, repo, op, true, author)
 	})
+}
+
+func TestBackfillAfterUpgradeCorrectsPlainOnlyTeamKills(t *testing.T) {
+	const filename = "plain-teamkill"
+	const uid = "76561190000000001"
+	const recording = `{"worldName":"altis","missionName":"Switcher","missionAuthor":"Maker","captureDelay":1,"endFrame":0,
+		"entities":[
+		{"id":1,"type":"unit","name":"Switcher","side":"WEST","isPlayer":1,"playerUid":"` + uid + `","positions":[[[0,0],0,1,0,"Switcher",1,"", "", "EAST"]]},
+		{"id":2,"type":"unit","name":"Target","side":"WEST","isPlayer":0,"positions":[[[1,0],0,1,0,"Target",0,"", "", "WEST"]]}],
+		"events":[[0,"killed",2,[1,"Rifle"],10]]}`
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, filename+".json"), []byte(recording), 0o600))
+	dbPath := filepath.Join(dir, "operations.db")
+	repo, err := server.NewRepoOperation(dbPath)
+	require.NoError(t, err)
+	op := server.Operation{Filename: filename, WorldName: "altis", MissionName: "Switcher", StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted}
+	require.NoError(t, repo.Store(t.Context(), &op))
+	worker := NewWorker(repo, Config{DataDir: dir})
+	require.NoError(t, worker.IndexPlayersFor(t.Context(), op))
+	require.NoError(t, repo.Close())
+
+	// Restore the schema 19 index state and the team-kill count produced by the
+	// base implementation, which compared the units' spawn sides.
+	db, err := sql.Open("sqlite3", dbPath)
+	require.NoError(t, err)
+	restoreSchema19(t, db)
+	_, err = db.ExecContext(t.Context(), `UPDATE operation_players SET team_kills = 1 WHERE operation_id = ?`, op.ID)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	repo, err = server.NewRepoOperation(dbPath)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, repo.Close()) }()
+	worker = NewWorker(repo, Config{DataDir: dir})
+	worker.BackfillStats(t.Context())
+	report, err := repo.MissionStatistics(t.Context(), op.ID)
+	require.NoError(t, err)
+	assert.True(t, report.IndexReady)
+	require.Len(t, report.Players, 1)
+	assert.Equal(t, uid, report.Players[0].UID)
+	assert.Equal(t, 0, report.Players[0].TeamKills, "event-time faction replaces the obsolete spawn-side counter")
+	assert.Equal(t, "Maker", report.Author)
+}
+
+func TestBackfillKeepsUnexplainedMetricLossWhileGzipIsMissing(t *testing.T) {
+	const filename = "plain-teamkill-loss"
+	const uid = "76561190000000001"
+	const originalKill = `[0,"killed",2,[1,"Rifle"],10]`
+	const candidateKill = `[0,"killed",3,[1,"Rifle"],10]`
+	const source = `{"worldName":"altis","missionName":"Switcher","missionAuthor":"Maker","captureDelay":1,"endFrame":0,
+		"entities":[
+		{"id":1,"type":"unit","name":"Switcher","side":"WEST","isPlayer":1,"playerUid":"` + uid + `","positions":[[[0,0],0,1,0,"Switcher",1,"", "", "EAST"]]},
+		{"id":2,"type":"unit","name":"Original target","side":"WEST","isPlayer":0,"positions":[[[1,0],0,1,0,"Original target",0,"", "", "WEST"]]},
+		{"id":3,"type":"unit","name":"Replacement target","side":"EAST","isPlayer":0,"positions":[[[1,0],0,1,0,"Replacement target",0,"", "", "WEST"]]}],
+		"events":[` + originalKill + `]}`
+	dir := t.TempDir()
+	writeRecording(t, dir, filename, source)
+	candidate := strings.Replace(source, originalKill, candidateKill, 1)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, filename+".json"), []byte(candidate), 0o600))
+	dbPath := filepath.Join(dir, "operations.db")
+	repo, err := server.NewRepoOperation(dbPath)
+	require.NoError(t, err)
+	op := &server.Operation{Filename: filename, WorldName: "altis", MissionName: "Switcher", StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted}
+	require.NoError(t, repo.Store(t.Context(), op))
+	worker := NewWorker(repo, Config{DataDir: dir})
+	worker.BackfillStats(t.Context())
+	stored, err := repo.GetByID(t.Context(), strconv.FormatInt(op.ID, 10))
+	require.NoError(t, err)
+	op = stored
+	require.NoError(t, repo.Close())
+
+	// This is the schema-19 base result. Its player-kill and total-kill values
+	// match the readable plain file, while its team-kill value does not.
+	db, err := sql.Open("sqlite3", dbPath)
+	require.NoError(t, err)
+	restoreSchema19(t, db)
+	_, err = db.ExecContext(t.Context(), `UPDATE operation_players SET team_kills = 1 WHERE operation_id = ?`, op.ID)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(filepath.Join(dir, filename+".json.gz")))
+	require.NoError(t, db.Close())
+
+	repo, err = server.NewRepoOperation(dbPath)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, repo.Close()) }()
+	worker = NewWorker(repo, Config{DataDir: dir})
+	worker.BackfillStats(t.Context())
+	report, err := repo.MissionStatistics(t.Context(), op.ID)
+	require.NoError(t, err)
+	assert.False(t, report.IndexReady)
+	require.Len(t, report.Players, 1)
+	assert.Equal(t, 1, report.Players[0].Kills)
+	assert.Equal(t, 1, report.Players[0].TeamKills, "same global kill totals do not explain this lost team kill")
+
+	writeRecording(t, dir, filename, source)
+	worker.BackfillStats(t.Context())
+	report, err = repo.MissionStatistics(t.Context(), op.ID)
+	require.NoError(t, err)
+	assert.True(t, report.IndexReady)
+	require.Len(t, report.Players, 1)
+	assert.Equal(t, 1, report.Players[0].Kills)
+	assert.Zero(t, report.Players[0].TeamKills, "the restored recording can apply event-time sides")
 }
 
 // TestPlayerIndexKeepsConvertedIndexWhileManifestIsEmpty keeps the index of

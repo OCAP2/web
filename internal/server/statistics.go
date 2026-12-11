@@ -17,6 +17,7 @@ import (
 type ArchiveStatistics struct {
 	Recordings        int                `json:"recordings"`
 	IndexedRecordings int                `json:"indexedRecordings"`
+	PlayerRecordings  int                `json:"playerRecordings"`
 	Players           int                `json:"players"`
 	Appearances       int                `json:"appearances"`
 	CombatRecordings  int                `json:"combatRecordings"`
@@ -129,6 +130,7 @@ func (r *RepoOperation) ArchiveStatistics(ctx context.Context) (*ArchiveStatisti
 	assets := map[string]*assetAccumulator{}
 	weapons := map[string]*weaponAccumulator{}
 	players := map[string]struct{}{}
+	playerOps := map[int64]struct{}{}
 	medicalOps := map[int64]struct{}{}
 	combatOps := map[int64]struct{}{}
 	shotOps := map[int64]struct{}{}
@@ -184,6 +186,7 @@ func (r *RepoOperation) ArchiveStatistics(ctx context.Context) (*ArchiveStatisti
 			return nil, err
 		}
 		players[key] = struct{}{}
+		playerOps[opID] = struct{}{}
 		result.Appearances++
 		result.Kills += kills
 		result.TeamKills += teamKills
@@ -214,6 +217,7 @@ func (r *RepoOperation) ArchiveStatistics(ctx context.Context) (*ArchiveStatisti
 		return nil, err
 	}
 	result.Players = len(players)
+	result.PlayerRecordings = len(playerOps)
 	result.CombatRecordings = len(combatOps)
 	result.ShotRecordings = len(shotOps)
 	result.MedicalRecordings = len(medicalOps)

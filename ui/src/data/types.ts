@@ -836,6 +836,7 @@ export interface StatisticsWeaponPlayer {
 export interface ArchiveStatistics {
   recordings: number;
   indexedRecordings?: number;
+  playerRecordings?: number;
   players: number;
   appearances: number;
   durationSeconds: number;

@@ -1,9 +1,10 @@
-import { createContext, useContext, createSignal, createMemo, onMount } from "solid-js";
+import { batch, createContext, useContext, createSignal, createMemo, onMount } from "solid-js";
 import type { JSX, Accessor } from "solid-js";
 import { ApiClient, getAuthToken } from "../data/apiClient";
 
 export interface Auth {
   authenticated: Accessor<boolean>;
+  sessionVersion: Accessor<number>;
   role: Accessor<string | null>;
   isAdmin: Accessor<boolean>;
   steamId: Accessor<string | null>;
@@ -29,6 +30,7 @@ const AuthContext = createContext<Auth>();
  */
 export function AuthProvider(props: { children: JSX.Element }): JSX.Element {
   const [authenticated, setAuthenticated] = createSignal(false);
+  const [sessionVersion, setSessionVersion] = createSignal(0);
   const [role, setRole] = createSignal<string | null>(null);
   const isAdmin = createMemo(() => role() === "admin");
   const [steamId, setSteamId] = createSignal<string | null>(null);
@@ -42,9 +44,13 @@ export function AuthProvider(props: { children: JSX.Element }): JSX.Element {
   // callback token before its protected requests can start.
   const params = new URLSearchParams(window.location.search);
   const hadToken = api.consumeAuthToken(params);
+  const callbackLocation = window.location.pathname + window.location.search + window.location.hash;
+  // Consume the callback bookmark before any asynchronous work. If the user
+  // navigates while auth configuration loads, an unused callback path must not
+  // be restored by a later login.
+  const callbackReturnTo = hadToken ? api.popReturnTo() : null;
 
-  const restoreReturnTo = (): boolean => {
-    const returnTo = api.popReturnTo();
+  const restoreReturnTo = (returnTo: string | null): boolean => {
     if (!returnTo || returnTo === "/") {
       return false;
     }
@@ -63,16 +69,17 @@ export function AuthProvider(props: { children: JSX.Element }): JSX.Element {
       // Default to public if endpoint fails
     }
 
+    const callbackStillOpen = window.location.pathname + window.location.search + window.location.hash === callbackLocation;
     const error = params.get("auth_error");
-    if (error) {
+    if (callbackStillOpen && error) {
       setAuthError(AUTH_ERROR_MESSAGES[error] ?? "Authentication failed.");
     }
 
     // Clean auth params from URL and restore pre-login path
-    if (params.has("auth_error") || params.has("auth_token")) {
+    if (callbackStillOpen && (params.has("auth_error") || params.has("auth_token"))) {
       params.delete("auth_error");
       params.delete("auth_token");
-      if (!hadToken || !restoreReturnTo()) {
+      if (!hadToken || !restoreReturnTo(callbackReturnTo)) {
         const qs = params.toString();
         window.history.replaceState({}, "", window.location.pathname + (qs ? "?" + qs : "") + window.location.hash);
       }
@@ -101,13 +108,16 @@ export function AuthProvider(props: { children: JSX.Element }): JSX.Element {
     try {
       await api.passwordLogin(password);
       const state = await api.getMe();
-      setAuthenticated(state.authenticated);
-      setRole(state.role ?? null);
-      setSteamId(state.steamId ?? null);
-      setSteamName(state.steamName ?? null);
-      setSteamAvatar(state.steamAvatar ?? null);
+      batch(() => {
+        setAuthenticated(state.authenticated);
+        setRole(state.role ?? null);
+        setSteamId(state.steamId ?? null);
+        setSteamName(state.steamName ?? null);
+        setSteamAvatar(state.steamAvatar ?? null);
+        if (state.authenticated) setSessionVersion((current) => current + 1);
+      });
       if (state.authenticated) {
-        restoreReturnTo();
+        restoreReturnTo(api.popReturnTo());
       }
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : "Login failed");
@@ -125,16 +135,19 @@ export function AuthProvider(props: { children: JSX.Element }): JSX.Element {
     try {
       await api.logout();
     } finally {
-      setAuthenticated(false);
-      setRole(null);
-      setSteamId(null);
-      setSteamName(null);
-      setSteamAvatar(null);
+      batch(() => {
+        setAuthenticated(false);
+        setRole(null);
+        setSteamId(null);
+        setSteamName(null);
+        setSteamAvatar(null);
+        setSessionVersion((current) => current + 1);
+      });
     }
   };
 
   return (
-    <AuthContext.Provider value={{ authenticated, role, isAdmin, steamId, steamName, steamAvatar, authError, authMode, dismissAuthError, loginWithSteam, loginWithPassword, logout }}>
+    <AuthContext.Provider value={{ authenticated, sessionVersion, role, isAdmin, steamId, steamName, steamAvatar, authError, authMode, dismissAuthError, loginWithSteam, loginWithPassword, logout }}>
       {props.children}
     </AuthContext.Provider>
   );

@@ -850,6 +850,23 @@ func TestReplaceOperationPlayersErrors(t *testing.T) {
 		assert.ErrorContains(t, repo.ReplaceOperationPlayers(ctx, id, "", PlayerIndexOptions{PreserveAttribution: true}, IndexedMissionStatistics{}, players), "no such column: combat_json")
 	})
 
+	t.Run("medical read failure keeps the verified index", func(t *testing.T) {
+		repo := newPlayersRepo(t)
+		ctx := t.Context()
+		id := storePlayerOp(t, repo, "op", "Op", "altis", "2026-01-01")
+		require.NoError(t, repo.ReplaceOperationPlayers(ctx, id, "Maker", PlayerIndexOptions{}, IndexedMissionStatistics{}, players))
+		mustExec(t, repo.db, `ALTER TABLE operation_players DROP COLUMN medical_samples`)
+		err := repo.ReplaceOperationPlayers(ctx, id, "", PlayerIndexOptions{
+			Incomplete: true, PreserveMedicalPlayers: map[string]struct{}{"name:nosey": {}},
+		}, IndexedMissionStatistics{}, nil)
+		require.ErrorContains(t, err, "no such column: medical_samples")
+		var revision int
+		var author string
+		require.NoError(t, repo.db.QueryRowContext(ctx, `SELECT player_index_revision, mission_author FROM operations WHERE id = ?`, id).Scan(&revision, &author))
+		assert.Equal(t, CurrentPlayerIndexRevision, revision)
+		assert.Equal(t, "Maker", author)
+	})
+
 	for name, trigger := range map[string]string{
 		"delete":       `CREATE TRIGGER fail BEFORE DELETE ON operation_players BEGIN SELECT RAISE(ABORT, 'delete failed'); END`,
 		"insert":       `CREATE TRIGGER fail BEFORE INSERT ON operation_players BEGIN SELECT RAISE(ABORT, 'insert failed'); END`,
@@ -875,12 +892,11 @@ func TestReplaceOperationPlayersErrors(t *testing.T) {
 	}
 }
 
-// TestReplaceOperationPlayersKeepsCountsOfIndexWithoutSource keeps an index
-// stored before sources were recorded when a plain .json or converted
-// protobuf would list fewer players or lower any count, as when the .json.gz
-// it was read from is missing during the first sweep after the upgrade. A copy
-// that lowers nothing replaces it, as does a better copy.
-func TestReplaceOperationPlayersKeepsCountsOfIndexWithoutSource(t *testing.T) {
+// TestReplaceOperationPlayersUsesFallbackToProtectUnavailableCopies keeps an
+// index while a known fallback may have lower measurements. A plain-only copy
+// without a saved-source ranking can still correct counts when operation totals
+// confirm that its events were read in full.
+func TestReplaceOperationPlayersUsesFallbackToProtectUnavailableCopies(t *testing.T) {
 	const uid = "76561190000000001"
 	full := func() OperationPlayer {
 		return OperationPlayer{
@@ -930,7 +946,7 @@ func TestReplaceOperationPlayersKeepsCountsOfIndexWithoutSource(t *testing.T) {
 		repo, id := upgraded(t)
 		more := full()
 		more.Kills = 2
-		require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "", plain, IndexedMissionStatistics{}, []OperationPlayer{more}))
+		require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "", PlayerIndexOptions{Source: PlayerIndexSourcePlainJSON, PreserveAttribution: true}, IndexedMissionStatistics{}, []OperationPlayer{more}))
 		mission, err := repo.MissionStatistics(t.Context(), id)
 		require.NoError(t, err)
 		assert.True(t, mission.IndexReady)
@@ -1037,18 +1053,22 @@ func TestReplaceOperationPlayersKeepsIndexFromBetterSource(t *testing.T) {
 		assert.Equal(t, 1, mission.Players[0].Kills)
 	})
 
-	t.Run("a plain-only recording finishes over an index without a source", func(t *testing.T) {
+	t.Run("legacy spawn-side counter is corrected", func(t *testing.T) {
 		repo := newPlayersRepo(t)
 		ctx := t.Context()
 		id := storePlayerOp(t, repo, "op", "Op", "altis", "2026-01-01")
-		require.NoError(t, repo.ReplaceOperationPlayers(ctx, id, "Maker", PlayerIndexOptions{}, IndexedMissionStatistics{}, verified))
-		mustExec(t, repo.db, `UPDATE operations SET player_index_revision = `+strconv.Itoa(CurrentPlayerIndexRevision-1))
-		require.NoError(t, repo.ReplaceOperationPlayers(ctx, id, "Maker", PlayerIndexOptions{Source: PlayerIndexSourcePlainJSON, PreserveAttribution: true}, IndexedMissionStatistics{}, verified))
+		legacy := []OperationPlayer{{UID: uid, Name: "Walker", Kills: 1, TeamKills: 1}}
+		require.NoError(t, repo.ReplaceOperationPlayers(ctx, id, "Maker", PlayerIndexOptions{}, IndexedMissionStatistics{}, legacy))
+		mustExec(t, repo.db, `UPDATE operations SET player_index_revision = 1, player_index_source = 0`)
+		corrected := []OperationPlayer{{UID: uid, Name: "Walker", Kills: 1}}
+		require.NoError(t, repo.ReplaceOperationPlayers(ctx, id, "Maker", PlayerIndexOptions{
+			Source: PlayerIndexSourcePlainJSON, PreserveAttribution: true, Schema19Kills: func() (int, int, int) { return 1, 0, 1 },
+		}, IndexedMissionStatistics{}, corrected))
 		revision, source, mission := stored(t, repo, id)
 		assert.Equal(t, CurrentPlayerIndexRevision, revision)
 		assert.Equal(t, PlayerIndexSourcePlainJSON, source)
 		assert.True(t, mission.IndexReady)
-		assert.Equal(t, 1, mission.Players[0].Kills)
+		assert.Equal(t, 0, mission.Players[0].TeamKills)
 	})
 
 	t.Run("keeping the index fails with marking it", func(t *testing.T) {

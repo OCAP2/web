@@ -12,6 +12,7 @@ let disableKillCount = false;
 const archive: ArchiveStatistics = {
   recordings: 3,
   indexedRecordings: 2,
+  playerRecordings: 2,
   players: 12,
   appearances: 27,
   durationSeconds: 10800,
@@ -81,12 +82,12 @@ function json(data: unknown, status = 200): Response {
   } as unknown as Response;
 }
 
-function mockServer({ archiveStatus = 200, missionStatus = 200, archiveData = archive }: { archiveStatus?: number; missionStatus?: number; archiveData?: ArchiveStatistics } = {}) {
+function mockServer({ archiveStatus = 200, missionStatus = 200, archiveData = archive, missionData = mission }: { archiveStatus?: number; missionStatus?: number; archiveData?: ArchiveStatistics; missionData?: MissionStatistics } = {}) {
   globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
     const url = new URL(String(input), "http://localhost");
     if (url.pathname === "/api/v1/customize") return Promise.resolve(json({ enabled: false, disableKillCount }));
     if (url.pathname === "/api/v1/statistics") return Promise.resolve(json(archiveData, archiveStatus));
-    if (url.pathname === "/api/v1/operations/7/statistics") return Promise.resolve(json(mission, missionStatus));
+    if (url.pathname === "/api/v1/operations/7/statistics") return Promise.resolve(json(missionData, missionStatus));
     if (url.pathname === "/api/v1/worlds") return Promise.resolve(json([{ name: "altis", displayName: "Altis Island" }]));
     return Promise.resolve(json({}, 404));
   });
@@ -140,6 +141,47 @@ describe("StatisticsPage", () => {
     expect(report.textContent).toContain("Command roles");
     expect(within(report).getByRole("status").textContent).toContain("Indexing is incomplete");
     expect(within(report).getByText("Viper · Hits 4 · Kills 3")).toBeDefined();
+  });
+
+  it("averages player counts over recordings with player rows and duration over all recordings", async () => {
+    mockServer({ archiveData: {
+      ...archive, recordings: 2, indexedRecordings: 1, playerRecordings: 1, players: 2,
+      appearances: 2, kills: 10, deaths: 0, durationSeconds: 7200,
+    } });
+    renderPage();
+    const report = within(await screen.findByTestId("archive-statistics"));
+    expect(report.getByText("2.0 per recording with player data")).toBeDefined();
+    expect(report.getByText("10.0 per recording with player data")).toBeDefined();
+    expect(report.getByText("0.0 per recording with player data")).toBeDefined();
+    expect(report.getByText("Average length: 1h 0m")).toBeDefined();
+  });
+
+  it("withholds player counts and averages when the archive has no coverage", async () => {
+    mockServer({ archiveData: {
+      ...archive, indexedRecordings: 0, playerRecordings: 0, appearances: 0, players: 0, kills: 0, deaths: 0,
+    } });
+    renderPage();
+    const report = within(await screen.findByTestId("archive-statistics"));
+    const summary = within(report.getByRole("region", { name: "Summary" }));
+    const combat = within(report.getByRole("region", { name: "Combat events" }));
+    expect(summary.getByText("Player appearances").previousElementSibling?.textContent).toBe("—");
+    expect(summary.getByText("Unique players").previousElementSibling?.textContent).toBe("—");
+    expect(combat.getByText("Kills").previousElementSibling?.textContent).toBe("—");
+    expect(combat.getByText("Deaths").previousElementSibling?.textContent).toBe("—");
+    expect(report.queryByText(/per recording with player data/)).toBeNull();
+  });
+
+  it.each([
+    { name: "pending roster", indexReady: false, players: [], expected: "—" },
+    { name: "indexed empty roster", indexReady: true, players: [], expected: "—" },
+    { name: "measured zero", indexReady: true, players: [{ ...mission.players[0], kills: 0, deaths: 0, teamKills: 0 }], expected: "0" },
+  ])("shows combat coverage for a $name", async ({ indexReady, players, expected }) => {
+    mockServer({ missionData: { ...mission, playbackReady: true, indexReady, players } });
+    renderPage("/statistics?mission=7");
+    const summary = within(await screen.findByRole("region", { name: "Mission summary" }));
+    for (const label of ["Kills", "Deaths", "Friendly-fire kills"]) {
+      expect(summary.getByText(label).previousElementSibling?.textContent).toBe(expected);
+    }
   });
 
   it("hides measured totals and replay links while a recording is live", async () => {

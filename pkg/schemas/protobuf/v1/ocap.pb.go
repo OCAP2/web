@@ -763,8 +763,11 @@ type EntityState struct {
 	// is_player false does not say who controlled the unit. Read only where the
 	// unit's EntityDef.player_control_recorded is set.
 	PlayerFlagMissing bool `protobuf:"varint,15,opt,name=player_flag_missing,json=playerFlagMissing,proto3" json:"player_flag_missing,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// True when the source position row did not contain usable x and y values.
+	// Older recordings default to false and retain their measured coordinates.
+	PositionMissing bool `protobuf:"varint,16,opt,name=position_missing,json=positionMissing,proto3" json:"position_missing,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *EntityState) Reset() {
@@ -898,6 +901,13 @@ func (x *EntityState) GetFrameNum() uint32 {
 func (x *EntityState) GetPlayerFlagMissing() bool {
 	if x != nil {
 		return x.PlayerFlagMissing
+	}
+	return false
+}
+
+func (x *EntityState) GetPositionMissing() bool {
+	if x != nil {
+		return x.PositionMissing
 	}
 	return false
 }
@@ -1357,7 +1367,7 @@ const file_ocap_proto_rawDesc = "" +
 	"\x06frames\x18\x04 \x03(\v2\x0e.ocap.v1.FrameR\x06frames\"V\n" +
 	"\x05Frame\x12\x1b\n" +
 	"\tframe_num\x18\x01 \x01(\rR\bframeNum\x120\n" +
-	"\bentities\x18\x02 \x03(\v2\x14.ocap.v1.EntityStateR\bentities\"\xac\x03\n" +
+	"\bentities\x18\x02 \x03(\v2\x14.ocap.v1.EntityStateR\bentities\"\xd7\x03\n" +
 	"\vEntityState\x12\x1b\n" +
 	"\tentity_id\x18\x01 \x01(\rR\bentityId\x12\x13\n" +
 	"\x05pos_x\x18\x02 \x01(\x02R\x04posX\x12\x13\n" +
@@ -1376,7 +1386,8 @@ const file_ocap_proto_rawDesc = "" +
 	"group_name\x18\f \x01(\tR\tgroupName\x12\x12\n" +
 	"\x04side\x18\r \x01(\tR\x04side\x12\x1b\n" +
 	"\tframe_num\x18\x0e \x01(\rR\bframeNum\x12.\n" +
-	"\x13player_flag_missing\x18\x0f \x01(\bR\x11playerFlagMissing\"\xbc\x02\n" +
+	"\x13player_flag_missing\x18\x0f \x01(\bR\x11playerFlagMissing\x12)\n" +
+	"\x10position_missing\x18\x10 \x01(\bR\x0fpositionMissing\"\xbc\x02\n" +
 	"\x05Event\x12\x1b\n" +
 	"\tframe_num\x18\x01 \x01(\rR\bframeNum\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12\x1b\n" +

@@ -280,6 +280,7 @@ func (w *ProtobufWriterV1) getEntityStateAtFrame(ep EntityPositionData, frameNum
 				Side:        pos.Side,
 
 				PlayerFlagMissing: ep.Unit && !pos.HasPlayerFlag,
+				PositionMissing:   !pos.hasCoordinates,
 			}
 		}
 	}
@@ -301,4 +302,3 @@ func (w *ProtobufWriterV1) writeChunk(chunksDir string, index uint32, chunk *pbv
 
 	return nil
 }
-

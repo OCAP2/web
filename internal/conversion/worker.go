@@ -642,7 +642,10 @@ type recordingCopy struct {
 func (w *Worker) readManifest(ctx context.Context, op server.Operation) (recordingCopy, error) {
 	manifest, err := w.engine.GetManifest(ctx, op.Filename)
 	if err == nil && manifest.Version >= 2 {
-		return recordingCopy{manifest: manifest, source: server.PlayerIndexSourceNative}, nil
+		if validNativeManifest(op, manifest) {
+			return recordingCopy{manifest: manifest, source: server.PlayerIndexSourceNative}, nil
+		}
+		err = errors.New("native manifest metadata does not match saved operation")
 	}
 	jsonEngine := storage.NewJSONEngine(w.dataDir)
 	streamed, path, jsonErr := jsonEngine.StreamManifestWithPath(ctx, op.Filename)
@@ -658,6 +661,31 @@ func (w *Worker) readManifest(ctx context.Context, op server.Operation) (recordi
 		return recordingCopy{}, err
 	}
 	return recordingCopy{manifest: manifest, source: server.PlayerIndexSourceConvertedProtobuf}, nil
+}
+
+// validNativeManifest checks that the native header has its identifying
+// metadata, then checks immutable world, chunk layout, and nonzero totals saved
+// when the recording was finalized. Mission names can be edited by an admin.
+func validNativeManifest(op server.Operation, manifest *storage.Manifest) bool {
+	if op.WorldName != "" && !strings.EqualFold(manifest.WorldName, op.WorldName) {
+		return false
+	}
+	if op.ChunkCount > 0 && int(manifest.ChunkCount) != op.ChunkCount {
+		return false
+	}
+	if op.PlayerCount > 0 || op.KillCount > 0 || op.PlayerKillCount > 0 {
+		players, kills, playerKills, _ := computeStats(manifest)
+		if (op.PlayerCount > 0 && players < op.PlayerCount) ||
+			(op.KillCount > 0 && kills < op.KillCount) ||
+			(op.PlayerKillCount > 0 && playerKills < op.PlayerKillCount) {
+			return false
+		}
+	}
+	if manifest.ChunkSize == 0 && manifest.CaptureDelayMs == 0 && manifest.ChunkCount == 0 &&
+		len(manifest.Entities) == 0 && len(manifest.Events) == 0 {
+		return false
+	}
+	return true
 }
 
 // jsonSource describes a manifest streamed from the JSON file at path.
@@ -689,7 +717,7 @@ var errStatsFromFallback = errors.New("operation stats not stored from a fallbac
 func (w *Worker) ComputeStatsFor(ctx context.Context, op server.Operation) error {
 	src, err := w.readManifest(ctx, op)
 	if err != nil {
-		return fmt.Errorf("read manifest for stats: %w", err)
+		return errors.Join(fmt.Errorf("read manifest for stats: %w", err), w.repo.MarkPlayerIndexIncomplete(ctx, op.ID))
 	}
 	return w.storeStats(ctx, op, src)
 }
@@ -718,7 +746,7 @@ func (w *Worker) storeStats(ctx context.Context, op server.Operation, src record
 func (w *Worker) IndexPlayersFor(ctx context.Context, op server.Operation) error {
 	src, err := w.readManifest(ctx, op)
 	if err != nil {
-		return fmt.Errorf("read manifest for players: %w", err)
+		return errors.Join(fmt.Errorf("read manifest for players: %w", err), w.repo.MarkPlayerIndexIncomplete(ctx, op.ID))
 	}
 	return w.storePlayerIndex(ctx, op, src)
 }
@@ -738,6 +766,8 @@ func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, src 
 	// Legacy JSON already includes its snapshots. Missing declared Protobuf
 	// sidecars leave the rest of the player index usable while a retry waits.
 	incomplete := false
+	roster := buildPlayerRoster(manifest)
+	preserveMedicalPlayers := make(map[string]struct{})
 	filename := op.Filename
 	protobuf := storage.NewProtobufEngine(w.dataDir)
 	for _, unitID := range manifest.SnapshotUnitIDs {
@@ -747,12 +777,14 @@ func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, src 
 		events, err := protobuf.ReadPlayerMedicalSnapshots(filename, unitID)
 		if err != nil {
 			incomplete = true
+			if player := roster.owners[unitID]; player != nil {
+				preserveMedicalPlayers[server.PlayerKey(player.UID, player.Name)] = struct{}{}
+			}
 			slog.Debug("skipping unavailable medical snapshots", "filename", filename, "unit_id", unitID, "error", err)
 			continue
 		}
 		manifest.Events = append(manifest.Events, events...)
 	}
-	roster := buildPlayerRoster(manifest)
 	entityOwners := make(map[uint32]string, len(roster.owners))
 	for entityID, player := range roster.owners {
 		entityOwners[entityID] = server.PlayerKey(player.UID, player.Name)
@@ -801,9 +833,11 @@ func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, src 
 	}
 	statistics := buildIndexedMissionStatisticsWithTelemetry(manifest, telemetry, roster.owners)
 	options := server.PlayerIndexOptions{
-		Incomplete: incomplete,
-		Source:     src.source,
-		Fallback:   src.fallback,
+		Incomplete:             incomplete,
+		PreserveMedicalPlayers: preserveMedicalPlayers,
+		Source:                 src.source,
+		Fallback:               src.fallback,
+		Schema19Kills:          func() (int, int, int) { return schema19KillCounts(manifest, roster) },
 		// A plain .json or converted protobuf can lack the author or Steam
 		// UIDs of an index stored before its source was recorded.
 		PreserveAttribution: src.source == server.PlayerIndexSourcePlainJSON || src.source == server.PlayerIndexSourceConvertedProtobuf,
@@ -812,6 +846,26 @@ func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, src 
 		return fmt.Errorf("index players: %w", err)
 	}
 	return nil
+}
+
+// Schema 19 credited every kill to the unit owner and compared the recorded
+// spawn sides. Replaying those rules identifies a counter correction during
+// the first sweep of an archive with no stored index source.
+func schema19KillCounts(manifest *storage.Manifest, roster playerRoster) (kills, vehicleKills, teamKills int) {
+	for _, event := range manifest.Events {
+		if event.Type != "killed" || roster.owners[event.SourceID] == nil || event.SourceID == event.TargetID {
+			continue
+		}
+		if roster.vehicles[event.TargetID] {
+			vehicleKills++
+		} else if side, ok := roster.unitSide[event.TargetID]; ok {
+			kills++
+			if side != "" && side == roster.unitSide[event.SourceID] {
+				teamKills++
+			}
+		}
+	}
+	return kills, vehicleKills, teamKills
 }
 
 // backfillPlayerIndex indexes the players of completed operations stored

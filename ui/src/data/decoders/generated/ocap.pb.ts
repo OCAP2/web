@@ -216,6 +216,11 @@ export interface EntityState {
    * unit's EntityDef.player_control_recorded is set.
    */
   playerFlagMissing: boolean;
+  /**
+   * True when the source position row did not contain usable x and y values.
+   * Older recordings default to false and retain their measured coordinates.
+   */
+  positionMissing: boolean;
 }
 
 export interface Event {
@@ -1435,6 +1440,7 @@ function createBaseEntityState(): EntityState {
     side: "",
     frameNum: 0,
     playerFlagMissing: false,
+    positionMissing: false,
   };
 }
 
@@ -1486,6 +1492,9 @@ export const EntityState: MessageFns<EntityState> = {
     }
     if (message.playerFlagMissing !== false) {
       writer.uint32(120).bool(message.playerFlagMissing);
+    }
+    if (message.positionMissing !== false) {
+      writer.uint32(128).bool(message.positionMissing);
     }
     return writer;
   },
@@ -1627,6 +1636,14 @@ export const EntityState: MessageFns<EntityState> = {
           message.playerFlagMissing = reader.bool();
           continue;
         }
+        case 16: {
+          if (tag !== 128) {
+            break;
+          }
+
+          message.positionMissing = reader.bool();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1697,6 +1714,11 @@ export const EntityState: MessageFns<EntityState> = {
         : isSet(object.player_flag_missing)
         ? globalThis.Boolean(object.player_flag_missing)
         : false,
+      positionMissing: isSet(object.positionMissing)
+        ? globalThis.Boolean(object.positionMissing)
+        : isSet(object.position_missing)
+        ? globalThis.Boolean(object.position_missing)
+        : false,
     };
   },
 
@@ -1747,6 +1769,9 @@ export const EntityState: MessageFns<EntityState> = {
     if (message.playerFlagMissing !== false) {
       obj.playerFlagMissing = message.playerFlagMissing;
     }
+    if (message.positionMissing !== false) {
+      obj.positionMissing = message.positionMissing;
+    }
     return obj;
   },
 
@@ -1770,6 +1795,7 @@ export const EntityState: MessageFns<EntityState> = {
     message.side = object.side ?? "";
     message.frameNum = object.frameNum ?? 0;
     message.playerFlagMissing = object.playerFlagMissing ?? false;
+    message.positionMissing = object.positionMissing ?? false;
     return message;
   },
 };

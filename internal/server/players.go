@@ -13,7 +13,7 @@ import (
 // CurrentPlayerIndexRevision is stored on each operation when its players were
 // last indexed. Bump it when the indexed fields change so every completed
 // recording is indexed again once.
-const CurrentPlayerIndexRevision = 10
+const CurrentPlayerIndexRevision = 11
 
 // OperationPlayer is one player's part in one recording. A player is
 // identified by Steam UID when the recording has one and by in-game name
@@ -187,16 +187,20 @@ type PlayerIndexOptions struct {
 	// Incomplete stores the index but leaves the recording to be indexed
 	// again, as when a declared sidecar is missing.
 	Incomplete bool
+	// PreserveMedicalPlayers identifies players whose Protobuf snapshot sidecar
+	// was unavailable during this refresh, so their last verified figures stay.
+	PreserveMedicalPlayers map[string]struct{}
 	// Source is the copy of the recording the index was read from.
 	Source PlayerIndexSource
 	// Fallback means that a better copy of the recording exists but could not
 	// be read, such as a native manifest or a .json.gz.
 	Fallback bool
 	// PreserveAttribution keeps a stored index that has an author or Steam
-	// UIDs the new one lacks. It covers indexes stored without a source, and
-	// keeps one of those whose counts the new index would lower too: it may
-	// have been read from a better copy that is missing for now.
+	// UIDs the new one lacks when the stored index has no recorded source.
 	PreserveAttribution bool
+	// Schema19Kills recounts kills using the recording's spawn sides and unit
+	// owners, if a first-sweep comparison needs the old indexer's rules.
+	Schema19Kills func() (kills, vehicleKills, teamKills int)
 }
 
 // ErrPlayerIndexKept reports that ReplaceOperationPlayers kept the stored
@@ -249,14 +253,42 @@ func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, m
 	missionAuthor = strings.TrimSpace(missionAuthor)
 	if options.PreserveAttribution {
 		lost, err := losesPlayerAttribution(ctx, tx, id, missionAuthor, players)
-		if err == nil && !lost && storedSource == PlayerIndexSourceUnknown && storedRevision > 0 {
-			lost, err = lowersPlayerCounts(ctx, tx, id, players)
-		}
 		if err != nil {
 			return err
 		}
 		if lost {
 			return keepPlayerIndex(ctx, tx, id)
+		}
+		if storedSource == PlayerIndexSourceUnknown && storedRevision > 0 {
+			stored, err := storedPlayerCounts(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			current := playerCounts(players)
+			if storedRevision == 1 && options.Schema19Kills != nil &&
+				(current[1] < stored[1] || current[2] < stored[2] || current[3] < stored[3]) {
+				current[1], current[2], current[3] = options.Schema19Kills()
+			}
+			if playerCountsDecreased(stored, current) {
+				return keepPlayerIndex(ctx, tx, id)
+			}
+		}
+	}
+	var storedMedical map[string]PlayerMedical
+	if len(options.PreserveMedicalPlayers) > 0 {
+		storedMedical = make(map[string]PlayerMedical, len(options.PreserveMedicalPlayers))
+		for key := range options.PreserveMedicalPlayers {
+			var medical PlayerMedical
+			err := tx.QueryRowContext(ctx, `SELECT medical_samples, incapacitations
+				FROM operation_players WHERE operation_id = ? AND player_key = ?`, id, key).
+				Scan(&medical.Samples, &medical.Incapacitations)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			storedMedical[key] = medical
 		}
 	}
 
@@ -280,6 +312,9 @@ func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, m
 		var medical PlayerMedical
 		if p.Medical != nil {
 			medical = *p.Medical
+		}
+		if stored, ok := storedMedical[key]; ok {
+			medical = stored
 		}
 		var combat *string
 		if p.Combat != nil || p.Participation != nil {
@@ -373,9 +408,7 @@ func losesPlayerAttribution(ctx context.Context, tx *sql.Tx, id int64, author st
 	return lost, err
 }
 
-// lowersPlayerCounts tells whether players would list fewer players than the
-// stored index of the operation, or lower any count its players sum to.
-func lowersPlayerCounts(ctx context.Context, tx *sql.Tx, id int64, players []OperationPlayer) (bool, error) {
+func storedPlayerCounts(ctx context.Context, tx *sql.Tx, id int64) ([10]int, error) {
 	var stored [10]int
 	err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*), COALESCE(SUM(kills), 0), COALESCE(SUM(vehicle_kills), 0), COALESCE(SUM(team_kills), 0),
@@ -384,33 +417,38 @@ func lowersPlayerCounts(ctx context.Context, tx *sql.Tx, id int64, players []Ope
 		       COALESCE(SUM(json_extract(combat_json, '$.teamHits')), 0)
 		FROM operation_players WHERE operation_id = ?`, id,
 	).Scan(&stored[0], &stored[1], &stored[2], &stored[3], &stored[4], &stored[5], &stored[6], &stored[7], &stored[8], &stored[9])
-	if err != nil {
-		return false, err
-	}
-	counts := [10]int{len(players)}
-	for _, p := range players {
-		counts[1] += p.Kills
-		counts[2] += p.VehicleKills
-		counts[3] += p.TeamKills
-		counts[4] += p.Deaths
-		if p.Medical != nil {
-			counts[5] += p.Medical.Samples
-			counts[6] += p.Medical.Incapacitations
-		}
-		if p.Combat != nil {
-			if p.Combat.Shots != nil {
-				counts[7] += *p.Combat.Shots
-			}
-			counts[8] += p.Combat.Hits
-			counts[9] += p.Combat.TeamHits
-		}
-	}
-	for i, count := range counts {
+	return stored, err
+}
+
+func playerCountsDecreased(stored, current [10]int) bool {
+	for i, count := range current {
 		if count < stored[i] {
-			return true, nil
+			return true
 		}
 	}
-	return false, nil
+	return false
+}
+
+func playerCounts(players []OperationPlayer) [10]int {
+	counts := [10]int{len(players)}
+	for _, player := range players {
+		counts[1] += player.Kills
+		counts[2] += player.VehicleKills
+		counts[3] += player.TeamKills
+		counts[4] += player.Deaths
+		if player.Medical != nil {
+			counts[5] += player.Medical.Samples
+			counts[6] += player.Medical.Incapacitations
+		}
+		if player.Combat != nil {
+			if player.Combat.Shots != nil {
+				counts[7] += *player.Combat.Shots
+			}
+			counts[8] += player.Combat.Hits
+			counts[9] += player.Combat.TeamHits
+		}
+	}
+	return counts
 }
 
 // SelectPlayerIndexBackfill returns completed operations whose players were

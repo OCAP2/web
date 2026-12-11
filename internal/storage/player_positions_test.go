@@ -41,6 +41,130 @@ func TestReadPlayerPositionSamplesFromJSON(t *testing.T) {
 	}, distance["name:walker"])
 }
 
+func TestConvertedMissingCoordinatesDoNotCreateMovement(t *testing.T) {
+	dir := t.TempDir()
+	positions := make([]any, 0, 11)
+	for frame := uint32(0); frame <= 10; frame++ {
+		coordinates := []any{100.0, 200.0}
+		if frame == 5 {
+			coordinates = []any{nil, nil}
+		}
+		positions = append(positions, []any{coordinates, 0, 1, 0, "Walker", 1})
+	}
+	recording := map[string]any{
+		"worldName": "altis", "missionName": "Stationary", "endFrame": 10, "captureDelay": 1,
+		"entities": []any{map[string]any{
+			"id": 1, "type": "unit", "name": "Walker", "side": "WEST", "isPlayer": 1,
+			"startFrameNum": 0, "positions": positions,
+		}},
+	}
+	data, err := json.Marshal(recording)
+	require.NoError(t, err)
+	jsonPath := filepath.Join(dir, "stationary.json")
+	require.NoError(t, os.WriteFile(jsonPath, data, 0o600))
+	jsonEngine := NewJSONEngine(dir)
+	jsonManifest, err := jsonEngine.StreamManifest(t.Context(), "stationary")
+	require.NoError(t, err)
+	owners := map[uint32]string{1: "name:walker"}
+	jsonStats, err := jsonEngine.ReadPlayerPositionSamples(t.Context(), "stationary", jsonManifest, owners)
+	require.NoError(t, err)
+
+	convertedPath := filepath.Join(dir, "stationary-v1")
+	require.NoError(t, NewConverter(100).Convert(t.Context(), jsonPath, convertedPath))
+	protobufEngine := NewProtobufEngine(dir)
+	protobufManifest, err := protobufEngine.GetManifest(t.Context(), "stationary-v1")
+	require.NoError(t, err)
+	protobufStats, err := protobufEngine.ReadPlayerPositionSamples(t.Context(), "stationary-v1", protobufManifest, owners)
+	require.NoError(t, err)
+
+	assert.Equal(t, jsonStats["name:walker"], protobufStats["name:walker"])
+	assert.Equal(t, PlayerPositionStatistics{HasPlayerControlStates: true, PlayTimeSeconds: 11}, protobufStats["name:walker"])
+	chunkData, err := os.ReadFile(filepath.Join(convertedPath, "chunks", "0000.pb"))
+	require.NoError(t, err)
+	var chunk pbv1.Chunk
+	require.NoError(t, proto.Unmarshal(chunkData, &chunk))
+	require.True(t, chunk.Frames[5].Entities[0].PositionMissing)
+}
+
+func TestReadJSONPlayerTelemetryPropagatesCancellationDuringPositionScan(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "walk.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"endFrame":1,"captureDelay":1,"entities":[{"id":1,"type":"unit","positions":[[[0,0],0,1,0,"Pilot",1]]}]}`), 0o600))
+	ctx := &cancelAfterErrChecks{Context: t.Context(), remaining: 1}
+	manifest := &Manifest{EndFrame: 1, CaptureDelayMs: 1000, Entities: []EntityDef{{ID: 1, Type: "unit", StartFrame: 0, EndFrame: 1}}}
+	_, err := ReadJSONPlayerTelemetry(ctx, path, manifest, map[uint32]string{1: "player"})
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+type cancelAfterErrChecks struct {
+	context.Context
+	remaining int
+}
+
+func (c *cancelAfterErrChecks) Err() error {
+	if c.remaining == 0 {
+		return context.Canceled
+	}
+	c.remaining--
+	return nil
+}
+
+func TestUnflaggedMovementStartsNewStintAfterEmptyRow(t *testing.T) {
+	dir := t.TempDir()
+	positions := make([]any, 0, 20)
+	for frame := uint32(0); frame <= 19; frame++ {
+		if frame == 6 {
+			positions = append(positions, []any{})
+			continue
+		}
+		x := 0.0
+		if frame >= 7 && frame < 12 {
+			x = 100
+		} else if frame == 12 {
+			x = 400
+		} else if frame == 13 {
+			x = 10000
+		} else if frame >= 14 && frame < 19 {
+			x = 500
+		} else if frame == 19 {
+			x = 800
+		}
+		row := []any{[]any{x, 0.0}, 0, 1}
+		if frame <= 4 || frame == 13 {
+			row = []any{[]any{x, 0.0}, 0, 1, 0, "Walker", 0}
+		}
+		positions = append(positions, row)
+	}
+	recording := map[string]any{
+		"worldName": "altis", "missionName": "Reconnect", "endFrame": 19, "captureDelay": 1,
+		"entities": []any{map[string]any{
+			"id": 1, "type": "unit", "name": "Walker", "side": "WEST", "isPlayer": 1,
+			"startFrameNum": 0, "positions": positions,
+		}},
+	}
+	data, err := json.Marshal(recording)
+	require.NoError(t, err)
+	jsonPath := filepath.Join(dir, "reconnect.json")
+	require.NoError(t, os.WriteFile(jsonPath, data, 0o600))
+	jsonEngine := NewJSONEngine(dir)
+	jsonManifest, err := jsonEngine.StreamManifest(t.Context(), "reconnect")
+	require.NoError(t, err)
+	owners := map[uint32]string{1: "name:walker"}
+	jsonStats, err := jsonEngine.ReadPlayerPositionSamples(t.Context(), "reconnect", jsonManifest, owners)
+	require.NoError(t, err)
+
+	convertedPath := filepath.Join(dir, "reconnect-v1")
+	require.NoError(t, NewConverter(100).Convert(t.Context(), jsonPath, convertedPath))
+	protobufEngine := NewProtobufEngine(dir)
+	protobufManifest, err := protobufEngine.GetManifest(t.Context(), "reconnect-v1")
+	require.NoError(t, err)
+	protobufStats, err := protobufEngine.ReadPlayerPositionSamples(t.Context(), "reconnect-v1", protobufManifest, owners)
+	require.NoError(t, err)
+
+	assert.Equal(t, PlayerPositionStatistics{HasDistance: true, DistanceTraveledMeters: 600, HasPlayerControlStates: true}, jsonStats["name:walker"])
+	assert.Equal(t, jsonStats["name:walker"], protobufStats["name:walker"])
+}
+
 func TestReadPlayerTelemetryMarksExplicitAIControlAsKnown(t *testing.T) {
 	dir := t.TempDir()
 	data := []byte(`{"endFrame":10,"captureDelay":1,"entities":[{"id":1,"type":"unit","isPlayer":1,"positions":[[[0,0],0,1,0,"AI",0],[[1,0],0,1,0,"AI",0]]}]}`)

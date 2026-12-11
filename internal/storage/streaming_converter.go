@@ -166,6 +166,7 @@ func (sc *Converter) Convert(ctx context.Context, jsonPath, outputPath string) e
 						Side:        pos.Side,
 
 						PlayerFlagMissing: entityType == "unit" && !pos.HasPlayerFlag,
+						PositionMissing:   !pos.hasCoordinates,
 					}
 					if err := bucket.Write(chunkIdx, state); err != nil {
 						return fmt.Errorf("bucket write: %w", err)

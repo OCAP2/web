@@ -171,7 +171,7 @@ func appendV2Chunk(s *Session, chunk *pbv2.Chunk) {
 				rec = &soldierRecord{Soldier: core.Soldier{ID: id, JoinFrame: f}}
 				s.soldiers[id] = rec
 			}
-			if f > 0 && len(rec.States) > 0 && state.Position == nil && !state.IsPlayer &&
+			if f > 0 && state.Position == nil && !state.IsPlayer &&
 				state.Lifestate == 0 && state.Side == "" && state.Name == "" &&
 				state.VehicleId == 0 && !state.InVehicle && state.Bearing == 0 &&
 				state.GroupName == "" && state.Role == "" && state.Scores == nil {

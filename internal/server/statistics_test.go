@@ -57,6 +57,7 @@ func TestArchiveStatisticsAggregatesCompletedRecordings(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 2, got.Recordings)
 	assert.Equal(t, 2, got.IndexedRecordings)
+	assert.Equal(t, 2, got.PlayerRecordings)
 	assert.Equal(t, 2, got.Players)
 	assert.Equal(t, 3, got.Appearances)
 	assert.Equal(t, 2, got.CombatRecordings)
@@ -134,6 +135,20 @@ func TestStatisticsShowsBackfillPending(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, archive.Recordings)
 	assert.Zero(t, archive.IndexedRecordings)
+	assert.Zero(t, archive.PlayerRecordings)
+
+	// A pending refresh can retain player rows that still contribute to the totals.
+	other := storePlayerOp(t, repo, "partial", "Partial", "Altis", "2026-02-02")
+	require.NoError(t, repo.ReplaceOperationPlayers(ctx, other, "", PlayerIndexOptions{Incomplete: true}, IndexedMissionStatistics{}, []OperationPlayer{
+		{Name: "Alpha", Kills: 10}, {Name: "Bravo"},
+	}))
+	archive, err = repo.ArchiveStatistics(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 2, archive.Recordings)
+	assert.Zero(t, archive.IndexedRecordings)
+	assert.Equal(t, 1, archive.PlayerRecordings)
+	assert.Equal(t, 2, archive.Appearances)
+	assert.Equal(t, 10, archive.Kills)
 }
 
 func TestMissionStatisticsMarksLiveRecordingUnavailableForPlayback(t *testing.T) {

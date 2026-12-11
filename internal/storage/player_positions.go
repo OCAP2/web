@@ -168,13 +168,20 @@ func readJSONPlayerTelemetry(ctx context.Context, paths []string, manifest *Mani
 					return nil
 				}
 				var stint playerControlStint
+				var fallbackStint playerControlStint
+				fallbackPositions := make([]PlayerPosition, 0)
+				hasPlayerControl := false
 				var previous uint32
 				visited := false
-				return parser.visitEntityPositions(raw, start, "unit", func(pos EntityPosition) error {
+				if err := parser.visitEntityPositions(raw, start, "unit", func(pos EntityPosition) error {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 					// An empty row is a disconnected frame, as a native break
 					// state is: control after it starts a new stint.
 					if visited && pos.FrameNum != previous+1 {
 						stint.active = false
+						fallbackStint.active = false
 					}
 					previous, visited = pos.FrameNum, true
 					if pos.FrameNum < start || pos.FrameNum > manifest.EndFrame {
@@ -187,12 +194,14 @@ func readJSONPlayerTelemetry(ctx context.Context, paths []string, manifest *Mani
 						return nil
 					}
 					if pos.HasPlayerFlag {
+						fallbackStint.active = false
 						control.observe(id)
 						hasPlayerStates[owner] = true
 						if !pos.IsPlayer {
 							stint.active = false
 							return nil
 						}
+						hasPlayerControl = true
 						addActivePlayerFrame(activeFrames, owner, pos.FrameNum)
 						control.add(id, pos.FrameNum)
 						if !stint.active {
@@ -209,15 +218,27 @@ func readJSONPlayerTelemetry(ctx context.Context, paths []string, manifest *Mani
 						})
 						return nil
 					}
-					if !pos.hasCoordinates || !isPlayerMovementSample(manifest, start, pos.FrameNum) {
+					stint.active = false
+					if !fallbackStint.active {
+						fallbackStint.id++
+						fallbackStint.start = pos.FrameNum
+						fallbackStint.active = true
+					}
+					if !pos.hasCoordinates || !isPlayerMovementSample(manifest, fallbackStint.start, pos.FrameNum) {
 						return nil
 					}
-					positions = append(positions, PlayerPosition{
-						EntityID: id, Frame: pos.FrameNum, StartFrame: start,
+					fallbackPositions = append(fallbackPositions, PlayerPosition{
+						EntityID: id, Stint: fallbackStint.id, Frame: pos.FrameNum, StartFrame: fallbackStint.start,
 						X: float64(pos.PosX), Y: float64(pos.PosY),
 					})
 					return nil
-				})
+				}); err != nil {
+					return err
+				}
+				if !hasPlayerControl {
+					positions = append(positions, fallbackPositions...)
+				}
+				return nil
 			},
 		})
 		closeErr := reader.Close()
@@ -346,7 +367,7 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 						st.active = true
 						stints[state.EntityId] = st
 					}
-					if isPlayerMovementSample(manifest, st.start, frame.FrameNum) {
+					if !state.PositionMissing && isPlayerMovementSample(manifest, st.start, frame.FrameNum) {
 						positions = append(positions, PlayerPosition{
 							EntityID: state.EntityId, Stint: st.id, Frame: frame.FrameNum, StartFrame: st.start,
 							X: float64(state.PosX), Y: float64(state.PosY),
@@ -356,6 +377,9 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 					// The row carried the flag: AI controlled the unit.
 					control.observe(state.EntityId)
 					hasPlayerStates[owner] = true
+					fallback := v1FallbackStints[state.EntityId]
+					fallback.active = false
+					v1FallbackStints[state.EntityId] = fallback
 					st := stints[state.EntityId]
 					st.active = false
 					stints[state.EntityId] = st
@@ -370,7 +394,7 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 						fallback.active = true
 						v1FallbackStints[state.EntityId] = fallback
 					}
-					if isPlayerMovementSample(manifest, fallback.start, frame.FrameNum) {
+					if !state.PositionMissing && isPlayerMovementSample(manifest, fallback.start, frame.FrameNum) {
 						v1FallbackPositions = append(v1FallbackPositions, PlayerPosition{
 							EntityID: state.EntityId, Stint: fallback.id, Frame: frame.FrameNum, StartFrame: fallback.start,
 							X: float64(state.PosX), Y: float64(state.PosY),

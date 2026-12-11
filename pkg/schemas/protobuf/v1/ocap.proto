@@ -118,6 +118,9 @@ message EntityState {
   // is_player false does not say who controlled the unit. Read only where the
   // unit's EntityDef.player_control_recorded is set.
   bool player_flag_missing = 15;
+  // True when the source position row did not contain usable x and y values.
+  // Older recordings default to false and retain their measured coordinates.
+  bool position_missing = 16;
 }
 
 message Event {
