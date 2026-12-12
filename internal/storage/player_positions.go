@@ -334,6 +334,9 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 		if err := validateMovementChunk(index, data, chunk.Index, chunk.StartFrame, chunk.FrameCount, manifest); err != nil {
 			return PlayerTelemetry{}, err
 		}
+		if !denseV1Frames(&chunk) {
+			return PlayerTelemetry{}, fmt.Errorf("movement chunk %d: %w", index, ErrIncompletePlayerPositionData)
+		}
 		for _, frame := range chunk.Frames {
 			for _, state := range frame.Entities {
 				if _, wantSide := wantedByEntity[state.EntityId][frame.FrameNum]; wantSide && state.Side != "" {
@@ -414,6 +417,22 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 		movement = movementStatistics(manifest, entityOwners, positions, activeFrames, hasPlayerStates)
 	}
 	return PlayerTelemetry{Movement: movement, EventSides: eventSides, Control: control}, nil
+}
+
+// denseV1Frames reports whether a v1 chunk holds the record of every frame it
+// declares. Both v1 converters write each frame in order, with or without
+// entities, after the chunk header, so a chunk truncated between frame records
+// keeps a header that passes validateMovementChunk.
+func denseV1Frames(chunk *pbv1.Chunk) bool {
+	if uint64(len(chunk.Frames)) != uint64(chunk.FrameCount) {
+		return false
+	}
+	for i, frame := range chunk.Frames {
+		if uint64(frame.FrameNum) != uint64(chunk.StartFrame)+uint64(i) {
+			return false
+		}
+	}
+	return true
 }
 
 func validateMovementChunk(index uint32, data []byte, chunkIndex, startFrame, frameCount uint32, manifest *Manifest) error {

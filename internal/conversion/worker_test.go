@@ -73,13 +73,6 @@ func (m *mockRepo) UpdateMissionDuration(ctx context.Context, id int64, duration
 	return nil
 }
 
-func (m *mockRepo) FillMissingMissionDuration(_ context.Context, id int64, duration float64) error {
-	if m.duration[id] <= 0 {
-		m.duration[id] = duration
-	}
-	return nil
-}
-
 func (m *mockRepo) UpdateSchemaVersion(ctx context.Context, id int64, version uint32) error {
 	m.schemaVersion[id] = version
 	return nil
@@ -105,6 +98,9 @@ func (m *mockRepo) SelectStatsBackfill(ctx context.Context) ([]server.Operation,
 
 func (m *mockRepo) ReplaceOperationPlayers(ctx context.Context, id int64, missionAuthor string, options server.PlayerIndexOptions, statistics server.IndexedMissionStatistics, players []server.OperationPlayer) error {
 	m.players[id] = players
+	if !options.Fallback && m.duration[id] <= 0 {
+		m.duration[id] = options.MissionDuration
+	}
 	return nil
 }
 
@@ -505,10 +501,6 @@ func (m *errorMockRepo) UpdateMissionDuration(ctx context.Context, id int64, dur
 	}
 	m.duration[id] = duration
 	return nil
-}
-
-func (m *errorMockRepo) FillMissingMissionDuration(ctx context.Context, id int64, duration float64) error {
-	return m.UpdateMissionDuration(ctx, id, duration)
 }
 
 func (m *errorMockRepo) UpdateSchemaVersion(ctx context.Context, id int64, version uint32) error {
@@ -1310,16 +1302,6 @@ func TestComputeStatsFor_MissingFileReturnsError(t *testing.T) {
 	assert.False(t, ok, "no stats should be stored when the manifest cannot be read")
 }
 
-func TestMissingMissionDurationWriteFailureLeavesIndexRetryable(t *testing.T) {
-	dir := t.TempDir()
-	writeRecording(t, dir, "unconverted", `{"missionName":"Unconverted","captureDelay":1,"endFrame":3599,"entities":[],"events":[]}`)
-	repo := newErrorMockRepo()
-	repo.updateDurationErr = fmt.Errorf("duration write failed")
-	worker := NewWorker(repo, Config{DataDir: dir})
-	op := server.Operation{ID: 1, Filename: "unconverted", StorageFormat: "json"}
-	require.ErrorContains(t, worker.ComputeStatsFor(t.Context(), op), "fill missing mission duration: duration write failed")
-}
-
 func TestJSONUploadAndBackfillRepairMissingMissionDuration(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
@@ -1389,7 +1371,10 @@ func TestJSONUploadAndBackfillRepairMissingMissionDuration(t *testing.T) {
 	assert.Equal(t, 7242.5, archive.DurationSeconds)
 
 	// A stale job that saw a missing duration must also preserve the value.
-	require.NoError(t, repo.FillMissingMissionDuration(ctx, uploaded[0].ID, 99))
+	writeRecording(t, dataDir, uploaded[0].Filename, `{"missionName":"One hour","captureDelay":1,"endFrame":98,"entities":[],"events":[]}`)
+	stale := uploaded[0]
+	stale.MissionDuration = 0
+	require.NoError(t, worker.IndexPlayersFor(ctx, stale))
 	mission, err := repo.MissionStatistics(ctx, uploaded[0].ID)
 	require.NoError(t, err)
 	assert.Equal(t, 3600.0, mission.MissionDuration)

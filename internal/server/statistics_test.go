@@ -447,11 +447,27 @@ func TestUploadRejectsNonFiniteDurationAndStatisticsToleratesBadRows(t *testing.
 		})
 	}
 
-	// A duration fill repairs the bad row as it would a missing one.
-	require.NoError(t, s.repo.FillMissingMissionDuration(t.Context(), badID, 30))
-	repaired, err := s.repo.GetByID(t.Context(), strconv.FormatInt(badID, 10))
-	require.NoError(t, err)
-	assert.Equal(t, 30.0, repaired.MissionDuration)
+	// A duration inferred from an accepted copy repairs the bad row as it would
+	// a missing one, and does not replace a duration already stored.
+	duration := func(id int64) float64 {
+		op, err := s.repo.GetByID(t.Context(), strconv.FormatInt(id, 10))
+		require.NoError(t, err)
+		return op.MissionDuration
+	}
+	players := []OperationPlayer{{Name: "Viper", Kills: 1}}
+	require.NoError(t, s.repo.ReplaceOperationPlayers(t.Context(), badID, "Pat", PlayerIndexOptions{MissionDuration: 30}, IndexedMissionStatistics{}, players))
+	assert.Equal(t, 30.0, duration(badID))
+	require.NoError(t, s.repo.ReplaceOperationPlayers(t.Context(), badID, "Pat", PlayerIndexOptions{MissionDuration: 45}, IndexedMissionStatistics{}, players))
+	assert.Equal(t, 30.0, duration(badID))
+
+	// A fallback copy indexes a recording never indexed before, but its
+	// duration waits for the better copy.
+	fallbackID := storePlayerOp(t, s.repo, "fallback_dur", "Fallback Duration", "altis", "2026-02-03")
+	mustExec(t, s.repo.db, "UPDATE operations SET mission_duration = 0 WHERE id = "+strconv.FormatInt(fallbackID, 10))
+	require.NoError(t, s.repo.ReplaceOperationPlayers(t.Context(), fallbackID, "Pat", PlayerIndexOptions{Fallback: true, MissionDuration: 120}, IndexedMissionStatistics{}, players))
+	assert.Zero(t, duration(fallbackID))
+	require.NoError(t, s.repo.ReplaceOperationPlayers(t.Context(), fallbackID, "Pat", PlayerIndexOptions{MissionDuration: 1800}, IndexedMissionStatistics{}, players))
+	assert.Equal(t, 1800.0, duration(fallbackID))
 }
 
 func TestOperationsFilenameQueryIsUnambiguousForNumericFilenames(t *testing.T) {

@@ -28,7 +28,6 @@ type OperationRepo interface {
 	UpdateConversionStatus(ctx context.Context, id int64, status string) error
 	UpdateStorageFormat(ctx context.Context, id int64, format string) error
 	UpdateMissionDuration(ctx context.Context, id int64, duration float64) error
-	FillMissingMissionDuration(ctx context.Context, id int64, duration float64) error
 	UpdateSchemaVersion(ctx context.Context, id int64, version uint32) error
 	UpdateChunkCount(ctx context.Context, id int64, count int) error
 	UpdateOperationStats(ctx context.Context, id int64, playerCount, killCount, playerKillCount int, sideComposition server.SideComposition) error
@@ -639,11 +638,11 @@ type recordingCopy struct {
 // of overwriting the index with degraded v1 Protobuf attribution so a later
 // sweep retries once the source is restored. Without JSON the v1 Protobuf
 // manifest still identifies players by name, and the error reading it, as
-// for an empty manifest, leaves the stored index for a later sweep.
+// for an empty or partial manifest, leaves the stored index for a later sweep.
 func (w *Worker) readManifest(ctx context.Context, op server.Operation) (recordingCopy, error) {
 	manifest, err := w.engine.GetManifest(ctx, op.Filename)
 	if err == nil && manifest.Version >= 2 {
-		if validNativeManifest(op, manifest) && !w.undeclaredSnapshots(op.Filename, manifest) {
+		if w.completeManifest(op, manifest) {
 			return recordingCopy{manifest: manifest, source: server.PlayerIndexSourceNative}, nil
 		}
 		err = errors.New("native manifest is incomplete or does not match saved operation")
@@ -661,10 +660,17 @@ func (w *Worker) readManifest(ctx context.Context, op server.Operation) (recordi
 		// is why the recording cannot be read.
 		return recordingCopy{}, err
 	}
-	if w.undeclaredSnapshots(op.Filename, manifest) {
-		return recordingCopy{}, errors.New("protobuf manifest does not declare its snapshot sidecars")
+	if !w.completeManifest(op, manifest) {
+		return recordingCopy{}, errors.New("protobuf manifest is incomplete or does not match saved operation")
 	}
 	return recordingCopy{manifest: manifest, source: server.PlayerIndexSourceConvertedProtobuf}, nil
+}
+
+// completeManifest reports whether a decoded Protobuf manifest of either
+// schema is a whole copy of the saved operation's recording. A manifest
+// truncated at a field boundary still decodes.
+func (w *Worker) completeManifest(op server.Operation, manifest *storage.Manifest) bool {
+	return validManifest(op, manifest) && !w.undeclaredSnapshots(op.Filename, manifest)
 }
 
 // undeclaredSnapshots reports whether a Protobuf recording has snapshot
@@ -690,10 +696,10 @@ func (w *Worker) undeclaredSnapshots(filename string, manifest *storage.Manifest
 	return false
 }
 
-// validNativeManifest checks that the native header has its identifying
-// metadata, then checks immutable world, chunk layout, and nonzero totals saved
-// when the recording was finalized. Mission names can be edited by an admin.
-func validNativeManifest(op server.Operation, manifest *storage.Manifest) bool {
+// validManifest checks that the header has its identifying metadata, then
+// checks immutable world, chunk layout, and nonzero totals saved when the
+// recording was finalized or converted. Mission names can be edited by an admin.
+func validManifest(op server.Operation, manifest *storage.Manifest) bool {
 	if op.WorldName != "" && !strings.EqualFold(manifest.WorldName, op.WorldName) {
 		return false
 	}
@@ -784,11 +790,6 @@ func recordingDuration(manifest *storage.Manifest) float64 {
 
 func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, src recordingCopy) error {
 	manifest, jsonPath := src.manifest, src.jsonPath
-	if jsonPath != "" && !src.fallback && op.MissionDuration <= 0 && manifest.CaptureDelayMs > 0 {
-		if err := w.repo.FillMissingMissionDuration(ctx, op.ID, recordingDuration(manifest)); err != nil {
-			return fmt.Errorf("fill missing mission duration: %w", err)
-		}
-	}
 
 	// Legacy JSON already includes its snapshots. Missing declared Protobuf
 	// sidecars leave the rest of the player index usable while a retry waits.
@@ -868,6 +869,9 @@ func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, src 
 		// A plain .json or converted protobuf can lack the author or Steam
 		// UIDs of an index stored before its source was recorded.
 		PreserveAttribution: src.source == server.PlayerIndexSourcePlainJSON || src.source == server.PlayerIndexSourceConvertedProtobuf,
+	}
+	if jsonPath != "" && manifest.CaptureDelayMs > 0 {
+		options.MissionDuration = recordingDuration(manifest)
 	}
 	if err := w.repo.ReplaceOperationPlayers(ctx, op.ID, manifest.MissionAuthor, options, statistics, players); err != nil {
 		return fmt.Errorf("index players: %w", err)

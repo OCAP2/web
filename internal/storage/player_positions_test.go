@@ -221,6 +221,28 @@ func TestReadPlayerTelemetryFromConvertedV1Control(t *testing.T) {
 	}
 }
 
+func TestReadPlayerTelemetryRejectsV1ChunkWithoutEveryFrame(t *testing.T) {
+	manifest := &pbv1.Manifest{
+		Version: 1, EndFrame: 2, ChunkSize: 3, ChunkCount: 1, CaptureDelayMs: 1000,
+		Entities: []*pbv1.EntityDef{{Id: 1, Type: pbv1.EntityType_ENTITY_TYPE_UNIT, Name: "Walker", IsPlayer: true, EndFrame: 2}},
+	}
+	state := []*pbv1.EntityState{{EntityId: 1, IsPlayer: true}}
+	for name, frames := range map[string][]*pbv1.Frame{
+		"missing frame":  {{FrameNum: 0, Entities: state}, {FrameNum: 1, Entities: state}},
+		"repeated frame": {{FrameNum: 0, Entities: state}, {FrameNum: 1, Entities: state}, {FrameNum: 1, Entities: state}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeMovementProtobuf(t, filepath.Join(dir, "partial"), manifest, &pbv1.Chunk{Index: 0, StartFrame: 0, FrameCount: 3, Frames: frames})
+			engine := NewProtobufEngine(dir)
+			storageManifest, err := engine.GetManifest(t.Context(), "partial")
+			require.NoError(t, err)
+			_, err = engine.ReadPlayerTelemetry(t.Context(), "partial", storageManifest, map[uint32]string{1: "player"})
+			assert.ErrorIs(t, err, ErrIncompletePlayerPositionData)
+		})
+	}
+}
+
 func TestReadPlayerPositionSamplesFromSparseProtobufV1BreaksMovementStints(t *testing.T) {
 	dir := t.TempDir()
 	manifest := &pbv1.Manifest{
@@ -230,6 +252,8 @@ func TestReadPlayerPositionSamplesFromSparseProtobufV1BreaksMovementStints(t *te
 	var frames []*pbv1.Frame
 	for frame := uint32(0); frame <= 12; frame++ {
 		if frame == 6 {
+			// The unit has no state in this frame.
+			frames = append(frames, &pbv1.Frame{FrameNum: frame})
 			continue
 		}
 		x := float32(frame)
@@ -492,9 +516,8 @@ func TestReadPlayerPositionSamplesFromProtobufV1(t *testing.T) {
 		Version: 1, EndFrame: 10, ChunkSize: 11, ChunkCount: 1, CaptureDelayMs: 1000,
 		Entities: []*pbv1.EntityDef{{Id: 1, Type: pbv1.EntityType_ENTITY_TYPE_UNIT, Name: "Walker", IsPlayer: true, StartFrame: 0, EndFrame: 10}},
 	}
-	frames := append(v1MovementFrames(1), &pbv1.Frame{
-		FrameNum: 15, Entities: []*pbv1.EntityState{{EntityId: 1, IsPlayer: true, PosX: 9}, {EntityId: 99}},
-	})
+	frames := v1MovementFrames(1)
+	frames[10].Entities = append(frames[10].Entities, &pbv1.EntityState{EntityId: 99})
 	writeMovementProtobuf(t, filepath.Join(dir, "recording"), manifest, &pbv1.Chunk{Index: 0, StartFrame: 0, FrameCount: 11, Frames: frames})
 	storageManifest, err := NewProtobufEngine(dir).GetManifest(context.Background(), "recording")
 	require.NoError(t, err)
@@ -697,6 +720,7 @@ func TestReadPlayerTelemetryCollectsEventFrameSidesAcrossFormats(t *testing.T) {
 			Events: []*pbv1.Event{{FrameNum: 2, Type: "killed", SourceId: 1, TargetId: 2, Weapon: "MX"}},
 		}
 		v1Chunk := &pbv1.Chunk{Index: 0, StartFrame: 0, FrameCount: 3, Frames: []*pbv1.Frame{
+			{FrameNum: 0}, {FrameNum: 1},
 			{FrameNum: 2, Entities: []*pbv1.EntityState{{EntityId: 1, Side: "EAST"}, {EntityId: 2, Side: "WEST"}}},
 		}}
 		writeMovementProtobuf(t, filepath.Join(dir, "v1"), v1Manifest, v1Chunk)

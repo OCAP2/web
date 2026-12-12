@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -603,7 +604,7 @@ func TestPlayerIndexKeepsMedicalFiguresDuringSidecarOutage(t *testing.T) {
 }
 
 func TestPlayerIndexRejectsNativeManifestWithTruncatedMetadata(t *testing.T) {
-	assert.False(t, validNativeManifest(server.Operation{}, &storage.Manifest{Version: 2}))
+	assert.False(t, validManifest(server.Operation{}, &storage.Manifest{Version: 2}))
 	world := &pbv2.WorldMeta{WorldName: "altis"}
 	mission := &pbv2.MissionMeta{MissionName: "Native recording", Author: "Maker"}
 	header := &pbv2.Manifest{Version: 2, World: world, Mission: mission, FrameCount: 1, ChunkSize: 300, CaptureDelayMs: 1000, ChunkCount: 1}
@@ -729,7 +730,7 @@ func TestPlayerIndexKeepsMedicalWhenConvertedManifestLosesSnapshotDeclarations(t
 	op, err = repo.GetByID(ctx, strconv.FormatInt(op.ID, 10))
 	require.NoError(t, err)
 	assert.EqualError(t, worker.IndexPlayersFor(ctx, *op),
-		"read manifest for players: protobuf manifest does not declare its snapshot sidecars")
+		"read manifest for players: protobuf manifest is incomplete or does not match saved operation")
 	report, err := repo.MissionStatistics(ctx, op.ID)
 	require.NoError(t, err)
 	assert.False(t, report.IndexReady)
@@ -1238,10 +1239,63 @@ func TestBackfillKeepsUnexplainedMetricLossWhileGzipIsMissing(t *testing.T) {
 	assert.Zero(t, report.Players[0].TeamKills, "the restored recording can apply event-time sides")
 }
 
+// TestBackfillKeepsDurationFromRejectedPlainCopy fills a missing duration only
+// from a copy the index accepts: a plain .json read while the .json.gz is
+// missing, which loses the stored Steam UID, must not set the duration that the
+// restored .json.gz could no longer correct.
+func TestBackfillKeepsDurationFromRejectedPlainCopy(t *testing.T) {
+	const filename = "plain-duration"
+	const uid = "76561190000000001"
+	recording := func(endFrame int, uid string) string {
+		return `{"worldName":"altis","missionName":"Duration","captureDelay":1,"endFrame":` + strconv.Itoa(endFrame) + `,
+			"entities":[{"id":1,"type":"unit","name":"Viper","side":"WEST","isPlayer":1,"playerUid":"` + uid + `",
+			"positions":[[[0,0],0,1,0,"Viper",1]]}],"events":[]}`
+	}
+	dir := t.TempDir()
+	writeRecording(t, dir, filename, recording(1799, uid))
+	dbPath := filepath.Join(dir, "operations.db")
+	repo, err := server.NewRepoOperation(dbPath)
+	require.NoError(t, err)
+	op := &server.Operation{Filename: filename, WorldName: "altis", MissionName: "Duration", StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted}
+	require.NoError(t, repo.Store(t.Context(), op))
+	NewWorker(repo, Config{DataDir: dir}).BackfillStats(t.Context())
+	require.NoError(t, repo.Close())
+
+	// An index stored before its source was recorded, without a duration.
+	db, err := sql.Open("sqlite3", dbPath)
+	require.NoError(t, err)
+	restoreSchema19(t, db)
+	_, err = db.ExecContext(t.Context(), `UPDATE operations SET mission_duration = 0 WHERE id = ?`, op.ID)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	require.NoError(t, os.Remove(filepath.Join(dir, filename+".json.gz")))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, filename+".json"), []byte(recording(119, "")), 0o600))
+
+	repo, err = server.NewRepoOperation(dbPath)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, repo.Close()) }()
+	worker := NewWorker(repo, Config{DataDir: dir})
+	assertIndexed := func(ready bool, duration float64) {
+		t.Helper()
+		report, err := repo.MissionStatistics(t.Context(), op.ID)
+		require.NoError(t, err)
+		assert.Equal(t, ready, report.IndexReady)
+		require.Len(t, report.Players, 1)
+		assert.Equal(t, uid, report.Players[0].UID)
+		assert.Equal(t, duration, report.MissionDuration)
+	}
+	worker.BackfillStats(t.Context())
+	assertIndexed(false, 0)
+
+	writeRecording(t, dir, filename, recording(1799, uid))
+	worker.BackfillStats(t.Context())
+	assertIndexed(true, 1800)
+}
+
 // TestPlayerIndexKeepsConvertedIndexWhileManifestIsEmpty keeps the index of
 // a recording that has only its converted protobuf while the manifest is
-// empty, as a truncated write leaves it, and indexes the recording again once
-// the manifest is restored.
+// empty or cut at a field boundary, as a truncated write leaves it, and
+// indexes the recording again once the manifest is restored.
 func TestPlayerIndexKeepsConvertedIndexWhileManifestIsEmpty(t *testing.T) {
 	dir := t.TempDir()
 	ctx := t.Context()
@@ -1293,6 +1347,37 @@ func TestPlayerIndexKeepsConvertedIndexWhileManifestIsEmpty(t *testing.T) {
 	require.NoError(t, os.WriteFile(manifestPath, manifest, 0o600))
 	worker.BackfillStats(ctx)
 	assertIndexed(t, true)
+
+	// Prefixes that decode but lack the world, the roster, or the events.
+	stored, err := repo.GetByID(ctx, strconv.FormatInt(op.ID, 10))
+	require.NoError(t, err)
+	var complete pbv1.Manifest
+	require.NoError(t, proto.Unmarshal(manifest, &complete))
+	header := &pbv1.Manifest{Version: complete.Version, WorldName: complete.WorldName, MissionName: complete.MissionName,
+		EndFrame: complete.EndFrame, ChunkSize: complete.ChunkSize, CaptureDelayMs: complete.CaptureDelayMs, ChunkCount: complete.ChunkCount}
+	roster := proto.CloneOf(header)
+	roster.Entities = complete.Entities
+	for name, prefix := range map[string]*pbv1.Manifest{
+		"version only":      {Version: complete.Version},
+		"world only":        {Version: complete.Version, WorldName: complete.WorldName},
+		"header only":       header,
+		"roster, no events": roster,
+	} {
+		t.Run(name, func(t *testing.T) {
+			data, err := proto.Marshal(prefix)
+			require.NoError(t, err)
+			require.True(t, bytes.HasPrefix(manifest, data))
+			require.NoError(t, os.WriteFile(manifestPath, data, 0o600))
+			require.EqualError(t, worker.IndexPlayersFor(ctx, *stored),
+				"read manifest for players: protobuf manifest is incomplete or does not match saved operation")
+			worker.BackfillStats(ctx)
+			assertIndexed(t, false)
+
+			require.NoError(t, os.WriteFile(manifestPath, manifest, 0o600))
+			worker.BackfillStats(ctx)
+			assertIndexed(t, true)
+		})
+	}
 }
 
 func TestPlayerIndexReadsPositionsFromProtobufOnlyAndRetriesBrokenJSON(t *testing.T) {
@@ -1474,6 +1559,9 @@ func TestBackfillRepairsMovementAfterTruncatedChunkIsRestored(t *testing.T) {
 	chunkPath := filepath.Join(dir, "trunc", "chunks", "0000.pb")
 	goodChunk, err := os.ReadFile(chunkPath)
 	require.NoError(t, err)
+	var chunk pbv1.Chunk
+	require.NoError(t, proto.Unmarshal(goodChunk, &chunk))
+	require.Len(t, chunk.Frames, 11)
 	// Truncate the declared 11-frame chunk to zero bytes.
 	require.NoError(t, os.WriteFile(chunkPath, []byte{}, 0o600))
 
@@ -1495,15 +1583,39 @@ func TestBackfillRepairsMovementAfterTruncatedChunkIsRestored(t *testing.T) {
 	require.Len(t, pending, 1, "incomplete movement index must remain eligible for backfill retry")
 
 	// Restore the chunk and run backfill again: movement is now 2 m and indexReady is true.
+	assertMovement := func(t *testing.T, ready bool) {
+		t.Helper()
+		report, err := repo.MissionStatistics(ctx, op.ID)
+		require.NoError(t, err)
+		assert.Equal(t, ready, report.IndexReady)
+		require.Len(t, report.Players, 1)
+		require.NotNil(t, report.Players[0].Participation)
+		require.NotNil(t, report.Players[0].Participation.DistanceTraveledMeters)
+		assert.Equal(t, 2.0, *report.Players[0].Participation.DistanceTraveledMeters)
+		require.NotNil(t, report.Players[0].Participation.PlayTimeSeconds)
+		assert.Equal(t, 11.0, *report.Players[0].Participation.PlayTimeSeconds)
+	}
 	require.NoError(t, os.WriteFile(chunkPath, goodChunk, 0o600))
 	worker.backfillPlayerIndex(ctx)
-	report, err = repo.MissionStatistics(ctx, op.ID)
-	require.NoError(t, err)
-	assert.True(t, report.IndexReady)
-	require.Len(t, report.Players, 1)
-	require.NotNil(t, report.Players[0].Participation)
-	require.NotNil(t, report.Players[0].Participation.DistanceTraveledMeters)
-	assert.Equal(t, 2.0, *report.Players[0].Participation.DistanceTraveledMeters)
+	assertMovement(t, true)
+
+	// A chunk cut between frame records still declares all 11 frames.
+	for _, frames := range []int{0, 1, 10} {
+		t.Run(fmt.Sprintf("%d frames", frames), func(t *testing.T) {
+			partial := proto.CloneOf(&chunk)
+			partial.Frames = partial.Frames[:frames]
+			data, err := proto.Marshal(partial)
+			require.NoError(t, err)
+			require.True(t, bytes.HasPrefix(goodChunk, data))
+			require.NoError(t, os.WriteFile(chunkPath, data, 0o600))
+			require.NoError(t, worker.IndexPlayersFor(ctx, *op))
+			assertMovement(t, false)
+
+			require.NoError(t, os.WriteFile(chunkPath, goodChunk, 0o600))
+			worker.backfillPlayerIndex(ctx)
+			assertMovement(t, true)
+		})
+	}
 }
 
 // TestPlayerIndexDistinguishesAIOnlyFromUnrecordedControl credits a slot that

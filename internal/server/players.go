@@ -201,6 +201,10 @@ type PlayerIndexOptions struct {
 	// Schema19Kills recounts kills using the recording's spawn sides and unit
 	// owners, if a first-sweep comparison needs the old indexer's rules.
 	Schema19Kills func() (kills, vehicleKills, teamKills int)
+	// MissionDuration is the duration inferred from this copy. It repairs a
+	// missing duration only when the copy replaces the index and is not a
+	// fallback: a later better copy cannot correct a duration once it is set.
+	MissionDuration float64
 }
 
 // ErrPlayerIndexKept reports that ReplaceOperationPlayers kept the stored
@@ -293,14 +297,19 @@ func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, m
 	}
 
 	revision := CurrentPlayerIndexRevision
+	duration := options.MissionDuration
 	if options.Incomplete || fallback {
 		// Commit the usable data, but index again once the rest is readable.
 		revision--
 	}
+	if fallback {
+		duration = 0
+	}
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE operations SET player_index_revision = ?, player_index_source = ?, mission_author_key = ?, mission_author = ?, statistics_json = ?
+		`UPDATE operations SET player_index_revision = ?, player_index_source = ?, mission_author_key = ?, mission_author = ?, statistics_json = ?,
+		 mission_duration = CASE WHEN ? > 0 AND `+finiteDurationSQL+` <= 0 THEN ? ELSE mission_duration END
 		 WHERE id = ?`,
-		revision, options.Source, NameKey(missionAuthor), missionAuthor, string(statsJSON), id,
+		revision, options.Source, NameKey(missionAuthor), missionAuthor, string(statsJSON), duration, duration, id,
 	); err != nil {
 		return err
 	}
