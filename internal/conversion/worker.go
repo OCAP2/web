@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -642,10 +643,10 @@ type recordingCopy struct {
 func (w *Worker) readManifest(ctx context.Context, op server.Operation) (recordingCopy, error) {
 	manifest, err := w.engine.GetManifest(ctx, op.Filename)
 	if err == nil && manifest.Version >= 2 {
-		if validNativeManifest(op, manifest) {
+		if validNativeManifest(op, manifest) && !w.undeclaredSnapshots(op.Filename, manifest) {
 			return recordingCopy{manifest: manifest, source: server.PlayerIndexSourceNative}, nil
 		}
-		err = errors.New("native manifest metadata does not match saved operation")
+		err = errors.New("native manifest is incomplete or does not match saved operation")
 	}
 	jsonEngine := storage.NewJSONEngine(w.dataDir)
 	streamed, path, jsonErr := jsonEngine.StreamManifestWithPath(ctx, op.Filename)
@@ -660,7 +661,33 @@ func (w *Worker) readManifest(ctx context.Context, op server.Operation) (recordi
 		// is why the recording cannot be read.
 		return recordingCopy{}, err
 	}
+	if w.undeclaredSnapshots(op.Filename, manifest) {
+		return recordingCopy{}, errors.New("protobuf manifest does not declare its snapshot sidecars")
+	}
 	return recordingCopy{manifest: manifest, source: server.PlayerIndexSourceConvertedProtobuf}, nil
+}
+
+// undeclaredSnapshots reports whether a Protobuf recording has snapshot
+// sidecars on disk that its manifest does not declare. Writers store the
+// sidecars before the manifest, and snapshot_unit_ids is the manifest's last
+// field, packed into one record. A manifest truncated before that field still
+// decodes and passes the header checks but would erase every player's medical
+// figures, so it is treated as a partial copy for a later sweep to retry.
+func (w *Worker) undeclaredSnapshots(filename string, manifest *storage.Manifest) bool {
+	if len(manifest.SnapshotUnitIDs) > 0 {
+		return false
+	}
+	entries, err := os.ReadDir(filepath.Join(w.dataDir, filename, storage.SnapshotsDirName))
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		unitID, isSidecar := strings.CutSuffix(entry.Name(), ".pb")
+		if _, err := strconv.ParseUint(unitID, 10, 32); isSidecar && err == nil && entry.Type().IsRegular() {
+			return true
+		}
+	}
+	return false
 }
 
 // validNativeManifest checks that the native header has its identifying

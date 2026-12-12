@@ -387,6 +387,21 @@ describe("useAuth", () => {
     expect(dispatchEventSpy).toHaveBeenCalledWith(expect.any(PopStateEvent));
   });
 
+  it("loginWithPassword keeps the saved return-to path when the session is not authenticated", async () => {
+    mockPasswordLogin.mockResolvedValue("pw-token");
+    mockGetMe.mockResolvedValue({ authenticated: false });
+
+    let authRef!: Auth;
+    const { findByTestId } = renderAuth((a) => { authRef = a; });
+    await findByTestId("authenticated");
+    const version = authRef.sessionVersion();
+    await authRef.loginWithPassword("secret123");
+
+    expect(authRef.authenticated()).toBe(false);
+    expect(authRef.sessionVersion()).toBe(version);
+    expect(mockPopReturnTo).not.toHaveBeenCalled();
+  });
+
   it("loginWithPassword failure sets authError", async () => {
     mockPasswordLogin.mockRejectedValue(new Error("Invalid password"));
 
@@ -411,10 +426,28 @@ describe("useAuth", () => {
     });
 
     const replace = vi.spyOn(window.history, "replaceState");
+    const state = window.history.state;
     let authRef!: Auth;
     renderAuth((a) => { authRef = a; });
     await vi.waitFor(() => expect(authRef.authError()).toBe(message));
-    expect(replace).toHaveBeenCalledWith({}, "", "/?view=list");
+    expect(replace).toHaveBeenCalledWith(state, "", "/?view=list");
+  });
+
+  it("strips the callback token from history before auth configuration loads", async () => {
+    mockConsumeAuthToken.mockReturnValue(true);
+    mockGetAuthConfig.mockReturnValue(new Promise(() => {}));
+    Object.defineProperty(window, "location", {
+      value: { ...window.location, search: "?auth_token=jwt123&view=list", hash: "#top", href: window.location.origin + "/archive/?auth_token=jwt123&view=list#top", pathname: "/archive/" },
+      writable: true,
+      configurable: true,
+    });
+    const replace = vi.spyOn(window.history, "replaceState");
+    const state = window.history.state;
+
+    const { findByTestId } = renderAuth();
+    await findByTestId("authenticated");
+    expect(replace).toHaveBeenCalledExactlyOnceWith(state, "", "/archive/?view=list#top");
+    expect(mockGetMe).not.toHaveBeenCalled();
   });
 });
 

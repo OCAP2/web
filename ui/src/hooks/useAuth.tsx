@@ -44,6 +44,18 @@ export function AuthProvider(props: { children: JSX.Element }): JSX.Element {
   // callback token before its protected requests can start.
   const params = new URLSearchParams(window.location.search);
   const hadToken = api.consumeAuthToken(params);
+  const callbackError = params.get("auth_error");
+  // Strip the callback parameters from this history entry before the user can
+  // navigate. Back would otherwise reopen the URL with the token, and the next
+  // load would sign in again: server logout does not revoke tokens. The
+  // router's _depth in history.state is kept.
+  if (params.has("auth_token") || params.has("auth_error")) {
+    const kept = new URLSearchParams(params);
+    kept.delete("auth_error");
+    kept.delete("auth_token");
+    const qs = kept.toString();
+    window.history.replaceState(window.history.state, "", window.location.pathname + (qs ? "?" + qs : "") + window.location.hash);
+  }
   const callbackLocation = window.location.pathname + window.location.search + window.location.hash;
   // Consume the callback bookmark before any asynchronous work. If the user
   // navigates while auth configuration loads, an unused callback path must not
@@ -69,20 +81,14 @@ export function AuthProvider(props: { children: JSX.Element }): JSX.Element {
       // Default to public if endpoint fails
     }
 
+    // Only the callback page shows its error or moves to the pre-login path:
+    // the user may have navigated while auth configuration loaded.
     const callbackStillOpen = window.location.pathname + window.location.search + window.location.hash === callbackLocation;
-    const error = params.get("auth_error");
-    if (callbackStillOpen && error) {
-      setAuthError(AUTH_ERROR_MESSAGES[error] ?? "Authentication failed.");
+    if (callbackStillOpen && callbackError) {
+      setAuthError(AUTH_ERROR_MESSAGES[callbackError] ?? "Authentication failed.");
     }
-
-    // Clean auth params from URL and restore pre-login path
-    if (callbackStillOpen && (params.has("auth_error") || params.has("auth_token"))) {
-      params.delete("auth_error");
-      params.delete("auth_token");
-      if (!hadToken || !restoreReturnTo(callbackReturnTo)) {
-        const qs = params.toString();
-        window.history.replaceState({}, "", window.location.pathname + (qs ? "?" + qs : "") + window.location.hash);
-      }
+    if (callbackStillOpen) {
+      restoreReturnTo(callbackReturnTo);
     }
 
     if (!getAuthToken()) {

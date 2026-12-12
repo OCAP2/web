@@ -115,6 +115,7 @@ describe("App", () => {
       </Router>
     ));
 
+    expect(window.location.pathname + window.location.search).toBe("/archive/");
     fireEvent.click(await screen.findByRole("button", { name: "Open Mission Statistics" }));
     await vi.waitFor(() => {
       expect(window.location.pathname + window.location.search).toBe("/archive/statistics?mission=1");
@@ -128,5 +129,12 @@ describe("App", () => {
     expect(window.location.pathname + window.location.search).toBe("/archive/statistics?mission=1");
     expect(screen.getByTestId("callback-route").textContent).toBe("/archive/statistics?mission=1");
     expect(sessionStorage.getItem("ocap_return_to")).toBeNull();
+
+    // The callback entry Back returns to no longer carries the token.
+    window.history.back();
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("callback-route").textContent).toBe("/archive/");
+    });
+    expect(window.location.pathname + window.location.search).toBe("/archive/");
   });
 });

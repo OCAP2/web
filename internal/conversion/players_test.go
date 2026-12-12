@@ -609,6 +609,8 @@ func TestPlayerIndexRejectsNativeManifestWithTruncatedMetadata(t *testing.T) {
 	header := &pbv2.Manifest{Version: 2, World: world, Mission: mission, FrameCount: 1, ChunkSize: 300, CaptureDelayMs: 1000, ChunkCount: 1}
 	manifest := proto.CloneOf(header)
 	manifest.Soldiers = []*pbv2.SoldierDef{{Id: 1, Name: "Viper", PlayerUid: "76561190000000001", IsPlayer: true}}
+	withoutSnapshots := proto.CloneOf(manifest)
+	manifest.SnapshotUnitIds = []uint32{1}
 	complete, err := proto.Marshal(manifest)
 	require.NoError(t, err)
 	chunk, err := proto.Marshal(&pbv2.Chunk{FrameCount: 1, Frames: []*pbv2.Frame{{Soldiers: []*pbv2.SoldierState{
@@ -626,6 +628,10 @@ func TestPlayerIndexRejectsNativeManifestWithTruncatedMetadata(t *testing.T) {
 		{"world only", &pbv2.Manifest{Version: 2, World: world}, false},
 		{"chunk header without roster", header, false},
 		{"native only", &pbv2.Manifest{Version: 2}, true},
+		// snapshot_unit_ids is the last field: losing it leaves a manifest that
+		// decodes and matches the saved operation.
+		{"snapshot declarations", withoutSnapshots, false},
+		{"snapshot declarations native only", withoutSnapshots, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -636,6 +642,10 @@ func TestPlayerIndexRejectsNativeManifestWithTruncatedMetadata(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(native, "chunks", "0000.pb"), chunk, 0o600))
 			manifestPath := filepath.Join(native, "manifest.pb")
 			require.NoError(t, os.WriteFile(manifestPath, complete, 0o600))
+			require.NoError(t, storage.WritePlayerSnapshots(native, map[uint32][]*pbv1.Event{1: {
+				{Type: "medicalSnapshot", FrameNum: 0, Message: `{"unitId":1,"vanilla":{"incapacitated":false}}`},
+				{Type: "medicalSnapshot", FrameNum: 1, Message: `{"unitId":1,"vanilla":{"incapacitated":true}}`},
+			}}))
 			if !test.nativeOnly {
 				writeRecording(t, dir, filename, `{"worldName":"altis","missionName":"Native recording","captureDelay":1,"endFrame":0,"entities":[],"events":[]}`)
 			}
@@ -655,6 +665,7 @@ func TestPlayerIndexRejectsNativeManifestWithTruncatedMetadata(t *testing.T) {
 			require.Equal(t, "Maker", before.Author)
 			require.Len(t, before.Players, 1)
 			require.Equal(t, "Viper", before.Players[0].Name)
+			require.Equal(t, &server.PlayerMedical{Samples: 2, Incapacitations: 1}, before.Players[0].Medical)
 
 			prefix, err := proto.Marshal(test.prefix)
 			require.NoError(t, err)
@@ -674,6 +685,79 @@ func TestPlayerIndexRejectsNativeManifestWithTruncatedMetadata(t *testing.T) {
 			assert.Equal(t, before, report)
 		})
 	}
+}
+
+func TestPlayerIndexKeepsMedicalWhenConvertedManifestLosesSnapshotDeclarations(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	const filename = "converted-snapshots"
+	writeRecording(t, dir, filename, `{
+		"worldName":"altis","missionName":"Synthetic snapshots","captureDelay":1,"endFrame":1,
+		"entities":[{"id":1,"type":"unit","name":"Medic","isPlayer":1,"positions":[[[0,0],0,1,0,"Medic",1],[[0,0],0,1,0,"Medic",1]]}],
+		"events":[[0,"medicalSnapshot",{"unitId":1,"vanilla":{"incapacitated":false}}],[1,"medicalSnapshot",{"unitId":1,"vanilla":{"incapacitated":true}}]]
+	}`)
+	jsonPath := filepath.Join(dir, filename+".json.gz")
+	output := filepath.Join(dir, filename)
+	require.NoError(t, storage.NewProtobufEngine(dir).Convert(ctx, jsonPath, output))
+	require.NoError(t, os.Remove(jsonPath))
+	manifestPath := filepath.Join(output, "manifest.pb")
+	complete, err := os.ReadFile(manifestPath)
+	require.NoError(t, err)
+	var manifest pbv1.Manifest
+	require.NoError(t, proto.Unmarshal(complete, &manifest))
+	require.Equal(t, []uint32{1}, manifest.SnapshotUnitIds)
+	manifest.SnapshotUnitIds = nil
+	partial, err := proto.Marshal(&manifest)
+	require.NoError(t, err)
+	require.True(t, bytes.HasPrefix(complete, partial), "the declarations are the manifest's last field")
+
+	repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+	op := &server.Operation{Filename: filename, WorldName: "altis", MissionName: "Synthetic snapshots",
+		StorageFormat: "protobuf", SchemaVersion: 1, ConversionStatus: server.ConversionStatusCompleted}
+	require.NoError(t, repo.Store(ctx, op))
+	worker := NewWorker(repo, Config{DataDir: dir})
+	worker.BackfillStats(ctx)
+	before, err := repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	require.True(t, before.IndexReady)
+	require.Len(t, before.Players, 1)
+	require.Equal(t, &server.PlayerMedical{Samples: 2, Incapacitations: 1}, before.Players[0].Medical)
+
+	require.NoError(t, os.Truncate(manifestPath, int64(len(partial))))
+	op, err = repo.GetByID(ctx, strconv.FormatInt(op.ID, 10))
+	require.NoError(t, err)
+	assert.EqualError(t, worker.IndexPlayersFor(ctx, *op),
+		"read manifest for players: protobuf manifest does not declare its snapshot sidecars")
+	report, err := repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	assert.False(t, report.IndexReady)
+	assert.Equal(t, before.Players, report.Players)
+
+	require.NoError(t, os.WriteFile(manifestPath, complete, 0o600))
+	worker.BackfillStats(ctx)
+	report, err = repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	assert.Equal(t, before, report)
+}
+
+func TestUndeclaredSnapshotsIgnoresOtherFiles(t *testing.T) {
+	dir := t.TempDir()
+	worker := NewWorker(nil, Config{DataDir: dir})
+	empty := &storage.Manifest{Version: 2}
+	assert.False(t, worker.undeclaredSnapshots("missing", empty), "no snapshots directory")
+
+	snapshots := filepath.Join(dir, "rec", storage.SnapshotsDirName)
+	require.NoError(t, os.MkdirAll(filepath.Join(snapshots, "2.pb"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(snapshots, "notes.txt"), nil, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(snapshots, "unit.pb"), nil, 0o600))
+	assert.False(t, worker.undeclaredSnapshots("rec", empty), "only regular <unitId>.pb files are sidecars")
+
+	require.NoError(t, os.WriteFile(filepath.Join(snapshots, "3.pb"), nil, 0o600))
+	assert.True(t, worker.undeclaredSnapshots("rec", empty))
+	assert.False(t, worker.undeclaredSnapshots("rec", &storage.Manifest{Version: 2, SnapshotUnitIDs: []uint32{3}}),
+		"declared sidecars are read and checked one by one")
 }
 
 func TestPlayerIndexRetriesTruncatedUnitZeroSidecar(t *testing.T) {
