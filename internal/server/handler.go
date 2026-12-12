@@ -540,9 +540,13 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	defer os.Remove(stageDir)
-	tmpPath := filepath.Join(stageDir, "recording.json.gz")
-	defer os.Remove(tmpPath)
+	staging := true
+	defer func() {
+		if staging {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
+	tmpPath := filepath.Join(stageDir, uploadStagedGzip)
 	tmpFile, err := createUploadFile(tmpPath)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -582,7 +586,8 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 	if h.conversionTrigger == nil {
 		op.ConversionStatus = ConversionStatusCompleted
 	}
-	if err = h.publishUpload(ctx, tmpPath, &op); err != nil {
+	staging = false // publication owns the stage and may retain it for recovery
+	if err = h.publishUpload(ctx, stageDir, &op); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}

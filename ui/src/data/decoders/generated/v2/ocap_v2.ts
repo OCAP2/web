@@ -93,6 +93,8 @@ export interface Manifest {
   metadataJson: Uint8Array;
   /** v1-compatible player snapshot sidecars */
   snapshotUnitIds: number[];
+  /** SHA-256 digest of each chunk in index order */
+  chunkSha256: Uint8Array[];
 }
 
 export interface WorldMeta {
@@ -600,6 +602,7 @@ function createBaseManifest(): Manifest {
     focusRanges: [],
     metadataJson: new Uint8Array(0),
     snapshotUnitIds: [],
+    chunkSha256: [],
   };
 }
 
@@ -658,6 +661,9 @@ export const Manifest: MessageFns<Manifest> = {
       writer.uint32(v);
     }
     writer.join();
+    for (const v of message.chunkSha256) {
+      writer.uint32(162).bytes(v!);
+    }
     return writer;
   },
 
@@ -814,6 +820,14 @@ export const Manifest: MessageFns<Manifest> = {
 
           break;
         }
+        case 20: {
+          if (tag !== 162) {
+            break;
+          }
+
+          message.chunkSha256.push(reader.bytes());
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -882,6 +896,11 @@ export const Manifest: MessageFns<Manifest> = {
         : globalThis.Array.isArray(object?.snapshot_unit_ids)
         ? object.snapshot_unit_ids.map((e: any) => globalThis.Number(e))
         : [],
+      chunkSha256: globalThis.Array.isArray(object?.chunkSha256)
+        ? object.chunkSha256.map((e: any) => bytesFromBase64(e))
+        : globalThis.Array.isArray(object?.chunk_sha256)
+        ? object.chunk_sha256.map((e: any) => bytesFromBase64(e))
+        : [],
     };
   },
 
@@ -938,6 +957,9 @@ export const Manifest: MessageFns<Manifest> = {
     if (message.snapshotUnitIds?.length) {
       obj.snapshotUnitIds = message.snapshotUnitIds.map((e) => Math.round(e));
     }
+    if (message.chunkSha256?.length) {
+      obj.chunkSha256 = message.chunkSha256.map((e) => base64FromBytes(e));
+    }
     return obj;
   },
 
@@ -967,6 +989,7 @@ export const Manifest: MessageFns<Manifest> = {
     message.focusRanges = object.focusRanges?.map((e) => FocusRange.fromPartial(e)) || [];
     message.metadataJson = object.metadataJson ?? new Uint8Array(0);
     message.snapshotUnitIds = object.snapshotUnitIds?.map((e) => e) || [];
+    message.chunkSha256 = object.chunkSha256?.map((e) => e) || [];
     return message;
   },
 };

@@ -18,6 +18,7 @@ type Manifest struct {
 	Entities         []EntityDef `json:"entities"`
 	Events           []Event     `json:"events,omitempty"`
 	SnapshotUnitIDs  []uint32    `json:"snapshotUnitIds,omitempty"`
+	ChunkSHA256      [][]byte    `json:"-"`
 	ExtensionVersion string      `json:"extensionVersion,omitempty"`
 	AddonVersion     string      `json:"addonVersion,omitempty"`
 }

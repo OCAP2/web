@@ -53,6 +53,31 @@ func TestInUploadStaging(t *testing.T) {
 	assert.Equal(t, err == nil, inUploadStaging(dataDir, "/"+alias+"/x"))
 }
 
+func TestRecoverUploadSwapsRejectsInvalidStage(t *testing.T) {
+	for _, tc := range []struct{ name, stage, want string }{
+		{"outside staging", "../outside", "invalid upload swap"},
+		{"missing stage", "upload-missing", "upload-missing"},
+		{"stage is a file", "upload-file", "not a directory"},
+		{"missing incoming gzip", "upload-empty", "withdraw incoming upload"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			dbPath := filepath.Join(dir, "operations.db")
+			stageRoot := filepath.Join(dir, uploadStagingDir)
+			require.NoError(t, os.MkdirAll(filepath.Join(stageRoot, "upload-empty"), 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(stageRoot, "upload-file"), nil, 0o600))
+			repo, err := NewRepoOperation(dbPath)
+			require.NoError(t, err)
+			_, err = repo.db.Exec(`INSERT INTO upload_swaps (filename, stage) VALUES ('interrupted', ?)`, tc.stage)
+			require.NoError(t, err)
+			require.NoError(t, repo.Close())
+			repo, err = NewRepoOperationWithDataDir(dbPath, dir)
+			require.ErrorContains(t, err, tc.want)
+			assert.Nil(t, repo)
+		})
+	}
+}
+
 func TestStorageNamesSpareTheStagingArea(t *testing.T) {
 	for name, invalid := range map[string]bool{
 		"": true, " ": true, ".": true, "..": true, "...": true, ". .": true, "a/b": true, "a\\b": true,

@@ -158,6 +158,7 @@ type Manifest struct {
 	FocusRanges     []*FocusRange          `protobuf:"bytes,17,rep,name=focus_ranges,json=focusRanges,proto3" json:"focus_ranges,omitempty"`
 	MetadataJson    []byte                 `protobuf:"bytes,18,opt,name=metadata_json,json=metadataJson,proto3" json:"metadata_json,omitempty"`                    // complete shared Mission/World metadata
 	SnapshotUnitIds []uint32               `protobuf:"varint,19,rep,packed,name=snapshot_unit_ids,json=snapshotUnitIds,proto3" json:"snapshot_unit_ids,omitempty"` // v1-compatible player snapshot sidecars
+	ChunkSha256     [][]byte               `protobuf:"bytes,20,rep,name=chunk_sha256,json=chunkSha256,proto3" json:"chunk_sha256,omitempty"`                       // SHA-256 digest of each chunk in index order
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -307,6 +308,13 @@ func (x *Manifest) GetMetadataJson() []byte {
 func (x *Manifest) GetSnapshotUnitIds() []uint32 {
 	if x != nil {
 		return x.SnapshotUnitIds
+	}
+	return nil
+}
+
+func (x *Manifest) GetChunkSha256() [][]byte {
+	if x != nil {
+		return x.ChunkSha256
 	}
 	return nil
 }
@@ -3991,7 +3999,7 @@ const file_ocap_v2_proto_rawDesc = "" +
 	"Position3D\x12\f\n" +
 	"\x01x\x18\x01 \x01(\x02R\x01x\x12\f\n" +
 	"\x01y\x18\x02 \x01(\x02R\x01y\x12\f\n" +
-	"\x01z\x18\x03 \x01(\x02R\x01z\"\xf4\x05\n" +
+	"\x01z\x18\x03 \x01(\x02R\x01z\"\x97\x06\n" +
 	"\bManifest\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\rR\aversion\x12(\n" +
 	"\x05world\x18\x02 \x01(\v2\x12.ocap.v2.WorldMetaR\x05world\x12.\n" +
@@ -4013,7 +4021,8 @@ const file_ocap_v2_proto_rawDesc = "" +
 	"\rplaced_events\x18\x10 \x03(\v2\x1a.ocap.v2.PlacedObjectEventR\fplacedEvents\x126\n" +
 	"\ffocus_ranges\x18\x11 \x03(\v2\x13.ocap.v2.FocusRangeR\vfocusRanges\x12#\n" +
 	"\rmetadata_json\x18\x12 \x01(\fR\fmetadataJson\x12*\n" +
-	"\x11snapshot_unit_ids\x18\x13 \x03(\rR\x0fsnapshotUnitIds\"\xbe\x01\n" +
+	"\x11snapshot_unit_ids\x18\x13 \x03(\rR\x0fsnapshotUnitIds\x12!\n" +
+	"\fchunk_sha256\x18\x14 \x03(\fR\vchunkSha256\"\xbe\x01\n" +
 	"\tWorldMeta\x12\x1d\n" +
 	"\n" +
 	"world_name\x18\x01 \x01(\tR\tworldName\x12\x1d\n" +

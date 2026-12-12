@@ -22,7 +22,10 @@ var (
 // data directory so publishing it is a rename. It may hold a #login password
 // until then, so nothing in it is ever served, and no recording may take its
 // name.
-const uploadStagingDir = ".upload-staging"
+const (
+	uploadStagingDir = ".upload-staging"
+	uploadStagedGzip = "recording.json.gz"
+)
 
 // makeUploadStage creates a directory of its own for one upload in the
 // staging area, named at random so no other request can find or share it.
@@ -34,46 +37,28 @@ func makeUploadStage(dataDir string) (string, error) {
 // publishUpload moves the old artifacts out of the worker's lookup paths before
 // committing the replacement row. The recording lock also keeps a chat check
 // from rewriting the files while they are being moved or restored.
-func (h *Handler) publishUpload(ctx context.Context, staged string, op *Operation) (err error) {
+func (h *Handler) publishUpload(ctx context.Context, stageDir string, op *Operation) (err error) {
 	defer h.repoOperation.holdPublication(op.Filename)()
 	defer h.holdRecording(op.Filename)()
-	stageDir := filepath.Dir(staged)
-	base := filepath.Join(h.setting.Data, op.Filename)
-	gzipPath := base + ".json.gz"
-	type artifact struct {
-		path, backup string
-		stat         func(string) (fs.FileInfo, error)
-		matches      func(fs.FileInfo) bool
-	}
-	// The native path may hold a neighbor's JSON file, and the JSON paths
-	// may hold a neighbor's native directory. The gzip rename must also
-	// preserve an existing link, even when its target is absent.
-	artifacts := []artifact{
-		{base, filepath.Join(stageDir, "previous-protobuf"), statUploadArtifact, fs.FileInfo.IsDir},
-		{base + ".json", filepath.Join(stageDir, "previous.json"), statUploadArtifact, func(info fs.FileInfo) bool { return info.Mode().IsRegular() }},
-		{gzipPath, filepath.Join(stageDir, "previous.json.gz"), os.Lstat, func(info fs.FileInfo) bool { return !info.IsDir() }},
-	}
-	var saved []artifact
-	var installed bool
+	stage := filepath.Base(stageDir)
+	pending := false
 	defer func() {
-		if err == nil {
-			if cleanupErr := removeUploadStage(stageDir); cleanupErr != nil {
-				slog.Warn("failed to remove superseded upload artifacts", "path", stageDir, "error", cleanupErr)
+		if pending {
+			if restoreErr := h.repoOperation.restoreUploadSwap(context.WithoutCancel(ctx), h.setting.Data, op.Filename, stage); restoreErr != nil {
+				err = errors.Join(err, restoreErr)
+				return // retain the stage and journal entry for startup recovery
 			}
-			return
 		}
-		if installed {
-			err = errors.Join(err, renameUploadArtifact(gzipPath, staged))
-		}
-		for i := len(saved) - 1; i >= 0; i-- {
-			file := saved[i]
-			err = errors.Join(err, renameUploadArtifact(file.backup, file.path))
-		}
-		// The caller removes the staging directory only if it is empty, so a
-		// failed restore leaves the original artifact available for recovery.
+		cleanUploadStage(stageDir)
 	}()
 
-	for _, file := range artifacts {
+	// This entry survives an interrupted request, including a process exit.
+	// The replacement row and the removal of the entry commit together.
+	if _, err := h.repoOperation.db.ExecContext(ctx, `INSERT INTO upload_swaps (filename, stage) VALUES (?, ?)`, op.Filename, stage); err != nil {
+		return err
+	}
+	pending = true
+	for _, file := range uploadArtifacts(h.setting.Data, stageDir, op.Filename) {
 		info, err := file.stat(file.path)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -85,14 +70,115 @@ func (h *Handler) publishUpload(ctx context.Context, staged string, op *Operatio
 			if err := renameUploadArtifact(file.path, file.backup); err != nil {
 				return fmt.Errorf("stage previous recording: %w", err)
 			}
-			saved = append(saved, file)
 		}
 	}
-	if err := renameUploadFile(staged, gzipPath); err != nil {
+	if err := renameUploadFile(filepath.Join(stageDir, uploadStagedGzip), filepath.Join(h.setting.Data, op.Filename+".json.gz")); err != nil {
 		return err
 	}
-	installed = true
-	return h.repoOperation.StoreReplacingByFilename(ctx, op)
+	if err := h.repoOperation.storeReplacingByFilename(ctx, op, stage); err != nil {
+		return err
+	}
+	pending = false
+	return nil
+}
+
+type uploadArtifact struct {
+	path, backup string
+	stat         func(string) (fs.FileInfo, error)
+	matches      func(fs.FileInfo) bool
+}
+
+func uploadArtifacts(dataDir, stageDir, filename string) []uploadArtifact {
+	base := filepath.Join(dataDir, filename)
+	// The native path may hold a neighbor's JSON file, and the JSON paths
+	// may hold a neighbor's native directory. Preserve a gzip symlink even
+	// when its target is absent, since the incoming rename replaces it.
+	return []uploadArtifact{
+		{base, filepath.Join(stageDir, "previous-protobuf"), statUploadArtifact, fs.FileInfo.IsDir},
+		{base + ".json", filepath.Join(stageDir, "previous.json"), statUploadArtifact, func(info fs.FileInfo) bool { return info.Mode().IsRegular() }},
+		{base + ".json.gz", filepath.Join(stageDir, "previous.json.gz"), os.Lstat, func(info fs.FileInfo) bool { return !info.IsDir() }},
+	}
+}
+
+func clearUploadSwap(ctx context.Context, ex execer, filename, stage string) error {
+	_, err := ex.ExecContext(ctx, `DELETE FROM upload_swaps WHERE filename = ? AND stage = ?`, filename, stage)
+	return err
+}
+
+// restoreUploadSwap is repeatable after an interruption during recovery. The
+// incoming gzip stays in the stage until publication installs it. Put it back
+// before restoring any old path, so each remaining backup can be moved home
+// without obscuring whether the incoming gzip is still installed.
+func (r *RepoOperation) restoreUploadSwap(ctx context.Context, dataDir, filename, stage string) error {
+	if isInvalidStorageName(filename) || inUploadStaging(dataDir, filename) || !filepath.IsLocal(stage) ||
+		isInvalidStorageName(stage) || !strings.HasPrefix(stage, "upload-") {
+		return fmt.Errorf("invalid upload swap for %q in %q", filename, stage)
+	}
+	stageDir := filepath.Join(dataDir, uploadStagingDir, stage)
+	info, err := os.Lstat(stageDir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("upload stage is not a directory: %s", stageDir)
+	}
+	staged := filepath.Join(stageDir, uploadStagedGzip)
+	if _, err := os.Lstat(staged); errors.Is(err, fs.ErrNotExist) {
+		if err := renameUploadArtifact(filepath.Join(dataDir, filename+".json.gz"), staged); err != nil {
+			return fmt.Errorf("withdraw incoming upload: %w", err)
+		}
+	} else if err != nil {
+		return err
+	}
+	var restoreErr error
+	for _, file := range uploadArtifacts(dataDir, stageDir, filename) {
+		if _, err := os.Lstat(file.backup); errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
+			restoreErr = errors.Join(restoreErr, err)
+			continue
+		}
+		if err := renameUploadArtifact(file.backup, file.path); err != nil {
+			restoreErr = errors.Join(restoreErr, fmt.Errorf("restore previous recording: %w", err))
+		}
+	}
+	if restoreErr != nil {
+		return restoreErr
+	}
+	return clearUploadSwap(ctx, r.db, filename, stage)
+}
+
+func (r *RepoOperation) recoverUploadSwaps(ctx context.Context) error {
+	rows, err := r.db.QueryContext(ctx, `SELECT filename, stage FROM upload_swaps`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type uploadSwap struct{ filename, stage string }
+	var pending []uploadSwap
+	for rows.Next() {
+		var swap uploadSwap
+		if err := rows.Scan(&swap.filename, &swap.stage); err != nil {
+			return err
+		}
+		pending = append(pending, swap)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, swap := range pending {
+		if err := r.restoreUploadSwap(ctx, r.dataDir, swap.filename, swap.stage); err != nil {
+			return fmt.Errorf("%q: %w", swap.filename, err)
+		}
+		cleanUploadStage(filepath.Join(r.dataDir, uploadStagingDir, swap.stage))
+	}
+	return nil
+}
+
+func cleanUploadStage(stageDir string) {
+	if err := removeUploadStage(stageDir); err != nil {
+		slog.Warn("failed to clean up upload stage", "path", stageDir, "error", err)
+	}
 }
 
 // inUploadStaging reports whether urlPath, under the data directory, lies in

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"os"
@@ -591,18 +592,25 @@ func TestReadPlayerTelemetryReadsV2ControlWithoutCaptureInterval(t *testing.T) {
 	dir := t.TempDir()
 	recordingDir := filepath.Join(dir, "recording")
 	require.NoError(t, os.MkdirAll(filepath.Join(recordingDir, "chunks"), 0o700))
-	data, err := proto.Marshal(&pbv2.Manifest{
-		Version: 2, FrameCount: 2, ChunkSize: 2, ChunkCount: 1,
-		Soldiers: []*pbv2.SoldierDef{{Id: 1, Name: "Walker", IsPlayer: true, StartFrame: 0, EndFrame: 1}},
-	})
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(recordingDir, "manifest.pb"), data, 0o600))
-	data, err = proto.Marshal(&pbv2.Chunk{Index: 0, StartFrame: 0, FrameCount: 2, Frames: []*pbv2.Frame{
+	chunkData, err := proto.Marshal(&pbv2.Chunk{Index: 0, StartFrame: 0, FrameCount: 2, Frames: []*pbv2.Frame{
 		{FrameNum: 0, Soldiers: []*pbv2.SoldierState{{Id: 1, IsPlayer: true, Position: &pbv2.Position3D{}}}},
 		{FrameNum: 1, Soldiers: []*pbv2.SoldierState{{Id: 1, Position: &pbv2.Position3D{X: 1}}}},
 	}})
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(recordingDir, "chunks", "0000.pb"), data, 0o600))
+	digest := sha256.Sum256(chunkData)
+	data, err := proto.Marshal(&pbv2.Manifest{
+		Version: 2, FrameCount: 2, ChunkSize: 2, ChunkCount: 1, ChunkSha256: [][]byte{digest[:]},
+		Soldiers: []*pbv2.SoldierDef{{Id: 1, Name: "Walker", IsPlayer: true, StartFrame: 0, EndFrame: 1}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(recordingDir, "manifest.pb"), data, 0o600))
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	_, err = writer.Write(chunkData)
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	chunkPath := filepath.Join(recordingDir, "chunks", "0000.pb")
+	require.NoError(t, os.WriteFile(chunkPath+PrecompressSuffix[EncodingGzip], compressed.Bytes(), 0o600))
 	engine := NewProtobufEngine(dir)
 	manifest, err := engine.GetManifest(t.Context(), "recording")
 	require.NoError(t, err)
@@ -617,6 +625,15 @@ func TestReadPlayerTelemetryReadsV2ControlWithoutCaptureInterval(t *testing.T) {
 	controlled, known = telemetry.Control.At(1, 1)
 	assert.False(t, controlled)
 	assert.True(t, known, "an AI state is known control even without timing")
+
+	manifest.ChunkSHA256[0] = make([]byte, sha256.Size)
+	_, err = engine.ReadPlayerTelemetry(t.Context(), "recording", manifest, map[uint32]string{1: "player"})
+	require.ErrorIs(t, err, ErrIncompletePlayerPositionData)
+	assert.Contains(t, err.Error(), "digest mismatch")
+	manifest.ChunkSHA256[0] = []byte{1}
+	_, err = engine.ReadPlayerTelemetry(t.Context(), "recording", manifest, map[uint32]string{1: "player"})
+	require.ErrorIs(t, err, ErrIncompletePlayerPositionData)
+	assert.Contains(t, err.Error(), "invalid length")
 }
 
 func TestReadPlayerPositionSamplesOmitsIncompleteChunkData(t *testing.T) {

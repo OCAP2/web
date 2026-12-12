@@ -205,7 +205,8 @@ func (r *RepoOperation) holdPublication(filename string) func() {
 func (r *RepoOperation) WithCurrentRecording(ctx context.Context, id int64, filename string, work func() error) error {
 	defer r.holdPublication(filename)()
 	var current bool
-	if err := r.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM operations WHERE id = ? AND filename = ?)`, id, filename).Scan(&current); err != nil {
+	if err := r.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM operations o WHERE o.id = ? AND o.filename = ?
+		AND NOT EXISTS (SELECT 1 FROM upload_swaps s WHERE s.filename = o.filename))`, id, filename).Scan(&current); err != nil {
 		return err
 	}
 	if !current {
@@ -230,8 +231,8 @@ var repoTestHooks struct {
 }
 
 // NewRepoOperationWithDataDir opens the operation repository and runs migrations,
-// including filesystem migrations that rename mission data files/directories
-// under dataDir. If dataDir is empty, filesystem migrations are skipped.
+// including filesystem migrations and recovery of interrupted uploads under
+// dataDir. If dataDir is empty, only database work runs.
 func NewRepoOperationWithDataDir(pathDB, dataDir string) (*RepoOperation, error) {
 	db, err := sqlOpen(operationsDriver, pathDB)
 	if err != nil {
@@ -246,6 +247,12 @@ func NewRepoOperationWithDataDir(pathDB, dataDir string) (*RepoOperation, error)
 	if err := r.migration(); err != nil {
 		db.Close()
 		return nil, err
+	}
+	if dataDir != "" {
+		if err := r.recoverUploadSwaps(context.Background()); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("recover interrupted uploads: %w", err)
+		}
 	}
 
 	return r, nil
@@ -576,6 +583,14 @@ func (r *RepoOperation) migration() (err error) {
 		}
 	}
 
+	if version < 24 {
+		if err = r.runMigration(24, `CREATE TABLE IF NOT EXISTS upload_swaps (
+			filename TEXT PRIMARY KEY NOT NULL, stage TEXT NOT NULL
+		)`); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
@@ -885,6 +900,10 @@ func (r *RepoOperation) Store(ctx context.Context, operation *Operation) error {
 // insert fails, the transaction rolls back and the old row is preserved. On
 // success operation.ID is set to the new row's ID.
 func (r *RepoOperation) StoreReplacingByFilename(ctx context.Context, operation *Operation) error {
+	return r.storeReplacingByFilename(ctx, operation, "")
+}
+
+func (r *RepoOperation) storeReplacingByFilename(ctx context.Context, operation *Operation, uploadStage string) error {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -906,6 +925,11 @@ func (r *RepoOperation) StoreReplacingByFilename(ctx context.Context, operation 
 	}
 	if err := r.insertOperation(ctx, tx, operation); err != nil {
 		return err
+	}
+	if uploadStage != "" {
+		if err := clearUploadSwap(ctx, tx, operation.Filename, uploadStage); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

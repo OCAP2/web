@@ -615,8 +615,8 @@ func TestPlayerIndexRejectsNativeManifestWithTruncatedMetadata(t *testing.T) {
 		{"world only", &pbv2.Manifest{Version: 2, World: world}, false},
 		{"chunk header without roster", header, false},
 		{"native only", &pbv2.Manifest{Version: 2}, true},
-		// snapshot_unit_ids is the last field: losing it leaves a manifest that
-		// decodes and matches the saved operation.
+		// Omitting the snapshot declarations leaves a manifest that decodes and
+		// matches the saved operation, but the sidecar check must reject it.
 		{"snapshot declarations", withoutSnapshots, false},
 		{"snapshot declarations native only", withoutSnapshots, true},
 	} {

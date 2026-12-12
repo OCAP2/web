@@ -1590,7 +1590,7 @@ func TestSelectFiltersSortsAndPages(t *testing.T) {
 }
 
 func TestMigrationsSinceV17(t *testing.T) {
-	for _, version := range []string{"17", "18", "19", "20", "21", "22", "23"} {
+	for _, version := range []string{"17", "18", "19", "20", "21", "22", "23", "24"} {
 		t.Run(version, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "operations.db")
 			repo, err := NewRepoOperation(path)
@@ -1608,7 +1608,7 @@ func TestMigrationsSinceV17(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, repo.Close()) })
 			var latest int
 			require.NoError(t, repo.db.QueryRow(`SELECT MAX(db) FROM version`).Scan(&latest))
-			assert.Equal(t, 23, latest)
+			assert.Equal(t, 24, latest)
 			assert.True(t, repo.hasColumn("operations", "player_index_revision"))
 			assert.True(t, repo.hasColumn("operations", "player_index_incomplete"))
 			assert.True(t, repo.hasColumn("operations", "player_index_source"))

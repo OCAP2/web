@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -45,6 +46,18 @@ func TestNativeV2SurvivesLegacyConversionAndStatsBackfill(t *testing.T) {
 	after, err := os.ReadFile(manifestPath)
 	require.NoError(t, err)
 	require.Equal(t, data, after)
+}
+
+func writeUnannotatedNativeManifest(t *testing.T, path string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var manifest pb.Manifest
+	require.NoError(t, proto.Unmarshal(data, &manifest))
+	manifest.ChunkSha256 = nil
+	data, err = proto.Marshal(&manifest)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, data, 0o600))
 }
 
 func TestNativePlayerIndexRepairsTemporaryJSONFallback(t *testing.T) {
@@ -913,6 +926,9 @@ func testNativePlayerIndexChunkRestore(t *testing.T, swapControl bool) {
 		session.HandleKillEvent(core.KillEvent{CaptureFrame: 12, KillerSoldierID: new(uint(3)), VictimSoldierID: new(uint(4)), WeaponName: "Rifle"})
 	}
 	require.NoError(t, session.Finalize(output))
+	// This regression exercises the behavior of historical sparse v2 files
+	// without chunk digests. The first-backfill test covers annotated files.
+	writeUnannotatedNativeManifest(t, filepath.Join(output, "manifest.pb"))
 
 	repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
 	require.NoError(t, err)
@@ -998,6 +1014,79 @@ func testNativePlayerIndexChunkRestore(t *testing.T, swapControl bool) {
 	restored, err := repo.MissionStatistics(ctx, op.ID)
 	require.NoError(t, err)
 	assert.Equal(t, verified, restored)
+}
+
+func TestNativeFirstBackfillRejectsTruncatedSparseChunkThenRestores(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	const filename = "first-backfill-truncated"
+	const uid = "76561190000000001"
+	output := filepath.Join(dir, filename)
+	flusher, err := ingestion.NewChunkFlusher(output, 10)
+	require.NoError(t, err)
+	session := ingestion.NewSession()
+	session.SetMission(&core.Mission{MissionName: "First backfill", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+	session.SetChunkFlusher(flusher)
+	session.HandleAddSoldier(core.Soldier{ID: 1, UnitName: "Pat", Side: "WEST", IsPlayer: true, PlayerUID: uid})
+	session.HandleAddSoldier(core.Soldier{ID: 2, UnitName: "Target", Side: "EAST"})
+	for _, frame := range []core.Frame{0, 5, 10} {
+		session.HandleSoldierState(core.SoldierState{SoldierID: 1, CaptureFrame: frame,
+			Position: core.Position3D{X: float64(frame)}, IsPlayer: true, Lifestate: 1})
+	}
+	require.NoError(t, session.Finalize(output))
+
+	manifestData, err := os.ReadFile(filepath.Join(output, "manifest.pb"))
+	require.NoError(t, err)
+	var manifest pb.Manifest
+	require.NoError(t, proto.Unmarshal(manifestData, &manifest))
+	require.Len(t, manifest.ChunkSha256, int(manifest.ChunkCount))
+	for index, expected := range manifest.ChunkSha256 {
+		data, err := os.ReadFile(filepath.Join(output, "chunks", fmt.Sprintf("%04d.pb", index)))
+		require.NoError(t, err)
+		digest := sha256.Sum256(data)
+		assert.Equal(t, digest[:], expected)
+	}
+
+	chunkPath := filepath.Join(output, "chunks", "0001.pb")
+	complete, err := os.ReadFile(chunkPath)
+	require.NoError(t, err)
+	var sparse pb.Chunk
+	require.NoError(t, proto.Unmarshal(complete, &sparse))
+	require.NotEmpty(t, sparse.Frames)
+	sparse.Frames = slices.DeleteFunc(sparse.Frames, func(frame *pb.Frame) bool { return frame.FrameNum >= 10 })
+	partial, err := proto.Marshal(&sparse)
+	require.NoError(t, err)
+	require.True(t, bytes.HasPrefix(complete, partial), "truncating at the frame field leaves valid sparse protobuf")
+	require.Less(t, len(partial), len(complete))
+	require.NoError(t, os.WriteFile(chunkPath, partial, 0o600))
+
+	repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+	op := server.Operation{Filename: filename, WorldName: "altis", MissionName: "First backfill",
+		StorageFormat: "protobuf", SchemaVersion: uint32(storage.SchemaVersionV2), ConversionStatus: server.ConversionStatusCompleted}
+	require.NoError(t, repo.Store(ctx, &op))
+	worker := NewWorker(repo, Config{DataDir: dir})
+	worker.BackfillStats(ctx)
+	partialReport, err := repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	assert.False(t, partialReport.IndexReady)
+	assert.Empty(t, partialReport.Players, "a first backfill cannot publish statistics from a truncated chunk")
+	backfill, err := repo.SelectPlayerIndexBackfill(ctx)
+	require.NoError(t, err)
+	assert.Len(t, backfill, 1, "the incomplete recording remains scheduled for backfill")
+
+	require.NoError(t, os.WriteFile(chunkPath, complete, 0o600))
+	worker.BackfillStats(ctx)
+	restored, err := repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	require.True(t, restored.IndexReady)
+	require.Len(t, restored.Players, 1)
+	assert.Equal(t, "Pat", restored.Players[0].Name)
+	require.NotNil(t, restored.Players[0].Participation)
+	require.NotNil(t, restored.Players[0].Participation.DistanceTraveledMeters)
+	assert.Equal(t, 10.0, *restored.Players[0].Participation.DistanceTraveledMeters,
+		"the final sparse movement sample is included only after the whole chunk is restored")
 }
 
 // A Protobuf file cut at a field boundary still decodes, and a native file
@@ -1092,6 +1181,9 @@ func TestPlayerIndexKeepsMeasurementsWhileAFileIsPartial(t *testing.T) {
 			})
 		}
 		require.NoError(t, session.Finalize(output))
+		// Keep the verified partial-copy regression on an unannotated historical
+		// file. New writer output is protected by the first-backfill digest test.
+		writeUnannotatedNativeManifest(t, filepath.Join(output, "manifest.pb"))
 		op := &server.Operation{Filename: filename, WorldName: "altis", MissionName: "Walk",
 			StorageFormat: "protobuf", SchemaVersion: uint32(storage.SchemaVersionV2), ConversionStatus: server.ConversionStatusCompleted}
 		repo, worker := indexed(t, dir, op)

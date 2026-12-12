@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -339,10 +340,14 @@ const redactionSecret = "synthetic-test-secret"
 
 func newRedactionServer(t *testing.T) *redactionServer {
 	t.Helper()
-	dir := t.TempDir()
+	return newRedactionServerAt(t, t.TempDir())
+}
+
+func newRedactionServerAt(t *testing.T, dir string) *redactionServer {
+	t.Helper()
 	dataDir := filepath.Join(dir, "data")
 	require.NoError(t, os.MkdirAll(dataDir, 0o755))
-	repo, err := NewRepoOperation(filepath.Join(dir, "operations.db"))
+	repo, err := NewRepoOperationWithDataDir(filepath.Join(dir, "operations.db"), dataDir)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, repo.Close()) })
 
@@ -1238,7 +1243,7 @@ func TestRecordingFilesChangeOnlyUnderTheCheckLock(t *testing.T) {
 }
 
 func TestFailedUploadKeepsReplacedRecording(t *testing.T) {
-	for _, failure := range []string{"insert", "inspect", "quarantine", "publish"} {
+	for _, failure := range []string{"journal", "insert", "commit", "inspect", "quarantine", "publish"} {
 		t.Run(failure, func(t *testing.T) {
 			s := newRedactionServer(t)
 			const filename = "debrief"
@@ -1275,8 +1280,16 @@ func TestFailedUploadKeepsReplacedRecording(t *testing.T) {
 			}
 
 			switch failure {
+			case "journal":
+				_, err := s.repo.db.Exec(`CREATE TRIGGER reject_upload BEFORE INSERT ON upload_swaps BEGIN SELECT RAISE(ABORT, 'rejected journal'); END`)
+				require.NoError(t, err)
 			case "insert":
 				_, err := s.repo.db.Exec(`CREATE TRIGGER reject_upload BEFORE INSERT ON operations BEGIN SELECT RAISE(ABORT, 'rejected upload'); END`)
+				require.NoError(t, err)
+			case "commit":
+				_, err := s.repo.db.Exec(`CREATE TRIGGER reject_upload BEFORE DELETE ON upload_swaps
+					WHEN EXISTS (SELECT 1 FROM operations WHERE mission_name = 'Synthetic upload')
+					BEGIN SELECT RAISE(ABORT, 'rejected journal removal'); END`)
 				require.NoError(t, err)
 			case "inspect":
 				stat := statUploadArtifact
@@ -1329,6 +1342,134 @@ func TestFailedUploadKeepsReplacedRecording(t *testing.T) {
 			assert.Empty(t, stages)
 		})
 	}
+}
+
+func TestInterruptedUploadRecovery(t *testing.T) {
+	const filename = "interrupted"
+	const replacement = `{"missionName":"Replacement","events":[]}`
+	const childStage = "OCAP_TEST_UPLOAD_INTERRUPT"
+	const childDir = "OCAP_TEST_UPLOAD_DIRECTORY"
+	const interrupted = 42
+	if phase := os.Getenv(childStage); phase != "" {
+		if phase == "recovering" {
+			renameUploadArtifact = func(from, to string) error {
+				if err := os.Rename(from, to); err != nil {
+					return err
+				}
+				if filepath.Base(from) == "previous-protobuf" {
+					os.Exit(interrupted)
+				}
+				return nil
+			}
+		}
+		s := newRedactionServerAt(t, os.Getenv(childDir))
+		renameUploadFile = func(from, to string) error {
+			if phase == "quarantined" {
+				os.Exit(interrupted)
+			}
+			if err := os.Rename(from, to); err != nil {
+				return err
+			}
+			if phase == "installed" {
+				os.Exit(interrupted)
+			}
+			return nil
+		}
+		removeUploadStage = func(string) error { os.Exit(interrupted); return nil }
+		require.Equal(t, http.StatusOK, s.upload(t, filename, []byte(replacement)).Code)
+		t.Fatal("missed the interruption point")
+	}
+
+	stopAt := func(t *testing.T, dir, phase string) {
+		t.Helper()
+		binary, err := os.Executable()
+		require.NoError(t, err)
+		cmd := exec.CommandContext(t.Context(), binary, "-test.run=^TestInterruptedUploadRecovery$")
+		cmd.Env = append(os.Environ(), childStage+"="+phase, childDir+"="+dir)
+		output, err := cmd.CombinedOutput()
+		var exited *exec.ExitError
+		require.ErrorAs(t, err, &exited, "%s", output)
+		require.Equal(t, interrupted, exited.ExitCode(), "%s", output)
+	}
+	for _, phase := range []string{"quarantined", "installed", "recovering", "committed"} {
+		t.Run(phase, func(t *testing.T) {
+			dir := t.TempDir()
+			s := newRedactionServerAt(t, dir)
+			storeLeakyRecording(t, s.dataDir, filename)
+			plain := []byte(`{"missionName":"Earlier plain","events":[]}`)
+			require.NoError(t, os.WriteFile(filepath.Join(s.dataDir, filename+".json"), plain, 0o644))
+			originalID := storePlayerOp(t, s.repo, filename, "Earlier", "altis", "2026-01-01")
+			const downloadURL = "/ocap/data/" + filename + ".json.gz"
+			const manifestURL = "/ocap/data/" + filename + "/manifest.pb"
+			before := s.get(downloadURL, "")
+			require.Equal(t, http.StatusOK, before.Code)
+			manifest := s.get(manifestURL, "")
+			require.Equal(t, http.StatusOK, manifest.Code)
+			require.NoError(t, s.repo.Close())
+
+			if phase == "recovering" {
+				stopAt(t, dir, "installed")
+			}
+			stopAt(t, dir, phase)
+			s = newRedactionServerAt(t, dir)
+			op, err := s.repo.GetByFilename(t.Context(), filename)
+			require.NoError(t, err)
+			download := s.get(downloadURL, "")
+			require.Equal(t, http.StatusOK, download.Code)
+			gotManifest := s.get(manifestURL, "")
+			if phase == "committed" {
+				assert.NotEqual(t, originalID, op.ID)
+				assert.Equal(t, replacement, string(responseBody(t, download)))
+				assert.Equal(t, http.StatusNotFound, gotManifest.Code)
+			} else {
+				assert.Equal(t, originalID, op.ID)
+				assert.Equal(t, before.Body.Bytes(), download.Body.Bytes())
+				require.Equal(t, http.StatusOK, gotManifest.Code)
+				assert.Equal(t, manifest.Body.Bytes(), gotManifest.Body.Bytes())
+				assert.Equal(t, plain, s.get("/ocap/data/"+filename+".json", "").Body.Bytes())
+				stages, err := os.ReadDir(filepath.Join(s.dataDir, uploadStagingDir))
+				require.NoError(t, err)
+				assert.Empty(t, stages)
+			}
+			var pending int
+			require.NoError(t, s.repo.db.QueryRow(`SELECT COUNT(*) FROM upload_swaps`).Scan(&pending))
+			assert.Zero(t, pending)
+		})
+	}
+}
+
+func TestUploadRecoveryWaitsForArtifactsToBeRestorable(t *testing.T) {
+	dir := t.TempDir()
+	s := newRedactionServerAt(t, dir)
+	const filename = "blocked-recovery"
+	storeLeakyRecording(t, s.dataDir, filename)
+	id := storePlayerOp(t, s.repo, filename, "Earlier", "altis", "2026-01-01")
+	_, err := s.repo.db.Exec(`CREATE TRIGGER reject_upload BEFORE INSERT ON operations BEGIN SELECT RAISE(ABORT, 'rejected upload'); END`)
+	require.NoError(t, err)
+	rename := renameUploadArtifact
+	t.Cleanup(func() { renameUploadArtifact = rename })
+	renameUploadArtifact = func(from, to string) error {
+		if filepath.Base(from) == "previous-protobuf" {
+			return os.ErrPermission
+		}
+		return rename(from, to)
+	}
+	require.Equal(t, http.StatusInternalServerError, s.upload(t, filename, []byte(`{"events":[]}`)).Code)
+	require.NoError(t, s.repo.WithCurrentRecording(t.Context(), id, filename, func() error {
+		t.Fatal("indexing started during an unresolved swap")
+		return nil
+	}))
+	require.NoError(t, s.repo.Close())
+	reopened, err := NewRepoOperationWithDataDir(filepath.Join(dir, "operations.db"), s.dataDir)
+	require.ErrorIs(t, err, os.ErrPermission)
+	require.Nil(t, reopened)
+
+	renameUploadArtifact = rename
+	s = newRedactionServerAt(t, dir)
+	kept, err := s.repo.GetByFilename(t.Context(), filename)
+	require.NoError(t, err)
+	assert.Equal(t, id, kept.ID)
+	assert.Equal(t, http.StatusOK, s.get("/ocap/data/"+filename+"/manifest.pb", "").Code)
 }
 
 // Uploading a recording removes a stale plain .json file and protobuf directory

@@ -691,8 +691,8 @@ func (w *Worker) completeManifest(op server.Operation, manifest *storage.Manifes
 
 // undeclaredSnapshots reports whether a Protobuf recording has snapshot
 // sidecars on disk that its manifest does not declare. Writers store the
-// sidecars before the manifest, and snapshot_unit_ids is the manifest's last
-// field, packed into one record. A manifest truncated before that field still
+// sidecars before the manifest, and snapshot_unit_ids is a late packed
+// manifest field. A manifest truncated before that field still
 // decodes and passes the header checks but would erase every player's medical
 // figures, so it is treated as a partial copy for a later sweep to retry.
 func (w *Worker) undeclaredSnapshots(filename string, manifest *storage.Manifest) bool {

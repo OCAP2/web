@@ -40,6 +40,7 @@ message Manifest {
   repeated FocusRange focus_ranges = 17;
   bytes metadata_json = 18; // complete shared Mission/World metadata
   repeated uint32 snapshot_unit_ids = 19; // v1-compatible player snapshot sidecars
+  repeated bytes chunk_sha256 = 20; // SHA-256 digest of each chunk in index order
 }
 
 message WorldMeta {
