@@ -584,6 +584,41 @@ func TestReadPlayerPositionSamplesFromProtobufV2(t *testing.T) {
 	assert.False(t, known, "an ID-only disconnect break carries no control evidence")
 }
 
+// TestReadPlayerTelemetryReadsV2ControlWithoutCaptureInterval reads a native
+// recording without a capture interval: movement cannot be timed, but the
+// control its states record still decides event attribution.
+func TestReadPlayerTelemetryReadsV2ControlWithoutCaptureInterval(t *testing.T) {
+	dir := t.TempDir()
+	recordingDir := filepath.Join(dir, "recording")
+	require.NoError(t, os.MkdirAll(filepath.Join(recordingDir, "chunks"), 0o700))
+	data, err := proto.Marshal(&pbv2.Manifest{
+		Version: 2, FrameCount: 2, ChunkSize: 2, ChunkCount: 1,
+		Soldiers: []*pbv2.SoldierDef{{Id: 1, Name: "Walker", IsPlayer: true, StartFrame: 0, EndFrame: 1}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(recordingDir, "manifest.pb"), data, 0o600))
+	data, err = proto.Marshal(&pbv2.Chunk{Index: 0, StartFrame: 0, FrameCount: 2, Frames: []*pbv2.Frame{
+		{FrameNum: 0, Soldiers: []*pbv2.SoldierState{{Id: 1, IsPlayer: true, Position: &pbv2.Position3D{}}}},
+		{FrameNum: 1, Soldiers: []*pbv2.SoldierState{{Id: 1, Position: &pbv2.Position3D{X: 1}}}},
+	}})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(recordingDir, "chunks", "0000.pb"), data, 0o600))
+	engine := NewProtobufEngine(dir)
+	manifest, err := engine.GetManifest(t.Context(), "recording")
+	require.NoError(t, err)
+
+	telemetry, err := engine.ReadPlayerTelemetry(t.Context(), "recording", manifest, map[uint32]string{1: "player"})
+
+	require.NoError(t, err)
+	assert.Empty(t, telemetry.Movement, "movement needs a capture interval")
+	controlled, known := telemetry.Control.At(1, 0)
+	assert.True(t, controlled)
+	assert.True(t, known)
+	controlled, known = telemetry.Control.At(1, 1)
+	assert.False(t, controlled)
+	assert.True(t, known, "an AI state is known control even without timing")
+}
+
 func TestReadPlayerPositionSamplesOmitsIncompleteChunkData(t *testing.T) {
 	manifest := &Manifest{Version: 1, EndFrame: 10, ChunkSize: 5, ChunkCount: 2, CaptureDelayMs: 1000,
 		Entities: []EntityDef{{ID: 1, Type: "unit", IsPlayer: true, EndFrame: 10}}}
@@ -968,19 +1003,26 @@ func TestJSONTelemetryStartsANewStintAfterADisconnectedRow(t *testing.T) {
 	assert.Equal(t, PlayerPositionStatistics{
 		HasPlayerControlStates: true, PlayTimeSeconds: 10, HasDistance: true, DistanceTraveledMeters: 2,
 	}, telemetry.Movement["name:reconnector"])
-	assert.Equal(t, PlayerControl{1: {{Start: 0, End: 0}, {Start: 2, End: 4}}}, telemetry.Control)
+	assert.Equal(t, PlayerControl{1: {{Start: 0, End: 0, Player: true}, {Start: 2, End: 4, Player: true}}}, telemetry.Control)
 }
 
 func TestPlayerControlRanges(t *testing.T) {
 	control := make(PlayerControl)
 	for _, frame := range []uint32{3, 4, 4, 5, 9, 10} {
-		control.add(7, frame)
+		control.add(7, frame, true)
 	}
-	assert.Equal(t, PlayerControl{7: {{Start: 3, End: 5}, {Start: 9, End: 10}}}, control)
-	for frame, want := range map[uint32]bool{2: false, 3: true, 5: true, 6: false, 9: true, 10: true, 11: false} {
+	control.add(7, 11, false)
+	control.add(7, 12, false)
+	assert.Equal(t, PlayerControl{7: {{Start: 3, End: 5, Player: true}, {Start: 9, End: 10, Player: true}, {Start: 11, End: 12}}}, control)
+	for frame, want := range map[uint32]bool{3: true, 5: true, 9: true, 10: true, 11: false, 12: false} {
 		controlled, known := control.At(7, frame)
-		assert.True(t, known)
+		assert.True(t, known, "frame %d", frame)
 		assert.Equal(t, want, controlled, "frame %d", frame)
+	}
+	for _, frame := range []uint32{2, 6, 13} {
+		controlled, known := control.At(7, frame)
+		assert.False(t, controlled)
+		assert.False(t, known, "frame %d carried no control flag", frame)
 	}
 	controlled, known := control.At(8, 3)
 	assert.False(t, controlled)

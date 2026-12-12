@@ -1315,7 +1315,9 @@ func TestPlayerIndexKeepsConvertedIndexWhileManifestIsEmpty(t *testing.T) {
 	jsonPath := filepath.Join(dir, "converted.json.gz")
 	require.NoError(t, worker.engine.Convert(ctx, jsonPath, filepath.Join(dir, "converted")))
 	require.NoError(t, os.Remove(jsonPath))
-	op := server.Operation{Filename: "converted", WorldName: "altis", MissionName: "Converted",
+	// The upload form's map was left blank, so the row's world is not the
+	// recording's.
+	op := server.Operation{Filename: "converted", WorldName: "unknown", MissionName: "Converted",
 		StorageFormat: "protobuf", ConversionStatus: server.ConversionStatusCompleted}
 	require.NoError(t, repo.Store(ctx, &op))
 
@@ -1634,6 +1636,8 @@ func TestPlayerIndexDistinguishesAIOnlyFromUnrecordedControl(t *testing.T) {
 		{name: "legacy without flags", position: `[[0,0],0,1]`, kills: 1, seconds: 1, olderSeconds: 1},
 		// The explicit AI row stays AI beside a row without the flag.
 		{name: "AI row beside a legacy row", position: `[[0,0],0,1,0,"Walker",0],[[0,0],0,1]`, kills: 0, seconds: 0, olderSeconds: 2},
+		// A row without the flag keeps the fallback credit beside an AI row.
+		{name: "legacy row beside an AI row", position: `[[0,0],0,1],[[0,0],0,1,0,"Walker",0]`, kills: 1, seconds: 0, olderSeconds: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -1677,6 +1681,36 @@ func TestPlayerIndexDistinguishesAIOnlyFromUnrecordedControl(t *testing.T) {
 			t.Run("older conversion", func(t *testing.T) { assertSlot(t, 1, tc.olderSeconds) })
 		})
 	}
+}
+
+// TestPlayerIndexReadsControlWithoutCaptureInterval keeps an AI-controlled
+// kill from the player when the recording has no capture interval for
+// movement, in the JSON and in a conversion of it alone.
+func TestPlayerIndexReadsControlWithoutCaptureInterval(t *testing.T) {
+	dir := t.TempDir()
+	const filename = "no-interval"
+	writeRecording(t, dir, filename, `{
+		"worldName":"altis","missionName":"Slot control","endFrame":1,
+		"entities":[{"id":1,"type":"unit","name":"Walker","side":"WEST","isPlayer":1,
+			"positions":[[[0,0],0,1,0,"Walker",0],[[0,0],0,1,0,"Walker",1]]}, {"id":2,"type":"unit","name":"Target","side":"EAST"}],
+		"events":[[0,"killed",2,[1,"rifle"],50]]
+	}`)
+	assertKills := func(t *testing.T) {
+		t.Helper()
+		repo := newMockRepo()
+		require.NoError(t, NewWorker(repo, Config{DataDir: dir}).IndexPlayersFor(t.Context(), server.Operation{ID: 1, Filename: filename}))
+		require.Len(t, repo.players[1], 1)
+		assert.Zero(t, repo.players[1][0].Kills)
+	}
+	assertKills(t)
+
+	jsonPath := filepath.Join(dir, filename+".json.gz")
+	require.NoError(t, storage.NewProtobufEngine(dir).Convert(t.Context(), jsonPath, filepath.Join(dir, filename)))
+	require.NoError(t, os.Remove(jsonPath))
+	manifest, err := storage.NewProtobufEngine(dir).GetManifest(t.Context(), filename)
+	require.NoError(t, err)
+	require.Zero(t, manifest.CaptureDelayMs)
+	t.Run("converted only", assertKills)
 }
 
 func TestPlayerIndexUsesLegacyEntityBoundsForSlotTime(t *testing.T) {

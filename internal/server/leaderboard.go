@@ -91,7 +91,7 @@ func (h *Handler) GetPlayerLeaderboard(c fuego.Context[any, PlayerLeaderboardPar
 	filter, args := leaderboardRecordingsFilter(c.QueryParamArr("tag"))
 	countArgs := append([]any{CurrentPlayerIndexRevision}, args...)
 	if err := tx.QueryRowContext(ctx, `
-		SELECT COUNT(*), COUNT(CASE WHEN o.player_index_revision = ? THEN 1 END)
+		SELECT COUNT(*), COUNT(CASE WHEN o.player_index_revision = ? AND o.player_index_incomplete = 0 THEN 1 END)
 		FROM operations o WHERE `+filter, countArgs...).Scan(&page.Recordings, &page.IndexedRecordings); err != nil {
 		return nil, err
 	}

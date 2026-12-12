@@ -699,8 +699,11 @@ func (w *Worker) undeclaredSnapshots(filename string, manifest *storage.Manifest
 // validManifest checks that the header has its identifying metadata, then
 // checks immutable world, chunk layout, and nonzero totals saved when the
 // recording was finalized or converted. Mission names can be edited by an admin.
+// Only a native producer saves the recording's world: an upload stores its
+// form's map, which is "unknown" when left blank, so a converted manifest's
+// world is not compared.
 func validManifest(op server.Operation, manifest *storage.Manifest) bool {
-	if op.WorldName != "" && !strings.EqualFold(manifest.WorldName, op.WorldName) {
+	if manifest.Version >= 2 && op.WorldName != "" && !strings.EqualFold(manifest.WorldName, op.WorldName) {
 		return false
 	}
 	if op.ChunkCount > 0 && int(manifest.ChunkCount) != op.ChunkCount {

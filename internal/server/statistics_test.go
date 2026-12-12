@@ -312,7 +312,7 @@ func TestArchiveStatisticsReturnsScanAndIterationErrors(t *testing.T) {
 			storePlayerOp(t, repo, "second", "Second", "Altis", "2026-02-02")
 			installStatisticsReadFailure(t, repo, test.read, `CREATE TEMP VIEW operations AS
 				SELECT id, world_name, date, mission_duration, mission_author,
-					statistics_json, stats_read(id) AS player_index_revision, conversion_status
+					statistics_json, stats_read(id) AS player_index_revision, 0 AS player_index_incomplete, conversion_status
 				FROM main.operations`)
 			archive, err := repo.ArchiveStatistics(t.Context())
 			require.ErrorContains(t, err, test.wantErr)

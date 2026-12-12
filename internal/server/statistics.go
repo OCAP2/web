@@ -136,7 +136,8 @@ func (r *RepoOperation) ArchiveStatistics(ctx context.Context) (*ArchiveStatisti
 	shotOps := map[int64]struct{}{}
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, world_name, date, mission_duration, mission_author, statistics_json, player_index_revision
+		SELECT id, world_name, date, mission_duration, mission_author, statistics_json,
+		       CASE WHEN player_index_incomplete = 0 THEN player_index_revision ELSE 0 END
 		FROM operations WHERE conversion_status = ? ORDER BY id`, ConversionStatusCompleted)
 	if err != nil {
 		return nil, err
@@ -245,7 +246,7 @@ func (r *RepoOperation) MissionStatistics(ctx context.Context, id int64) (*Missi
 	var revision int
 	err = tx.QueryRowContext(ctx, `
 		SELECT id, mission_name, world_name, date, tag, filename, mission_author, mission_duration,
-		       statistics_json, conversion_status, player_index_revision
+		       statistics_json, conversion_status, CASE WHEN player_index_incomplete = 0 THEN player_index_revision ELSE 0 END
 		FROM operations WHERE id = ?`, id).Scan(
 		&result.OperationID, &result.MissionName, &result.WorldName, &result.Date, &result.Tag, &result.Filename,
 		&result.Author, &result.MissionDuration, &statistics, &status, &revision)

@@ -4,7 +4,7 @@ import { Router, Route, useLocation } from "@solidjs/router";
 import { I18nProvider } from "../../../hooks/useLocale";
 import { CustomizeProvider } from "../../../hooks/useCustomize";
 import { AuthProvider } from "../../../hooks/useAuth";
-import { setAuthToken } from "../../../data/apiClient";
+import { getAuthToken, setAuthToken } from "../../../data/apiClient";
 import { RecordingSelector } from "..";
 import { DashboardLayout } from "../DashboardLayout";
 import { StatisticsPage } from "../../statistics";
@@ -1824,8 +1824,9 @@ describe("DashboardLayout (sign-out)", () => {
     setAuthToken(null);
   });
 
-  // The requests sent after signing out answer with what the test gives.
-  async function signOutWhile(afterSignOut: () => Promise<Response>) {
+  // The sign-out request and the requests sent after it answer with what the
+  // test gives.
+  async function signOutWhile(afterSignOut: () => Promise<Response>, logout = () => Promise.resolve(jsonResponse({}))) {
     setAuthToken("valid-token");
     let signedOut = false;
     const signedIn = fakeServer(privateRecordings);
@@ -1836,7 +1837,7 @@ describe("DashboardLayout (sign-out)", () => {
         }
         if (url.pathname === "/api/v1/auth/logout") {
           signedOut = true;
-          return Promise.resolve(jsonResponse({}));
+          return logout();
         }
         if (signedOut && url.pathname !== "/api/v1/customize") return afterSignOut();
         if (url.pathname === "/api/v1/statistics") return Promise.resolve(jsonResponse(privateArchive));
@@ -1864,6 +1865,12 @@ describe("DashboardLayout (sign-out)", () => {
   it("drops the loaded report while its refresh is still pending", async () => {
     await signOutWhile(() => new Promise<Response>(() => undefined));
     expect(screen.getByText("Loading statistics…")).toBeDefined();
+  });
+
+  it("drops the loaded report and the token while the sign-out request is stalled", async () => {
+    const stalled = () => new Promise<Response>(() => undefined);
+    await signOutWhile(stalled, stalled);
+    expect(getAuthToken()).toBeNull();
   });
 
   it("drops the loaded report when its refresh fails", async () => {

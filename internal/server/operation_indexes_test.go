@@ -44,7 +44,7 @@ func TestMigrationV16OperationsIndexes(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, repo.Close()) })
 	require.NoError(t, repo.db.QueryRow("SELECT MAX(db) FROM version").Scan(&count))
-	require.Equal(t, 22, count)
+	require.Equal(t, 23, count)
 	_, err = repo.db.Exec("ANALYZE")
 	require.NoError(t, err)
 

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"math"
 	"slices"
 	"strings"
 )
@@ -295,21 +296,32 @@ func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, m
 			storedMedical[key] = medical
 		}
 	}
-
-	revision := CurrentPlayerIndexRevision
-	duration := options.MissionDuration
-	if options.Incomplete || fallback {
-		// Commit the usable data, but index again once the rest is readable.
-		revision--
+	players = withMedical(players, storedMedical)
+	// Read with the same rules from the same copy, an index measures less than
+	// the stored one only if the copy is partial now: a Protobuf file cut at a
+	// field boundary still decodes. Keep the stored index until the whole copy
+	// can be read. A newer revision may change what is measured.
+	if storedRevision == CurrentPlayerIndexRevision && options.Source == storedSource {
+		lost, err := measuresDecreased(ctx, tx, id, statistics, players)
+		if err != nil {
+			return err
+		}
+		if lost {
+			return keepPlayerIndex(ctx, tx, id)
+		}
 	}
+
+	// Commit the usable data, but index again once the rest is readable.
+	incomplete := options.Incomplete || fallback
+	duration := options.MissionDuration
 	if fallback {
 		duration = 0
 	}
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE operations SET player_index_revision = ?, player_index_source = ?, mission_author_key = ?, mission_author = ?, statistics_json = ?,
+		`UPDATE operations SET player_index_revision = ?, player_index_incomplete = ?, player_index_source = ?, mission_author_key = ?, mission_author = ?, statistics_json = ?,
 		 mission_duration = CASE WHEN ? > 0 AND `+finiteDurationSQL+` <= 0 THEN ? ELSE mission_duration END
 		 WHERE id = ?`,
-		revision, options.Source, NameKey(missionAuthor), missionAuthor, string(statsJSON), duration, duration, id,
+		CurrentPlayerIndexRevision, incomplete, options.Source, NameKey(missionAuthor), missionAuthor, string(statsJSON), duration, duration, id,
 	); err != nil {
 		return err
 	}
@@ -321,9 +333,6 @@ func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, m
 		var medical PlayerMedical
 		if p.Medical != nil {
 			medical = *p.Medical
-		}
-		if stored, ok := storedMedical[key]; ok {
-			medical = stored
 		}
 		var combat *string
 		if p.Combat != nil || p.Participation != nil {
@@ -391,8 +400,8 @@ func markPlayerIndexIncomplete(ctx context.Context, db interface {
 }, id int64) error {
 	var live int64
 	err := db.QueryRowContext(ctx, `UPDATE operations
-		SET player_index_revision = MIN(player_index_revision, ?)
-		WHERE id = ? RETURNING id`, CurrentPlayerIndexRevision-1, id).Scan(&live)
+		SET player_index_incomplete = 1
+		WHERE id = ? RETURNING id`, id).Scan(&live)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -429,6 +438,73 @@ func storedPlayerCounts(ctx context.Context, tx *sql.Tx, id int64) ([10]int, err
 	return stored, err
 }
 
+// withMedical returns players with the medical figures given for some of them.
+func withMedical(players []OperationPlayer, medical map[string]PlayerMedical) []OperationPlayer {
+	if len(medical) == 0 {
+		return players
+	}
+	players = slices.Clone(players)
+	for i := range players {
+		if figures, ok := medical[PlayerKey(players[i].UID, players[i].Name)]; ok {
+			players[i].Medical = &figures
+		}
+	}
+	return players
+}
+
+// measuresDecreased reports whether a new index measures less than the stored
+// one: fewer players, kills, deaths, medical observations, shots or hits, less
+// play time or distance, or fewer weapon events or assets.
+func measuresDecreased(ctx context.Context, tx *sql.Tx, id int64, statistics IndexedMissionStatistics, players []OperationPlayer) (bool, error) {
+	counts, err := storedPlayerCounts(ctx, tx, id)
+	if err != nil {
+		return false, err
+	}
+	if playerCountsDecreased(counts, playerCounts(players)) {
+		return true, nil
+	}
+	var stored [5]float64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT
+			(SELECT COALESCE(SUM(json_extract(combat_json, '$.participation.playTimeSeconds')), 0) FROM operation_players WHERE operation_id = o.id),
+			(SELECT COALESCE(SUM(json_extract(combat_json, '$.participation.distanceTraveledMeters')), 0) FROM operation_players WHERE operation_id = o.id),
+			(SELECT COALESCE(SUM(json_extract(value, '$.hits')), 0) FROM json_each(o.statistics_json, '$.weapons')),
+			(SELECT COALESCE(SUM(json_extract(value, '$.kills')), 0) FROM json_each(o.statistics_json, '$.weapons')),
+			(SELECT COALESCE(SUM(json_extract(value, '$.count')), 0) FROM json_each(o.statistics_json, '$.assets'))
+		FROM operations o WHERE o.id = ?`, id,
+	).Scan(&stored[0], &stored[1], &stored[2], &stored[3], &stored[4]); err != nil {
+		return false, err
+	}
+	var current [5]float64
+	for _, player := range players {
+		if player.Participation != nil {
+			current[0] += ptrValue(player.Participation.PlayTimeSeconds)
+			current[1] += ptrValue(player.Participation.DistanceTraveledMeters)
+		}
+	}
+	for _, weapon := range statistics.Weapons {
+		current[2] += float64(weapon.Hits)
+		current[3] += float64(weapon.Kills)
+	}
+	for _, asset := range statistics.Assets {
+		current[4] += float64(asset.Count)
+	}
+	for i, total := range stored {
+		// Sums of the same samples can differ in their last bits.
+		if current[i] < total-1e-9*math.Max(1, total) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func ptrValue(value *float64) float64 {
+	if value == nil {
+		return 0
+	}
+	return *value
+}
+
 func playerCountsDecreased(stored, current [10]int) bool {
 	for i, count := range current {
 		if count < stored[i] {
@@ -461,12 +537,13 @@ func playerCounts(players []OperationPlayer) [10]int {
 }
 
 // SelectPlayerIndexBackfill returns completed operations whose players were
-// never indexed, or were indexed by an older revision.
+// never indexed, were indexed by an older revision, or were indexed from a
+// copy with parts missing.
 func (r *RepoOperation) SelectPlayerIndexBackfill(ctx context.Context) ([]Operation, error) {
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT `+operationColumns+`
 		 FROM operations
-		 WHERE conversion_status = 'completed' AND player_index_revision < ?
+		 WHERE conversion_status = 'completed' AND (player_index_revision < ? OR player_index_incomplete != 0)
 		 ORDER BY id ASC`, CurrentPlayerIndexRevision)
 	if err != nil {
 		return nil, err

@@ -256,6 +256,23 @@ describe("useAuth", () => {
     expect(mockLogout).toHaveBeenCalledOnce();
   });
 
+  it("logout clears the session without waiting for the server", async () => {
+    setAuthToken("stored-jwt");
+    mockGetMe.mockResolvedValue({ authenticated: true, role: "viewer", steamId: "76561198012345678" });
+    mockLogout.mockReturnValue(new Promise(() => {}));
+
+    let authRef!: Auth;
+    const { findByText } = renderAuth((a) => { authRef = a; });
+    await findByText("true");
+    const version = authRef.sessionVersion();
+
+    void authRef.logout();
+    expect(authRef.authenticated()).toBe(false);
+    expect(authRef.role()).toBeNull();
+    expect(authRef.steamId()).toBeNull();
+    expect(authRef.sessionVersion()).toBe(version + 1);
+  });
+
   it("exposes role and isAdmin from getMe", async () => {
     setAuthToken("stored-jwt");
     mockGetMe.mockResolvedValue({

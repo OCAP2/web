@@ -343,11 +343,11 @@ func (s *Session) HandleSoldierState(state core.SoldierState) {
 		rec = &soldierRecord{Soldier: core.Soldier{ID: state.SoldierID, JoinFrame: state.CaptureFrame}}
 		s.soldiers[state.SoldierID] = rec
 	}
+	rec.States = append(rec.States, state)
+	s.reconcileDisconnectBreaks(rec, state.SoldierID, state.CaptureFrame)
 	if rec.deleted && state.CaptureFrame > rec.Soldier.DeleteFrame {
 		s.clearSoldierDeletion(rec)
 	}
-	rec.States = append(rec.States, state)
-	s.reconcileDisconnectBreaks(rec, state.SoldierID, state.CaptureFrame)
 	if rec.Soldier.Side == "" {
 		rec.Soldier.Side = state.Side
 	}
@@ -383,7 +383,10 @@ func (s *Session) deleteSoldier(rec *soldierRecord, id uint16, frame core.Frame)
 			resumeFound = true
 		}
 	}
-	if !resumeFound && (!rec.deleted || frame > rec.Soldier.DeleteFrame) {
+	// Until a state resumes the soldier, the gap opens at the earliest
+	// deletion: a same-ID add without states and a later deletion leave the
+	// soldier disconnected since then.
+	if !resumeFound && (!rec.deleted || frame < rec.Soldier.DeleteFrame) {
 		rec.Soldier.DeleteFrame = frame
 		rec.deleted = true
 	}
@@ -421,10 +424,17 @@ func (s *Session) addDisconnectBreakOnce(rec *soldierRecord, id uint16, deleteFr
 }
 
 // clearSoldierDeletion ends a disconnected gap when the same soldier ID resumes
-// after an earlier deletion.
+// after an earlier deletion. A deletion captured after the resuming state but
+// buffered before it is still pending, and ends the soldier again.
 func (s *Session) clearSoldierDeletion(rec *soldierRecord) {
 	rec.deleted = false
 	rec.Soldier.DeleteFrame = 0
+	for frame := range rec.pendingDeletes {
+		if !rec.deleted || frame < rec.Soldier.DeleteFrame {
+			rec.Soldier.DeleteFrame = frame
+			rec.deleted = true
+		}
+	}
 }
 
 // addDisconnectBreak writes a position-less break state at deleteFrame+1 so

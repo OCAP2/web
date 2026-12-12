@@ -642,15 +642,22 @@ export class ApiClient {
     }
   }
 
+  /**
+   * Discards the stored token at once, then tells the server. The server does
+   * not revoke tokens, so a stalled or failed request must not keep the
+   * session in this browser.
+   */
   async logout(): Promise<void> {
+    const headers = authHeaders();
+    setAuthToken(null);
     try {
       await this.request(`${this.baseUrl}/api/v1/auth/logout`, {
         method: "POST",
+        headers,
       });
     } catch {
       // logout is fire-and-forget
     }
-    setAuthToken(null);
   }
 
   // ─── Admin recording methods ───

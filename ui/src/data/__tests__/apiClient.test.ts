@@ -768,6 +768,19 @@ describe("ApiClient", () => {
       });
       expect(getAuthToken()).toBeNull();
     });
+
+    it("clears the token before the request settles", async () => {
+      setAuthToken("my-jwt");
+      vi.stubGlobal("fetch", vi.fn().mockReturnValue(new Promise(() => {})));
+
+      void new ApiClient("/aar/").logout();
+
+      expect(getAuthToken()).toBeNull();
+      expect(fetch).toHaveBeenCalledWith("/aar/api/v1/auth/logout", {
+        method: "POST",
+        headers: { Authorization: "Bearer my-jwt" },
+      });
+    });
   });
 
   // ─── editRecording ───

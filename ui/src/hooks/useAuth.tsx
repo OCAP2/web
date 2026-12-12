@@ -138,18 +138,19 @@ export function AuthProvider(props: { children: JSX.Element }): JSX.Element {
   };
 
   const logout = async (): Promise<void> => {
-    try {
-      await api.logout();
-    } finally {
-      batch(() => {
-        setAuthenticated(false);
-        setRole(null);
-        setSteamId(null);
-        setSteamName(null);
-        setSteamAvatar(null);
-        setSessionVersion((current) => current + 1);
-      });
-    }
+    // api.logout discards the token before its request starts. Clear the
+    // session here as well without waiting for the server, so a stalled
+    // request cannot leave private pages on screen.
+    const request = api.logout();
+    batch(() => {
+      setAuthenticated(false);
+      setRole(null);
+      setSteamId(null);
+      setSteamName(null);
+      setSteamAvatar(null);
+      setSessionVersion((current) => current + 1);
+    });
+    await request;
   };
 
   return (

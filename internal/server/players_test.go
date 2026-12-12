@@ -189,6 +189,8 @@ func TestPlayerIndexSearchAndProfile(t *testing.T) {
 	})
 
 	t.Run("replacing drops the old rows", func(t *testing.T) {
+		// A newer revision can measure less than an older one.
+		mustExec(t, repo.db, `UPDATE operations SET player_index_revision = 1 WHERE id = `+itoa(third))
 		require.NoError(t, repo.ReplaceOperationPlayers(ctx, third, "", PlayerIndexOptions{}, IndexedMissionStatistics{}, nil))
 		profile, err := repo.GetPlayerProfile(ctx, "", "nosey")
 		require.NoError(t, err)
@@ -1003,9 +1005,9 @@ func TestReplaceOperationPlayersKeepsIndexFromBetterSource(t *testing.T) {
 			}
 			require.ErrorIs(t, repo.ReplaceOperationPlayers(ctx, id, "Maker", tt.options, IndexedMissionStatistics{}, players), ErrPlayerIndexKept)
 			revision, source, mission := stored(t, repo, id)
-			assert.Equal(t, CurrentPlayerIndexRevision-1, revision, "the recording is indexed again")
+			assert.Equal(t, CurrentPlayerIndexRevision, revision, "the rules of the stored index")
 			assert.Equal(t, PlayerIndexSourceGzipJSON, source)
-			assert.False(t, mission.IndexReady)
+			assert.False(t, mission.IndexReady, "the recording is indexed again")
 			assert.Equal(t, "Maker", mission.Author)
 			require.Len(t, mission.Players, 1)
 			assert.Equal(t, uid, mission.Players[0].UID)
@@ -1025,14 +1027,15 @@ func TestReplaceOperationPlayersKeepsIndexFromBetterSource(t *testing.T) {
 		ctx := t.Context()
 		id := storePlayerOp(t, repo, "op", "Op", "altis", "2026-01-01")
 		require.NoError(t, repo.ReplaceOperationPlayers(ctx, id, "Maker", PlayerIndexOptions{Source: PlayerIndexSourceGzipJSON}, IndexedMissionStatistics{}, verified))
-		require.NoError(t, repo.ReplaceOperationPlayers(ctx, id, "Maker", PlayerIndexOptions{Source: PlayerIndexSourceGzipJSON}, IndexedMissionStatistics{}, lower))
+		require.NoError(t, repo.ReplaceOperationPlayers(ctx, id, "Maker", PlayerIndexOptions{Source: PlayerIndexSourceGzipJSON}, IndexedMissionStatistics{}, verified))
 		_, _, mission := stored(t, repo, id)
-		assert.Zero(t, mission.Players[0].Kills, "the same copy is the measurement")
-		require.NoError(t, repo.ReplaceOperationPlayers(ctx, id, "", PlayerIndexOptions{Source: PlayerIndexSourceNative}, IndexedMissionStatistics{}, verified))
+		assert.True(t, mission.IndexReady, "the same copy measuring as much")
+		require.NoError(t, repo.ReplaceOperationPlayers(ctx, id, "", PlayerIndexOptions{Source: PlayerIndexSourceNative}, IndexedMissionStatistics{}, lower))
 		revision, source, mission := stored(t, repo, id)
 		assert.Equal(t, CurrentPlayerIndexRevision, revision)
 		assert.Equal(t, PlayerIndexSourceNative, source)
 		assert.True(t, mission.IndexReady)
+		assert.Zero(t, mission.Players[0].Kills, "a better copy is the measurement")
 		assert.Empty(t, mission.Author, "a better copy is not checked against the attribution of a worse one")
 	})
 
@@ -1042,7 +1045,8 @@ func TestReplaceOperationPlayersKeepsIndexFromBetterSource(t *testing.T) {
 		id := storePlayerOp(t, repo, "op", "Op", "altis", "2026-01-01")
 		require.NoError(t, repo.ReplaceOperationPlayers(ctx, id, "", PlayerIndexOptions{Source: PlayerIndexSourceGzipJSON, Fallback: true}, IndexedMissionStatistics{}, lower))
 		revision, source, mission := stored(t, repo, id)
-		assert.Equal(t, CurrentPlayerIndexRevision-1, revision, "it is indexed again from the better copy")
+		assert.Equal(t, CurrentPlayerIndexRevision, revision)
+		assert.False(t, mission.IndexReady, "it is indexed again from the better copy")
 		assert.Equal(t, PlayerIndexSourceGzipJSON, source)
 		require.Len(t, mission.Players, 1)
 
@@ -1076,8 +1080,8 @@ func TestReplaceOperationPlayersKeepsIndexFromBetterSource(t *testing.T) {
 		ctx := t.Context()
 		id := storePlayerOp(t, repo, "op", "Op", "altis", "2026-01-01")
 		require.NoError(t, repo.ReplaceOperationPlayers(ctx, id, "Maker", PlayerIndexOptions{Source: PlayerIndexSourceNative}, IndexedMissionStatistics{}, verified))
-		mustExec(t, repo.db, `CREATE TRIGGER fail BEFORE UPDATE OF player_index_revision ON operations
-			WHEN NEW.player_index_revision < OLD.player_index_revision
+		mustExec(t, repo.db, `CREATE TRIGGER fail BEFORE UPDATE OF player_index_incomplete ON operations
+			WHEN NEW.player_index_incomplete != OLD.player_index_incomplete
 			BEGIN SELECT RAISE(ABORT, 'mark failed'); END`)
 		err := repo.ReplaceOperationPlayers(ctx, id, "Maker", PlayerIndexOptions{Source: PlayerIndexSourceGzipJSON, Fallback: true}, IndexedMissionStatistics{}, lower)
 		require.ErrorContains(t, err, "mark failed")
@@ -1086,6 +1090,106 @@ func TestReplaceOperationPlayersKeepsIndexFromBetterSource(t *testing.T) {
 		assert.Equal(t, CurrentPlayerIndexRevision, revision)
 		assert.Equal(t, 1, mission.Players[0].Kills)
 	})
+}
+
+// A Protobuf copy cut at a field boundary still decodes. Read with the same
+// rules from the same copy, an index that measures less is from such a copy:
+// the stored index stays, and the recording is indexed again.
+func TestReplaceOperationPlayersKeepsMeasurementsAPartialCopyLoses(t *testing.T) {
+	full := func() ([]OperationPlayer, IndexedMissionStatistics) {
+		playTime, distance := 6.0, 10.0
+		return []OperationPlayer{{
+			Name: "Walker", Kills: 1, Medical: &PlayerMedical{Samples: 2, Incapacitations: 1},
+			Participation: &PlayerParticipation{PlayTimeSeconds: &playTime, DistanceTraveledMeters: &distance},
+		}}, IndexedMissionStatistics{
+			Weapons: []IndexedWeapon{{Name: "Rifle", Hits: 2, Kills: 1}},
+			Assets:  []StatisticsAsset{{Name: "Car", Count: 1}},
+		}
+	}
+	options := PlayerIndexOptions{Source: PlayerIndexSourceNative}
+	index := func(t *testing.T) (*RepoOperation, int64) {
+		t.Helper()
+		repo := newPlayersRepo(t)
+		id := storePlayerOp(t, repo, "op", "Op", "altis", "2026-01-01")
+		players, stats := full()
+		require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "Maker", options, stats, players))
+		return repo, id
+	}
+
+	for name, lose := range map[string]func([]OperationPlayer, *IndexedMissionStatistics){
+		"a kill":            func(p []OperationPlayer, _ *IndexedMissionStatistics) { p[0].Kills = 0 },
+		"a medical sample":  func(p []OperationPlayer, _ *IndexedMissionStatistics) { p[0].Medical = &PlayerMedical{Samples: 1} },
+		"play time":         func(p []OperationPlayer, _ *IndexedMissionStatistics) { p[0].Participation.PlayTimeSeconds = nil },
+		"distance":          func(p []OperationPlayer, _ *IndexedMissionStatistics) { *p[0].Participation.DistanceTraveledMeters = 0 },
+		"a weapon hit":      func(_ []OperationPlayer, s *IndexedMissionStatistics) { s.Weapons[0].Hits = 1 },
+		"a weapon kill":     func(_ []OperationPlayer, s *IndexedMissionStatistics) { s.Weapons[0].Kills = 0 },
+		"a destroyed asset": func(_ []OperationPlayer, s *IndexedMissionStatistics) { s.Assets = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			repo, id := index(t)
+			before, err := repo.MissionStatistics(t.Context(), id)
+			require.NoError(t, err)
+			players, stats := full()
+			lose(players, &stats)
+			require.ErrorIs(t, repo.ReplaceOperationPlayers(t.Context(), id, "Maker", options, stats, players), ErrPlayerIndexKept)
+			after, err := repo.MissionStatistics(t.Context(), id)
+			require.NoError(t, err)
+			assert.False(t, after.IndexReady)
+			after.IndexReady = true
+			assert.Equal(t, before, after, "the stored index stays")
+
+			players, stats = full()
+			require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "Maker", options, stats, players))
+			after, err = repo.MissionStatistics(t.Context(), id)
+			require.NoError(t, err)
+			assert.Equal(t, before, after, "the whole copy is indexed again")
+		})
+	}
+
+	t.Run("a newer revision can measure less", func(t *testing.T) {
+		repo, id := index(t)
+		mustExec(t, repo.db, `UPDATE operations SET player_index_revision = 1 WHERE id = `+itoa(id))
+		players, stats := full()
+		players[0].Kills = 0
+		require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "Maker", options, stats, players))
+		mission, err := repo.MissionStatistics(t.Context(), id)
+		require.NoError(t, err)
+		assert.True(t, mission.IndexReady)
+		assert.Zero(t, mission.Players[0].Kills)
+	})
+
+	t.Run("a preserved medical figure is not a loss", func(t *testing.T) {
+		repo, id := index(t)
+		players, stats := full()
+		players[0].Medical = nil
+		require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "Maker", PlayerIndexOptions{
+			Source: PlayerIndexSourceNative, Incomplete: true, PreserveMedicalPlayers: map[string]struct{}{"name:walker": {}},
+		}, stats, players))
+		mission, err := repo.MissionStatistics(t.Context(), id)
+		require.NoError(t, err)
+		assert.Equal(t, &PlayerMedical{Samples: 2, Incapacitations: 1}, mission.Players[0].Medical)
+	})
+
+	t.Run("sums that differ in their last bits are not a loss", func(t *testing.T) {
+		repo, id := index(t)
+		players, stats := full()
+		*players[0].Participation.DistanceTraveledMeters = math.Nextafter(10, 0)
+		require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "Maker", options, stats, players))
+	})
+
+	for name, break_ := range map[string]string{
+		"player counts": `ALTER TABLE operation_players DROP COLUMN combat_json`,
+		"stored totals": `UPDATE operations SET statistics_json = 'not json'`,
+	} {
+		t.Run("reading "+name+" fails", func(t *testing.T) {
+			repo, id := index(t)
+			mustExec(t, repo.db, break_)
+			players, stats := full()
+			err := repo.ReplaceOperationPlayers(t.Context(), id, "Maker", options, stats, players)
+			require.Error(t, err)
+			assert.NotErrorIs(t, err, ErrPlayerIndexKept)
+		})
+	}
 }
 
 func TestReplaceOperationPlayersRejectsNonFiniteMetricsAtomically(t *testing.T) {
@@ -1101,6 +1205,8 @@ func TestReplaceOperationPlayersRejectsNonFiniteMetricsAtomically(t *testing.T) 
 		},
 		{
 			name: "player participation",
+			// The original weapon totals, so the replacement measures no less.
+			stats: IndexedMissionStatistics{Weapons: []IndexedWeapon{{Name: "Original weapon", Hits: 3}}},
 			players: []OperationPlayer{
 				{Name: "First replacement"},
 				{Name: "Invalid replacement", Participation: &PlayerParticipation{DistanceTraveledMeters: &nonFinite}},
@@ -1331,7 +1437,7 @@ func TestSelectFiltersSortsAndPages(t *testing.T) {
 }
 
 func TestMigrationsSinceV17(t *testing.T) {
-	for _, version := range []string{"17", "18", "19", "20", "21", "22"} {
+	for _, version := range []string{"17", "18", "19", "20", "21", "22", "23"} {
 		t.Run(version, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "operations.db")
 			repo, err := NewRepoOperation(path)
@@ -1349,8 +1455,9 @@ func TestMigrationsSinceV17(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, repo.Close()) })
 			var latest int
 			require.NoError(t, repo.db.QueryRow(`SELECT MAX(db) FROM version`).Scan(&latest))
-			assert.Equal(t, 22, latest)
+			assert.Equal(t, 23, latest)
 			assert.True(t, repo.hasColumn("operations", "player_index_revision"))
+			assert.True(t, repo.hasColumn("operations", "player_index_incomplete"))
 			assert.True(t, repo.hasColumn("operations", "player_index_source"))
 			assert.True(t, repo.hasColumn("operations", "chat_redaction_revision"))
 			assert.True(t, repo.hasColumn("operations", "mission_author_key"))

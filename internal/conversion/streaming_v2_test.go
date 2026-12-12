@@ -1,6 +1,7 @@
 package conversion
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"database/sql"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/OCAP2/extension/v5/pkg/core"
@@ -672,6 +674,67 @@ func TestNativeReconnectGapAgreesAcrossPlaybackV1AndStatistics(t *testing.T) {
 		assert.Equal(t, 12.0, *participation.PlayTimeSeconds, "converted schema-v1 statistics")
 		assert.Equal(t, 5.0, *participation.DistanceTraveledMeters, "converted schema-v1 statistics")
 	})
+
+	// A rapid reconnect and disconnect between samples: the same ID is added
+	// again but sends no state before it is deleted again. The first deletion
+	// still ends the unit.
+	t.Run("repeated delete without a returning state", func(t *testing.T) {
+		ctx := t.Context()
+		dir := t.TempDir()
+		const filename = "reconnect-no-state"
+		const uid = "76561190000000105"
+		output := filepath.Join(dir, filename)
+		flusher, err := ingestion.NewChunkFlusher(output, 10)
+		require.NoError(t, err)
+		session := ingestion.NewSession()
+		session.SetMission(&core.Mission{MissionName: "Reconnect gap", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+		session.SetChunkFlusher(flusher)
+		session.HandleAddSoldier(core.Soldier{ID: 1, UnitName: "Reconnector", Side: "WEST", IsPlayer: true, PlayerUID: uid})
+		for _, frame := range []core.Frame{0, 5} {
+			session.HandleSoldierState(core.SoldierState{
+				CaptureFrame: frame, SoldierID: 1, UnitName: "Reconnector", Side: "WEST", IsPlayer: true,
+				Lifestate: 1, Position: core.Position3D{X: float64(frame)},
+			})
+		}
+		disconnect := func(frame uint32) {
+			payload, err := json.Marshal(map[string]any{"ID": 1, "Frame": frame + 1})
+			require.NoError(t, err)
+			require.NoError(t, session.HandleMessage(streaming.Envelope{Type: streaming.TypeDeleteSoldier, Payload: payload}))
+		}
+		disconnect(5)
+		session.HandleAddSoldier(core.Soldier{ID: 1, JoinFrame: 20, UnitName: "Reconnector", Side: "WEST", IsPlayer: true, PlayerUID: uid})
+		disconnect(25)
+		require.NoError(t, session.WriteJSONGzNamed(dir, filename))
+		require.NoError(t, session.Finalize(output))
+
+		want := map[uint32]bool{0: true, 1: true, 2: true, 3: true, 4: true, 5: true}
+		assert.Equal(t, want, nativePresence(t, output, 1), "native playback")
+		assert.Equal(t, want, v1PresenceAllowEnd(t, readV1Copy(t, filepath.Join(dir, filename+".json.gz")), 1), "v1 copy")
+		exported, err := ingestion.ExportV2AsV1JSON(ctx, output)
+		require.NoError(t, err)
+		exportedJSON, err := json.Marshal(exported)
+		require.NoError(t, err)
+		var download map[string]any
+		require.NoError(t, json.Unmarshal(exportedJSON, &download))
+		assert.Equal(t, want, v1PresenceAllowEnd(t, download, 1), "v1 download")
+
+		repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+		op := &server.Operation{
+			WorldName: "altis", MissionName: "Reconnect gap", Filename: filename, Date: "2026-02-04",
+			StorageFormat: "protobuf", SchemaVersion: uint32(storage.SchemaVersionV2), ConversionStatus: server.ConversionStatusCompleted,
+		}
+		require.NoError(t, repo.Store(ctx, op))
+		require.NoError(t, NewWorker(repo, Config{DataDir: dir}).IndexPlayersFor(ctx, *op))
+		report, err := repo.MissionStatistics(ctx, op.ID)
+		require.NoError(t, err)
+		require.Len(t, report.Players, 1)
+		participation := report.Players[0].Participation
+		require.NotNil(t, participation)
+		require.NotNil(t, participation.PlayTimeSeconds)
+		assert.Equal(t, 6.0, *participation.PlayTimeSeconds, "native statistics")
+	})
 }
 
 // An archived native recording indexed with Steam UIDs keeps that index while
@@ -866,4 +929,149 @@ func TestNativePlayerIndexKeepsTotalsWhileChunkIsUnavailable(t *testing.T) {
 	restored, err := repo.MissionStatistics(ctx, op.ID)
 	require.NoError(t, err)
 	assert.Equal(t, verified, restored)
+}
+
+// A Protobuf file cut at a field boundary still decodes, and a native file
+// has nothing to check it against. A refresh of a recording indexed with the
+// current rules keeps the stored measurements while a file is partial, and
+// leaves the recording to be indexed again once it is whole.
+func TestPlayerIndexKeepsMeasurementsWhileAFileIsPartial(t *testing.T) {
+	indexed := func(t *testing.T, dir string, op *server.Operation) (*server.RepoOperation, *Worker) {
+		t.Helper()
+		repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+		require.NoError(t, repo.Store(t.Context(), op))
+		worker := NewWorker(repo, Config{DataDir: dir})
+		worker.BackfillStats(t.Context())
+		stored, err := repo.GetByID(t.Context(), strconv.FormatInt(op.ID, 10))
+		require.NoError(t, err)
+		*op = *stored
+		return repo, worker
+	}
+	keptWhilePartial := func(t *testing.T, repo *server.RepoOperation, worker *Worker, op server.Operation, path string, partial []byte) *server.MissionStatistics {
+		t.Helper()
+		ctx := t.Context()
+		before, err := repo.MissionStatistics(ctx, op.ID)
+		require.NoError(t, err)
+		require.True(t, before.IndexReady)
+		complete, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.True(t, bytes.HasPrefix(complete, partial), "a cut at a field boundary")
+		require.Less(t, len(partial), len(complete))
+
+		require.NoError(t, os.WriteFile(path, partial, 0o600))
+		require.ErrorIs(t, worker.IndexPlayersFor(ctx, op), server.ErrPlayerIndexKept)
+		after, err := repo.MissionStatistics(ctx, op.ID)
+		require.NoError(t, err)
+		assert.False(t, after.IndexReady, "indexed again once the file is whole")
+		after.IndexReady = true
+		assert.Equal(t, before, after, "the stored measurements stay")
+
+		require.NoError(t, os.WriteFile(path, complete, 0o600))
+		worker.BackfillStats(ctx)
+		after, err = repo.MissionStatistics(ctx, op.ID)
+		require.NoError(t, err)
+		assert.Equal(t, before, after)
+		return before
+	}
+
+	t.Run("converted manifest without its last event", func(t *testing.T) {
+		dir := t.TempDir()
+		const filename = "converted-hit"
+		writeRecording(t, dir, filename, `{"worldName":"altis","missionName":"Hit","captureDelay":1,"endFrame":1,
+			"entities":[
+			{"id":1,"type":"unit","name":"Walker","side":"WEST","isPlayer":1,"positions":[[[0,0],0,1,0,"Walker",1],[[0,0],0,1,0,"Walker",1]]},
+			{"id":2,"type":"unit","name":"Target","side":"EAST","isPlayer":0,"positions":[[[9,0],0,1,0,"Target",0],[[9,0],0,1,0,"Target",0]]}],
+			"events":[[1,"hit",2,[1,"Rifle"],9]]}`)
+		jsonPath := filepath.Join(dir, filename+".json.gz")
+		require.NoError(t, storage.NewProtobufEngine(dir).Convert(t.Context(), jsonPath, filepath.Join(dir, filename)))
+		require.NoError(t, os.Remove(jsonPath))
+		op := &server.Operation{Filename: filename, WorldName: "altis", MissionName: "Hit",
+			StorageFormat: "protobuf", SchemaVersion: 1, ConversionStatus: server.ConversionStatusCompleted}
+		repo, worker := indexed(t, dir, op)
+
+		manifestPath := filepath.Join(dir, filename, "manifest.pb")
+		data, err := os.ReadFile(manifestPath)
+		require.NoError(t, err)
+		var manifest pbv1.Manifest
+		require.NoError(t, proto.Unmarshal(data, &manifest))
+		require.Len(t, manifest.Events, 1)
+		require.Empty(t, manifest.Markers)
+		manifest.Events, manifest.ExtensionVersion, manifest.AddonVersion = nil, "", ""
+		partial, err := proto.Marshal(&manifest)
+		require.NoError(t, err)
+		before := keptWhilePartial(t, repo, worker, *op, manifestPath, partial)
+		require.Len(t, before.Weapons, 1)
+		assert.Equal(t, 1, before.Weapons[0].Hits)
+	})
+
+	t.Run("sparse native chunk without its later frames", func(t *testing.T) {
+		dir := t.TempDir()
+		const filename = "native-walk"
+		output := filepath.Join(dir, filename)
+		flusher, err := ingestion.NewChunkFlusher(output, 300)
+		require.NoError(t, err)
+		session := ingestion.NewSession()
+		session.SetMission(&core.Mission{MissionName: "Walk", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+		session.SetChunkFlusher(flusher)
+		session.HandleAddSoldier(core.Soldier{ID: 1, UnitName: "Walker", Side: "WEST", IsPlayer: true, PlayerUID: "76561190000000106"})
+		for _, frame := range []core.Frame{0, 5, 10} {
+			session.HandleSoldierState(core.SoldierState{
+				CaptureFrame: frame, SoldierID: 1, UnitName: "Walker", Side: "WEST", IsPlayer: true,
+				Lifestate: 1, Position: core.Position3D{X: float64(frame)},
+			})
+		}
+		require.NoError(t, session.Finalize(output))
+		op := &server.Operation{Filename: filename, WorldName: "altis", MissionName: "Walk",
+			StorageFormat: "protobuf", SchemaVersion: uint32(storage.SchemaVersionV2), ConversionStatus: server.ConversionStatusCompleted}
+		repo, worker := indexed(t, dir, op)
+
+		chunkPath := filepath.Join(output, "chunks", "0000.pb")
+		data, err := os.ReadFile(chunkPath)
+		require.NoError(t, err)
+		var chunk pb.Chunk
+		require.NoError(t, proto.Unmarshal(data, &chunk))
+		require.Greater(t, len(chunk.Frames), 1, "the chunk records changes only")
+		chunk.Frames = chunk.Frames[:1]
+		partial, err := proto.Marshal(&chunk)
+		require.NoError(t, err)
+		before := keptWhilePartial(t, repo, worker, *op, chunkPath, partial)
+		require.Len(t, before.Players, 1)
+		require.NotNil(t, before.Players[0].Participation)
+		assert.Equal(t, 10.0, *before.Players[0].Participation.DistanceTraveledMeters)
+	})
+
+	t.Run("snapshot sidecar without its last sample", func(t *testing.T) {
+		dir := t.TempDir()
+		const filename = "native-medical"
+		native := filepath.Join(dir, filename)
+		require.NoError(t, os.MkdirAll(native, 0o755))
+		data, err := proto.Marshal(&pb.Manifest{
+			Version: 2, FrameCount: 2, World: &pb.WorldMeta{WorldName: "altis"},
+			Mission: &pb.MissionMeta{MissionName: "Medical"}, SnapshotUnitIds: []uint32{1},
+			Soldiers: []*pb.SoldierDef{{Id: 1, Name: "Medic", Side: pb.Side_SIDE_WEST, IsPlayer: true}},
+		})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(native, "manifest.pb"), data, 0o600))
+		require.NoError(t, storage.WritePlayerSnapshots(native, map[uint32][]*pbv1.Event{1: {
+			{Type: "medicalSnapshot", FrameNum: 0, Message: `{"unitId":1,"vanilla":{"incapacitated":false}}`},
+			{Type: "medicalSnapshot", FrameNum: 1, Message: `{"unitId":1,"vanilla":{"incapacitated":true}}`},
+		}}))
+		op := &server.Operation{Filename: filename, WorldName: "altis", MissionName: "Medical",
+			StorageFormat: "protobuf", SchemaVersion: uint32(storage.SchemaVersionV2), ConversionStatus: server.ConversionStatusCompleted}
+		repo, worker := indexed(t, dir, op)
+
+		sidecar := filepath.Join(native, storage.SnapshotsDirName, "1.pb")
+		data, err = os.ReadFile(sidecar)
+		require.NoError(t, err)
+		var series pbv1.PlayerSnapshotSeries
+		require.NoError(t, proto.Unmarshal(data, &series))
+		series.Events = series.Events[:1]
+		partial, err := proto.Marshal(&series)
+		require.NoError(t, err)
+		before := keptWhilePartial(t, repo, worker, *op, sidecar, partial)
+		require.Len(t, before.Players, 1)
+		assert.Equal(t, &server.PlayerMedical{Samples: 2, Incapacitations: 1}, before.Players[0].Medical)
+	})
 }
