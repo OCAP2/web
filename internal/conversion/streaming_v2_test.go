@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -924,6 +925,28 @@ func TestNativePlayerIndexKeepsTotalsWhileChunkIsUnavailable(t *testing.T) {
 	assert.Equal(t, verified.Players, duringOutage.Players)
 	assert.Equal(t, verified.Weapons, duringOutage.Weapons)
 
+	// Restored only up to the switch to AI, the chunk still decodes, and the
+	// reader carries the player's control on to the kill.
+	complete, err := os.ReadFile(aside)
+	require.NoError(t, err)
+	var sparse pb.Chunk
+	require.NoError(t, proto.Unmarshal(complete, &sparse))
+	require.NotEmpty(t, sparse.Frames)
+	sparse.Frames = slices.DeleteFunc(sparse.Frames, func(frame *pb.Frame) bool { return frame.FrameNum >= 10 })
+	partial, err := proto.Marshal(&sparse)
+	require.NoError(t, err)
+	require.True(t, bytes.HasPrefix(complete, partial), "a cut at a field boundary")
+	require.Less(t, len(partial), len(complete))
+	require.NoError(t, os.WriteFile(chunk, partial, 0o600))
+	require.ErrorIs(t, worker.IndexPlayersFor(ctx, op), server.ErrPlayerIndexKept)
+	worker.BackfillStats(ctx)
+	duringPartialRestore, err := repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	assert.False(t, duringPartialRestore.IndexReady)
+	assert.Equal(t, verified.Players, duringPartialRestore.Players)
+	assert.Equal(t, verified.Weapons, duringPartialRestore.Weapons)
+
+	require.NoError(t, os.Remove(chunk))
 	require.NoError(t, os.Rename(aside, chunk))
 	worker.BackfillStats(ctx)
 	restored, err := repo.MissionStatistics(ctx, op.ID)

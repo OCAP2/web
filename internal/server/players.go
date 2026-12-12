@@ -208,6 +208,15 @@ type PlayerIndexOptions struct {
 	MissionDuration float64
 }
 
+// Values of player_index_incomplete. An index is read again unless it is
+// complete. A kept index holds figures read from a whole copy that a later
+// read, from a copy that was not whole, did not replace.
+const (
+	playerIndexComplete = 0
+	playerIndexPartial  = 1
+	playerIndexKept     = 2
+)
+
 // ErrPlayerIndexKept reports that ReplaceOperationPlayers kept the stored
 // index, read from a better copy of the recording, and left the recording to
 // be indexed again once that copy can be read.
@@ -241,10 +250,11 @@ func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, m
 	// commits, and tells whether it is still there.
 	var storedRevision int
 	var storedSource PlayerIndexSource
+	var storedIncomplete int
 	err = tx.QueryRowContext(ctx,
 		`UPDATE operations SET player_index_revision = player_index_revision
-		 WHERE id = ? RETURNING player_index_revision, player_index_source`, id,
-	).Scan(&storedRevision, &storedSource)
+		 WHERE id = ? RETURNING player_index_revision, player_index_source, player_index_incomplete`, id,
+	).Scan(&storedRevision, &storedSource, &storedIncomplete)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -297,22 +307,33 @@ func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, m
 		}
 	}
 	players = withMedical(players, storedMedical)
-	// Read with the same rules from the same copy, an index measures less than
-	// the stored one only if the copy is partial now: a Protobuf file cut at a
-	// field boundary still decodes. Keep the stored index until the whole copy
-	// can be read. A newer revision may change what is measured.
+	// Read with the same rules from the same copy, an index differs from one
+	// read from the whole copy only if the copy is partial now: a Protobuf file
+	// cut at a field boundary still decodes, and can measure less, or more
+	// where the cut drops the state that ends a player's control. Figures read
+	// from the whole copy stay until a read matches them; partial figures stay
+	// against a read that measures less. A newer revision may change what is
+	// measured.
+	verified := false
 	if storedRevision == CurrentPlayerIndexRevision && options.Source == storedSource {
-		lost, err := measuresDecreased(ctx, tx, id, statistics, players)
+		lower, differs, err := compareMeasures(ctx, tx, id, statistics, players)
 		if err != nil {
 			return err
 		}
-		if lost {
+		verified = storedIncomplete != playerIndexPartial
+		if lower || verified && differs {
 			return keepPlayerIndex(ctx, tx, id)
 		}
 	}
 
 	// Commit the usable data, but index again once the rest is readable.
-	incomplete := options.Incomplete || fallback
+	incomplete := playerIndexComplete
+	if options.Incomplete || fallback {
+		incomplete = playerIndexPartial
+		if verified {
+			incomplete = playerIndexKept
+		}
+	}
 	duration := options.MissionDuration
 	if fallback {
 		duration = 0
@@ -400,8 +421,8 @@ func markPlayerIndexIncomplete(ctx context.Context, db interface {
 }, id int64) error {
 	var live int64
 	err := db.QueryRowContext(ctx, `UPDATE operations
-		SET player_index_incomplete = 1
-		WHERE id = ? RETURNING id`, id).Scan(&live)
+		SET player_index_incomplete = CASE WHEN player_index_incomplete = ? THEN ? ELSE player_index_incomplete END
+		WHERE id = ? RETURNING id`, playerIndexComplete, playerIndexKept, id).Scan(&live)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -452,17 +473,20 @@ func withMedical(players []OperationPlayer, medical map[string]PlayerMedical) []
 	return players
 }
 
-// measuresDecreased reports whether a new index measures less than the stored
-// one: fewer players, kills, deaths, medical observations, shots or hits, less
-// play time or distance, or fewer weapon events or assets.
-func measuresDecreased(ctx context.Context, tx *sql.Tx, id int64, statistics IndexedMissionStatistics, players []OperationPlayer) (bool, error) {
+// compareMeasures reports whether a new index measures less than the stored
+// one, and whether it measures differently: its players, kills, deaths,
+// medical observations, shots and hits, play time and distance, and weapon
+// events and assets.
+func compareMeasures(ctx context.Context, tx *sql.Tx, id int64, statistics IndexedMissionStatistics, players []OperationPlayer) (lower, differs bool, err error) {
 	counts, err := storedPlayerCounts(ctx, tx, id)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	if playerCountsDecreased(counts, playerCounts(players)) {
-		return true, nil
+	currentCounts := playerCounts(players)
+	if playerCountsDecreased(counts, currentCounts) {
+		return true, true, nil
 	}
+	differs = counts != currentCounts
 	var stored [5]float64
 	if err := tx.QueryRowContext(ctx, `
 		SELECT
@@ -473,7 +497,7 @@ func measuresDecreased(ctx context.Context, tx *sql.Tx, id int64, statistics Ind
 			(SELECT COALESCE(SUM(json_extract(value, '$.count')), 0) FROM json_each(o.statistics_json, '$.assets'))
 		FROM operations o WHERE o.id = ?`, id,
 	).Scan(&stored[0], &stored[1], &stored[2], &stored[3], &stored[4]); err != nil {
-		return false, err
+		return false, false, err
 	}
 	var current [5]float64
 	for _, player := range players {
@@ -491,11 +515,11 @@ func measuresDecreased(ctx context.Context, tx *sql.Tx, id int64, statistics Ind
 	}
 	for i, total := range stored {
 		// Sums of the same samples can differ in their last bits.
-		if current[i] < total-1e-9*math.Max(1, total) {
-			return true, nil
-		}
+		tolerance := 1e-9 * math.Max(1, total)
+		lower = lower || current[i] < total-tolerance
+		differs = differs || math.Abs(current[i]-total) > tolerance
 	}
-	return false, nil
+	return lower, lower || differs, nil
 }
 
 func ptrValue(value *float64) float64 {

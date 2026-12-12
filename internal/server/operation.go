@@ -539,7 +539,8 @@ func (r *RepoOperation) migration() (err error) {
 		// the recording was unavailable, so player_index_revision keeps naming
 		// the rules the stored index was read with. Until now an incomplete
 		// index lowered the revision instead; those indexes are read again as
-		// for any older revision.
+		// for any older revision. Zero is complete; playerIndexPartial and
+		// playerIndexKept tell partial figures from whole ones awaiting a read.
 		var stmts []string
 		if !r.hasColumn("operations", "player_index_incomplete") {
 			stmts = append(stmts, `ALTER TABLE operations ADD COLUMN player_index_incomplete INTEGER NOT NULL DEFAULT 0`)

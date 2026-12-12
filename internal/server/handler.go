@@ -610,8 +610,8 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-// publishUpload moves a masked upload over the recording it replaces, writes
-// its row and removes what is left of the old recording. It holds the
+// publishUpload moves a masked upload over the recording it replaces,
+// removes what is left of the old recording and writes its row. It holds the
 // recording's lock, so a check rewriting one of the old recording's files
 // finishes first and cannot rename its copy over the upload.
 func (h *Handler) publishUpload(ctx context.Context, staged string, op *Operation) error {
@@ -619,9 +619,10 @@ func (h *Handler) publishUpload(ctx context.Context, staged string, op *Operatio
 	if err := renameUploadFile(staged, filepath.Join(h.setting.Data, op.Filename+".json.gz")); err != nil {
 		return err
 	}
-	if err := h.repoOperation.StoreReplacingByFilename(ctx, op); err != nil {
-		return err
-	}
+	// The old files go before the row is written: the conversion worker
+	// finishes a pending row from a native manifest it finds, and indexes it
+	// from that manifest, so the new row must not see the old recording's.
+	//
 	// The protobuf directory of a previous conversion goes, and conversion,
 	// if enabled, rebuilds it; so does a plain .json of this recording, which
 	// the player would fall back to. Only a directory is removed at <filename>
@@ -636,7 +637,7 @@ func (h *Handler) publishUpload(ctx context.Context, staged string, op *Operatio
 	if err := removeStaleUploadFile(plainJSON); err != nil {
 		slog.Warn("failed to remove a file of the replaced recording", "path", plainJSON, "error", err)
 	}
-	return nil
+	return h.repoOperation.StoreReplacingByFilename(ctx, op)
 }
 
 func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {

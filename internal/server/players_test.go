@@ -1095,7 +1095,7 @@ func TestReplaceOperationPlayersKeepsIndexFromBetterSource(t *testing.T) {
 // A Protobuf copy cut at a field boundary still decodes. Read with the same
 // rules from the same copy, an index that measures less is from such a copy:
 // the stored index stays, and the recording is indexed again.
-func TestReplaceOperationPlayersKeepsMeasurementsAPartialCopyLoses(t *testing.T) {
+func TestReplaceOperationPlayersKeepsMeasurementsAPartialCopyChanges(t *testing.T) {
 	full := func() ([]OperationPlayer, IndexedMissionStatistics) {
 		playTime, distance := 6.0, 10.0
 		return []OperationPlayer{{
@@ -1124,6 +1124,14 @@ func TestReplaceOperationPlayersKeepsMeasurementsAPartialCopyLoses(t *testing.T)
 		"a weapon hit":      func(_ []OperationPlayer, s *IndexedMissionStatistics) { s.Weapons[0].Hits = 1 },
 		"a weapon kill":     func(_ []OperationPlayer, s *IndexedMissionStatistics) { s.Weapons[0].Kills = 0 },
 		"a destroyed asset": func(_ []OperationPlayer, s *IndexedMissionStatistics) { s.Assets = nil },
+		// A cut can drop the state that ends a player's control, which the
+		// reader then carries forward.
+		"an extra kill":  func(p []OperationPlayer, _ *IndexedMissionStatistics) { p[0].Kills = 2 },
+		"more play time": func(p []OperationPlayer, _ *IndexedMissionStatistics) { *p[0].Participation.PlayTimeSeconds = 9 },
+		"more distance": func(p []OperationPlayer, _ *IndexedMissionStatistics) {
+			*p[0].Participation.DistanceTraveledMeters = 13
+		},
+		"an extra weapon hit": func(_ []OperationPlayer, s *IndexedMissionStatistics) { s.Weapons[0].Hits = 3 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			repo, id := index(t)
@@ -1167,14 +1175,54 @@ func TestReplaceOperationPlayersKeepsMeasurementsAPartialCopyLoses(t *testing.T)
 		}, stats, players))
 		mission, err := repo.MissionStatistics(t.Context(), id)
 		require.NoError(t, err)
+		assert.False(t, mission.IndexReady)
 		assert.Equal(t, &PlayerMedical{Samples: 2, Incapacitations: 1}, mission.Players[0].Medical)
+
+		// The figures are still those of the whole copy.
+		players, stats = full()
+		players[0].Kills = 2
+		require.ErrorIs(t, repo.ReplaceOperationPlayers(t.Context(), id, "Maker", options, stats, players), ErrPlayerIndexKept)
 	})
 
-	t.Run("sums that differ in their last bits are not a loss", func(t *testing.T) {
+	t.Run("a kept index stays until a read matches it", func(t *testing.T) {
 		repo, id := index(t)
+		require.NoError(t, repo.MarkPlayerIndexIncomplete(t.Context(), id))
 		players, stats := full()
-		*players[0].Participation.DistanceTraveledMeters = math.Nextafter(10, 0)
+		players[0].Kills = 2
+		require.ErrorIs(t, repo.ReplaceOperationPlayers(t.Context(), id, "Maker", options, stats, players), ErrPlayerIndexKept)
+		players, stats = full()
 		require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "Maker", options, stats, players))
+		mission, err := repo.MissionStatistics(t.Context(), id)
+		require.NoError(t, err)
+		assert.True(t, mission.IndexReady)
+		assert.Equal(t, 1, mission.Players[0].Kills)
+	})
+
+	t.Run("partial figures give way to a read that measures more", func(t *testing.T) {
+		repo := newPlayersRepo(t)
+		id := storePlayerOp(t, repo, "op", "Op", "altis", "2026-01-01")
+		players, stats := full()
+		players[0].Kills = 0
+		require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "Maker", PlayerIndexOptions{Source: PlayerIndexSourceNative, Incomplete: true}, stats, players))
+		require.NoError(t, repo.MarkPlayerIndexIncomplete(t.Context(), id))
+		players, stats = full()
+		players[0].Medical = nil
+		require.ErrorIs(t, repo.ReplaceOperationPlayers(t.Context(), id, "Maker", options, stats, players), ErrPlayerIndexKept)
+		players, stats = full()
+		require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "Maker", options, stats, players))
+		mission, err := repo.MissionStatistics(t.Context(), id)
+		require.NoError(t, err)
+		assert.True(t, mission.IndexReady)
+		assert.Equal(t, 1, mission.Players[0].Kills)
+	})
+
+	t.Run("sums that differ in their last bits are not a change", func(t *testing.T) {
+		repo, id := index(t)
+		for _, toward := range []float64{0, 20} {
+			players, stats := full()
+			*players[0].Participation.DistanceTraveledMeters = math.Nextafter(10, toward)
+			require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "Maker", options, stats, players))
+		}
 	})
 
 	for name, break_ := range map[string]string{
@@ -1204,8 +1252,7 @@ func TestReplaceOperationPlayersRejectsNonFiniteMetricsAtomically(t *testing.T) 
 			stats: IndexedMissionStatistics{Weapons: []IndexedWeapon{{Name: "Test weapon", HitDistanceTotal: nonFinite}}},
 		},
 		{
-			name: "player participation",
-			// The original weapon totals, so the replacement measures no less.
+			name:  "player participation",
 			stats: IndexedMissionStatistics{Weapons: []IndexedWeapon{{Name: "Original weapon", Hits: 3}}},
 			players: []OperationPlayer{
 				{Name: "First replacement"},
@@ -1220,7 +1267,8 @@ func TestReplaceOperationPlayersRejectsNonFiniteMetricsAtomically(t *testing.T) 
 			stats := IndexedMissionStatistics{Weapons: []IndexedWeapon{{Name: "Original weapon", Hits: 3}}}
 			require.NoError(t, repo.ReplaceOperationPlayers(ctx, id, "Original author", PlayerIndexOptions{}, stats, []OperationPlayer{{Name: "Original player"}}))
 
-			err := repo.ReplaceOperationPlayers(ctx, id, "Replacement author", PlayerIndexOptions{Incomplete: true}, tt.stats, tt.players)
+			// Read from a better copy, so the stored index does not keep it out.
+			err := repo.ReplaceOperationPlayers(ctx, id, "Replacement author", PlayerIndexOptions{Incomplete: true, Source: PlayerIndexSourceNative}, tt.stats, tt.players)
 			require.ErrorContains(t, err, "unsupported value: +Inf")
 			mission, err := repo.MissionStatistics(ctx, id)
 			require.NoError(t, err)

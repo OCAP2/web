@@ -561,46 +561,32 @@ func TestPlayerIndexKeepsMedicalFiguresDuringSidecarOutage(t *testing.T) {
 	require.NoError(t, storage.WritePlayerSnapshots(native, map[uint32][]*pbv1.Event{1: {
 		{Type: "medicalSnapshot", FrameNum: 0, Message: `{"unitId":1,"vanilla":{"incapacitated":false}}`},
 		{Type: "medicalSnapshot", FrameNum: 1, Message: `{"unitId":1,"vanilla":{"incapacitated":true}}`},
-	}, 2: {{Type: "inventorySnapshot"}}}))
+	}, 2: {
+		{Type: "medicalSnapshot", FrameNum: 0, Message: `{"unitId":2,"vanilla":{"incapacitated":false}}`},
+	}}))
 	worker := NewWorker(repo, Config{DataDir: dir})
 	require.NoError(t, worker.IndexPlayersFor(ctx, *op))
 	assertMedical := func(ready bool) {
+		t.Helper()
 		report, err := repo.MissionStatistics(ctx, op.ID)
 		require.NoError(t, err)
 		assert.Equal(t, ready, report.IndexReady)
 		require.Len(t, report.Players, 2)
 		assert.Equal(t, &server.PlayerMedical{Samples: 2, Incapacitations: 1}, report.Players[0].Medical)
-		assert.Nil(t, report.Players[1].Medical)
+		assert.Equal(t, &server.PlayerMedical{Samples: 1}, report.Players[1].Medical)
 	}
 	assertMedical(true)
 
-	require.NoError(t, os.Remove(sidecar))
-	require.NoError(t, storage.WritePlayerSnapshots(native, map[uint32][]*pbv1.Event{2: {
-		{Type: "medicalSnapshot", FrameNum: 0, Message: `{"unitId":2,"vanilla":{"incapacitated":false}}`},
-		{Type: "medicalSnapshot", FrameNum: 1, Message: `{"unitId":2,"vanilla":{"incapacitated":true}}`},
-	}}))
+	aside := sidecar + ".aside"
+	require.NoError(t, os.Rename(sidecar, aside))
+	// Had the readable sidecar not been read, the refresh would measure less
+	// than the stored index and be kept out.
 	require.NoError(t, worker.IndexPlayersFor(ctx, *op))
-	report, err := repo.MissionStatistics(ctx, op.ID)
-	require.NoError(t, err)
-	assert.False(t, report.IndexReady)
-	require.Len(t, report.Players, 2)
-	assert.Equal(t, &server.PlayerMedical{Samples: 2, Incapacitations: 1}, report.Players[0].Medical)
-	assert.Equal(t, &server.PlayerMedical{Samples: 2, Incapacitations: 1}, report.Players[1].Medical,
-		"a readable sidecar contributes even while another player's sidecar is missing")
+	assertMedical(false)
 
-	require.NoError(t, storage.WritePlayerSnapshots(native, map[uint32][]*pbv1.Event{1: {
-		{Type: "medicalSnapshot", FrameNum: 0, Message: `{"unitId":1,"vanilla":{"incapacitated":false}}`},
-		{Type: "medicalSnapshot", FrameNum: 1, Message: `{"unitId":1,"vanilla":{"incapacitated":true}}`},
-	}, 2: {
-		{Type: "medicalSnapshot", FrameNum: 0, Message: `{"unitId":2,"vanilla":{"incapacitated":false}}`},
-		{Type: "medicalSnapshot", FrameNum: 1, Message: `{"unitId":2,"vanilla":{"incapacitated":true}}`},
-	}}))
+	require.NoError(t, os.Rename(aside, sidecar))
 	worker.BackfillStats(ctx)
-	report, err = repo.MissionStatistics(ctx, op.ID)
-	require.NoError(t, err)
-	assert.True(t, report.IndexReady)
-	assert.Equal(t, &server.PlayerMedical{Samples: 2, Incapacitations: 1}, report.Players[0].Medical)
-	assert.Equal(t, &server.PlayerMedical{Samples: 2, Incapacitations: 1}, report.Players[1].Medical)
+	assertMedical(true)
 }
 
 func TestPlayerIndexRejectsNativeManifestWithTruncatedMetadata(t *testing.T) {
