@@ -36,6 +36,10 @@ type OperationRepo interface {
 	SelectPlayerIndexBackfill(ctx context.Context) ([]server.Operation, error)
 }
 
+type recordingPublication interface {
+	WithCurrentRecording(ctx context.Context, id int64, filename string, work func() error) error
+}
+
 // Worker handles background conversion of JSON recordings to protobuf format
 type Worker struct {
 	repo        OperationRepo
@@ -95,17 +99,18 @@ func (w *Worker) cleanupInterrupted(ctx context.Context) {
 		slog.Error("failed to select converting operations", "error", err)
 	} else {
 		for _, op := range ops {
-			if m, err := w.engine.GetManifest(ctx, op.Filename); err == nil && m.Version >= 2 {
-				continue
-			}
-			// Remove partial output directory only when outputPath is actually
-			// a directory; a non-directory at that path may be a neighboring
-			// recording's plain .json file.
-			outputPath := filepath.Join(w.dataDir, op.Filename)
-			if removed, err := removeOutputDir(outputPath); err != nil {
-				slog.Warn("failed to remove partial conversion", "path", outputPath, "error", err)
-			} else if removed {
-				slog.Info("removed partial conversion", "path", outputPath)
+			if err := w.withCurrentRecording(ctx, op, func() error {
+				if m, err := w.engine.GetManifest(ctx, op.Filename); err == nil && m.Version >= 2 {
+					return nil
+				}
+				outputPath := filepath.Join(w.dataDir, op.Filename)
+				removed, err := removeOutputDir(outputPath)
+				if removed && err == nil {
+					slog.Info("removed partial conversion", "path", outputPath)
+				}
+				return err
+			}); err != nil {
+				slog.Warn("failed to remove partial conversion", "filename", op.Filename, "error", err)
 			}
 		}
 		if count, err := w.repo.ResetConversionStatus(ctx, server.ConversionStatusConverting, server.ConversionStatusPending); err != nil {
@@ -209,6 +214,17 @@ func (w *Worker) processOnce(ctx context.Context) {
 
 // convertOperation converts a single operation from JSON to protobuf format
 func (w *Worker) convertOperation(ctx context.Context, op server.Operation) error {
+	return w.withCurrentRecording(ctx, op, func() error { return w.convertCurrentOperation(ctx, op) })
+}
+
+func (w *Worker) withCurrentRecording(ctx context.Context, op server.Operation, work func() error) error {
+	if repo, ok := w.repo.(recordingPublication); ok {
+		return repo.WithCurrentRecording(ctx, op.ID, op.Filename, work)
+	}
+	return work()
+}
+
+func (w *Worker) convertCurrentOperation(ctx context.Context, op server.Operation) error {
 	if m, err := w.engine.GetManifest(ctx, op.Filename); err == nil && m.Version >= 2 {
 		slog.Info("native v2 recording already finalized", "operation_id", op.ID)
 		return w.repo.UpdateConversionStatus(ctx, op.ID, server.ConversionStatusCompleted)
@@ -260,7 +276,7 @@ func (w *Worker) convertOperation(ctx context.Context, op server.Operation) erro
 		}
 		// The v1 protobuf manifest has no Steam UIDs, so players are indexed
 		// from the JSON source instead.
-		if err := w.IndexPlayersFor(ctx, op); err != nil {
+		if err := w.indexCurrentPlayers(ctx, op); err != nil {
 			slog.Warn("failed to index operation players", "error", err)
 		}
 	}
@@ -751,11 +767,13 @@ var errStatsFromFallback = errors.New("operation stats not stored from a fallbac
 // This also works on unconverted recordings so deployments with conversion
 // switched off still get dashboard statistics and player profiles.
 func (w *Worker) ComputeStatsFor(ctx context.Context, op server.Operation) error {
-	src, err := w.readManifest(ctx, op)
-	if err != nil {
-		return errors.Join(fmt.Errorf("read manifest for stats: %w", err), w.repo.MarkPlayerIndexIncomplete(ctx, op.ID))
-	}
-	return w.storeStats(ctx, op, src)
+	return w.withCurrentRecording(ctx, op, func() error {
+		src, err := w.readManifest(ctx, op)
+		if err != nil {
+			return errors.Join(fmt.Errorf("read manifest for stats: %w", err), w.repo.MarkPlayerIndexIncomplete(ctx, op.ID))
+		}
+		return w.storeStats(ctx, op, src)
+	})
 }
 
 // storeStats stores the dashboard stats and the player index derived from a
@@ -780,6 +798,10 @@ func (w *Worker) storeStats(ctx context.Context, op server.Operation, src record
 // IndexPlayersFor indexes the players of one operation for player search and
 // profiles.
 func (w *Worker) IndexPlayersFor(ctx context.Context, op server.Operation) error {
+	return w.withCurrentRecording(ctx, op, func() error { return w.indexCurrentPlayers(ctx, op) })
+}
+
+func (w *Worker) indexCurrentPlayers(ctx context.Context, op server.Operation) error {
 	src, err := w.readManifest(ctx, op)
 	if err != nil {
 		return errors.Join(fmt.Errorf("read manifest for players: %w", err), w.repo.MarkPlayerIndexIncomplete(ctx, op.ID))

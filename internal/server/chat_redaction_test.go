@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OCAP2/extension/v5/pkg/core"
 	"github.com/OCAP2/web/internal/ingestion"
 	"github.com/OCAP2/web/internal/storage"
 	pbv2 "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
@@ -792,10 +793,8 @@ func TestCopiesNoCheckReadsAreNotServed(t *testing.T) {
 	}
 }
 
-// An upload is masked before it is published. Replacing a recording already
-// marked as checked leaves the old mark in place until the new row is
-// written, and for good when that write fails, so the file itself has to be
-// clean.
+// An upload is masked before its bytes can be opened at the recording's path,
+// even while the old row and its chat check mark are still visible.
 func TestReplacingUploadIsMaskedBeforeItIsPublished(t *testing.T) {
 	t.Run("the metadata write fails", func(t *testing.T) {
 		s := newRedactionServer(t)
@@ -804,6 +803,16 @@ func TestReplacingUploadIsMaskedBeforeItIsPublished(t *testing.T) {
 		require.NoError(t, s.repo.MarkChatRedacted(t.Context(), "replaced", CurrentChatRedactionRevision))
 		_, err := s.repo.db.Exec(`CREATE TRIGGER fail_insert BEFORE INSERT ON operations BEGIN SELECT RAISE(FAIL, 'metadata write failed'); END`)
 		require.NoError(t, err)
+		rename := renameUploadFile
+		t.Cleanup(func() { renameUploadFile = rename })
+		renameUploadFile = func(from, to string) error {
+			staged, err := os.ReadFile(from)
+			require.NoError(t, err)
+			body := string(decodeGzip(t, staged))
+			assert.NotContains(t, body, leakedPassword)
+			assert.Contains(t, body, `"#login ********"`)
+			return rename(from, to)
+		}
 
 		rec := s.upload(t, "replaced", []byte(leakyJSON))
 		require.Equal(t, http.StatusInternalServerError, rec.Code)
@@ -813,9 +822,7 @@ func TestReplacingUploadIsMaskedBeforeItIsPublished(t *testing.T) {
 
 		rec = s.get("/ocap/data/replaced.json.gz", "")
 		require.Equal(t, http.StatusOK, rec.Code)
-		body := string(responseBody(t, rec))
-		assert.NotContains(t, body, leakedPassword)
-		assert.Contains(t, body, `"#login ********"`, "the published upload is the new one")
+		assert.Equal(t, `{"events":[]}`, string(responseBody(t, rec)), "the old upload is restored")
 	})
 
 	t.Run("the replacement succeeds", func(t *testing.T) {
@@ -1230,6 +1237,100 @@ func TestRecordingFilesChangeOnlyUnderTheCheckLock(t *testing.T) {
 	})
 }
 
+func TestFailedUploadKeepsReplacedRecording(t *testing.T) {
+	for _, failure := range []string{"insert", "inspect", "quarantine", "publish"} {
+		t.Run(failure, func(t *testing.T) {
+			s := newRedactionServer(t)
+			const filename = "debrief"
+			native := filepath.Join(s.dataDir, filename)
+			flusher, err := ingestion.NewChunkFlusher(native, 10)
+			require.NoError(t, err)
+			session := ingestion.NewSession()
+			session.SetMission(&core.Mission{MissionName: "Earlier mission", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+			session.SetChunkFlusher(flusher)
+			session.HandleAddSoldier(core.Soldier{ID: 1, UnitName: "Earlier player", Side: "WEST", IsPlayer: true})
+			session.HandleSoldierState(core.SoldierState{SoldierID: 1, UnitName: "Earlier player", Side: "WEST", IsPlayer: true})
+			require.NoError(t, session.Finalize(native))
+			op := Operation{Filename: filename, MissionName: "Earlier mission", WorldName: "altis", Date: "2026-01-01",
+				StorageFormat: "protobuf", SchemaVersion: uint32(storage.SchemaVersionV2), ConversionStatus: ConversionStatusCompleted}
+			require.NoError(t, s.repo.Store(t.Context(), &op))
+			gzipPath := filepath.Join(s.dataDir, filename+".json.gz")
+			plainPath := filepath.Join(s.dataDir, filename+".json")
+			if failure != "insert" {
+				// Also cover partial quarantine and rollback with both legacy copies present.
+				require.NoError(t, os.WriteFile(gzipPath, gzipBytes(t, `{"missionName":"Earlier gzip","events":[]}`), 0o644))
+				require.NoError(t, os.WriteFile(plainPath, []byte(`{"missionName":"Earlier plain","events":[]}`), 0o644))
+			}
+
+			const manifestURL = "/ocap/data/debrief/manifest.pb"
+			const downloadURL = "/ocap/data/debrief.json.gz"
+			manifest := s.get(manifestURL, "")
+			require.Equal(t, http.StatusOK, manifest.Code)
+			download := s.get(downloadURL, "")
+			require.Equal(t, http.StatusOK, download.Code)
+			beforeDownload := responseBody(t, download)
+			if failure == "insert" {
+				require.Contains(t, string(beforeDownload), "Earlier player")
+				require.NoFileExists(t, gzipPath)
+			}
+
+			switch failure {
+			case "insert":
+				_, err := s.repo.db.Exec(`CREATE TRIGGER reject_upload BEFORE INSERT ON operations BEGIN SELECT RAISE(ABORT, 'rejected upload'); END`)
+				require.NoError(t, err)
+			case "inspect":
+				stat := statUploadArtifact
+				t.Cleanup(func() { statUploadArtifact = stat })
+				statUploadArtifact = func(path string) (os.FileInfo, error) {
+					if path == plainPath {
+						return nil, os.ErrPermission
+					}
+					return stat(path)
+				}
+			case "quarantine":
+				rename := renameUploadArtifact
+				t.Cleanup(func() { renameUploadArtifact = rename })
+				renameUploadArtifact = func(from, to string) error {
+					if from == plainPath {
+						require.NoDirExists(t, native)
+						return os.ErrPermission
+					}
+					return rename(from, to)
+				}
+			case "publish":
+				rename := renameUploadFile
+				t.Cleanup(func() { renameUploadFile = rename })
+				renameUploadFile = func(from, to string) error {
+					require.NoDirExists(t, native)
+					require.NoFileExists(t, plainPath)
+					require.NoFileExists(t, gzipPath)
+					return os.ErrPermission
+				}
+			}
+			resp := s.upload(t, filename, []byte(`{"missionName":"Replacement","events":[]}`))
+			require.Equal(t, http.StatusInternalServerError, resp.Code, resp.Body.String())
+			kept, err := s.repo.GetByFilename(t.Context(), filename)
+			require.NoError(t, err)
+			assert.Equal(t, op.ID, kept.ID)
+			assert.Equal(t, op.MissionName, kept.MissionName)
+			gotManifest := s.get(manifestURL, "")
+			require.Equal(t, http.StatusOK, gotManifest.Code)
+			assert.Equal(t, manifest.Body.Bytes(), gotManifest.Body.Bytes())
+			gotDownload := s.get(downloadURL, "")
+			require.Equal(t, http.StatusOK, gotDownload.Code)
+			assert.Equal(t, beforeDownload, responseBody(t, gotDownload))
+			if failure != "insert" {
+				gotPlain := s.get("/ocap/data/debrief.json", "")
+				require.Equal(t, http.StatusOK, gotPlain.Code)
+				assert.Contains(t, gotPlain.Body.String(), "Earlier plain")
+			}
+			stages, err := os.ReadDir(filepath.Join(s.dataDir, uploadStagingDir))
+			require.NoError(t, err)
+			assert.Empty(t, stages)
+		})
+	}
+}
+
 // Uploading a recording removes a stale plain .json file and protobuf directory
 // belonging to that recording, but leaves a neighboring recording's protobuf
 // directory (e.g. a separate recording keyed "debrief.json") or plain .json
@@ -1273,27 +1374,31 @@ func TestUploadCleanupPreservesNeighboringRecordings(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(native, "manifest.pb"), manifest, 0o644))
 		replaced := storePlayerOp(t, s.repo, "debrief", "Earlier", "altis", "2026-01-01")
 
-		originalRemoveDir, originalRemoveFile := removeStaleUploadDir, removeStaleUploadFile
-		t.Cleanup(func() { removeStaleUploadDir, removeStaleUploadFile = originalRemoveDir, originalRemoveFile })
-		var rowsDuringRemoval []int64
-		rowDuringRemoval := func() {
+		originalRename := renameUploadFile
+		t.Cleanup(func() { renameUploadFile = originalRename })
+		originalCleanup := removeUploadStage
+		t.Cleanup(func() { removeUploadStage = originalCleanup })
+		var quarantinedManifest string
+		removeUploadStage = func(stage string) error {
+			quarantinedManifest = filepath.Join(stage, "previous-protobuf", "manifest.pb")
+			require.FileExists(t, quarantinedManifest)
+			return os.ErrPermission
+		}
+		var rowBeforePublish int64
+		renameUploadFile = func(from, to string) error {
+			require.NoDirExists(t, native)
 			op, err := s.repo.GetByFilename(t.Context(), "debrief")
 			require.NoError(t, err)
-			rowsDuringRemoval = append(rowsDuringRemoval, op.ID)
-		}
-		removeStaleUploadDir = func(path string) error {
-			rowDuringRemoval()
-			return originalRemoveDir(path)
-		}
-		removeStaleUploadFile = func(path string) error {
-			rowDuringRemoval()
-			return originalRemoveFile(path)
+			rowBeforePublish = op.ID
+			return originalRename(from, to)
 		}
 
 		require.Equal(t, http.StatusOK, s.upload(t, "debrief", []byte(`{"missionName":"Replacement","events":[]}`)).Code)
 
-		assert.Equal(t, []int64{replaced, replaced}, rowsDuringRemoval, "the replacement's row is written after the removal")
+		assert.Equal(t, replaced, rowBeforePublish, "the replacement's row is written after the removal")
 		assert.NoDirExists(t, native)
+		require.FileExists(t, quarantinedManifest, "cleanup failure leaves only the private copy")
+		assert.Equal(t, http.StatusNotFound, s.get("/ocap/data/debrief/manifest.pb", "").Code)
 		op, err := s.repo.GetByFilename(t.Context(), "debrief")
 		require.NoError(t, err)
 		assert.NotEqual(t, replaced, op.ID)

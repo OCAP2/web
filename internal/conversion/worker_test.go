@@ -1641,6 +1641,27 @@ func TestUploadWithConverterPreservesNeighboringPlainJSON(t *testing.T) {
 	assert.Contains(t, afterRetry.Body.String(), "Neighbor Plain")
 }
 
+func TestQueuedConversionSkipsReplacedRecording(t *testing.T) {
+	dir := t.TempDir()
+	repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+	op := server.Operation{Filename: "debrief", MissionName: "Earlier"}
+	require.NoError(t, repo.Store(t.Context(), &op))
+	replacement := server.Operation{Filename: op.Filename, MissionName: "Replacement"}
+	require.NoError(t, repo.StoreReplacingByFilename(t.Context(), &replacement))
+	writeRecording(t, dir, op.Filename, uidRecording)
+
+	w := NewWorker(repo, Config{DataDir: dir})
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, w.convertOperation(canceled, replacement), context.Canceled)
+	require.NoError(t, w.convertOperation(t.Context(), op))
+	assert.NoDirExists(t, filepath.Join(dir, op.Filename))
+	require.NoError(t, w.convertOperation(t.Context(), replacement))
+	assert.FileExists(t, filepath.Join(dir, op.Filename, "manifest.pb"))
+}
+
 // A refused conversion keeps the recording as JSON only when that JSON reads
 // to the end; the bookkeeping around it fails or warns like a conversion.
 func TestConvertOperation_RefusedOutputPathKeepsReadableJSON(t *testing.T) {

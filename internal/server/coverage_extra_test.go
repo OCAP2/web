@@ -337,25 +337,6 @@ func TestHandler_ExtraBranches(t *testing.T) {
 	s.Mux.ServeHTTP(recM, reqM)
 	assert.Equal(t, http.StatusInternalServerError, recM.Code)
 
-	// Failing to remove what is left of a replaced recording must not fail the
-	// upload.
-	stale := filepath.Join(dataDir, "upload_test")
-	originalRemoveDir := removeStaleUploadDir
-	originalRemoveFile := removeStaleUploadFile
-	t.Cleanup(func() {
-		removeStaleUploadDir = originalRemoveDir
-		removeStaleUploadFile = originalRemoveFile
-	})
-	var removedDirs, removedFiles []string
-	removeStaleUploadDir = func(path string) error {
-		removedDirs = append(removedDirs, path)
-		return os.ErrPermission
-	}
-	removeStaleUploadFile = func(path string) error {
-		removedFiles = append(removedFiles, path)
-		return os.ErrPermission
-	}
-
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 	_ = mw.WriteField("secret", "test-secret")
@@ -373,8 +354,6 @@ func TestHandler_ExtraBranches(t *testing.T) {
 	reqU.Header.Set("Content-Type", mw.FormDataContentType())
 	recU := httptest.NewRecorder()
 	s.Mux.ServeHTTP(recU, reqU)
-	assert.Equal(t, []string{stale}, removedDirs)
-	assert.Equal(t, []string{stale + ".json"}, removedFiles)
 	assert.Equal(t, http.StatusOK, recU.Code)
 }
 
@@ -597,12 +576,15 @@ func TestHandlerAndAuthAndMaptool_100(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
 	renameUploadFile = origRenameUp
 
-	// UpdateConversionStatus failure after upload when trigger aborts UPDATE
+	// An upload with conversion disabled is completed in its publication transaction.
 	_, err = repoOp.db.Exec(`CREATE TRIGGER abort_op_upd BEFORE UPDATE ON operations BEGIN SELECT RAISE(ABORT, 'upd fail'); END;`)
 	require.NoError(t, err)
 	rec = httptest.NewRecorder()
 	s.Mux.ServeHTTP(rec, makeUploadReq("u_upd_err"))
-	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	require.Equal(t, http.StatusOK, rec.Code)
+	op, err := repoOp.GetByFilename(t.Context(), "u_upd_err")
+	require.NoError(t, err)
+	assert.Equal(t, ConversionStatusCompleted, op.ConversionStatus)
 	_, _ = repoOp.db.Exec(`DROP TRIGGER abort_op_upd;`)
 
 	// handler_auth.go: 34, 50, 70, 152, 195, 374

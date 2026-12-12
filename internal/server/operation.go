@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/mattn/go-sqlite3"
 )
@@ -184,8 +186,32 @@ func decodeCursor(encoded string) (pageCursor, error) {
 var escapeLike = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace
 
 type RepoOperation struct {
-	db      *sql.DB
-	dataDir string
+	db                *sql.DB
+	dataDir           string
+	publicationLocks [64]sync.Mutex
+}
+
+func (r *RepoOperation) holdPublication(filename string) func() {
+	hash := fnv.New32a()
+	hash.Write([]byte(filename))
+	lock := &r.publicationLocks[hash.Sum32()%uint32(len(r.publicationLocks))]
+	lock.Lock()
+	return lock.Unlock
+}
+
+// WithCurrentRecording runs work under the upload publication lock. An upload
+// waits for in-flight work to finish and jobs queued for a replaced row skip
+// the filename once the replacement commits.
+func (r *RepoOperation) WithCurrentRecording(ctx context.Context, id int64, filename string, work func() error) error {
+	defer r.holdPublication(filename)()
+	var current bool
+	if err := r.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM operations WHERE id = ? AND filename = ?)`, id, filename).Scan(&current); err != nil {
+		return err
+	}
+	if !current {
+		return nil
+	}
+	return work()
 }
 
 func NewRepoOperation(pathDB string) (*RepoOperation, error) {

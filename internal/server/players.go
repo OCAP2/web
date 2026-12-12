@@ -316,11 +316,11 @@ func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, m
 	// measured.
 	verified := false
 	if storedRevision == CurrentPlayerIndexRevision && options.Source == storedSource {
-		lower, differs, err := compareMeasures(ctx, tx, id, statistics, players)
+		verified = storedIncomplete != playerIndexPartial
+		lower, differs, err := compareMeasures(ctx, tx, id, statistics, statsJSON, players, verified)
 		if err != nil {
 			return err
 		}
-		verified = storedIncomplete != playerIndexPartial
 		if lower || verified && differs {
 			return keepPlayerIndex(ctx, tx, id)
 		}
@@ -477,7 +477,7 @@ func withMedical(players []OperationPlayer, medical map[string]PlayerMedical) []
 // one, and whether it measures differently: its players, kills, deaths,
 // medical observations, shots and hits, play time and distance, and weapon
 // events and assets.
-func compareMeasures(ctx context.Context, tx *sql.Tx, id int64, statistics IndexedMissionStatistics, players []OperationPlayer) (lower, differs bool, err error) {
+func compareMeasures(ctx context.Context, tx *sql.Tx, id int64, statistics IndexedMissionStatistics, statisticsJSON []byte, players []OperationPlayer, verified bool) (lower, differs bool, err error) {
 	counts, err := storedPlayerCounts(ctx, tx, id)
 	if err != nil {
 		return false, false, err
@@ -487,18 +487,28 @@ func compareMeasures(ctx context.Context, tx *sql.Tx, id int64, statistics Index
 		return true, true, nil
 	}
 	differs = counts != currentCounts
+	playerDiffers := false
+	if verified {
+		playerDiffers, err = comparePlayerMeasures(ctx, tx, id, players)
+		if err != nil {
+			return false, false, err
+		}
+	}
 	var stored [5]float64
+	var storedStatisticsJSON string
 	if err := tx.QueryRowContext(ctx, `
 		SELECT
+			o.statistics_json,
 			(SELECT COALESCE(SUM(json_extract(combat_json, '$.participation.playTimeSeconds')), 0) FROM operation_players WHERE operation_id = o.id),
 			(SELECT COALESCE(SUM(json_extract(combat_json, '$.participation.distanceTraveledMeters')), 0) FROM operation_players WHERE operation_id = o.id),
 			(SELECT COALESCE(SUM(json_extract(value, '$.hits')), 0) FROM json_each(o.statistics_json, '$.weapons')),
 			(SELECT COALESCE(SUM(json_extract(value, '$.kills')), 0) FROM json_each(o.statistics_json, '$.weapons')),
 			(SELECT COALESCE(SUM(json_extract(value, '$.count')), 0) FROM json_each(o.statistics_json, '$.assets'))
 		FROM operations o WHERE o.id = ?`, id,
-	).Scan(&stored[0], &stored[1], &stored[2], &stored[3], &stored[4]); err != nil {
+	).Scan(&storedStatisticsJSON, &stored[0], &stored[1], &stored[2], &stored[3], &stored[4]); err != nil {
 		return false, false, err
 	}
+	differs = differs || verified && (playerDiffers || storedStatisticsJSON != string(statisticsJSON))
 	var current [5]float64
 	for _, player := range players {
 		if player.Participation != nil {
@@ -520,6 +530,69 @@ func compareMeasures(ctx context.Context, tx *sql.Tx, id int64, statistics Index
 		differs = differs || math.Abs(current[i]-total) > tolerance
 	}
 	return lower, lower || differs, nil
+}
+
+func comparePlayerMeasures(ctx context.Context, tx *sql.Tx, id int64, players []OperationPlayer) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT player_key, kills, vehicle_kills, team_kills, deaths,
+		medical_samples, incapacitations,
+		COALESCE(json_extract(combat_json, '$.shots'), 0),
+		COALESCE(json_extract(combat_json, '$.hits'), 0),
+		COALESCE(json_extract(combat_json, '$.teamHits'), 0),
+		COALESCE(json_extract(combat_json, '$.longestKillDistance'), 0),
+		COALESCE(json_extract(combat_json, '$.participation.playTimeSeconds'), 0),
+		COALESCE(json_extract(combat_json, '$.participation.distanceTraveledMeters'), 0)
+		FROM operation_players WHERE operation_id = ?`, id)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	current := make(map[string]OperationPlayer, len(players))
+	for _, player := range players {
+		current[PlayerKey(player.UID, player.Name)] = player
+	}
+	for rows.Next() {
+		var key string
+		var oldValues [12]float64
+		if err := rows.Scan(&key, &oldValues[0], &oldValues[1], &oldValues[2], &oldValues[3],
+			&oldValues[4], &oldValues[5], &oldValues[6], &oldValues[7], &oldValues[8], &oldValues[9], &oldValues[10], &oldValues[11]); err != nil {
+			return false, err
+		}
+		player, ok := current[key]
+		if !ok {
+			return true, nil
+		}
+		newValues := operationPlayerMeasureValues(player)
+		for i, oldValue := range oldValues {
+			tolerance := 1e-9 * math.Max(1, oldValue)
+			if math.Abs(newValues[i]-oldValue) > tolerance {
+				return true, nil
+			}
+		}
+	}
+	return false, rows.Err()
+}
+
+func operationPlayerMeasureValues(player OperationPlayer) [12]float64 {
+	values := [12]float64{float64(player.Kills), float64(player.VehicleKills), float64(player.TeamKills), float64(player.Deaths)}
+	if player.Medical != nil {
+		values[4] = float64(player.Medical.Samples)
+		values[5] = float64(player.Medical.Incapacitations)
+	}
+	if player.Combat != nil {
+		if player.Combat.Shots != nil {
+			values[6] = float64(*player.Combat.Shots)
+		}
+		values[7] = float64(player.Combat.Hits)
+		values[8] = float64(player.Combat.TeamHits)
+		if player.Combat.LongestKillDistance != nil {
+			values[9] = *player.Combat.LongestKillDistance
+		}
+	}
+	if player.Participation != nil {
+		values[10] = ptrValue(player.Participation.PlayTimeSeconds)
+		values[11] = ptrValue(player.Participation.DistanceTraveledMeters)
+	}
+	return values
 }
 
 func ptrValue(value *float64) float64 {

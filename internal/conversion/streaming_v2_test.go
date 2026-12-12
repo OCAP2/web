@@ -878,6 +878,12 @@ func TestNativePlayerIndexKeepsRawShotsWhileManifestIsUnavailable(t *testing.T) 
 }
 
 func TestNativePlayerIndexKeepsTotalsWhileChunkIsUnavailable(t *testing.T) {
+	t.Run("more credited kills", func(t *testing.T) { testNativePlayerIndexChunkRestore(t, false) })
+	t.Run("same totals with changed attribution", func(t *testing.T) { testNativePlayerIndexChunkRestore(t, true) })
+}
+
+func testNativePlayerIndexChunkRestore(t *testing.T, swapControl bool) {
+	t.Helper()
 	ctx := t.Context()
 	dir := t.TempDir()
 	const filename = "chunk-outage"
@@ -888,13 +894,24 @@ func TestNativePlayerIndexKeepsTotalsWhileChunkIsUnavailable(t *testing.T) {
 	session := ingestion.NewSession()
 	session.SetMission(&core.Mission{MissionName: "Chunk outage", CaptureDelay: 1}, &core.World{WorldName: "altis"})
 	session.SetChunkFlusher(flusher)
-	session.HandleAddSoldier(core.Soldier{ID: 1, UnitName: "Walker", Side: "WEST", IsPlayer: true, PlayerUID: uid})
+	session.HandleAddSoldier(core.Soldier{ID: 1, UnitName: "Pat", Side: "WEST", IsPlayer: true, PlayerUID: uid})
 	session.HandleAddSoldier(core.Soldier{ID: 2, UnitName: "Target", Side: "EAST"})
+	if swapControl {
+		session.HandleAddSoldier(core.Soldier{ID: 3, UnitName: "Sam", Side: "WEST", IsPlayer: true, PlayerUID: "76561190000000002"})
+		session.HandleAddSoldier(core.Soldier{ID: 4, UnitName: "Other target", Side: "EAST"})
+	}
 	for _, frame := range []core.Frame{0, 5, 10} {
 		session.HandleSoldierState(core.SoldierState{SoldierID: 1, CaptureFrame: frame,
 			Position: core.Position3D{X: float64(frame)}, IsPlayer: frame < 10, Lifestate: 1})
+		if swapControl {
+			session.HandleSoldierState(core.SoldierState{SoldierID: 3, CaptureFrame: frame,
+				IsPlayer: frame >= 10, Lifestate: 1})
+		}
 	}
 	session.HandleKillEvent(core.KillEvent{CaptureFrame: 12, KillerSoldierID: new(uint(1)), VictimSoldierID: new(uint(2)), WeaponName: "Rifle"})
+	if swapControl {
+		session.HandleKillEvent(core.KillEvent{CaptureFrame: 12, KillerSoldierID: new(uint(3)), VictimSoldierID: new(uint(4)), WeaponName: "Rifle"})
+	}
 	require.NoError(t, session.Finalize(output))
 
 	repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
@@ -908,7 +925,14 @@ func TestNativePlayerIndexKeepsTotalsWhileChunkIsUnavailable(t *testing.T) {
 	verified, err := repo.MissionStatistics(ctx, op.ID)
 	require.NoError(t, err)
 	require.True(t, verified.IndexReady)
-	require.Len(t, verified.Players, 1)
+	if swapControl {
+		require.Len(t, verified.Players, 2)
+		assert.Equal(t, "Sam", verified.Players[1].Name)
+		assert.Equal(t, 1, verified.Players[1].Kills)
+	} else {
+		require.Len(t, verified.Players, 1)
+	}
+	assert.Equal(t, "Pat", verified.Players[0].Name)
 	assert.Zero(t, verified.Players[0].Kills)
 	require.NotNil(t, verified.Players[0].Participation)
 	require.NotNil(t, verified.Players[0].Participation.DistanceTraveledMeters)
@@ -938,6 +962,28 @@ func TestNativePlayerIndexKeepsTotalsWhileChunkIsUnavailable(t *testing.T) {
 	require.True(t, bytes.HasPrefix(complete, partial), "a cut at a field boundary")
 	require.Less(t, len(partial), len(complete))
 	require.NoError(t, os.WriteFile(chunk, partial, 0o600))
+	if swapControl {
+		// Observe the candidate before SQLite's guard applies. Both reads
+		// credit one kill and 13 seconds, but to different players.
+		probe := newMockRepo()
+		require.NoError(t, NewWorker(probe, Config{DataDir: dir}).IndexPlayersFor(ctx, op))
+		players := probe.players[op.ID]
+		require.Len(t, players, 2)
+		assert.Equal(t, "Pat", players[0].Name)
+		assert.Equal(t, 1, players[0].Kills)
+		assert.Equal(t, "Sam", players[1].Name)
+		assert.Zero(t, players[1].Kills)
+		playTime := func(participation *server.PlayerParticipation) float64 {
+			t.Helper()
+			require.NotNil(t, participation)
+			require.NotNil(t, participation.PlayTimeSeconds)
+			return *participation.PlayTimeSeconds
+		}
+		assert.Equal(t, 10.0, playTime(verified.Players[0].Participation))
+		assert.Equal(t, 3.0, playTime(verified.Players[1].Participation))
+		assert.Equal(t, 13.0, playTime(players[0].Participation))
+		assert.Equal(t, 0.0, playTime(players[1].Participation))
+	}
 	require.ErrorIs(t, worker.IndexPlayersFor(ctx, op), server.ErrPlayerIndexKept)
 	worker.BackfillStats(ctx)
 	duringPartialRestore, err := repo.MissionStatistics(ctx, op.ID)

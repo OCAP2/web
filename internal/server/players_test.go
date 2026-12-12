@@ -852,6 +852,25 @@ func TestReplaceOperationPlayersErrors(t *testing.T) {
 		assert.ErrorContains(t, repo.ReplaceOperationPlayers(ctx, id, "", PlayerIndexOptions{PreserveAttribution: true}, IndexedMissionStatistics{}, players), "no such column: combat_json")
 	})
 
+	t.Run("unreadable verified measure keeps the player rows", func(t *testing.T) {
+		repo := newPlayersRepo(t)
+		ctx := t.Context()
+		id := storePlayerOp(t, repo, "op", "Op", "altis", "2026-01-01")
+		require.NoError(t, repo.ReplaceOperationPlayers(ctx, id, "", PlayerIndexOptions{}, IndexedMissionStatistics{}, players))
+		mustExec(t, repo.db, `UPDATE operation_players SET kills = 'unreadable'`)
+		err := repo.ReplaceOperationPlayers(ctx, id, "", PlayerIndexOptions{}, IndexedMissionStatistics{}, players)
+		require.ErrorContains(t, err, "converting driver.Value")
+		var kills string
+		require.NoError(t, repo.db.QueryRowContext(ctx, `SELECT kills FROM operation_players WHERE operation_id = ?`, id).Scan(&kills))
+		assert.Equal(t, "unreadable", kills)
+
+		tx, err := repo.db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		require.NoError(t, tx.Rollback())
+		_, err = comparePlayerMeasures(ctx, tx, id, players)
+		assert.ErrorIs(t, err, sql.ErrTxDone)
+	})
+
 	t.Run("medical read failure keeps the verified index", func(t *testing.T) {
 		repo := newPlayersRepo(t)
 		ctx := t.Context()
@@ -1236,6 +1255,92 @@ func TestReplaceOperationPlayersKeepsMeasurementsAPartialCopyChanges(t *testing.
 			err := repo.ReplaceOperationPlayers(t.Context(), id, "Maker", options, stats, players)
 			require.Error(t, err)
 			assert.NotErrorIs(t, err, ErrPlayerIndexKept)
+		})
+	}
+}
+
+func TestReplaceOperationPlayersKeepsEqualTotalsWithChangedAttribution(t *testing.T) {
+	patTime, samTime := 10.0, 3.0
+	patHits, samHits := 1, 1
+	fullPlayers := []OperationPlayer{
+		{UID: "76561190000000001", Name: "Pat", Combat: &PlayerCombat{Hits: patHits}, Participation: &PlayerParticipation{PlayTimeSeconds: &patTime}},
+		{UID: "76561190000000002", Name: "Sam", Kills: 1, Combat: &PlayerCombat{Hits: samHits}, Participation: &PlayerParticipation{PlayTimeSeconds: &samTime}},
+	}
+	fullWeaponStats := IndexedMissionStatistics{Weapons: []IndexedWeapon{
+		{Name: "Pistol", Hits: 1, Players: []IndexedWeaponPlayer{{Name: "Sam", Hits: 1}}},
+		{Name: "Rifle", Hits: 1, Kills: 1, Players: []IndexedWeaponPlayer{{Name: "Pat", Hits: 1}, {Name: "Sam", Kills: 1}}},
+	}}
+	changedIdentity := append([]OperationPlayer(nil), fullPlayers...)
+	changedIdentity[0].UID = "76561190000000003"
+	playerTotals := func(players []OperationPlayer) [3]float64 {
+		var totals [3]float64
+		for _, player := range players {
+			totals[0] += float64(player.Kills)
+			if player.Combat != nil {
+				totals[1] += float64(player.Combat.Hits)
+			}
+			if player.Participation != nil && player.Participation.PlayTimeSeconds != nil {
+				totals[2] += *player.Participation.PlayTimeSeconds
+			}
+		}
+		return totals
+	}
+	weaponTotals := func(statistics IndexedMissionStatistics) [2]int {
+		var totals [2]int
+		for _, weapon := range statistics.Weapons {
+			totals[0] += weapon.Hits
+			totals[1] += weapon.Kills
+		}
+		return totals
+	}
+	for _, test := range []struct {
+		name               string
+		replacementPlayers []OperationPlayer
+		replacementStats   IndexedMissionStatistics
+	}{
+		{
+			name: "player attribution",
+			replacementPlayers: []OperationPlayer{
+				{UID: "76561190000000001", Name: "Pat", Kills: 1, Combat: &PlayerCombat{Hits: patHits}, Participation: &PlayerParticipation{PlayTimeSeconds: &patTime}},
+				{UID: "76561190000000002", Name: "Sam", Combat: &PlayerCombat{Hits: samHits}, Participation: &PlayerParticipation{PlayTimeSeconds: &samTime}},
+			},
+			replacementStats: fullWeaponStats,
+		},
+		{
+			name:               "weapon attribution",
+			replacementPlayers: fullPlayers,
+			replacementStats: IndexedMissionStatistics{Weapons: []IndexedWeapon{
+				{Name: "Pistol", Hits: 1, Players: []IndexedWeaponPlayer{{Name: "Pat", Hits: 1}}},
+				{Name: "Rifle", Hits: 1, Kills: 1, Players: []IndexedWeaponPlayer{{Name: "Pat", Hits: 1}, {Name: "Sam", Kills: 1}}},
+			}},
+		},
+		{
+			name:               "player identity",
+			replacementPlayers: changedIdentity,
+			replacementStats:   fullWeaponStats,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, playerTotals(fullPlayers), playerTotals(test.replacementPlayers))
+			assert.Equal(t, weaponTotals(fullWeaponStats), weaponTotals(test.replacementStats))
+			repo := newPlayersRepo(t)
+			id := storePlayerOp(t, repo, "attribution", "Attribution", "altis", "2026-01-01")
+			options := PlayerIndexOptions{Source: PlayerIndexSourceNative}
+			require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "", options, fullWeaponStats, fullPlayers))
+			before, err := repo.MissionStatistics(t.Context(), id)
+			require.NoError(t, err)
+
+			require.ErrorIs(t, repo.ReplaceOperationPlayers(t.Context(), id, "", options, test.replacementStats, test.replacementPlayers), ErrPlayerIndexKept)
+			after, err := repo.MissionStatistics(t.Context(), id)
+			require.NoError(t, err)
+			assert.False(t, after.IndexReady)
+			after.IndexReady = true
+			assert.Equal(t, before, after, "the verified attribution stays searchable while the recording is retried")
+
+			require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "", options, fullWeaponStats, fullPlayers))
+			after, err = repo.MissionStatistics(t.Context(), id)
+			require.NoError(t, err)
+			assert.Equal(t, before, after, "a full reread clears the retry state")
 		})
 	}
 }

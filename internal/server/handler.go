@@ -534,14 +534,15 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 
 	// The upload is staged in a directory of its own that the data route never
 	// serves: until it is masked below it may hold a #login password. Only the
-	// masked file is published, by a rename over the recording.
+	// masked file is published.
 	stageDir, err := makeUploadStage(h.setting.Data)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	defer os.RemoveAll(stageDir)
+	defer os.Remove(stageDir)
 	tmpPath := filepath.Join(stageDir, "recording.json.gz")
+	defer os.Remove(tmpPath)
 	tmpFile, err := createUploadFile(tmpPath)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -566,9 +567,8 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Mask #login passwords before the upload is published: a replaced
-	// recording stays marked as checked until its row is written below, or
-	// for good if that fails, and is served without a check in between.
+	// The old row's chat check mark can still be visible until SQLite commits.
+	// Mask #login passwords before the upload can be opened at its final path.
 	if _, err := redactUpload(tmpPath); err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, ingestion.ErrUnreadableRecording) {
@@ -578,66 +578,31 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// With conversion disabled the JSON is ready as soon as the row is visible.
+	if h.conversionTrigger == nil {
+		op.ConversionStatus = ConversionStatusCompleted
+	}
 	if err = h.publishUpload(ctx, tmpPath, &op); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
-	// Trigger conversion immediately if enabled (async, non-blocking).
-	// When conversion is disabled, mark the operation as completed so
-	// it is immediately available for playback in the UI.
 	if h.conversionTrigger != nil {
 		h.conversionTrigger.TriggerConversion(op.ID, op.Filename)
-	} else {
-		if err = h.repoOperation.UpdateConversionStatus(ctx, op.ID, ConversionStatusCompleted); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
+	} else if h.statsComputer != nil {
 		// Conversion normally computes these while it has the manifest open.
 		// With it disabled nothing else would, and the recording would play back
 		// fine while the dashboard showed no force composition, no kills and a
 		// dash for the player count. Async so a large recording does not hold the
 		// upload response open; the row is already usable without it.
-		if h.statsComputer != nil {
-			go func(op Operation) {
-				if err := h.statsComputer.ComputeStatsFor(context.Background(), op); err != nil {
-					slog.Warn("failed to compute stats after upload", "operation_id", op.ID, "error", err)
-				}
-			}(op)
-		}
+		go func(op Operation) {
+			if err := h.statsComputer.ComputeStatsFor(context.Background(), op); err != nil {
+				slog.Warn("failed to compute stats after upload", "operation_id", op.ID, "error", err)
+			}
+		}(op)
 	}
 
 	w.WriteHeader(http.StatusOK)
-}
-
-// publishUpload moves a masked upload over the recording it replaces,
-// removes what is left of the old recording and writes its row. It holds the
-// recording's lock, so a check rewriting one of the old recording's files
-// finishes first and cannot rename its copy over the upload.
-func (h *Handler) publishUpload(ctx context.Context, staged string, op *Operation) error {
-	defer h.holdRecording(op.Filename)()
-	if err := renameUploadFile(staged, filepath.Join(h.setting.Data, op.Filename+".json.gz")); err != nil {
-		return err
-	}
-	// The old files go before the row is written: the conversion worker
-	// finishes a pending row from a native manifest it finds, and indexes it
-	// from that manifest, so the new row must not see the old recording's.
-	//
-	// The protobuf directory of a previous conversion goes, and conversion,
-	// if enabled, rebuilds it; so does a plain .json of this recording, which
-	// the player would fall back to. Only a directory is removed at <filename>
-	// and only a regular file at <filename>.json, because a separate recording
-	// may be keyed "<filename>.json" (with its protobuf directory at that path)
-	// or "<filename>" may end in ".json" beside a neighbor's plain .json file.
-	pbDir := filepath.Join(h.setting.Data, op.Filename)
-	if err := removeStaleUploadDir(pbDir); err != nil {
-		slog.Warn("failed to remove a directory of the replaced recording", "path", pbDir, "error", err)
-	}
-	plainJSON := filepath.Join(h.setting.Data, op.Filename+".json")
-	if err := removeStaleUploadFile(plainJSON); err != nil {
-		slog.Warn("failed to remove a file of the replaced recording", "path", plainJSON, "error", err)
-	}
-	return h.repoOperation.StoreReplacingByFilename(ctx, op)
 }
 
 func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {
@@ -925,11 +890,9 @@ type uploadTempFile interface {
 }
 
 var (
-	createUploadFile      = func(p string) (uploadTempFile, error) { return os.Create(p) }
-	redactUpload          = ingestion.RedactJSONFile
-	renameUploadFile      = os.Rename
-	removeStaleUploadDir  = removeRecordingDir
-	removeStaleUploadFile = removeRecordingFile
+	createUploadFile = func(p string) (uploadTempFile, error) { return os.Create(p) }
+	redactUpload     = ingestion.RedactJSONFile
+	renameUploadFile = os.Rename
 )
 
 func (h *Handler) GetAmmo(w http.ResponseWriter, r *http.Request) {
