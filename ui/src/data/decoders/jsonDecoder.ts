@@ -187,9 +187,15 @@ function convertEntity(raw: RawJsonEntity): EntityDef {
   // Parse positions into EntityState array
   if (raw.positions && raw.positions.length > 0) {
     if (isUnit) {
-      // Units: dense format — one position per frame
+      // Units: dense format — one position per frame. A row without
+      // coordinates is a frame the unit was disconnected and stays a hole,
+      // which playback treats as absent.
       def.endFrame = def.startFrame + raw.positions.length - 1;
-      def.positions = raw.positions.map((frame) => convertUnitPosition(frame));
+      const positions: EntityState[] = new Array(raw.positions.length);
+      raw.positions.forEach((frame, i) => {
+        if (Array.isArray(frame) && Array.isArray(frame[0])) positions[i] = convertUnitPosition(frame);
+      });
+      def.positions = positions;
     } else {
       // Vehicles: may use RLE format with [startFrame, endFrame] at index 4.
       // Each RLE entry covers a contiguous frame range with identical state.

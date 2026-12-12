@@ -634,3 +634,77 @@ func readChunk(t *testing.T, outputPath string, idx uint32) *pbv1.Chunk {
 	require.NoError(t, proto.Unmarshal(data, &c))
 	return &c
 }
+
+// TestConvertersRecordPlayerControlPresence records, for each state of a
+// converted unit, whether its row carried the player-control flag, so a reader
+// of the conversion alone can tell AI control from a flag that was never
+// recorded, rows with and without the flag mixed in one unit included. Both
+// v1 converters agree, and the manifest keeps the mark that they record it.
+func TestConvertersRecordPlayerControlPresence(t *testing.T) {
+	flagged := func(isPlayer float64) []interface{} {
+		return []interface{}{[]interface{}{1.0, 2.0}, 0.0, 1.0, 0.0, "Unit", isPlayer}
+	}
+	legacy := []interface{}{[]interface{}{1.0, 2.0}, 0.0, 1.0}
+	data := map[string]interface{}{
+		"worldName": "altis", "missionName": "Control", "endFrame": 1.0, "captureDelay": 1.0,
+		"entities": []interface{}{
+			map[string]interface{}{"id": 0.0, "type": "unit", "name": "Flagged", "isPlayer": 1.0, "startFrameNum": 0.0,
+				"positions": []interface{}{flagged(1), flagged(0)}},
+			map[string]interface{}{"id": 1.0, "type": "unit", "name": "Legacy", "isPlayer": 1.0, "startFrameNum": 0.0,
+				"positions": []interface{}{legacy, legacy}},
+			map[string]interface{}{"id": 2.0, "type": "unit", "name": "Mixed", "isPlayer": 1.0, "startFrameNum": 0.0,
+				"positions": []interface{}{flagged(0), legacy}},
+			map[string]interface{}{"id": 3.0, "type": "vehicle", "name": "Truck", "class": "car", "startFrameNum": 0.0,
+				"positions": []interface{}{[]interface{}{[]interface{}{1.0, 2.0}, 0.0, 1.0, []interface{}{}}}},
+		},
+	}
+	recorded := map[string]bool{"Flagged": true, "Legacy": true, "Mixed": true, "Truck": false}
+	// Per entity, whether each frame's row lacked the flag.
+	missing := map[uint32][]bool{0: {false, false}, 1: {true, true}, 2: {false, true}, 3: {false}}
+	assertConverted := func(t *testing.T, outputPath string) {
+		t.Helper()
+		entities := make(map[string]bool)
+		for _, entity := range readManifest(t, outputPath).Entities {
+			entities[entity.Name] = entity.PlayerControlRecorded
+		}
+		assert.Equal(t, recorded, entities, "manifest")
+		states := make(map[uint32][]bool)
+		for _, frame := range readChunk(t, outputPath, 0).Frames {
+			for _, state := range frame.Entities {
+				states[state.EntityId] = append(states[state.EntityId], state.PlayerFlagMissing)
+			}
+		}
+		assert.Equal(t, missing, states, "states")
+	}
+
+	result, err := (&ParserV1{}).Parse(data, 100)
+	require.NoError(t, err)
+	parsed := make(map[string]bool)
+	for _, entity := range result.Entities {
+		parsed[entity.Name] = entity.PlayerControlRecorded
+	}
+	assert.Equal(t, recorded, parsed, "parser")
+
+	dir := t.TempDir()
+	written := filepath.Join(dir, "written")
+	require.NoError(t, os.MkdirAll(filepath.Join(written, "chunks"), 0o755))
+	writer := &ProtobufWriterV1{}
+	require.NoError(t, writer.WriteManifest(t.Context(), written, result))
+	require.NoError(t, writer.WriteChunks(t.Context(), written, result))
+	t.Run("protobuf writer", func(t *testing.T) { assertConverted(t, written) })
+
+	encoded, err := json.Marshal(data)
+	require.NoError(t, err)
+	inputPath := filepath.Join(dir, "control.json")
+	require.NoError(t, os.WriteFile(inputPath, encoded, 0o600))
+	require.NoError(t, NewConverter(100).Convert(t.Context(), inputPath, filepath.Join(dir, "control")))
+	t.Run("streaming converter", func(t *testing.T) { assertConverted(t, filepath.Join(dir, "control")) })
+
+	manifest, err := NewProtobufEngine(dir).GetManifest(t.Context(), "control")
+	require.NoError(t, err)
+	read := make(map[string]bool)
+	for _, entity := range manifest.Entities {
+		read[entity.Name] = entity.PlayerControlRecorded
+	}
+	assert.Equal(t, recorded, read, "manifest reader")
+}

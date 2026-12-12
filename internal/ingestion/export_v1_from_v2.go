@@ -171,6 +171,13 @@ func appendV2Chunk(s *Session, chunk *pbv2.Chunk) {
 				rec = &soldierRecord{Soldier: core.Soldier{ID: id, JoinFrame: f}}
 				s.soldiers[id] = rec
 			}
+			if f > 0 && state.Position == nil && !state.IsPlayer &&
+				state.Lifestate == 0 && state.Side == "" && state.Name == "" &&
+				state.VehicleId == 0 && !state.InVehicle && state.Bearing == 0 &&
+				state.GroupName == "" && state.Role == "" && state.Scores == nil {
+				rec.deleteFrames = append(rec.deleteFrames, f-1)
+				continue
+			}
 			// The extension reports occupancy through the vehicle id alone and
 			// leaves InVehicle unset, so either field marks a mounted unit, as
 			// in the v2 playback decoder.

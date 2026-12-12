@@ -47,6 +47,12 @@ message EntityDef {
   bool is_player = 9;
   string vehicle_class = 10;
   repeated FiredFrame frames_fired = 11;
+  // Set on units by conversions that record, per state, whether its source
+  // row carried the player-control flag (EntityState.player_flag_missing): a
+  // state with the flag and is_player false was under AI control. Unset in
+  // recordings converted before: there a false is_player may only mean that
+  // control was not recorded.
+  bool player_control_recorded = 12;
 }
 
 // FiredFrame represents a projectile fired at a specific frame
@@ -108,6 +114,13 @@ message EntityState {
   string group_name = 12;
   string side = 13;
   uint32 frame_num = 14;  // Used in temp files during streaming conversion; zero in final chunks
+  // Set on a unit state whose source row had no player-control flag, so its
+  // is_player false does not say who controlled the unit. Read only where the
+  // unit's EntityDef.player_control_recorded is set.
+  bool player_flag_missing = 15;
+  // True when the source position row did not contain usable x and y values.
+  // Older recordings default to false and retain their measured coordinates.
+  bool position_missing = 16;
 }
 
 message Event {

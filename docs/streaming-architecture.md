@@ -88,7 +88,8 @@ renaming the masked copy into place, and publishing an upload, deleting a
 recording and removing a stream segment hold it too, so that copy never lands
 on the files that replaced or removed the ones it read. Publishing an upload
 removes the replaced recording's plain `.json` file and protobuf directory, as
-deleting a recording does, removing only a regular file at `.json` and only a
+deleting a recording does, before it writes the new row, so the conversion
+worker cannot finish or index that row from the old native manifest, removing only a regular file at `.json` and only a
 directory at the protobuf path so a neighboring recording keyed with a `.json`
 suffix is never touched. Conversion and interrupted-conversion cleanup enforce
 the same directory-only guard on the protobuf output path: if a regular file
@@ -99,7 +100,9 @@ it as it does with conversion switched off; only an unreadable copy is marked
 `failed`. Server-side JSON manifest streaming for stats and
 player indexing reads `.json.gz` first and falls back to an intact plain `.json`
 (ignoring directories) before falling back to a converted v1 protobuf manifest,
-preserving Steam UIDs when only the plain `.json` is readable. `/data/` serves a file only by the name it is stored
+preserving Steam UIDs when only the plain `.json` is readable. A fallback does
+not replace totals read from a better copy; see
+[statistics and the player index](#statistics-and-the-player-index). `/data/` serves a file only by the name it is stored
 under: no backslash, and on Windows no other case, trailing dot or space, 8.3
 short name or stream suffix. Conversion carries chat into v1 protobuf as JSON
 in the event message, masked too, and playback masks again. The v1 JSON chat entry is `[frame, "chat",
@@ -126,6 +129,14 @@ With `streaming.protobufOnly`, the web writes neither the v1 copy nor
 is one; for a native v2 recording without it, the server converts the protobuf
 recording to v1 JSON on request. Each conversion holds the whole mission in
 memory, so the server runs one at a time and queues the rest.
+
+A soldier deletion is placed by its capture frame. The extension buffers states
+and deletions separately, so a deletion can arrive after states captured later;
+those states mean the player returned, and the deletion opens a disconnected
+gap instead of ending the soldier. In v2 the gap starts with a break state, a
+soldier state that carries only its ID, at the frame after the deletion. In the
+v1 copy and download each frame of the gap is an empty unit position row, which
+keeps the dense frame index. Playback and statistics treat both as absence.
 
 An end-mission acknowledgement is sent only after the recording and operation
 are saved. Direct v2 output is already finalized and needs no conversion job.
@@ -383,6 +394,14 @@ flowchart TD
         S[convert --all] --> G
     end
 ```
+
+### Statistics and the player index
+
+- **Index recovery uses the recording source.** The worker reads native v2 first, then gzip JSON, plain JSON, and finally converted v1 protobuf. It checks native metadata against the saved operation before accepting a new index; a converted manifest is checked against the saved totals but not the map, which an upload may leave as `unknown`. An unreadable preferred copy leaves verified figures searchable and the index pending. A Protobuf file cut at a field boundary still decodes, and can measure less or, where the cut drops the state that ends a player's control, more. So a refresh with the current index revision from the same copy keeps figures read from a whole copy unless it matches them, keeps provisional figures against a read that measures less, and leaves the index pending. A revision bump can change figures. On a first index, a readable fallback can supply provisional figures. When a declared medical sidecar disappears, the affected player keeps their stored medical figures until the sidecar can be read again. [Worker](../internal/conversion/worker.go) · [Player index](../internal/server/players.go)
+- **The first sweep after an upgrade can correct counters.** Older databases may have no source recorded for their player rows. The worker checks whether the available recording accounts for the stored players and events. A plain-only recording can finish backfill with a corrected team-kill count when a player changed sides. An incomplete copy keeps the operation pending for another sweep. [Upgrade and recovery tests](../internal/conversion/players_test.go)
+- **A hit belongs to whoever fired.** A player is credited with a combat event only while they controlled the unit. A native hit is linked to its raw projectile and credited by the frame it was fired on. An AI round landing after a takeover is not the player's, and the player's round landing after a disconnect still is. Event timing, side checks and weapon totals keep the impact frame and every hit. v1 JSON has no raw projectiles, so its hits are credited at impact. [Native reader](../internal/storage/protobuf_v2.go) · [Combat statistics](../internal/conversion/player_combat.go)
+- **Conversion keeps whether control was recorded.** A v1 JSON unit state carries a player-control flag only from producers that sent one, and a state without it is not evidence of AI control. Schema-v1 `is_player` cannot say whether the flag was there, so conversion sets `player_flag_missing` on each unit state whose row lacked it, and `player_control_recorded` on each unit to say it did so. A reader of the conversion alone then treats a state with the flag and without player control as AI, as the JSON reader does, even beside rows without the flag. Control is known only for the frames whose state carried the flag, and is read without the capture interval that movement needs. States without the flag, and recordings converted before these fields existed, keep the reading for recordings without the flag. [Schema](../pkg/schemas/protobuf/v1/ocap.proto) · [Telemetry](../internal/storage/player_positions.go)
+- **Movement requires recorded coordinates.** New v1 conversions set `position_missing` on a state whose JSON row lacks usable horizontal coordinates. Older v1 recordings keep the existing interpretation of their stored coordinates, including the origin. Both readers start a new movement segment after an empty row. A native disconnect before the first position leaves the v1 export starting at the first recorded sample. [Movement tests](../internal/storage/player_positions_test.go) · [Export tests](../internal/ingestion/export_v1_from_v2_test.go)
 
 ## Browser Caching
 

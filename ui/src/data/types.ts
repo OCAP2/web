@@ -667,6 +667,7 @@ export interface Recording {
   id: string;
   worldName: string;
   missionName: string;
+  missionAuthor?: string;
   missionDuration: number;
   date: string;
   tag?: string;
@@ -720,6 +721,65 @@ export interface PlayerSummary {
   kills: number;
   deaths: number;
   lastPlayed: string;
+  combat?: PlayerCombatStats;
+  /** Measured counts: zero is reported, never omitted. */
+  teamKills: number;
+  vehicleKills: number;
+}
+
+export type PlayerLeaderboardSort = "name" | "missions" | "shots" | "hits" | "kills" | "deaths"
+  | "teamHits" | "teamKills" | "vehicleKills" | "accuracy" | "killRate" | "kd" | "killsPerMission";
+
+export interface PlayerLeaderboardQuery {
+  query?: string;
+  tags?: string[];
+  sort?: PlayerLeaderboardSort;
+  dir?: "asc" | "desc";
+  limit?: number;
+  offset?: number;
+}
+
+export interface PlayerLeaderboardEntry extends PlayerSummary {
+  accuracy?: number;
+  killRate?: number;
+  /** Kills per death, counting no deaths as one, as the profile shows it. */
+  kd: number;
+  killsPerMission?: number;
+}
+
+export interface PlayerLeaderboardPage {
+  players: PlayerLeaderboardEntry[];
+  total: number;
+  recordings?: number;
+  indexedRecordings?: number;
+}
+
+/** Aggregate coverage of the player index across stored recordings. */
+export interface PlayersSummary {
+  players: number;
+  recordings: number;
+  participations: number;
+  kills: number;
+  deaths: number;
+}
+
+/** Player-detail measurements recorded during one mission. */
+export interface PlayerMedicalStats {
+  samples: number;
+  incapacitations: number;
+}
+
+export interface PlayerCombatStats {
+  shots?: number;
+  hits: number;
+  teamHits: number;
+  longestKillDistance?: number;
+}
+
+export interface PlayerParticipation {
+  playTimeSeconds?: number;
+  distanceTraveledMeters?: number;
+  commander?: boolean;
 }
 
 /** A player's part in one recording. */
@@ -731,6 +791,7 @@ export interface PlayerMission {
   tag: string;
   filename: string;
   missionDuration: number;
+  uid?: string;
   name: string;
   side: string;
   role: string;
@@ -739,6 +800,91 @@ export interface PlayerMission {
   vehicleKills: number;
   teamKills: number;
   deaths: number;
+  medical?: PlayerMedicalStats;
+  combat?: PlayerCombatStats;
+  participation?: PlayerParticipation;
+}
+
+export interface StatisticsCount {
+  name: string;
+  count: number;
+}
+
+export interface StatisticsAsset extends StatisticsCount {
+  className: string;
+}
+
+export interface StatisticsWeapon {
+  name: string;
+  hits: number;
+  kills: number;
+  teamHits?: number;
+  teamKills?: number;
+  averageHitDistance?: number;
+  averageKillDistance?: number;
+  players?: StatisticsWeaponPlayer[];
+}
+
+export interface StatisticsWeaponPlayer {
+  name: string;
+  hits: number;
+  kills: number;
+  teamHits?: number;
+  teamKills?: number;
+}
+
+export interface ArchiveStatistics {
+  recordings: number;
+  indexedRecordings?: number;
+  playerRecordings?: number;
+  players: number;
+  appearances: number;
+  durationSeconds: number;
+  combatRecordings: number;
+  shotRecordings: number;
+  shots: number;
+  hits: number;
+  kills: number;
+  deaths: number;
+  teamHits: number;
+  teamKills: number;
+  medicalRecordings: number;
+  incapacitations: number;
+  maps: StatisticsCount[];
+  roles: StatisticsCount[];
+  groups: StatisticsCount[];
+  authors: StatisticsCount[];
+  months: StatisticsCount[];
+  assets: StatisticsAsset[];
+  weapons: StatisticsWeapon[];
+}
+
+export interface MissionStatistics {
+  operationId: string;
+  missionName: string;
+  worldName: string;
+  date: string;
+  tag?: string;
+  filename: string;
+  missionDuration: number;
+  indexReady?: boolean;
+  playbackReady?: boolean;
+  author?: string;
+  players: PlayerMission[];
+  weapons: StatisticsWeapon[];
+  assets: StatisticsAsset[];
+}
+
+/** A recording credit tied to an exact, matched in-game author identity. */
+export interface PlayerAuthoredRecording {
+  operationId: string;
+  missionName: string;
+  worldName: string;
+  date: string;
+  tag: string;
+  filename: string;
+  missionDuration: number;
+  playerCount: number;
 }
 
 /** A player's record across every indexed recording, newest recording first. */
@@ -758,6 +904,7 @@ export interface PlayerProfile {
   lastPlayed: string;
   /** Recordings played per side. */
   sides: Record<string, number>;
+  authoredRecordings?: PlayerAuthoredRecording[];
   recordings: PlayerMission[];
 }
 

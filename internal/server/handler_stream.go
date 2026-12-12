@@ -1030,7 +1030,7 @@ func (h *Handler) finalizeSession(session *ingestion.Session, tag string, v2Outp
 	}
 	// A v1 recording handed to conversion is indexed when it converts.
 	if hasV2 || h.conversionTrigger == nil {
-		h.indexPlayers(ctx, op.ID, op.Filename)
+		h.indexPlayers(ctx, op)
 	}
 
 	slog.Info("stream: finalized",

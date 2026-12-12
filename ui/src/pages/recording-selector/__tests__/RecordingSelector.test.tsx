@@ -4,10 +4,14 @@ import { Router, Route, useLocation } from "@solidjs/router";
 import { I18nProvider } from "../../../hooks/useLocale";
 import { CustomizeProvider } from "../../../hooks/useCustomize";
 import { AuthProvider } from "../../../hooks/useAuth";
-import { setAuthToken } from "../../../data/apiClient";
+import { getAuthToken, setAuthToken } from "../../../data/apiClient";
 import { RecordingSelector } from "..";
+import { DashboardLayout } from "../DashboardLayout";
+import { StatisticsPage } from "../../statistics";
 import { SEARCH_DEBOUNCE_MS } from "../RecordingSelector";
 import type { PlayerSummary, Recording } from "../../../data/types";
+
+const originalWindowLocation = Object.getOwnPropertyDescriptor(window, "location");
 
 // ─── Helpers ───
 
@@ -186,9 +190,12 @@ function PlayersStub() {
 function renderPage() {
   return render(() => (
     <Router root={(p) => <I18nProvider locale="en"><CustomizeProvider><AuthProvider>{p.children}</AuthProvider></CustomizeProvider></I18nProvider>}>
-      <Route path="/" component={RecordingSelector} />
+      <Route path="/" component={DashboardLayout}>
+        <Route path="/" component={RecordingSelector} />
+        <Route path="/players" component={PlayersStub} />
+        <Route path="/statistics" component={() => <div data-testid="statistics-stub" />} />
+      </Route>
       <Route path="/recording/:id/:name" component={RecordingStub} />
-      <Route path="/players" component={PlayersStub} />
     </Router>
   ));
 }
@@ -201,7 +208,11 @@ describe("RecordingSelector", () => {
     window.history.replaceState(null, "", "/");
     mockFetchWith(mockRecordings);
   });
-  afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    if (originalWindowLocation) Object.defineProperty(window, "location", originalWindowLocation);
+  });
 
   // ── Rendering ──
 
@@ -709,6 +720,18 @@ describe("RecordingSelector", () => {
     fireEvent.keyDown(window, { key: "Enter" });
 
     await findByTestId("loading-screen");
+  });
+
+  it("does not launch a selected recording when Enter is pressed on its statistics link", async () => {
+    const { findByTestId, queryByTestId } = renderPage();
+    fireEvent.click(await findByTestId("recording-1"));
+    await findByTestId("launch-button");
+    const link = screen.getByRole("link", { name: "Mission statistics" });
+    link.focus();
+    expect(document.activeElement).toBe(link);
+    expect(fireEvent.keyDown(link, { key: "Enter" })).toBe(true);
+    expect(queryByTestId("loading-screen")).toBeNull();
+    expect(link.getAttribute("href")).toBe("/statistics?mission=1");
   });
 
   it("focuses search on / key", async () => {
@@ -1782,6 +1805,136 @@ describe("RecordingSelector (Admin)", () => {
 
 });
 
+// ─── Sign-out ───
+
+describe("DashboardLayout (sign-out)", () => {
+  const privateArchive = {
+    recordings: 4, indexedRecordings: 4, players: 2, appearances: 2, durationSeconds: 600,
+    combatRecordings: 0, shotRecordings: 0, shots: 0, hits: 0, kills: 0, deaths: 0, teamHits: 0, teamKills: 0,
+    medicalRecordings: 0, incapacitations: 0, maps: [], roles: [], groups: [],
+    authors: [{ name: "Private Author", count: 4 }], months: [], assets: [], weapons: [],
+  };
+  const privateRecordings: Recording[] = [{ ...mockRecordings[0], killCount: 7, playerCount: 3 }];
+
+  beforeEach(() => window.history.replaceState(null, "", "/"));
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    setAuthToken(null);
+  });
+
+  // The sign-out request and the requests sent after it answer with what the
+  // test gives.
+  async function signOutWhile(afterSignOut: () => Promise<Response>, logout = () => Promise.resolve(jsonResponse({}))) {
+    setAuthToken("valid-token");
+    let signedOut = false;
+    const signedIn = fakeServer(privateRecordings);
+    mockFetchWith([], {
+      route: (url, init) => {
+        if (url.pathname === "/api/v1/auth/me") {
+          return Promise.resolve(jsonResponse({ authenticated: true, role: "viewer", steamId: "1", steamName: "Viewer" }));
+        }
+        if (url.pathname === "/api/v1/auth/logout") {
+          signedOut = true;
+          return logout();
+        }
+        if (signedOut && url.pathname !== "/api/v1/customize") return afterSignOut();
+        if (url.pathname === "/api/v1/statistics") return Promise.resolve(jsonResponse(privateArchive));
+        return signedIn(url.href, init) as Promise<Response>;
+      },
+    });
+    const { findByText } = render(() => (
+      <Router root={(p) => <I18nProvider locale="en"><CustomizeProvider><AuthProvider>{p.children}</AuthProvider></CustomizeProvider></I18nProvider>}>
+        <Route path="/" component={DashboardLayout}>
+          {/* At the root: earlier tests fix window.location there. */}
+          <Route path="/" component={StatisticsPage} />
+        </Route>
+      </Router>
+    ));
+    await findByText("Private Author");
+    await vi.waitFor(() => expect(screen.getByText("7")).toBeDefined());
+
+    fireEvent.click(await screen.findByTitle("Sign out"));
+    await vi.waitFor(() => expect(screen.getByRole("button", { name: /Sign in/ })).toBeDefined());
+    expect(screen.queryByText("Private Author")).toBeNull();
+    expect(screen.queryByText("7")).toBeNull();
+    expect(screen.getByTestId("dashboard-header").textContent).toContain("0 recordings");
+  }
+
+  it("drops the loaded report while its refresh is still pending", async () => {
+    await signOutWhile(() => new Promise<Response>(() => undefined));
+    expect(screen.getByText("Loading statistics…")).toBeDefined();
+  });
+
+  it("drops the loaded report and the token while the sign-out request is stalled", async () => {
+    const stalled = () => new Promise<Response>(() => undefined);
+    await signOutWhile(stalled, stalled);
+    expect(getAuthToken()).toBeNull();
+  });
+
+  it("drops the loaded report when its refresh fails", async () => {
+    await signOutWhile(() => Promise.resolve({
+      ok: false, status: 401, statusText: "Unauthorized", text: () => Promise.resolve(""),
+    } as unknown as Response));
+    await vi.waitFor(() => expect(screen.getByText("Could not load statistics")).toBeDefined());
+    expect(screen.queryByText("Private Author")).toBeNull();
+  });
+
+  it("reloads statistics after password sign-in while an anonymous request is pending", async () => {
+    let signedIn = false;
+    let statisticsRequests = 0;
+    let authenticatedRequestAuthorization = "";
+    let resolveAnonymousRequest!: (response: Response) => void;
+    const signedInServer = fakeServer(privateRecordings, {
+      route: (url, init) => {
+        if (url.pathname === "/api/v1/auth/config") return Promise.resolve(jsonResponse({ mode: "password" }));
+        if (url.pathname === "/api/v1/auth/me") {
+          return Promise.resolve(jsonResponse({ authenticated: signedIn, role: signedIn ? "viewer" : null }));
+        }
+        if (url.pathname === "/api/v1/auth/password") {
+          signedIn = true;
+          return Promise.resolve(jsonResponse({ token: "viewer-token" }));
+        }
+        if (url.pathname === "/api/v1/statistics") {
+          statisticsRequests += 1;
+          if (!signedIn) return new Promise<Response>((resolve) => { resolveAnonymousRequest = resolve; });
+          authenticatedRequestAuthorization = new Headers(init?.headers).get("Authorization") ?? "";
+          return Promise.resolve(jsonResponse(privateArchive));
+        }
+        return undefined;
+      },
+    });
+    globalThis.fetch = signedInServer;
+    setAuthToken(null);
+    window.history.replaceState(null, "", "/statistics");
+
+    render(() => (
+      <Router root={(p) => <I18nProvider locale="en"><CustomizeProvider><AuthProvider>{p.children}</AuthProvider></CustomizeProvider></I18nProvider>}>
+        <Route path="/" component={DashboardLayout}>
+          <Route path="/statistics" component={StatisticsPage} />
+        </Route>
+      </Router>
+    ));
+
+    await screen.findByText("Loading statistics…");
+    await vi.waitFor(() => expect(screen.getByPlaceholderText("Password")).toBeDefined());
+    fireEvent.input(screen.getByPlaceholderText("Password"), { target: { value: "secret" } });
+    fireEvent.click(screen.getByRole("button", { name: "Unlock" }));
+
+    await screen.findByText("Private Author");
+    expect(statisticsRequests).toBe(2);
+    expect(authenticatedRequestAuthorization).toBe("Bearer viewer-token");
+    expect(screen.getByTitle("Sign out")).toBeDefined();
+    resolveAnonymousRequest({
+      ok: false, status: 401, statusText: "Unauthorized", text: () => Promise.resolve(""),
+    } as unknown as Response);
+    await Promise.resolve();
+    expect(screen.getByText("Private Author")).toBeDefined();
+    expect(screen.queryByText("Could not load statistics")).toBeNull();
+  });
+});
+
 // ─── Server paging ───
 
 /** A response the client reads as a failed request. */
@@ -2049,8 +2202,8 @@ describe("RecordingSelector (server paging)", () => {
 
 describe("RecordingSelector (player search)", () => {
   const players: PlayerSummary[] = [
-    { name: "Nosey", missions: 3, kills: 5, deaths: 1, lastPlayed: "2024-05-01" },
-    { name: "Nomad", missions: 1, kills: 0, deaths: 2, lastPlayed: "2024-04-01" },
+    { name: "Nosey", missions: 3, kills: 5, deaths: 1, lastPlayed: "2024-05-01", teamKills: 0, vehicleKills: 0 },
+    { name: "Nomad", missions: 1, kills: 0, deaths: 2, lastPlayed: "2024-04-01", teamKills: 0, vehicleKills: 0 },
   ];
 
   function playerRequests(): URL[] {
@@ -2082,7 +2235,7 @@ describe("RecordingSelector (player search)", () => {
 
   it("opens a suggested player with a Steam UID by it", async () => {
     mockFetchWith(mockRecordings, {
-      players: [{ uid: "76561190000000005", name: "Viper", missions: 2, kills: 4, deaths: 0, lastPlayed: "2024-06-01" }],
+      players: [{ uid: "76561190000000005", name: "Viper", missions: 2, kills: 4, deaths: 0, lastPlayed: "2024-06-01", teamKills: 0, vehicleKills: 0 }],
     });
     renderPage();
     await screen.findByTestId("recording-1");
@@ -2191,11 +2344,26 @@ describe("RecordingSelector (player search)", () => {
     expect(recordingRows()).toHaveLength(5);
   });
 
-  it("opens the players page from the header", async () => {
+  it("keeps the missions header mounted while switching dashboard tabs", async () => {
     mockFetchWith(mockRecordings);
     renderPage();
     await screen.findByTestId("recording-1");
-    fireEvent.click(screen.getByTestId("players-button"));
+    const header = screen.getByTestId("dashboard-header");
+    const nav = within(header);
+    expect(nav.queryByTestId("search-input")).toBeNull();
+
+    fireEvent.click(nav.getByRole("link", { name: "Players" }));
     expect((await screen.findByTestId("players-stub")).textContent).toBe("");
+    expect(screen.getByTestId("dashboard-header")).toBe(header);
+    expect(screen.queryByTestId("search-input")).toBeNull();
+
+    fireEvent.click(nav.getByRole("link", { name: "Statistics" }));
+    await screen.findByTestId("statistics-stub");
+    expect(screen.getByTestId("dashboard-header")).toBe(header);
+
+    fireEvent.click(nav.getByRole("link", { name: "Missions" }));
+    await screen.findByTestId("recording-1");
+    expect(screen.getByTestId("dashboard-header")).toBe(header);
+    expect(screen.getByTestId("search-input")).toBeDefined();
   });
 });

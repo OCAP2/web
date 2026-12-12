@@ -1,9 +1,12 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"math"
 	"slices"
 	"strings"
 )
@@ -11,7 +14,7 @@ import (
 // CurrentPlayerIndexRevision is stored on each operation when its players were
 // last indexed. Bump it when the indexed fields change so every completed
 // recording is indexed again once.
-const CurrentPlayerIndexRevision = 1
+const CurrentPlayerIndexRevision = 11
 
 // OperationPlayer is one player's part in one recording. A player is
 // identified by Steam UID when the recording has one and by in-game name
@@ -22,25 +25,47 @@ type OperationPlayer struct {
 	Name string `json:"name"`
 	// OtherNames are the other names the player used in the recording, as
 	// a player with a Steam UID can.
-	OtherNames   []string `json:"otherNames,omitempty"`
-	Side         string   `json:"side"`
-	Role         string   `json:"role"`
-	Group        string   `json:"group"`
-	Kills        int      `json:"kills"`
-	VehicleKills int      `json:"vehicleKills"`
-	TeamKills    int      `json:"teamKills"`
-	Deaths       int      `json:"deaths"`
+	OtherNames    []string             `json:"otherNames,omitempty"`
+	Side          string               `json:"side"`
+	Role          string               `json:"role"`
+	Group         string               `json:"group"`
+	Kills         int                  `json:"kills"`
+	VehicleKills  int                  `json:"vehicleKills"`
+	TeamKills     int                  `json:"teamKills"`
+	Deaths        int                  `json:"deaths"`
+	Medical       *PlayerMedical       `json:"medical,omitempty"`
+	Combat        *PlayerCombat        `json:"combat,omitempty"`
+	Participation *PlayerParticipation `json:"participation,omitempty"`
+}
+
+// PlayerMedical counts observations from the player's recorded medical state.
+type PlayerMedical struct {
+	Samples         int `json:"samples"`
+	Incapacitations int `json:"incapacitations"`
+}
+
+// PlayersSummary covers the whole player index, independent of the search limit.
+type PlayersSummary struct {
+	Players        int `json:"players"`
+	Recordings     int `json:"recordings"`
+	Participations int `json:"participations"`
+	Kills          int `json:"kills"`
+	Deaths         int `json:"deaths"`
 }
 
 // PlayerSummary is one player in a search result. UID is empty for a player
-// identified by name; Name is the one used in their latest recording.
+// identified by name; Name is the one used in their latest recording. Kill
+// and death counts are always measured, so a zero is reported as one.
 type PlayerSummary struct {
-	UID        string `json:"uid,omitempty"`
-	Name       string `json:"name"`
-	Missions   int    `json:"missions"`
-	Kills      int    `json:"kills"`
-	Deaths     int    `json:"deaths"`
-	LastPlayed string `json:"lastPlayed"`
+	UID          string        `json:"uid,omitempty"`
+	Name         string        `json:"name"`
+	Missions     int           `json:"missions"`
+	Kills        int           `json:"kills"`
+	Deaths       int           `json:"deaths"`
+	LastPlayed   string        `json:"lastPlayed"`
+	TeamKills    int           `json:"teamKills"`
+	VehicleKills int           `json:"vehicleKills"`
+	Combat       *PlayerCombat `json:"combat,omitempty"`
 }
 
 // PlayerMission is one recording in a player's profile.
@@ -55,22 +80,36 @@ type PlayerMission struct {
 	OperationPlayer
 }
 
+// PlayerAuthoredRecording is a completed replay whose author credit matches
+// one of the player's in-game names.
+type PlayerAuthoredRecording struct {
+	OperationID     int64   `json:"operationId"`
+	MissionName     string  `json:"missionName"`
+	WorldName       string  `json:"worldName"`
+	Date            string  `json:"date"`
+	Tag             string  `json:"tag"`
+	Filename        string  `json:"filename"`
+	MissionDuration float64 `json:"missionDuration"`
+	PlayerCount     int     `json:"playerCount"`
+}
+
 // PlayerProfile is a player's record across every indexed recording, newest
 // recording first. Name is the one used in the latest recording; a player
 // identified by Steam UID may have played under other names, in Aliases.
 type PlayerProfile struct {
-	UID          string          `json:"uid,omitempty"`
-	Name         string          `json:"name"`
-	Aliases      []string        `json:"aliases"`
-	Missions     int             `json:"missions"`
-	Kills        int             `json:"kills"`
-	VehicleKills int             `json:"vehicleKills"`
-	TeamKills    int             `json:"teamKills"`
-	Deaths       int             `json:"deaths"`
-	FirstPlayed  string          `json:"firstPlayed"`
-	LastPlayed   string          `json:"lastPlayed"`
-	Sides        map[string]int  `json:"sides"`
-	Recordings   []PlayerMission `json:"recordings"`
+	UID                string                    `json:"uid,omitempty"`
+	Name               string                    `json:"name"`
+	Aliases            []string                  `json:"aliases"`
+	Missions           int                       `json:"missions"`
+	Kills              int                       `json:"kills"`
+	VehicleKills       int                       `json:"vehicleKills"`
+	TeamKills          int                       `json:"teamKills"`
+	Deaths             int                       `json:"deaths"`
+	FirstPlayed        string                    `json:"firstPlayed"`
+	LastPlayed         string                    `json:"lastPlayed"`
+	Sides              map[string]int            `json:"sides"`
+	Recordings         []PlayerMission           `json:"recordings"`
+	AuthoredRecordings []PlayerAuthoredRecording `json:"authoredRecordings"`
 }
 
 // OperationsSummary describes every stored recording, for the recording list
@@ -129,28 +168,182 @@ func PlayerKey(uid, name string) string {
 	return ""
 }
 
+// PlayerIndexSource ranks the copy of a recording its player index was read
+// from, worst first. A native v2 recording has every raw projectile and
+// control state; its v1 copy and an uploaded .json.gz have neither but keep
+// the Steam UIDs and author; a plain .json beside them may be a less complete
+// copy; and a converted v1 protobuf has no Steam UIDs or author.
+type PlayerIndexSource int
+
+const (
+	// PlayerIndexSourceUnknown is an index stored before sources were recorded.
+	PlayerIndexSourceUnknown PlayerIndexSource = iota
+	PlayerIndexSourceConvertedProtobuf
+	PlayerIndexSourcePlainJSON
+	PlayerIndexSourceGzipJSON
+	PlayerIndexSourceNative
+)
+
+type PlayerIndexOptions struct {
+	// Incomplete stores the index but leaves the recording to be indexed
+	// again, as when a declared sidecar is missing.
+	Incomplete bool
+	// PreserveMedicalPlayers identifies players whose Protobuf snapshot sidecar
+	// was unavailable during this refresh, so their last verified figures stay.
+	PreserveMedicalPlayers map[string]struct{}
+	// Source is the copy of the recording the index was read from.
+	Source PlayerIndexSource
+	// Fallback means that a better copy of the recording exists but could not
+	// be read, such as a native manifest or a .json.gz.
+	Fallback bool
+	// PreserveAttribution keeps a stored index that has an author or Steam
+	// UIDs the new one lacks when the stored index has no recorded source.
+	PreserveAttribution bool
+	// Schema19Kills recounts kills using the recording's spawn sides and unit
+	// owners, if a first-sweep comparison needs the old indexer's rules.
+	Schema19Kills func() (kills, vehicleKills, teamKills int)
+	// MissionDuration is the duration inferred from this copy. It repairs a
+	// missing duration only when the copy replaces the index and is not a
+	// fallback: a later better copy cannot correct a duration once it is set.
+	MissionDuration float64
+}
+
+// Values of player_index_incomplete. An index is read again unless it is
+// complete. A kept index holds figures read from a whole copy that a later
+// read, from a copy that was not whole, did not replace.
+const (
+	playerIndexComplete = 0
+	playerIndexPartial  = 1
+	playerIndexKept     = 2
+)
+
+// ErrPlayerIndexKept reports that ReplaceOperationPlayers kept the stored
+// index, read from a better copy of the recording, and left the recording to
+// be indexed again once that copy can be read.
+var ErrPlayerIndexKept = errors.New("player index kept until a better copy of the recording can be read")
+
 // ReplaceOperationPlayers replaces the player index rows of an operation and
 // marks it indexed at CurrentPlayerIndexRevision. It returns ErrNotFound, and
 // writes nothing, when the operation is gone: a job that read a recording
 // before it was deleted or replaced, which gives the new one another id, must
 // not leave its players searchable.
-func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, players []OperationPlayer) error {
+//
+// An index read from a fallback, or from a copy ranked below the one the
+// stored index came from, does not replace a stored index: its measurements
+// can be lower even where its players and author match. The stored index
+// stays searchable and the recording is indexed again later, and
+// ErrPlayerIndexKept is returned. A fallback still indexes a recording that
+// was never indexed, for another attempt once the better copy is readable.
+func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, missionAuthor string, options PlayerIndexOptions, statistics IndexedMissionStatistics, players []OperationPlayer) error {
+	statsJSON, err := json.Marshal(statistics)
+	if err != nil {
+		return err
+	}
 	tx, err := dbBegin(r.db)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
-	// Marking first takes the write lock, so the operation cannot be deleted
-	// before this commits, and tells whether it is still there.
-	var live int64
+	// Reading the stored index through an update takes the write lock first,
+	// so the operation cannot be deleted or indexed by another job before this
+	// commits, and tells whether it is still there.
+	var storedRevision int
+	var storedSource PlayerIndexSource
+	var storedIncomplete int
 	err = tx.QueryRowContext(ctx,
-		`UPDATE operations SET player_index_revision = ? WHERE id = ? RETURNING id`, CurrentPlayerIndexRevision, id,
-	).Scan(&live)
+		`UPDATE operations SET player_index_revision = player_index_revision
+		 WHERE id = ? RETURNING player_index_revision, player_index_source, player_index_incomplete`, id,
+	).Scan(&storedRevision, &storedSource, &storedIncomplete)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
 	if err != nil {
+		return err
+	}
+	fallback := options.Fallback || options.Source < storedSource
+	if fallback && storedRevision > 0 {
+		return keepPlayerIndex(ctx, tx, id)
+	}
+	missionAuthor = strings.TrimSpace(missionAuthor)
+	if options.PreserveAttribution {
+		lost, err := losesPlayerAttribution(ctx, tx, id, missionAuthor, players)
+		if err != nil {
+			return err
+		}
+		if lost {
+			return keepPlayerIndex(ctx, tx, id)
+		}
+		if storedSource == PlayerIndexSourceUnknown && storedRevision > 0 {
+			stored, err := storedPlayerCounts(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			current := playerCounts(players)
+			if storedRevision == 1 && options.Schema19Kills != nil &&
+				(current[1] < stored[1] || current[2] < stored[2] || current[3] < stored[3]) {
+				current[1], current[2], current[3] = options.Schema19Kills()
+			}
+			if playerCountsDecreased(stored, current) {
+				return keepPlayerIndex(ctx, tx, id)
+			}
+		}
+	}
+	var storedMedical map[string]PlayerMedical
+	if len(options.PreserveMedicalPlayers) > 0 {
+		storedMedical = make(map[string]PlayerMedical, len(options.PreserveMedicalPlayers))
+		for key := range options.PreserveMedicalPlayers {
+			var medical PlayerMedical
+			err := tx.QueryRowContext(ctx, `SELECT medical_samples, incapacitations
+				FROM operation_players WHERE operation_id = ? AND player_key = ?`, id, key).
+				Scan(&medical.Samples, &medical.Incapacitations)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			storedMedical[key] = medical
+		}
+	}
+	players = withMedical(players, storedMedical)
+	// Read with the same rules from the same copy, an index differs from one
+	// read from the whole copy only if the copy is partial now: a Protobuf file
+	// cut at a field boundary still decodes, and can measure less, or more
+	// where the cut drops the state that ends a player's control. Figures read
+	// from the whole copy stay until a read matches them; partial figures stay
+	// against a read that measures less. A newer revision may change what is
+	// measured.
+	verified := false
+	if storedRevision == CurrentPlayerIndexRevision && options.Source == storedSource {
+		lower, differs, err := compareMeasures(ctx, tx, id, statistics, players)
+		if err != nil {
+			return err
+		}
+		verified = storedIncomplete != playerIndexPartial
+		if lower || verified && differs {
+			return keepPlayerIndex(ctx, tx, id)
+		}
+	}
+
+	// Commit the usable data, but index again once the rest is readable.
+	incomplete := playerIndexComplete
+	if options.Incomplete || fallback {
+		incomplete = playerIndexPartial
+		if verified {
+			incomplete = playerIndexKept
+		}
+	}
+	duration := options.MissionDuration
+	if fallback {
+		duration = 0
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE operations SET player_index_revision = ?, player_index_incomplete = ?, player_index_source = ?, mission_author_key = ?, mission_author = ?, statistics_json = ?,
+		 mission_duration = CASE WHEN ? > 0 AND `+finiteDurationSQL+` <= 0 THEN ? ELSE mission_duration END
+		 WHERE id = ?`,
+		CurrentPlayerIndexRevision, incomplete, options.Source, NameKey(missionAuthor), missionAuthor, string(statsJSON), duration, duration, id,
+	); err != nil {
 		return err
 	}
 	if err := deletePlayerIndex(ctx, tx, `= ?`, id); err != nil {
@@ -158,13 +351,29 @@ func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, p
 	}
 	for _, p := range players {
 		key := PlayerKey(p.UID, p.Name)
+		var medical PlayerMedical
+		if p.Medical != nil {
+			medical = *p.Medical
+		}
+		var combat *string
+		if p.Combat != nil || p.Participation != nil {
+			encoded, err := json.Marshal(struct {
+				*PlayerCombat
+				Participation *PlayerParticipation `json:"participation,omitempty"`
+			}{PlayerCombat: p.Combat, Participation: p.Participation})
+			if err != nil {
+				return err
+			}
+			value := string(encoded)
+			combat = &value
+		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO operation_players
 				(operation_id, player_key, player_uid, name_key, name, side, role, group_name,
-				 kills, vehicle_kills, team_kills, deaths)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				 kills, vehicle_kills, team_kills, deaths, medical_samples, incapacitations, combat_json)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			id, key, strings.TrimSpace(p.UID), NameKey(p.Name), p.Name, p.Side, p.Role, p.Group,
-			p.Kills, p.VehicleKills, p.TeamKills, p.Deaths); err != nil {
+			p.Kills, p.VehicleKills, p.TeamKills, p.Deaths, medical.Samples, medical.Incapacitations, combat); err != nil {
 			return err
 		}
 		for ordinal, name := range append([]string{p.Name}, p.OtherNames...) {
@@ -179,13 +388,186 @@ func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, p
 	return tx.Commit()
 }
 
+func (r *RepoOperation) PlayersSummary(ctx context.Context) (*PlayersSummary, error) {
+	var summary PlayersSummary
+	err := r.db.QueryRowContext(ctx, `
+		SELECT COUNT(DISTINCT p.player_key), COUNT(DISTINCT p.operation_id), COUNT(*),
+		       COALESCE(SUM(p.kills), 0), COALESCE(SUM(p.deaths), 0)
+		FROM operation_players p JOIN operations o ON o.id = p.operation_id`,
+	).Scan(&summary.Players, &summary.Recordings, &summary.Participations, &summary.Kills, &summary.Deaths)
+	if err != nil {
+		return nil, err
+	}
+	return &summary, nil
+}
+
+// MarkPlayerIndexIncomplete keeps the existing index searchable while making
+// the operation eligible for backfill once its telemetry is readable again.
+func (r *RepoOperation) MarkPlayerIndexIncomplete(ctx context.Context, id int64) error {
+	return markPlayerIndexIncomplete(ctx, r.db, id)
+}
+
+// keepPlayerIndex commits a transaction that leaves the stored index as it is
+// but marks the recording to be indexed again.
+func keepPlayerIndex(ctx context.Context, tx *sql.Tx, id int64) error {
+	if err := markPlayerIndexIncomplete(ctx, tx, id); err != nil {
+		return err
+	}
+	return cmp.Or(tx.Commit(), ErrPlayerIndexKept)
+}
+
+func markPlayerIndexIncomplete(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, id int64) error {
+	var live int64
+	err := db.QueryRowContext(ctx, `UPDATE operations
+		SET player_index_incomplete = CASE WHEN player_index_incomplete = ? THEN ? ELSE player_index_incomplete END
+		WHERE id = ? RETURNING id`, playerIndexComplete, playerIndexKept, id).Scan(&live)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+
+func losesPlayerAttribution(ctx context.Context, tx *sql.Tx, id int64, author string, players []OperationPlayer) (bool, error) {
+	uids := make([]string, 0, len(players))
+	for _, player := range players {
+		uids = append(uids, strings.TrimSpace(player.UID))
+	}
+	// An array containing only strings can always be marshaled as JSON.
+	encoded, _ := json.Marshal(uids)
+	var lost bool
+	err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM operations WHERE id = ? AND mission_author != '' AND mission_author != ?
+			UNION ALL
+			SELECT 1 FROM operation_players WHERE operation_id = ? AND player_uid != ''
+			AND player_uid NOT IN (SELECT value FROM json_each(?))
+		)`, id, author, id, string(encoded)).Scan(&lost)
+	return lost, err
+}
+
+func storedPlayerCounts(ctx context.Context, tx *sql.Tx, id int64) ([10]int, error) {
+	var stored [10]int
+	err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*), COALESCE(SUM(kills), 0), COALESCE(SUM(vehicle_kills), 0), COALESCE(SUM(team_kills), 0),
+		       COALESCE(SUM(deaths), 0), COALESCE(SUM(medical_samples), 0), COALESCE(SUM(incapacitations), 0),
+		       COALESCE(SUM(json_extract(combat_json, '$.shots')), 0), COALESCE(SUM(json_extract(combat_json, '$.hits')), 0),
+		       COALESCE(SUM(json_extract(combat_json, '$.teamHits')), 0)
+		FROM operation_players WHERE operation_id = ?`, id,
+	).Scan(&stored[0], &stored[1], &stored[2], &stored[3], &stored[4], &stored[5], &stored[6], &stored[7], &stored[8], &stored[9])
+	return stored, err
+}
+
+// withMedical returns players with the medical figures given for some of them.
+func withMedical(players []OperationPlayer, medical map[string]PlayerMedical) []OperationPlayer {
+	if len(medical) == 0 {
+		return players
+	}
+	players = slices.Clone(players)
+	for i := range players {
+		if figures, ok := medical[PlayerKey(players[i].UID, players[i].Name)]; ok {
+			players[i].Medical = &figures
+		}
+	}
+	return players
+}
+
+// compareMeasures reports whether a new index measures less than the stored
+// one, and whether it measures differently: its players, kills, deaths,
+// medical observations, shots and hits, play time and distance, and weapon
+// events and assets.
+func compareMeasures(ctx context.Context, tx *sql.Tx, id int64, statistics IndexedMissionStatistics, players []OperationPlayer) (lower, differs bool, err error) {
+	counts, err := storedPlayerCounts(ctx, tx, id)
+	if err != nil {
+		return false, false, err
+	}
+	currentCounts := playerCounts(players)
+	if playerCountsDecreased(counts, currentCounts) {
+		return true, true, nil
+	}
+	differs = counts != currentCounts
+	var stored [5]float64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT
+			(SELECT COALESCE(SUM(json_extract(combat_json, '$.participation.playTimeSeconds')), 0) FROM operation_players WHERE operation_id = o.id),
+			(SELECT COALESCE(SUM(json_extract(combat_json, '$.participation.distanceTraveledMeters')), 0) FROM operation_players WHERE operation_id = o.id),
+			(SELECT COALESCE(SUM(json_extract(value, '$.hits')), 0) FROM json_each(o.statistics_json, '$.weapons')),
+			(SELECT COALESCE(SUM(json_extract(value, '$.kills')), 0) FROM json_each(o.statistics_json, '$.weapons')),
+			(SELECT COALESCE(SUM(json_extract(value, '$.count')), 0) FROM json_each(o.statistics_json, '$.assets'))
+		FROM operations o WHERE o.id = ?`, id,
+	).Scan(&stored[0], &stored[1], &stored[2], &stored[3], &stored[4]); err != nil {
+		return false, false, err
+	}
+	var current [5]float64
+	for _, player := range players {
+		if player.Participation != nil {
+			current[0] += ptrValue(player.Participation.PlayTimeSeconds)
+			current[1] += ptrValue(player.Participation.DistanceTraveledMeters)
+		}
+	}
+	for _, weapon := range statistics.Weapons {
+		current[2] += float64(weapon.Hits)
+		current[3] += float64(weapon.Kills)
+	}
+	for _, asset := range statistics.Assets {
+		current[4] += float64(asset.Count)
+	}
+	for i, total := range stored {
+		// Sums of the same samples can differ in their last bits.
+		tolerance := 1e-9 * math.Max(1, total)
+		lower = lower || current[i] < total-tolerance
+		differs = differs || math.Abs(current[i]-total) > tolerance
+	}
+	return lower, lower || differs, nil
+}
+
+func ptrValue(value *float64) float64 {
+	if value == nil {
+		return 0
+	}
+	return *value
+}
+
+func playerCountsDecreased(stored, current [10]int) bool {
+	for i, count := range current {
+		if count < stored[i] {
+			return true
+		}
+	}
+	return false
+}
+
+func playerCounts(players []OperationPlayer) [10]int {
+	counts := [10]int{len(players)}
+	for _, player := range players {
+		counts[1] += player.Kills
+		counts[2] += player.VehicleKills
+		counts[3] += player.TeamKills
+		counts[4] += player.Deaths
+		if player.Medical != nil {
+			counts[5] += player.Medical.Samples
+			counts[6] += player.Medical.Incapacitations
+		}
+		if player.Combat != nil {
+			if player.Combat.Shots != nil {
+				counts[7] += *player.Combat.Shots
+			}
+			counts[8] += player.Combat.Hits
+			counts[9] += player.Combat.TeamHits
+		}
+	}
+	return counts
+}
+
 // SelectPlayerIndexBackfill returns completed operations whose players were
-// never indexed, or were indexed by an older revision.
+// never indexed, were indexed by an older revision, or were indexed from a
+// copy with parts missing.
 func (r *RepoOperation) SelectPlayerIndexBackfill(ctx context.Context) ([]Operation, error) {
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT `+operationColumns+`
 		 FROM operations
-		 WHERE conversion_status = 'completed' AND player_index_revision < ?
+		 WHERE conversion_status = 'completed' AND (player_index_revision < ? OR player_index_incomplete != 0)
 		 ORDER BY id ASC`, CurrentPlayerIndexRevision)
 	if err != nil {
 		return nil, err
@@ -205,13 +587,21 @@ func (r *RepoOperation) SearchPlayers(ctx context.Context, query string, limit i
 	// player's latest recording in the order GetPlayerProfile lists them, by
 	// instant and then id, so the two agree when dates tie.
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT player_uid, name, missions, kills, deaths, date
+		SELECT player_uid, name, missions, kills, deaths, date, team_kills, vehicle_kills,
+			combat_count, shots, hits, team_hits, longest_kill
 		FROM (
 			SELECT p.player_key, p.player_uid, p.name, p.name_key, o.date,
 				ROW_NUMBER() OVER latest AS recency,
 				COUNT(*) OVER player AS missions,
 				SUM(p.kills) OVER player AS kills,
-				SUM(p.deaths) OVER player AS deaths
+				SUM(p.deaths) OVER player AS deaths,
+				SUM(p.team_kills) OVER player AS team_kills,
+				SUM(p.vehicle_kills) OVER player AS vehicle_kills,
+				COUNT(json_extract(p.combat_json, '$.hits')) OVER player AS combat_count,
+				SUM(json_extract(p.combat_json, '$.shots')) OVER player AS shots,
+				COALESCE(SUM(json_extract(p.combat_json, '$.hits')) OVER player, 0) AS hits,
+				COALESCE(SUM(json_extract(p.combat_json, '$.teamHits')) OVER player, 0) AS team_hits,
+				MAX(json_extract(p.combat_json, '$.longestKillDistance')) OVER player AS longest_kill
 			FROM operation_players p
 			JOIN operations o ON o.id = p.operation_id
 			WHERE p.player_key IN (
@@ -232,8 +622,14 @@ func (r *RepoOperation) SearchPlayers(ctx context.Context, query string, limit i
 	players := []PlayerSummary{}
 	for rows.Next() {
 		var p PlayerSummary
-		if err := rows.Scan(&p.UID, &p.Name, &p.Missions, &p.Kills, &p.Deaths, &p.LastPlayed); err != nil {
+		var combat PlayerCombat
+		var combatCount int
+		if err := rows.Scan(&p.UID, &p.Name, &p.Missions, &p.Kills, &p.Deaths, &p.LastPlayed, &p.TeamKills, &p.VehicleKills,
+			&combatCount, &combat.Shots, &combat.Hits, &combat.TeamHits, &combat.LongestKillDistance); err != nil {
 			return nil, err
+		}
+		if combatCount > 0 {
+			p.Combat = &combat
 		}
 		players = append(players, p)
 	}
@@ -245,9 +641,14 @@ func (r *RepoOperation) SearchPlayers(ctx context.Context, query string, limit i
 // in any case. It returns ErrNotFound when no indexed recording has them.
 func (r *RepoOperation) GetPlayerProfile(ctx context.Context, uid, name string) (*PlayerProfile, error) {
 	key := PlayerKey(uid, name)
-	rows, err := r.db.QueryContext(ctx, `
-		SELECT o.id, o.mission_name, o.world_name, o.date, o.tag, o.filename, o.mission_duration,
-			p.player_uid, p.name, p.side, p.role, p.group_name, p.kills, p.vehicle_kills, p.team_kills, p.deaths
+	// A backfill may update the aliases that qualify a credit while this
+	// profile loads. Read the mission rows, aliases and credits together.
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT `+playerMissionColumns+`
 		FROM operation_players p
 		JOIN operations o ON o.id = p.operation_id
 		WHERE p.player_key = ?
@@ -259,9 +660,8 @@ func (r *RepoOperation) GetPlayerProfile(ctx context.Context, uid, name string) 
 
 	profile := &PlayerProfile{Aliases: []string{}, Sides: map[string]int{}, Recordings: []PlayerMission{}}
 	for rows.Next() {
-		var m PlayerMission
-		if err := rows.Scan(&m.OperationID, &m.MissionName, &m.WorldName, &m.Date, &m.Tag, &m.Filename, &m.MissionDuration,
-			&m.UID, &m.Name, &m.Side, &m.Role, &m.Group, &m.Kills, &m.VehicleKills, &m.TeamKills, &m.Deaths); err != nil {
+		m, err := scanPlayerMission(rows)
+		if err != nil {
 			return nil, err
 		}
 		profile.add(m)
@@ -271,18 +671,104 @@ func (r *RepoOperation) GetPlayerProfile(ctx context.Context, uid, name string) 
 		err = ErrNotFound
 	}
 	if err == nil {
-		err = r.addPlayerNames(ctx, key, profile)
+		err = addPlayerNames(ctx, tx, key, profile)
 	}
+	if err != nil {
+		return nil, err
+	}
+	profile.AuthoredRecordings, err = authoredRecordings(ctx, tx, key)
 	if err != nil {
 		return nil, err
 	}
 	return profile, nil
 }
 
+const playerMissionColumns = `o.id, o.mission_name, o.world_name, o.date, o.tag, o.filename, o.mission_duration,
+	p.player_uid, p.name, p.side, p.role, p.group_name, p.kills, p.vehicle_kills, p.team_kills, p.deaths,
+	p.medical_samples, p.incapacitations, p.combat_json`
+
+func scanPlayerMission(row interface{ Scan(...any) error }) (PlayerMission, error) {
+	var m PlayerMission
+	var medical PlayerMedical
+	var combat []byte
+	err := row.Scan(&m.OperationID, &m.MissionName, &m.WorldName, &m.Date, &m.Tag, &m.Filename, &m.MissionDuration,
+		&m.UID, &m.Name, &m.Side, &m.Role, &m.Group, &m.Kills, &m.VehicleKills, &m.TeamKills, &m.Deaths,
+		&medical.Samples, &medical.Incapacitations, &combat)
+	if err != nil {
+		return m, err
+	}
+	m.MissionDuration = finiteDuration(m.MissionDuration)
+	if medical.Samples > 0 {
+		m.Medical = &medical
+	}
+	m.Combat, m.Participation, err = decodePlayerMetrics(combat)
+	return m, err
+}
+
+func decodePlayerCombat(data []byte) (*PlayerCombat, error) {
+	combat, _, err := decodePlayerMetrics(data)
+	return combat, err
+}
+
+func decodePlayerMetrics(data []byte) (*PlayerCombat, *PlayerParticipation, error) {
+	if len(data) == 0 {
+		return nil, nil, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, nil, err
+	}
+	var combat *PlayerCombat
+	if _, ok := fields["hits"]; ok {
+		combat = new(PlayerCombat)
+		if err := json.Unmarshal(data, combat); err != nil {
+			return nil, nil, err
+		}
+	}
+	var participation *PlayerParticipation
+	if raw, ok := fields["participation"]; ok {
+		participation = new(PlayerParticipation)
+		if err := json.Unmarshal(raw, participation); err != nil {
+			return nil, nil, err
+		}
+	}
+	return combat, participation, nil
+}
+
+// Match entire author credits to unambiguous in-game names. The recording
+// gives no author UID, and a shared name cannot identify the maker.
+func authoredRecordings(ctx context.Context, tx *sql.Tx, key string) ([]PlayerAuthoredRecording, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT o.id, o.mission_name, o.world_name, o.date, o.tag, o.filename, o.mission_duration, o.player_count
+		FROM operations o
+		WHERE o.conversion_status = 'completed' AND o.mission_author_key != '' AND o.mission_author_key IN (
+			SELECT n.name_key FROM operation_player_names n WHERE n.player_key = ?
+			AND NOT EXISTS (
+				SELECT 1 FROM operation_player_names other
+				WHERE other.name_key = n.name_key AND other.player_key != n.player_key
+			)
+		)
+		ORDER BY `+playerRecencyOrder, key)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := []PlayerAuthoredRecording{}
+	for rows.Next() {
+		var m PlayerAuthoredRecording
+		if err := rows.Scan(&m.OperationID, &m.MissionName, &m.WorldName, &m.Date, &m.Tag, &m.Filename, &m.MissionDuration, &m.PlayerCount); err != nil {
+			return nil, err
+		}
+		m.MissionDuration = finiteDuration(m.MissionDuration)
+		result = append(result, m)
+	}
+	return result, rows.Err()
+}
+
 // addPlayerNames adds the names the player used besides each recording's
 // first: to that recording, and across recordings, newest first, as aliases.
-func (r *RepoOperation) addPlayerNames(ctx context.Context, key string, profile *PlayerProfile) error {
-	rows, err := r.db.QueryContext(ctx, `
+func addPlayerNames(ctx context.Context, tx *sql.Tx, key string, profile *PlayerProfile) error {
+	rows, err := tx.QueryContext(ctx, `
 		SELECT n.operation_id, n.ordinal, n.name
 		FROM operation_player_names n
 		JOIN operations o ON o.id = n.operation_id

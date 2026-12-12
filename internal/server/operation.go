@@ -44,7 +44,7 @@ const (
 
 // operationColumns is the canonical SELECT column list for the operations table.
 // Every query that feeds into scan() must use this exact list.
-const operationColumns = `id, world_name, mission_name, mission_duration, filename, date, tag, storage_format, conversion_status, schema_version, chunk_count, player_count, kill_count, side_composition, player_kill_count, focus_start, focus_end`
+const operationColumns = `id, world_name, mission_name, mission_duration, filename, date, tag, storage_format, conversion_status, schema_version, chunk_count, player_count, kill_count, side_composition, player_kill_count, focus_start, focus_end, mission_author`
 
 // SideCounts holds per-side breakdown of units, players, casualties, and kills.
 type SideCounts struct {
@@ -80,17 +80,19 @@ type Operation struct {
 	PlayerKillCount  int             `json:"player_kill_count"`
 	FocusStart       *int64          `json:"focusStart"`
 	FocusEnd         *int64          `json:"focusEnd"`
+	MissionAuthor    string          `json:"mission_author,omitempty"`
 }
 
 // Filter selects, orders and pages recordings. Its zero value returns every
 // recording in id order, which is what clients that do not page rely on.
 type Filter struct {
+	Filename  string   `query:"filename" description:"Exact stored recording filename"`
 	Name      string   `query:"name" description:"Mission name contains"`
 	Older     string   `query:"older" description:"Recorded on or before this date (YYYY-MM-DD)"`
 	Newer     string   `query:"newer" description:"Recorded on or after this date (YYYY-MM-DD)"`
 	Tag       string   `query:"tag" description:"Tag contains"`
 	TagExact  string   `query:"tagExact" description:"Tag equals, in the same case"`
-	Query     string   `query:"q" description:"Mission name, world name or world display name contains"`
+	Query     string   `query:"q" description:"Mission name, author, world name or world display name contains"`
 	Worlds    []string `query:"world" description:"Recorded on one of these worlds; repeat or comma-separate"`
 	Player    string   `query:"player" description:"Recordings a player of this in-game name, any case, took part in"`
 	PlayerUID string   `query:"playerUid" description:"Recordings the player with this Steam UID took part in"`
@@ -130,10 +132,15 @@ var operationSorts = map[string]operationSort{
 		value: func(op Operation) any { return op.MissionName },
 	},
 	"duration": {
-		column: "mission_duration", bound: "?",
+		column: finiteDurationSQL, bound: "?",
 		value: func(op Operation) any { return op.MissionDuration },
 	},
 }
+
+// finiteDurationSQL is mission_duration as finiteDuration reads it. A legacy
+// row may hold a negative, infinite or missing duration, which counts as zero,
+// so the sort order and a page cursor's value agree.
+const finiteDurationSQL = `CASE WHEN mission_duration >= 0 AND mission_duration < 9e999 THEN mission_duration ELSE 0 END`
 
 // ErrInvalidCursor is returned for an After that no page produced.
 var ErrInvalidCursor = errors.New("invalid page cursor")
@@ -476,6 +483,69 @@ func (r *RepoOperation) migration() (err error) {
 			stmts = append(stmts, `ALTER TABLE operations ADD COLUMN chat_redaction_revision INTEGER NOT NULL DEFAULT 0`)
 		}
 		if err = r.runMigration(19, stmts...); err != nil {
+			return err
+		}
+	}
+
+	if version < 20 {
+		var stmts []string
+		if !r.hasColumn("operations", "mission_author_key") {
+			stmts = append(stmts, `ALTER TABLE operations ADD COLUMN mission_author_key TEXT NOT NULL DEFAULT ''`)
+		}
+		if !r.hasColumn("operation_players", "medical_samples") {
+			stmts = append(stmts, `ALTER TABLE operation_players ADD COLUMN medical_samples INTEGER NOT NULL DEFAULT 0`)
+		}
+		if !r.hasColumn("operation_players", "incapacitations") {
+			stmts = append(stmts, `ALTER TABLE operation_players ADD COLUMN incapacitations INTEGER NOT NULL DEFAULT 0`)
+		}
+		stmts = append(stmts, `CREATE INDEX IF NOT EXISTS idx_operations_mission_author ON operations(mission_author_key) WHERE mission_author_key != ''`)
+		if err = r.runMigration(20, stmts...); err != nil {
+			return err
+		}
+	}
+
+	if version < 21 {
+		var stmts []string
+		if !r.hasColumn("operations", "mission_author") {
+			stmts = append(stmts, `ALTER TABLE operations ADD COLUMN mission_author TEXT NOT NULL DEFAULT ''`)
+		}
+		if !r.hasColumn("operations", "statistics_json") {
+			stmts = append(stmts, `ALTER TABLE operations ADD COLUMN statistics_json TEXT NOT NULL DEFAULT '{}'`)
+		}
+		if !r.hasColumn("operation_players", "combat_json") {
+			stmts = append(stmts, `ALTER TABLE operation_players ADD COLUMN combat_json TEXT`)
+		}
+		if err = r.runMigration(21, stmts...); err != nil {
+			return err
+		}
+	}
+
+	if version < 22 {
+		// player_index_source records which copy of the recording the player
+		// index was read from (see PlayerIndexSource), so that a fallback copy
+		// does not replace it while the better copy is unavailable. Indexes
+		// stored before have no recorded source.
+		var stmts []string
+		if !r.hasColumn("operations", "player_index_source") {
+			stmts = append(stmts, `ALTER TABLE operations ADD COLUMN player_index_source INTEGER NOT NULL DEFAULT 0`)
+		}
+		if err = r.runMigration(22, stmts...); err != nil {
+			return err
+		}
+	}
+
+	if version < 23 {
+		// player_index_incomplete marks an index to read again because part of
+		// the recording was unavailable, so player_index_revision keeps naming
+		// the rules the stored index was read with. Until now an incomplete
+		// index lowered the revision instead; those indexes are read again as
+		// for any older revision. Zero is complete; playerIndexPartial and
+		// playerIndexKept tell partial figures from whole ones awaiting a read.
+		var stmts []string
+		if !r.hasColumn("operations", "player_index_incomplete") {
+			stmts = append(stmts, `ALTER TABLE operations ADD COLUMN player_index_incomplete INTEGER NOT NULL DEFAULT 0`)
+		}
+		if err = r.runMigration(23, stmts...); err != nil {
 			return err
 		}
 	}
@@ -887,9 +957,9 @@ func (f Filter) where() (string, []any) {
 	args := []any{f.Name, older, newer, f.Tag}
 
 	if f.Query != "" {
-		match := `instr(ocap_fold(mission_name), ?) > 0 OR instr(ocap_fold(world_name), ?) > 0`
+		match := `instr(ocap_fold(mission_name), ?) > 0 OR instr(ocap_fold(world_name), ?) > 0 OR instr(ocap_fold(mission_author), ?) > 0`
 		q := foldText(f.Query)
-		args = append(args, q, q)
+		args = append(args, q, q, q)
 		if len(f.queryWorlds) > 0 {
 			match += ` OR world_name IN (` + placeholders(len(f.queryWorlds)) + `)`
 			for _, w := range f.queryWorlds {
@@ -903,6 +973,10 @@ func (f Filter) where() (string, []any) {
 		for _, w := range f.Worlds {
 			args = append(args, strings.ToLower(w))
 		}
+	}
+	if f.Filename != "" {
+		clauses = append(clauses, `filename = ?`)
+		args = append(args, f.Filename)
 	}
 	if f.TagExact != "" {
 		clauses = append(clauses, `tag = ?`)
@@ -950,10 +1024,12 @@ func (*RepoOperation) scan(ctx context.Context, rows *sql.Rows) ([]Operation, er
 			&o.PlayerKillCount,
 			&o.FocusStart,
 			&o.FocusEnd,
+			&o.MissionAuthor,
 		)
 		if err != nil {
 			return nil, err
 		}
+		o.MissionDuration = finiteDuration(o.MissionDuration)
 		o.SideComposition = unmarshalSideComposition(sideRaw)
 		ops = append(ops, o)
 	}
@@ -973,10 +1049,11 @@ func (r *RepoOperation) GetByID(ctx context.Context, id string) (*Operation, err
 	var sideRaw string
 	err := row.Scan(&op.ID, &op.WorldName, &op.MissionName, &op.MissionDuration,
 		&op.Filename, &op.Date, &op.Tag, &op.StorageFormat, &op.ConversionStatus, &op.SchemaVersion, &op.ChunkCount,
-		&op.PlayerCount, &op.KillCount, &sideRaw, &op.PlayerKillCount, &op.FocusStart, &op.FocusEnd)
+		&op.PlayerCount, &op.KillCount, &sideRaw, &op.PlayerKillCount, &op.FocusStart, &op.FocusEnd, &op.MissionAuthor)
 	if err != nil {
 		return nil, err
 	}
+	op.MissionDuration = finiteDuration(op.MissionDuration)
 	op.SideComposition = unmarshalSideComposition(sideRaw)
 	return &op, nil
 }
@@ -991,10 +1068,11 @@ func (r *RepoOperation) GetByFilename(ctx context.Context, filename string) (*Op
 	var sideRaw string
 	err := row.Scan(&op.ID, &op.WorldName, &op.MissionName, &op.MissionDuration,
 		&op.Filename, &op.Date, &op.Tag, &op.StorageFormat, &op.ConversionStatus, &op.SchemaVersion, &op.ChunkCount,
-		&op.PlayerCount, &op.KillCount, &sideRaw, &op.PlayerKillCount, &op.FocusStart, &op.FocusEnd)
+		&op.PlayerCount, &op.KillCount, &sideRaw, &op.PlayerKillCount, &op.FocusStart, &op.FocusEnd, &op.MissionAuthor)
 	if err != nil {
 		return nil, err
 	}
+	op.MissionDuration = finiteDuration(op.MissionDuration)
 	op.SideComposition = unmarshalSideComposition(sideRaw)
 	return &op, nil
 }

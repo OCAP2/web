@@ -220,6 +220,42 @@ func TestAppendV2ChunkAddsUndeclaredEntitiesAndHandlesNilPositions(t *testing.T)
 	require.NotNil(t, s.vehicles[5].States[0].Crew)
 }
 
+func TestExportV2AsV1JSONKeepsLeadingDisconnectBreakWithoutPosition(t *testing.T) {
+	dir := t.TempDir()
+	session := NewSession()
+	session.frameCount = 21
+	session.HandleAddSoldier(core.Soldier{ID: 1, JoinFrame: 0, UnitName: "Player", IsPlayer: true})
+	flusher, err := NewChunkFlusher(dir, 100)
+	require.NoError(t, err)
+	session.SetChunkFlusher(flusher)
+	session.deleteSoldier(session.soldiers[1], 1, 5)
+	session.HandleSoldierState(core.SoldierState{SoldierID: 1, CaptureFrame: 20, Position: core.Position3D{X: 100, Y: 200}, IsPlayer: true})
+	require.NoError(t, flusher.FlushThrough(21))
+	require.NoError(t, WriteV2Manifest(session, dir, flusher.ChunkCount()))
+
+	got, err := ExportV2AsV1JSON(context.Background(), dir)
+	require.NoError(t, err)
+	want := session.ToV1JSON()
+	gotEntity := got["entities"].([]any)[1].(map[string]any)
+	wantEntity := want["entities"].([]any)[1].(map[string]any)
+	gotPositions := gotEntity["positions"]
+	wantPositions := wantEntity["positions"]
+	require.Equal(t, wantEntity["startFrameNum"], gotEntity["startFrameNum"])
+	require.JSONEq(t, mustJSON(t, wantPositions), mustJSON(t, gotPositions))
+	require.Len(t, gotPositions, 1, "the leading disconnect marker must not create origin positions")
+}
+
+func TestDeleteSoldierAfterLaterStateAddsDisconnectBreak(t *testing.T) {
+	session := NewSession()
+	session.HandleAddSoldier(core.Soldier{ID: 1, JoinFrame: 0})
+	session.HandleSoldierState(core.SoldierState{SoldierID: 1, CaptureFrame: 20})
+	session.deleteSoldier(session.soldiers[1], 1, 5)
+
+	require.Equal(t, []core.Frame{6}, session.soldiers[1].breakFrames)
+	require.False(t, session.soldiers[1].deleted)
+	require.Zero(t, session.soldiers[1].Soldier.DeleteFrame)
+}
+
 func TestAppendV2ChunkVehicleOccupancy(t *testing.T) {
 	s := NewSession()
 	appendV2Chunk(s, &pbv2.Chunk{Frames: []*pbv2.Frame{{FrameNum: 0, Soldiers: []*pbv2.SoldierState{

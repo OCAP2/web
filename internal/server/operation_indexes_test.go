@@ -44,7 +44,7 @@ func TestMigrationV16OperationsIndexes(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, repo.Close()) })
 	require.NoError(t, repo.db.QueryRow("SELECT MAX(db) FROM version").Scan(&count))
-	require.Equal(t, 19, count)
+	require.Equal(t, 23, count)
 	_, err = repo.db.Exec("ANALYZE")
 	require.NoError(t, err)
 
@@ -94,9 +94,9 @@ func TestScanRejectsPartialResultsAfterIterationError(t *testing.T) {
 	}))
 	require.NoError(t, conn.Close())
 	rows, err := db.QueryContext(ctx, `
-		SELECT read_id(1), 'altis', 'first', 10, 'first-file', '2026-01-01', '', '', '', 0, 0, 0, 0, '', 0, NULL, NULL
+		SELECT read_id(1), 'altis', 'first', 10, 'first-file', '2026-01-01', '', '', '', 0, 0, 0, 0, '', 0, NULL, NULL, ''
 		UNION ALL
-		SELECT read_id(2), 'altis', 'second', 10, 'second-file', '2026-01-01', '', '', '', 0, 0, 0, 0, '', 0, NULL, NULL
+		SELECT read_id(2), 'altis', 'second', 10, 'second-file', '2026-01-01', '', '', '', 0, 0, 0, 0, '', 0, NULL, NULL, ''
 	`)
 	require.NoError(t, err)
 	defer rows.Close()

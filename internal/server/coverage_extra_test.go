@@ -269,7 +269,7 @@ type failingStatsComputer struct {
 	err error
 }
 
-func (f *failingStatsComputer) ComputeStatsFor(context.Context, int64, string) error {
+func (f *failingStatsComputer) ComputeStatsFor(context.Context, Operation) error {
 	return f.err
 }
 

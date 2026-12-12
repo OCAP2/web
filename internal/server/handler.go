@@ -13,6 +13,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -65,14 +66,14 @@ type ConversionTrigger interface {
 // never be converted. Conversion writes them as part of its own manifest read,
 // so this is only wired up when conversion is disabled.
 type StatsComputer interface {
-	ComputeStatsFor(ctx context.Context, id int64, filename string) error
+	ComputeStatsFor(ctx context.Context, op Operation) error
 }
 
 // PlayerIndexer indexes the players of one recording for player search and
 // profiles. Uploads are indexed with their stats or by conversion; this covers
 // streamed recordings, which neither touches.
 type PlayerIndexer interface {
-	IndexPlayersFor(ctx context.Context, id int64, filename string) error
+	IndexPlayersFor(ctx context.Context, op Operation) error
 }
 
 type Handler struct {
@@ -193,6 +194,10 @@ func NewHandler(
 	fuego.Get(g, "/api/healthcheck", hdlr.GetHealthcheck, fuego.OptionTags("Health"))
 	fuego.Get(g, "/api/version", hdlr.GetVersion, fuego.OptionTags("Health"))
 
+	fuego.GetStd(g, "/assorted-data", hdlr.redirectArchiveStatistics)
+	fuego.GetStd(g, "/op/{id}", hdlr.redirectMissionStatistics)
+	fuego.GetStd(g, "/op/{id}/{view}", hdlr.redirectMissionStatistics)
+
 	// Public recording endpoints (own auth or needed before login)
 	fuego.PostStd(g, "/api/v1/operations/add", hdlr.StoreOperation, fuego.OptionTags("Recordings"))
 	fuego.Get(g, "/api/v1/customize", hdlr.GetCustomize, fuego.OptionTags("Recordings"))
@@ -206,10 +211,14 @@ func NewHandler(
 		fuego.OptionResponseHeader(nextCursorHeader, "The after of the next page; absent on the last"))
 	fuego.Get(viewer, "/api/v1/operations/summary", hdlr.GetOperationsSummary, fuego.OptionTags("Recordings"))
 	fuego.Get(viewer, "/api/v1/operations/{id}", hdlr.GetOperation, fuego.OptionTags("Recordings"))
+	fuego.Get(viewer, "/api/v1/operations/{id}/statistics", hdlr.GetMissionStatistics, fuego.OptionTags("Recordings"))
 	fuego.Get(viewer, "/api/v1/operations/{id}/marker-blacklist", hdlr.GetMarkerBlacklist, fuego.OptionTags("Recordings"))
 	fuego.Get(viewer, "/api/v1/worlds", hdlr.GetWorlds, fuego.OptionTags("Recordings"))
 	fuego.Get(viewer, "/api/v1/players", hdlr.SearchPlayers, fuego.OptionTags("Players"))
+	fuego.Get(viewer, "/api/v1/players/leaderboard", hdlr.GetPlayerLeaderboard, fuego.OptionTags("Players"))
+	fuego.Get(viewer, "/api/v1/players/summary", hdlr.GetPlayersSummary, fuego.OptionTags("Players"))
 	fuego.Get(viewer, "/api/v1/players/profile", hdlr.GetPlayerProfile, fuego.OptionTags("Players"))
+	fuego.Get(viewer, "/api/v1/statistics", hdlr.GetArchiveStatistics, fuego.OptionTags("Recordings"))
 
 	// Assets (static file serving)
 	cacheMiddleware := hdlr.cacheControl(CacheDuration)
@@ -473,8 +482,8 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 		Tag: r.FormValue("tag") + r.FormValue("type"),
 	}
 	op.MissionDuration, err = strconv.ParseFloat(r.FormValue("missionDuration"), 64)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	if err != nil || math.IsNaN(op.MissionDuration) || math.IsInf(op.MissionDuration, 0) || op.MissionDuration < 0 {
+		http.Error(w, "Invalid missionDuration", http.StatusBadRequest)
 		return
 	}
 
@@ -590,20 +599,19 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 		// dash for the player count. Async so a large recording does not hold the
 		// upload response open; the row is already usable without it.
 		if h.statsComputer != nil {
-			id, filename := op.ID, op.Filename
-			go func() {
-				if err := h.statsComputer.ComputeStatsFor(context.Background(), id, filename); err != nil {
-					slog.Warn("failed to compute stats after upload", "operation_id", id, "error", err)
+			go func(op Operation) {
+				if err := h.statsComputer.ComputeStatsFor(context.Background(), op); err != nil {
+					slog.Warn("failed to compute stats after upload", "operation_id", op.ID, "error", err)
 				}
-			}()
+			}(op)
 		}
 	}
 
 	w.WriteHeader(http.StatusOK)
 }
 
-// publishUpload moves a masked upload over the recording it replaces, writes
-// its row and removes what is left of the old recording. It holds the
+// publishUpload moves a masked upload over the recording it replaces,
+// removes what is left of the old recording and writes its row. It holds the
 // recording's lock, so a check rewriting one of the old recording's files
 // finishes first and cannot rename its copy over the upload.
 func (h *Handler) publishUpload(ctx context.Context, staged string, op *Operation) error {
@@ -611,9 +619,10 @@ func (h *Handler) publishUpload(ctx context.Context, staged string, op *Operatio
 	if err := renameUploadFile(staged, filepath.Join(h.setting.Data, op.Filename+".json.gz")); err != nil {
 		return err
 	}
-	if err := h.repoOperation.StoreReplacingByFilename(ctx, op); err != nil {
-		return err
-	}
+	// The old files go before the row is written: the conversion worker
+	// finishes a pending row from a native manifest it finds, and indexes it
+	// from that manifest, so the new row must not see the old recording's.
+	//
 	// The protobuf directory of a previous conversion goes, and conversion,
 	// if enabled, rebuilds it; so does a plain .json of this recording, which
 	// the player would fall back to. Only a directory is removed at <filename>
@@ -628,7 +637,7 @@ func (h *Handler) publishUpload(ctx context.Context, staged string, op *Operatio
 	if err := removeStaleUploadFile(plainJSON); err != nil {
 		slog.Warn("failed to remove a file of the replaced recording", "path", plainJSON, "error", err)
 	}
-	return nil
+	return h.repoOperation.StoreReplacingByFilename(ctx, op)
 }
 
 func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {

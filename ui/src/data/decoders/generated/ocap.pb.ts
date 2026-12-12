@@ -155,6 +155,14 @@ export interface EntityDef {
   isPlayer: boolean;
   vehicleClass: string;
   framesFired: FiredFrame[];
+  /**
+   * Set on units by conversions that record, per state, whether its source
+   * row carried the player-control flag (EntityState.player_flag_missing): a
+   * state with the flag and is_player false was under AI control. Unset in
+   * recordings converted before: there a false is_player may only mean that
+   * control was not recorded.
+   */
+  playerControlRecorded: boolean;
 }
 
 /** FiredFrame represents a projectile fired at a specific frame */
@@ -202,6 +210,17 @@ export interface EntityState {
   side: string;
   /** Used in temp files during streaming conversion; zero in final chunks */
   frameNum: number;
+  /**
+   * Set on a unit state whose source row had no player-control flag, so its
+   * is_player false does not say who controlled the unit. Read only where the
+   * unit's EntityDef.player_control_recorded is set.
+   */
+  playerFlagMissing: boolean;
+  /**
+   * True when the source position row did not contain usable x and y values.
+   * Older recordings default to false and retain their measured coordinates.
+   */
+  positionMissing: boolean;
 }
 
 export interface Event {
@@ -682,6 +701,7 @@ function createBaseEntityDef(): EntityDef {
     isPlayer: false,
     vehicleClass: "",
     framesFired: [],
+    playerControlRecorded: false,
   };
 }
 
@@ -719,6 +739,9 @@ export const EntityDef: MessageFns<EntityDef> = {
     }
     for (const v of message.framesFired) {
       FiredFrame.encode(v!, writer.uint32(90).fork()).join();
+    }
+    if (message.playerControlRecorded !== false) {
+      writer.uint32(96).bool(message.playerControlRecorded);
     }
     return writer;
   },
@@ -818,6 +841,14 @@ export const EntityDef: MessageFns<EntityDef> = {
           message.framesFired.push(FiredFrame.decode(reader, reader.uint32()));
           continue;
         }
+        case 12: {
+          if (tag !== 96) {
+            break;
+          }
+
+          message.playerControlRecorded = reader.bool();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -864,6 +895,11 @@ export const EntityDef: MessageFns<EntityDef> = {
         : globalThis.Array.isArray(object?.frames_fired)
         ? object.frames_fired.map((e: any) => FiredFrame.fromJSON(e))
         : [],
+      playerControlRecorded: isSet(object.playerControlRecorded)
+        ? globalThis.Boolean(object.playerControlRecorded)
+        : isSet(object.player_control_recorded)
+        ? globalThis.Boolean(object.player_control_recorded)
+        : false,
     };
   },
 
@@ -902,6 +938,9 @@ export const EntityDef: MessageFns<EntityDef> = {
     if (message.framesFired?.length) {
       obj.framesFired = message.framesFired.map((e) => FiredFrame.toJSON(e));
     }
+    if (message.playerControlRecorded !== false) {
+      obj.playerControlRecorded = message.playerControlRecorded;
+    }
     return obj;
   },
 
@@ -921,6 +960,7 @@ export const EntityDef: MessageFns<EntityDef> = {
     message.isPlayer = object.isPlayer ?? false;
     message.vehicleClass = object.vehicleClass ?? "";
     message.framesFired = object.framesFired?.map((e) => FiredFrame.fromPartial(e)) || [];
+    message.playerControlRecorded = object.playerControlRecorded ?? false;
     return message;
   },
 };
@@ -1399,6 +1439,8 @@ function createBaseEntityState(): EntityState {
     groupName: "",
     side: "",
     frameNum: 0,
+    playerFlagMissing: false,
+    positionMissing: false,
   };
 }
 
@@ -1447,6 +1489,12 @@ export const EntityState: MessageFns<EntityState> = {
     }
     if (message.frameNum !== 0) {
       writer.uint32(112).uint32(message.frameNum);
+    }
+    if (message.playerFlagMissing !== false) {
+      writer.uint32(120).bool(message.playerFlagMissing);
+    }
+    if (message.positionMissing !== false) {
+      writer.uint32(128).bool(message.positionMissing);
     }
     return writer;
   },
@@ -1580,6 +1628,22 @@ export const EntityState: MessageFns<EntityState> = {
           message.frameNum = reader.uint32();
           continue;
         }
+        case 15: {
+          if (tag !== 120) {
+            break;
+          }
+
+          message.playerFlagMissing = reader.bool();
+          continue;
+        }
+        case 16: {
+          if (tag !== 128) {
+            break;
+          }
+
+          message.positionMissing = reader.bool();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1645,6 +1709,16 @@ export const EntityState: MessageFns<EntityState> = {
         : isSet(object.frame_num)
         ? globalThis.Number(object.frame_num)
         : 0,
+      playerFlagMissing: isSet(object.playerFlagMissing)
+        ? globalThis.Boolean(object.playerFlagMissing)
+        : isSet(object.player_flag_missing)
+        ? globalThis.Boolean(object.player_flag_missing)
+        : false,
+      positionMissing: isSet(object.positionMissing)
+        ? globalThis.Boolean(object.positionMissing)
+        : isSet(object.position_missing)
+        ? globalThis.Boolean(object.position_missing)
+        : false,
     };
   },
 
@@ -1692,6 +1766,12 @@ export const EntityState: MessageFns<EntityState> = {
     if (message.frameNum !== 0) {
       obj.frameNum = Math.round(message.frameNum);
     }
+    if (message.playerFlagMissing !== false) {
+      obj.playerFlagMissing = message.playerFlagMissing;
+    }
+    if (message.positionMissing !== false) {
+      obj.positionMissing = message.positionMissing;
+    }
     return obj;
   },
 
@@ -1714,6 +1794,8 @@ export const EntityState: MessageFns<EntityState> = {
     message.groupName = object.groupName ?? "";
     message.side = object.side ?? "";
     message.frameNum = object.frameNum ?? 0;
+    message.playerFlagMissing = object.playerFlagMissing ?? false;
+    message.positionMissing = object.positionMissing ?? false;
     return message;
   },
 };

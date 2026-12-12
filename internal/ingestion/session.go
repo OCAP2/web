@@ -19,14 +19,18 @@ import (
 
 	"github.com/OCAP2/extension/v5/pkg/core"
 	"github.com/OCAP2/web/internal/redact"
+	pbv2 "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
 )
 
 // soldierRecord tracks a soldier and their accumulated states/events.
 type soldierRecord struct {
-	deleted     bool
-	Soldier     core.Soldier
-	States      []core.SoldierState
-	FiredEvents []core.FiredEvent
+	deleted        bool
+	deleteFrames   []core.Frame
+	breakFrames    []core.Frame
+	pendingDeletes map[core.Frame]struct{}
+	Soldier        core.Soldier
+	States         []core.SoldierState
+	FiredEvents    []core.FiredEvent
 	// bulletFireLines is populated at write time from session.projectiles.
 	bulletFireLines []core.ProjectileEvent
 }
@@ -312,6 +316,13 @@ func (s *Session) Finalize(outputDir string) error {
 // HandleAddSoldier registers a new soldier entity.
 func (s *Session) HandleAddSoldier(sol core.Soldier) {
 	if rec := s.soldiers[sol.ID]; rec != nil {
+		if rec.deleted {
+			// A repeated add has metadata. The next state ends the gap.
+			sol.DeleteFrame = rec.Soldier.DeleteFrame
+		}
+		if len(rec.States) > 0 && rec.Soldier.JoinFrame < sol.JoinFrame {
+			sol.JoinFrame = rec.Soldier.JoinFrame
+		}
 		if rec.Soldier.IsPlayer {
 			sol.IsPlayer = true
 			if rec.Soldier.UnitName != "" {
@@ -333,6 +344,10 @@ func (s *Session) HandleSoldierState(state core.SoldierState) {
 		s.soldiers[state.SoldierID] = rec
 	}
 	rec.States = append(rec.States, state)
+	s.reconcileDisconnectBreaks(rec, state.SoldierID, state.CaptureFrame)
+	if rec.deleted && state.CaptureFrame > rec.Soldier.DeleteFrame {
+		s.clearSoldierDeletion(rec)
+	}
 	if rec.Soldier.Side == "" {
 		rec.Soldier.Side = state.Side
 	}
@@ -351,6 +366,85 @@ func (s *Session) HandleSoldierState(state core.SoldierState) {
 
 	if s.chunkFlusher != nil {
 		s.recordChunkError(s.chunkFlusher.AddSoldierState(uint32(state.CaptureFrame), SoldierStateToProto(state)))
+	}
+}
+
+// deleteSoldier records a soldier deletion at its capture frame. The extension
+// buffers states and deletions separately, so a deletion can arrive after
+// states captured later. Those states mean the soldier returned: the deletion
+// opens a disconnected gap instead of ending the soldier.
+func (s *Session) deleteSoldier(rec *soldierRecord, id uint16, frame core.Frame) {
+	rec.deleteFrames = append(rec.deleteFrames, frame)
+	var resumeFrame core.Frame
+	resumeFound := false
+	for _, st := range rec.States {
+		if st.CaptureFrame > frame && (!resumeFound || st.CaptureFrame < resumeFrame) {
+			resumeFrame = st.CaptureFrame
+			resumeFound = true
+		}
+	}
+	// Until a state resumes the soldier, the gap opens at the earliest
+	// deletion: a same-ID add without states and a later deletion leave the
+	// soldier disconnected since then.
+	if !resumeFound && (!rec.deleted || frame < rec.Soldier.DeleteFrame) {
+		rec.Soldier.DeleteFrame = frame
+		rec.deleted = true
+	}
+	if resumeFound {
+		s.addDisconnectBreakOnce(rec, id, frame, resumeFrame)
+	} else {
+		if rec.pendingDeletes == nil {
+			rec.pendingDeletes = make(map[core.Frame]struct{})
+		}
+		rec.pendingDeletes[frame] = struct{}{}
+	}
+}
+
+// reconcileDisconnectBreaks inserts one break for every deletion followed by
+// an actual state frame. Deletions can arrive after buffered states and in an
+// order different from their capture frames, so the latest deletion alone is
+// not enough to describe the gaps.
+func (s *Session) reconcileDisconnectBreaks(rec *soldierRecord, id uint16, stateFrame core.Frame) {
+	for deletedAt := range rec.pendingDeletes {
+		if stateFrame <= deletedAt {
+			continue
+		}
+		delete(rec.pendingDeletes, deletedAt)
+		s.addDisconnectBreakOnce(rec, id, deletedAt, stateFrame)
+	}
+}
+
+func (s *Session) addDisconnectBreakOnce(rec *soldierRecord, id uint16, deleteFrame, resumeFrame core.Frame) {
+	breakFrame := deleteFrame + 1
+	if resumeFrame <= breakFrame || slices.Contains(rec.breakFrames, breakFrame) {
+		return
+	}
+	rec.breakFrames = append(rec.breakFrames, breakFrame)
+	s.addDisconnectBreak(id, deleteFrame, resumeFrame)
+}
+
+// clearSoldierDeletion ends a disconnected gap when the same soldier ID resumes
+// after an earlier deletion. A deletion captured after the resuming state but
+// buffered before it is still pending, and ends the soldier again.
+func (s *Session) clearSoldierDeletion(rec *soldierRecord) {
+	rec.deleted = false
+	rec.Soldier.DeleteFrame = 0
+	for frame := range rec.pendingDeletes {
+		if !rec.deleted || frame < rec.Soldier.DeleteFrame {
+			rec.Soldier.DeleteFrame = frame
+			rec.deleted = true
+		}
+	}
+}
+
+// addDisconnectBreak writes a position-less break state at deleteFrame+1 so
+// sparse v2 readers do not carry the last state across the gap. A chunk that
+// was already flushed is amended.
+func (s *Session) addDisconnectBreak(id uint16, deleteFrame, resumeFrame core.Frame) {
+	if s.chunkFlusher != nil && resumeFrame > deleteFrame+1 {
+		s.recordChunkError(s.chunkFlusher.AddSoldierState(uint32(deleteFrame+1), &pbv2.SoldierState{
+			Id: uint32(id),
+		}))
 	}
 }
 
@@ -798,6 +892,13 @@ func (s *Session) entitiesToV1() []any {
 				end = rec.States[i+1].CaptureFrame - 1
 			}
 			for f := st.CaptureFrame; f <= end; f++ {
+				// An empty row keeps the dense frame index while the unit is
+				// disconnected. Readers treat it as absent rather than repeating
+				// the last position across the gap.
+				if f > st.CaptureFrame && soldierDeletedAt(rec, f) {
+					positions = append(positions, []any{})
+					continue
+				}
 				positions = append(positions, pos)
 			}
 		}

@@ -411,6 +411,50 @@ describe("ProtobufDecoderV2.decodeChunk", () => {
     expect(vehicleStates![1]).toEqual(vehicleStates![0]); // unchanged state carries forward
   });
 
+  it("breaks carry-forward across disconnect gaps and resumes on reconnect", () => {
+    const buffer = encodePb(PbChunk, {
+      index: 0,
+      startFrame: 0,
+      frameCount: 5,
+      frames: [
+        {
+          frameNum: 0,
+          soldiers: [{
+            id: 1,
+            position: { x: 10, y: 20, z: 0 },
+            bearing: 90,
+            lifestate: 1,
+            name: "Player1",
+            isPlayer: true,
+            side: "WEST",
+          }],
+        },
+        { frameNum: 2, soldiers: [{ id: 1 }] },
+        { frameNum: 3, soldiers: [{ id: 1 }] },
+        {
+          frameNum: 4,
+          soldiers: [{
+            id: 1,
+            position: { x: 50, y: 60, z: 0 },
+            bearing: 180,
+            lifestate: 1,
+            name: "Player1",
+            isPlayer: true,
+            side: "WEST",
+          }],
+        },
+      ],
+    });
+
+    const chunk = decoder.decodeChunk(buffer);
+    const states = chunk.entities.get(1)!;
+    expect(states[0]?.position).toEqual([10, 20, 0]);
+    expect(states[1]?.position).toEqual([10, 20, 0]);
+    expect(states[2]).toBeUndefined();
+    expect(states[3]).toBeUndefined();
+    expect(states[4]?.position).toEqual([50, 60, 0]);
+  });
+
   it("maps VIRTUAL/LOGIC per-frame sides to the VIRTUAL faction (backport parity with v1)", () => {
     const buffer = encodePb(PbChunk, {
       index: 0,

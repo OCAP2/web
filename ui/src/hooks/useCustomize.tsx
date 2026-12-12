@@ -4,7 +4,12 @@ import type { Accessor } from "solid-js";
 import { ApiClient } from "../data/apiClient";
 import type { CustomizeConfig } from "../data/apiClient";
 
-const CustomizeContext = createContext<Accessor<CustomizeConfig>>();
+interface CustomizeState {
+  config: Accessor<CustomizeConfig>;
+  ready: Accessor<boolean>;
+}
+
+const CustomizeContext = createContext<CustomizeState>();
 
 /**
  * Provider that fetches /api/v1/customize on mount and shares the config app-wide.
@@ -13,6 +18,7 @@ export function CustomizeProvider(props: {
   children: JSX.Element;
 }): JSX.Element {
   const [config, setConfig] = createSignal<CustomizeConfig>({});
+  const [ready, setReady] = createSignal(false);
   let appliedProps: string[] = [];
   const originalTitle = document.title;
   let titleOverridden = false;
@@ -31,9 +37,11 @@ export function CustomizeProvider(props: {
         if (data.disableKillCount) fallback.disableKillCount = true;
         if (data.hideMapFilters) fallback.hideMapFilters = true;
         if (Object.keys(fallback).length > 0) setConfig(fallback);
+        setReady(true);
         return;
       }
       setConfig(data);
+      setReady(true);
 
       if (data.pageTitle) {
         document.title = data.pageTitle;
@@ -69,19 +77,31 @@ export function CustomizeProvider(props: {
   });
 
   return (
-    <CustomizeContext.Provider value={config}>
+    <CustomizeContext.Provider value={{ config, ready }}>
       {props.children}
     </CustomizeContext.Provider>
   );
+}
+
+function useCustomizeContext(): CustomizeState {
+  const ctx = useContext(CustomizeContext);
+  if (!ctx) {
+    throw new Error("useCustomize must be used within a CustomizeProvider");
+  }
+  return ctx;
 }
 
 /**
  * Hook to access customize settings from any component within the CustomizeProvider.
  */
 export function useCustomize(): Accessor<CustomizeConfig> {
-  const ctx = useContext(CustomizeContext);
-  if (!ctx) {
-    throw new Error("useCustomize must be used within a CustomizeProvider");
-  }
-  return ctx;
+  return useCustomizeContext().config;
+}
+
+/**
+ * Reports whether /api/v1/customize has resolved successfully. Privacy gates
+ * stay closed while this is false (loading or failed).
+ */
+export function useCustomizeReady(): Accessor<boolean> {
+  return useCustomizeContext().ready;
 }

@@ -129,6 +129,8 @@ func (sc *Converter) Convert(ctx context.Context, jsonPath, outputPath string) e
 				EndFrame:     endFrame,
 				IsPlayer:     getFloat64(em, "isPlayer") == 1,
 				VehicleClass: getString(em, "class"),
+
+				PlayerControlRecorded: entityType == "unit",
 			}
 
 			// Parse frames fired
@@ -162,6 +164,9 @@ func (sc *Converter) Convert(ctx context.Context, jsonPath, outputPath string) e
 						IsPlayer:    pos.IsPlayer,
 						GroupName:   pos.GroupName,
 						Side:        pos.Side,
+
+						PlayerFlagMissing: entityType == "unit" && !pos.HasPlayerFlag,
+						PositionMissing:   !pos.hasCoordinates,
 					}
 					if err := bucket.Write(chunkIdx, state); err != nil {
 						return fmt.Errorf("bucket write: %w", err)

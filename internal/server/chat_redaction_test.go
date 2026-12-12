@@ -1260,6 +1260,45 @@ func TestUploadCleanupPreservesNeighboringRecordings(t *testing.T) {
 		assert.Contains(t, string(responseBody(t, got)), "Fresh upload")
 	})
 
+	// The conversion worker finishes a pending row from a native manifest it
+	// finds and indexes it from that manifest, so the replaced recording's
+	// files go before the new row can be selected.
+	t.Run("removes the replaced recording before writing its row", func(t *testing.T) {
+		s := newRedactionServer(t)
+		native := filepath.Join(s.dataDir, "debrief")
+		require.NoError(t, os.MkdirAll(native, 0o755))
+		manifest, err := proto.Marshal(&pbv2.Manifest{Version: uint32(storage.SchemaVersionV2), FrameCount: 1,
+			Soldiers: []*pbv2.SoldierDef{{Id: 1, Name: "Earlier player", IsPlayer: true}}})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(native, "manifest.pb"), manifest, 0o644))
+		replaced := storePlayerOp(t, s.repo, "debrief", "Earlier", "altis", "2026-01-01")
+
+		originalRemoveDir, originalRemoveFile := removeStaleUploadDir, removeStaleUploadFile
+		t.Cleanup(func() { removeStaleUploadDir, removeStaleUploadFile = originalRemoveDir, originalRemoveFile })
+		var rowsDuringRemoval []int64
+		rowDuringRemoval := func() {
+			op, err := s.repo.GetByFilename(t.Context(), "debrief")
+			require.NoError(t, err)
+			rowsDuringRemoval = append(rowsDuringRemoval, op.ID)
+		}
+		removeStaleUploadDir = func(path string) error {
+			rowDuringRemoval()
+			return originalRemoveDir(path)
+		}
+		removeStaleUploadFile = func(path string) error {
+			rowDuringRemoval()
+			return originalRemoveFile(path)
+		}
+
+		require.Equal(t, http.StatusOK, s.upload(t, "debrief", []byte(`{"missionName":"Replacement","events":[]}`)).Code)
+
+		assert.Equal(t, []int64{replaced, replaced}, rowsDuringRemoval, "the replacement's row is written after the removal")
+		assert.NoDirExists(t, native)
+		op, err := s.repo.GetByFilename(t.Context(), "debrief")
+		require.NoError(t, err)
+		assert.NotEqual(t, replaced, op.ID)
+	})
+
 	t.Run("preserves neighboring recording directory keyed with .json suffix", func(t *testing.T) {
 		s := newRedactionServer(t)
 		// Upload filename "debrief.json.json" normalizes to key "debrief.json".

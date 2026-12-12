@@ -1,7 +1,9 @@
 package storage
 
 import (
+	"cmp"
 	"encoding/json"
+	"strings"
 
 	pb "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
 	"google.golang.org/protobuf/proto"
@@ -18,17 +20,26 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 	if endFrame > 0 {
 		endFrame--
 	}
-	m := &Manifest{Version: p.Version, EndFrame: endFrame, ChunkSize: p.ChunkSize, CaptureDelayMs: p.CaptureDelayMs, ChunkCount: p.ChunkCount}
+	m := &Manifest{Version: p.Version, EndFrame: endFrame, ChunkSize: p.ChunkSize, CaptureDelayMs: p.CaptureDelayMs, ChunkCount: p.ChunkCount, SnapshotUnitIDs: p.SnapshotUnitIds}
+	soldierIDs := make(map[uint32]struct{}, len(p.Soldiers))
+	fireLines := make(map[nativeFireLine]int)
+	projectileHits := collectProjectileHits(p.Events)
 	if p.World != nil {
 		m.WorldName = p.World.WorldName
 	}
 	if p.Mission != nil {
 		m.MissionName = p.Mission.MissionName
+		m.MissionAuthor = p.Mission.Author
 		m.ExtensionVersion = p.Mission.ExtensionVersion
 		m.AddonVersion = p.Mission.AddonVersion
 	}
 	for _, s := range p.Soldiers {
-		m.Entities = append(m.Entities, EntityDef{ID: s.Id, Type: "unit", Name: s.Name, Side: v2Side(s.Side), Group: s.GroupName, Role: s.Role, StartFrame: s.StartFrame, EndFrame: s.EndFrame, IsPlayer: s.IsPlayer, PlayerUID: s.PlayerUid})
+		soldierIDs[s.Id] = struct{}{}
+		for _, line := range s.FramesFired {
+			key := nativeFireLine{s.Id, line.GetFrameNum(), line.GetWeapon(), line.GetMagazine(), v2Point(line.GetStartPos()), v2Point(line.GetEndPos())}
+			fireLines[key]++
+		}
+		m.Entities = append(m.Entities, EntityDef{ID: s.Id, Type: "unit", Name: s.Name, Side: v2Side(s.Side), Group: s.GroupName, Role: s.Role, StartFrame: s.StartFrame, EndFrame: s.EndFrame, IsPlayer: s.IsPlayer, PlayerUID: s.PlayerUid, FramesFired: firedFramesV2(s.FramesFired), HasFramesFired: len(s.FramesFired) > 0})
 	}
 	for _, v := range p.Vehicles {
 		m.Entities = append(m.Entities, EntityDef{ID: v.Id, Type: "vehicle", Name: v.Name, VehicleClass: v.VehicleClass, StartFrame: v.StartFrame, EndFrame: v.EndFrame})
@@ -41,10 +52,12 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 			evt.Type = "killed"
 			evt.SourceID = k.KillerSoldierId
 			evt.TargetID = k.VictimSoldierId
-			evt.Weapon = k.EventText
+			// The free-form text may describe a kill rather than name a weapon.
+			evt.Weapon = cmp.Or(strings.TrimSpace(k.WeaponName), k.EventText)
 			evt.Distance = k.Distance
 			if k.KillerIsVehicle {
-				evt.SourceID = k.KillerVehicleId
+				evt.SourceVehicleID = k.KillerVehicleId
+				evt.SourceID = mountedSourceID(k.KillerSoldierId, k.KillerVehicleId, soldierIDs)
 			}
 			if k.VictimIsVehicle {
 				evt.TargetID = k.VictimVehicleId
@@ -54,14 +67,25 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 			evt.Type = "hit"
 			evt.SourceID = k.ShooterSoldierId
 			evt.TargetID = k.VictimSoldierId
-			evt.Weapon = k.EventText
+			evt.Weapon = cmp.Or(strings.TrimSpace(k.WeaponName), k.EventText)
 			evt.Distance = k.Distance
+			fired, linked := projectileHits.link(e.FrameNum, k)
+			evt.FiredFrameNum, evt.HasFiredFrame = fired, linked
 			if k.ShooterIsVehicle {
-				evt.SourceID = k.ShooterVehicleId
+				evt.SourceVehicleID = k.ShooterVehicleId
+				evt.SourceID = mountedHitSourceID(k, soldierIDs, linked)
 			}
 			if k.VictimIsVehicle {
 				evt.TargetID = k.VictimVehicleId
 			}
+		case e.GetProjectile() != nil:
+			// One event represents one observed projectile. Keep it separate
+			// from hit/killed events so conversion never counts a projectile
+			// once as fired and again for each resulting hit.
+			evt.Type = "projectile"
+			projectile := e.GetProjectile()
+			evt.SourceID = projectile.FirerId
+			evt.ProjectileHasFireLine = matchProjectileFireLine(e.FrameNum, projectile, fireLines)
 		case e.GetGeneral() != nil:
 			g := e.GetGeneral()
 			evt.Type = g.Name
@@ -101,6 +125,137 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 		m.Events = append(m.Events, evt)
 	}
 	return m, nil
+}
+
+func mountedSourceID(soldierID, vehicleID uint32, soldierIDs map[uint32]struct{}) uint32 {
+	// Legacy v2 scalar IDs do not distinguish an absent soldier ID from zero.
+	if _, exists := soldierIDs[soldierID]; soldierID != 0 && exists {
+		return soldierID
+	}
+	return vehicleID
+}
+
+// projectileHitKey holds the fields ingestion copies from a raw projectile hit
+// into the HitEvent it derives, at the hit's impact frame.
+type projectileHitKey struct {
+	frame           uint32
+	shooterSoldier  uint32
+	shooterVehicle  uint32
+	victimID        uint32
+	victimIsVehicle bool
+	weapon          string
+	magazine        string
+}
+
+// projectileHits maps each raw projectile hit to the frames its projectiles
+// were fired on. Hits sharing a key differ only in that frame, so they can be
+// linked in any order.
+type projectileHits map[projectileHitKey][]uint32
+
+func collectProjectileHits(events []*pb.Event) projectileHits {
+	hits := make(projectileHits)
+	for _, e := range events {
+		proj := e.GetProjectile()
+		if proj == nil {
+			continue
+		}
+		weapon := cmp.Or(proj.Muzzle, proj.Weapon)
+		for _, h := range proj.Hits {
+			victimID := h.GetSoldierId()
+			victimIsVehicle := h.GetHitVehicle()
+			if victimIsVehicle {
+				victimID = h.GetVehicleId()
+			}
+			key := projectileHitKey{
+				frame:           h.GetFrameNum(),
+				shooterSoldier:  proj.FirerId,
+				shooterVehicle:  proj.VehicleId,
+				victimID:        victimID,
+				victimIsVehicle: victimIsVehicle,
+				weapon:          weapon,
+				magazine:        proj.Magazine,
+			}
+			hits[key] = append(hits[key], e.FrameNum)
+		}
+	}
+	return hits
+}
+
+// link consumes the raw projectile hit a HitEvent was derived from and returns
+// the frame its projectile was fired on. A hit the producer reported on its
+// own, or one from before raw projectiles were stored, has none.
+func (hits projectileHits) link(frame uint32, hit *pb.HitEvent) (uint32, bool) {
+	victimID := hit.VictimSoldierId
+	if hit.VictimIsVehicle {
+		victimID = hit.VictimVehicleId
+	}
+	key := projectileHitKey{
+		frame:           frame,
+		shooterSoldier:  hit.ShooterSoldierId,
+		shooterVehicle:  hit.ShooterVehicleId,
+		victimID:        victimID,
+		victimIsVehicle: hit.VictimIsVehicle,
+		weapon:          hit.WeaponName,
+		magazine:        hit.WeaponMagazine,
+	}
+	fired := hits[key]
+	if len(fired) == 0 {
+		return 0, false
+	}
+	hits[key] = fired[1:]
+	return fired[0], true
+}
+
+// mountedHitSourceID keeps the soldier of a mounted hit when ingestion knew
+// one. Legacy v2 scalar IDs do not distinguish an absent soldier ID from zero,
+// so soldier 0 counts only when the hit's raw projectile names it.
+func mountedHitSourceID(hit *pb.HitEvent, soldierIDs map[uint32]struct{}, linked bool) uint32 {
+	if _, exists := soldierIDs[hit.ShooterSoldierId]; exists && (hit.ShooterSoldierId != 0 || linked) {
+		return hit.ShooterSoldierId
+	}
+	return hit.ShooterVehicleId
+}
+
+type nativeFireLine struct {
+	soldier, frame   uint32
+	weapon, magazine string
+	start, end       [3]float32
+}
+
+func v2Point(p *pb.Position3D) [3]float32 {
+	return [3]float32{p.GetX(), p.GetY(), p.GetZ()}
+}
+
+// Match the fire line produced by ingestion for a bullet with a trajectory.
+// Consume one match per projectile so multiple shots on one frame count.
+func matchProjectileFireLine(frame uint32, p *pb.ProjectileEvent, fireLines map[nativeFireLine]int) bool {
+	if p.SimulationType != "shotBullet" || len(p.Trajectory) < 2 {
+		return false
+	}
+	end := p.Trajectory[len(p.Trajectory)-1].GetPosition()
+	if len(p.Hits) > 0 {
+		end = p.Hits[len(p.Hits)-1].GetPosition()
+	}
+	key := nativeFireLine{p.FirerId, frame, p.Weapon, p.Magazine, v2Point(p.Trajectory[0].GetPosition()), v2Point(end)}
+	if fireLines[key] == 0 {
+		return false
+	}
+	fireLines[key]--
+	return true
+}
+
+func firedFramesV2(frames []*pb.FiredFrame) []FiredFrame {
+	if len(frames) == 0 {
+		return nil
+	}
+	result := make([]FiredFrame, 0, len(frames))
+	for _, frame := range frames {
+		if frame == nil {
+			continue
+		}
+		result = append(result, FiredFrame{FrameNum: frame.FrameNum})
+	}
+	return result
 }
 
 func v2Side(s pb.Side) string {

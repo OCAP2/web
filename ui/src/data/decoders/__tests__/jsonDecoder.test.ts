@@ -364,6 +364,37 @@ describe("JsonDecoder.decodeManifest", () => {
     expect(entity.role).toBe("Rifleman");
   });
 
+  it("leaves a disconnected unit's empty rows absent and keeps the frame index", () => {
+    const manifest = decoder.decodeManifest(toBuffer({
+      worldName: "Altis",
+      missionName: "Reconnect",
+      endFrame: 5,
+      captureDelay: 1,
+      entities: [{
+        id: 1,
+        type: "unit",
+        name: "Reconnector",
+        side: "WEST",
+        isPlayer: 1,
+        startFrameNum: 2,
+        positions: [
+          [[10, 20], 0, 1, 0, "Reconnector", 1],
+          [],
+          [],
+          [[50, 60], 0, 1, 0, "Reconnector", 1],
+        ],
+      }],
+    }));
+
+    const entity = manifest.entities[0];
+    expect(entity.endFrame).toBe(5);
+    expect(entity.positions).toHaveLength(4);
+    expect(entity.positions?.[0]?.position).toEqual([10, 20]);
+    expect(entity.positions?.[1]).toBeUndefined();
+    expect(entity.positions?.[2]).toBeUndefined();
+    expect(entity.positions?.[3]?.position).toEqual([50, 60]);
+  });
+
   it("preserves Z coordinate in unit positions", () => {
     const data = {
       worldName: "Altis",
