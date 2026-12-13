@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -20,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OCAP2/extension/v5/pkg/core"
 	"github.com/OCAP2/web/internal/ingestion"
 	"github.com/OCAP2/web/internal/storage"
 	pbv2 "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
@@ -287,6 +289,14 @@ func TestChatRedactorBackfill(t *testing.T) {
 	})
 }
 
+func TestChatRedactorDoesNotCertifyWhenRevisionLookupFails(t *testing.T) {
+	s := newRedactionServer(t)
+	_, err := s.repo.db.ExecContext(t.Context(), `ALTER TABLE operations RENAME TO operations_unavailable`)
+	require.NoError(t, err)
+	_, err = s.redactor.check(t.Context(), "missing")
+	assert.ErrorContains(t, err, "no such table: operations")
+}
+
 // leakyManifest is a native v2 manifest saved before ingestion masked chat,
 // big enough to carry precompressed sidecars.
 func leakyManifest() *pbv2.Manifest {
@@ -338,10 +348,14 @@ const redactionSecret = "synthetic-test-secret"
 
 func newRedactionServer(t *testing.T) *redactionServer {
 	t.Helper()
-	dir := t.TempDir()
+	return newRedactionServerAt(t, t.TempDir())
+}
+
+func newRedactionServerAt(t *testing.T, dir string) *redactionServer {
+	t.Helper()
 	dataDir := filepath.Join(dir, "data")
 	require.NoError(t, os.MkdirAll(dataDir, 0o755))
-	repo, err := NewRepoOperation(filepath.Join(dir, "operations.db"))
+	repo, err := NewRepoOperationWithDataDir(filepath.Join(dir, "operations.db"), dataDir)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, repo.Close()) })
 
@@ -792,10 +806,8 @@ func TestCopiesNoCheckReadsAreNotServed(t *testing.T) {
 	}
 }
 
-// An upload is masked before it is published. Replacing a recording already
-// marked as checked leaves the old mark in place until the new row is
-// written, and for good when that write fails, so the file itself has to be
-// clean.
+// An upload is masked before its bytes can be opened at the recording's path,
+// even while the old row and its chat check mark are still visible.
 func TestReplacingUploadIsMaskedBeforeItIsPublished(t *testing.T) {
 	t.Run("the metadata write fails", func(t *testing.T) {
 		s := newRedactionServer(t)
@@ -804,18 +816,26 @@ func TestReplacingUploadIsMaskedBeforeItIsPublished(t *testing.T) {
 		require.NoError(t, s.repo.MarkChatRedacted(t.Context(), "replaced", CurrentChatRedactionRevision))
 		_, err := s.repo.db.Exec(`CREATE TRIGGER fail_insert BEFORE INSERT ON operations BEGIN SELECT RAISE(FAIL, 'metadata write failed'); END`)
 		require.NoError(t, err)
+		rename := renameUploadFile
+		t.Cleanup(func() { renameUploadFile = rename })
+		renameUploadFile = func(from, to string) error {
+			staged, err := os.ReadFile(from)
+			require.NoError(t, err)
+			body := string(decodeGzip(t, staged))
+			assert.NotContains(t, body, leakedPassword)
+			assert.Contains(t, body, `"#login ********"`)
+			return rename(from, to)
+		}
 
 		rec := s.upload(t, "replaced", []byte(leakyJSON))
 		require.Equal(t, http.StatusInternalServerError, rec.Code)
 		revision, _, err := s.repo.ChatRedactionRevision(t.Context(), "replaced")
 		require.NoError(t, err)
-		require.Equal(t, CurrentChatRedactionRevision, revision, "the old row is still marked as checked")
+		require.Less(t, revision, CurrentChatRedactionRevision, "restoring the old artifacts makes them subject to a fresh check")
 
 		rec = s.get("/ocap/data/replaced.json.gz", "")
 		require.Equal(t, http.StatusOK, rec.Code)
-		body := string(responseBody(t, rec))
-		assert.NotContains(t, body, leakedPassword)
-		assert.Contains(t, body, `"#login ********"`, "the published upload is the new one")
+		assert.Equal(t, `{"events":[]}`, string(responseBody(t, rec)), "the old upload is restored")
 	})
 
 	t.Run("the replacement succeeds", func(t *testing.T) {
@@ -1230,6 +1250,572 @@ func TestRecordingFilesChangeOnlyUnderTheCheckLock(t *testing.T) {
 	})
 }
 
+func TestFailedUploadKeepsReplacedRecording(t *testing.T) {
+	for _, failure := range []string{"journal", "insert", "commit", "inspect", "quarantine", "publish"} {
+		t.Run(failure, func(t *testing.T) {
+			s := newRedactionServer(t)
+			const filename = "debrief"
+			native := filepath.Join(s.dataDir, filename)
+			flusher, err := ingestion.NewChunkFlusher(native, 10)
+			require.NoError(t, err)
+			session := ingestion.NewSession()
+			session.SetMission(&core.Mission{MissionName: "Earlier mission", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+			session.SetChunkFlusher(flusher)
+			session.HandleAddSoldier(core.Soldier{ID: 1, UnitName: "Earlier player", Side: "WEST", IsPlayer: true})
+			session.HandleSoldierState(core.SoldierState{SoldierID: 1, UnitName: "Earlier player", Side: "WEST", IsPlayer: true})
+			require.NoError(t, session.Finalize(native))
+			op := Operation{Filename: filename, MissionName: "Earlier mission", WorldName: "altis", Date: "2026-01-01",
+				StorageFormat: "protobuf", SchemaVersion: uint32(storage.SchemaVersionV2), ConversionStatus: ConversionStatusCompleted}
+			require.NoError(t, s.repo.Store(t.Context(), &op))
+			gzipPath := filepath.Join(s.dataDir, filename+".json.gz")
+			plainPath := filepath.Join(s.dataDir, filename+".json")
+			if failure != "insert" {
+				// Also cover partial quarantine and rollback with both legacy copies present.
+				require.NoError(t, os.WriteFile(gzipPath, gzipBytes(t, `{"missionName":"Earlier gzip","events":[]}`), 0o644))
+				require.NoError(t, os.WriteFile(plainPath, []byte(`{"missionName":"Earlier plain","events":[]}`), 0o644))
+			}
+
+			const manifestURL = "/ocap/data/debrief/manifest.pb"
+			const downloadURL = "/ocap/data/debrief.json.gz"
+			manifest := s.get(manifestURL, "")
+			require.Equal(t, http.StatusOK, manifest.Code)
+			download := s.get(downloadURL, "")
+			require.Equal(t, http.StatusOK, download.Code)
+			beforeDownload := responseBody(t, download)
+			if failure == "insert" {
+				require.Contains(t, string(beforeDownload), "Earlier player")
+				require.NoFileExists(t, gzipPath)
+			}
+
+			switch failure {
+			case "journal":
+				_, err := s.repo.db.Exec(`CREATE TRIGGER reject_upload BEFORE INSERT ON upload_swaps BEGIN SELECT RAISE(ABORT, 'rejected journal'); END`)
+				require.NoError(t, err)
+			case "insert":
+				_, err := s.repo.db.Exec(`CREATE TRIGGER reject_upload BEFORE INSERT ON operations BEGIN SELECT RAISE(ABORT, 'rejected upload'); END`)
+				require.NoError(t, err)
+			case "commit":
+				_, err := s.repo.db.Exec(`CREATE TRIGGER reject_upload BEFORE DELETE ON upload_swaps
+					WHEN EXISTS (SELECT 1 FROM operations WHERE mission_name = 'Synthetic upload')
+					BEGIN SELECT RAISE(ABORT, 'rejected journal removal'); END`)
+				require.NoError(t, err)
+			case "inspect":
+				stat := statUploadArtifact
+				t.Cleanup(func() { statUploadArtifact = stat })
+				statUploadArtifact = func(path string) (os.FileInfo, error) {
+					if path == plainPath {
+						return nil, os.ErrPermission
+					}
+					return stat(path)
+				}
+			case "quarantine":
+				rename := renameUploadArtifact
+				t.Cleanup(func() { renameUploadArtifact = rename })
+				renameUploadArtifact = func(from, to string) error {
+					if from == plainPath {
+						require.NoDirExists(t, native)
+						return os.ErrPermission
+					}
+					return rename(from, to)
+				}
+			case "publish":
+				rename := renameUploadFile
+				t.Cleanup(func() { renameUploadFile = rename })
+				renameUploadFile = func(from, to string) error {
+					require.NoDirExists(t, native)
+					require.NoFileExists(t, plainPath)
+					require.NoFileExists(t, gzipPath)
+					return os.ErrPermission
+				}
+			}
+			resp := s.upload(t, filename, []byte(`{"missionName":"Replacement","events":[]}`))
+			require.Equal(t, http.StatusInternalServerError, resp.Code, resp.Body.String())
+			kept, err := s.repo.GetByFilename(t.Context(), filename)
+			require.NoError(t, err)
+			assert.Equal(t, op.ID, kept.ID)
+			assert.Equal(t, op.MissionName, kept.MissionName)
+			gotManifest := s.get(manifestURL, "")
+			require.Equal(t, http.StatusOK, gotManifest.Code)
+			assert.Equal(t, manifest.Body.Bytes(), gotManifest.Body.Bytes())
+			gotDownload := s.get(downloadURL, "")
+			require.Equal(t, http.StatusOK, gotDownload.Code)
+			assert.Equal(t, beforeDownload, responseBody(t, gotDownload))
+			if failure != "insert" {
+				gotPlain := s.get("/ocap/data/debrief.json", "")
+				require.Equal(t, http.StatusOK, gotPlain.Code)
+				assert.Contains(t, gotPlain.Body.String(), "Earlier plain")
+			}
+			stages, err := os.ReadDir(filepath.Join(s.dataDir, uploadStagingDir))
+			require.NoError(t, err)
+			assert.Empty(t, stages)
+		})
+	}
+}
+
+func TestInterruptedUploadRecovery(t *testing.T) {
+	const filename = "interrupted"
+	const replacement = `{"missionName":"Replacement","events":[]}`
+	const childStage = "OCAP_TEST_UPLOAD_INTERRUPT"
+	const childDir = "OCAP_TEST_UPLOAD_DIRECTORY"
+	const interrupted = 42
+	if phase := os.Getenv(childStage); phase != "" {
+		if phase == "recovering" {
+			renameUploadArtifact = func(from, to string) error {
+				if err := os.Rename(from, to); err != nil {
+					return err
+				}
+				if filepath.Base(from) == "previous-protobuf" {
+					os.Exit(interrupted)
+				}
+				return nil
+			}
+		}
+		s := newRedactionServerAt(t, os.Getenv(childDir))
+		renameUploadFile = func(from, to string) error {
+			if phase == "quarantined" {
+				os.Exit(interrupted)
+			}
+			if err := os.Rename(from, to); err != nil {
+				return err
+			}
+			if phase == "installed" {
+				os.Exit(interrupted)
+			}
+			return nil
+		}
+		removeUploadStage = func(string) error { os.Exit(interrupted); return nil }
+		require.Equal(t, http.StatusOK, s.upload(t, filename, []byte(replacement)).Code)
+		t.Fatal("missed the interruption point")
+	}
+
+	stopAt := func(t *testing.T, dir, phase string) {
+		t.Helper()
+		binary, err := os.Executable()
+		require.NoError(t, err)
+		cmd := exec.CommandContext(t.Context(), binary, "-test.run=^TestInterruptedUploadRecovery$")
+		cmd.Env = append(os.Environ(), childStage+"="+phase, childDir+"="+dir)
+		output, err := cmd.CombinedOutput()
+		var exited *exec.ExitError
+		require.ErrorAs(t, err, &exited, "%s", output)
+		require.Equal(t, interrupted, exited.ExitCode(), "%s", output)
+	}
+	for _, phase := range []string{"quarantined", "installed", "recovering", "committed"} {
+		t.Run(phase, func(t *testing.T) {
+			dir := t.TempDir()
+			s := newRedactionServerAt(t, dir)
+			storeLeakyRecording(t, s.dataDir, filename)
+			plain := []byte(`{"missionName":"Earlier plain","events":[]}`)
+			require.NoError(t, os.WriteFile(filepath.Join(s.dataDir, filename+".json"), plain, 0o644))
+			originalID := storePlayerOp(t, s.repo, filename, "Earlier", "altis", "2026-01-01")
+			const downloadURL = "/ocap/data/" + filename + ".json.gz"
+			const manifestURL = "/ocap/data/" + filename + "/manifest.pb"
+			before := s.get(downloadURL, "")
+			require.Equal(t, http.StatusOK, before.Code)
+			manifest := s.get(manifestURL, "")
+			require.Equal(t, http.StatusOK, manifest.Code)
+			require.NoError(t, s.repo.Close())
+
+			if phase == "recovering" {
+				stopAt(t, dir, "installed")
+			}
+			stopAt(t, dir, phase)
+			s = newRedactionServerAt(t, dir)
+			op, err := s.repo.GetByFilename(t.Context(), filename)
+			require.NoError(t, err)
+			download := s.get(downloadURL, "")
+			require.Equal(t, http.StatusOK, download.Code)
+			gotManifest := s.get(manifestURL, "")
+			if phase == "committed" {
+				assert.NotEqual(t, originalID, op.ID)
+				assert.Equal(t, replacement, string(responseBody(t, download)))
+				assert.Equal(t, http.StatusNotFound, gotManifest.Code)
+			} else {
+				assert.Equal(t, originalID, op.ID)
+				assert.Equal(t, before.Body.Bytes(), download.Body.Bytes())
+				require.Equal(t, http.StatusOK, gotManifest.Code)
+				assert.Equal(t, manifest.Body.Bytes(), gotManifest.Body.Bytes())
+				assert.Equal(t, plain, s.get("/ocap/data/"+filename+".json", "").Body.Bytes())
+				stages, err := os.ReadDir(filepath.Join(s.dataDir, uploadStagingDir))
+				require.NoError(t, err)
+				assert.Empty(t, stages)
+			}
+			var pending int
+			require.NoError(t, s.repo.db.QueryRow(`SELECT COUNT(*) FROM upload_swaps`).Scan(&pending))
+			assert.Zero(t, pending)
+		})
+	}
+}
+
+func TestUploadRecoveryWaitsForArtifactsToBeRestorable(t *testing.T) {
+	dir := t.TempDir()
+	s := newRedactionServerAt(t, dir)
+	const filename = "blocked-recovery"
+	storeLeakyRecording(t, s.dataDir, filename)
+	id := storePlayerOp(t, s.repo, filename, "Earlier", "altis", "2026-01-01")
+	_, err := s.repo.db.Exec(`CREATE TRIGGER reject_upload BEFORE INSERT ON operations
+		WHEN NEW.mission_name = 'Synthetic upload' BEGIN SELECT RAISE(ABORT, 'rejected upload'); END`)
+	require.NoError(t, err)
+	rename := renameUploadArtifact
+	t.Cleanup(func() { renameUploadArtifact = rename })
+	renameUploadArtifact = func(from, to string) error {
+		if filepath.Base(from) == "previous-protobuf" {
+			return os.ErrPermission
+		}
+		return rename(from, to)
+	}
+	require.Equal(t, http.StatusInternalServerError, s.upload(t, filename, []byte(`{"events":[]}`)).Code)
+	// The failed rollback left the original manifest staged but released the
+	// in-process locks. A sweep must not call the absent manifest clean or mark
+	// the row while the journal still reserves its files.
+	s.redactor.Backfill(t.Context())
+	revision, found, err := s.repo.ChatRedactionRevision(t.Context(), filename)
+	require.NoError(t, err)
+	assert.True(t, found)
+	assert.Less(t, revision, CurrentChatRedactionRevision)
+	blocked := s.get("/ocap/data/"+filename+".json.gz", "")
+	assert.Equal(t, http.StatusServiceUnavailable, blocked.Code)
+	assert.False(t, leaks(t, blocked))
+	require.NoError(t, s.repo.WithCurrentRecording(t.Context(), id, filename, func() error {
+		t.Fatal("indexing started during an unresolved swap")
+		return nil
+	}))
+	neighbor := Operation{Filename: filename + ".json"}
+	require.NoError(t, s.repo.Store(t.Context(), &neighbor))
+	require.NoError(t, s.repo.WithCurrentRecording(t.Context(), neighbor.ID, neighbor.Filename, func() error {
+		t.Fatal("conversion started on a path still reserved for recovery")
+		return nil
+	}))
+	rejected := s.upload(t, neighbor.Filename, []byte(`{"events":[]}`))
+	require.Equal(t, http.StatusInternalServerError, rejected.Code)
+	assert.Contains(t, rejected.Body.String(), "reserved for an interrupted upload")
+	require.NoError(t, s.repo.Close())
+	reopened, err := NewRepoOperationWithDataDir(filepath.Join(dir, "operations.db"), s.dataDir)
+	require.ErrorIs(t, err, os.ErrPermission)
+	require.Nil(t, reopened)
+
+	renameUploadArtifact = rename
+	s = newRedactionServerAt(t, dir)
+	kept, err := s.repo.GetByFilename(t.Context(), filename)
+	require.NoError(t, err)
+	assert.Equal(t, id, kept.ID)
+	manifest := s.get("/ocap/data/"+filename+"/manifest.pb", "")
+	assert.Equal(t, http.StatusOK, manifest.Code)
+	assert.False(t, leaks(t, manifest), "recovery invalidates the old mark and viewer access masks the restored manifest")
+	legacy := s.get("/ocap/data/"+filename+".json.gz", "")
+	assert.Equal(t, http.StatusOK, legacy.Code)
+	assert.False(t, leaks(t, legacy))
+}
+
+func TestDeleteRejectsRecordingWithPendingUploadRecovery(t *testing.T) {
+	dir := t.TempDir()
+	s := newRedactionServerAt(t, dir)
+	const filename = "delete-pending"
+	const oldReplay = `{"missionName":"Earlier","events":[]}`
+	id := storePlayerOp(t, s.repo, filename, "Earlier", "altis", "2026-01-01")
+	gzipPath := filepath.Join(s.dataDir, filename+".json.gz")
+	require.NoError(t, os.WriteFile(gzipPath, gzipBytes(t, oldReplay), 0o600))
+	_, err := s.repo.db.Exec(`CREATE TRIGGER reject_upload BEFORE INSERT ON operations
+		WHEN NEW.mission_name = 'Synthetic upload' BEGIN SELECT RAISE(ABORT, 'rejected upload'); END`)
+	require.NoError(t, err)
+	originalRename := renameUploadArtifact
+	t.Cleanup(func() { renameUploadArtifact = originalRename })
+	withdrawFailed := false
+	renameUploadArtifact = func(from, to string) error {
+		if !withdrawFailed && filepath.Base(from) == filename+".json.gz" && filepath.Base(to) == uploadStagedGzip {
+			withdrawFailed = true
+			return os.ErrPermission
+		}
+		return originalRename(from, to)
+	}
+	require.Equal(t, http.StatusInternalServerError, s.upload(t, filename, []byte(`{"missionName":"Replacement","events":[]}`)).Code)
+	assert.True(t, withdrawFailed)
+	assert.FileExists(t, gzipPath, "the failed withdrawal leaves the incoming gzip in place")
+	h := &Handler{repoOperation: s.repo, chatRedactor: s.redactor, setting: Setting{Data: s.dataDir}}
+	require.ErrorContains(t, h.removeStreamOperation(t.Context(), id, filename), "upload recovery is pending")
+	assert.FileExists(t, gzipPath, "stream cleanup also preserves the journal's incoming artifact")
+	sess := ingestion.NewSession()
+	sess.SetMission(&core.Mission{MissionName: "Earlier", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+	require.ErrorContains(t, h.finalizeSession(sess, "", filepath.Join(s.dataDir, filename), id), "upload recovery is pending")
+
+	admin, err := NewJWTManager(redactionSecret, time.Hour).Create("synthetic-admin", WithRole("admin"))
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodDelete, "/ocap/api/v1/operations/"+strconv.FormatInt(id, 10), nil)
+	req.Header.Set("Authorization", "Bearer "+admin)
+	deleted := s.serve(req)
+	require.Equal(t, http.StatusConflict, deleted.Code)
+	kept, err := s.repo.GetByFilename(t.Context(), filename)
+	require.NoError(t, err)
+	assert.Equal(t, id, kept.ID)
+	var pending int
+	require.NoError(t, s.repo.db.QueryRow(`SELECT COUNT(*) FROM upload_swaps`).Scan(&pending))
+	assert.Equal(t, 1, pending)
+
+	// Recovery is now able to withdraw the replacement and restore the old
+	// files. The row remains addressable and serves its original replay.
+	renameUploadArtifact = originalRename
+	require.NoError(t, s.repo.Close())
+	reopened := newRedactionServerAt(t, dir)
+	kept, err = reopened.repo.GetByFilename(t.Context(), filename)
+	require.NoError(t, err)
+	assert.Equal(t, id, kept.ID)
+	replay := reopened.get("/ocap/data/"+filename+".json.gz", "")
+	require.Equal(t, http.StatusOK, replay.Code)
+	assert.Equal(t, oldReplay, string(responseBody(t, replay)))
+}
+
+func TestDeleteKeepsRecordingWhenUploadJournalCannotBeRead(t *testing.T) {
+	s := newRedactionServer(t)
+	const filename = "unreadable-journal"
+	id := storePlayerOp(t, s.repo, filename, "Earlier", "altis", "2026-01-01")
+	gzipPath := filepath.Join(s.dataDir, filename+".json.gz")
+	require.NoError(t, os.WriteFile(gzipPath, gzipBytes(t, `{"events":[]}`), 0o600))
+	_, err := s.repo.db.Exec(`DROP TABLE upload_swaps`)
+	require.NoError(t, err)
+
+	h := &Handler{repoOperation: s.repo, chatRedactor: s.redactor, setting: Setting{Data: s.dataDir}}
+	require.ErrorContains(t, h.removeStreamOperation(t.Context(), id, filename), "no such table: upload_swaps")
+	sess := ingestion.NewSession()
+	sess.SetMission(&core.Mission{MissionName: "Earlier", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+	require.ErrorContains(t, h.finalizeSession(sess, "", filepath.Join(s.dataDir, filename), id), "no such table: upload_swaps")
+	admin, err := NewJWTManager(redactionSecret, time.Hour).Create("synthetic-admin", WithRole("admin"))
+	require.NoError(t, err)
+	retryReq := httptest.NewRequest(http.MethodPost, "/ocap/api/v1/operations/"+strconv.FormatInt(id, 10)+"/retry", nil)
+	retryReq.Header.Set("Authorization", "Bearer "+admin)
+	require.Equal(t, http.StatusInternalServerError, s.serve(retryReq).Code)
+	req := httptest.NewRequest(http.MethodDelete, "/ocap/api/v1/operations/"+strconv.FormatInt(id, 10), nil)
+	req.Header.Set("Authorization", "Bearer "+admin)
+	require.Equal(t, http.StatusInternalServerError, s.serve(req).Code)
+	kept, err := s.repo.GetByFilename(t.Context(), filename)
+	require.NoError(t, err)
+	assert.Equal(t, id, kept.ID)
+	assert.FileExists(t, gzipPath)
+}
+
+func TestRetryConversionRespectsUploadRollbackForNativeOnlyRecording(t *testing.T) {
+	admin, err := NewJWTManager(redactionSecret, time.Hour).Create("synthetic-admin", WithRole("admin"))
+	require.NoError(t, err)
+
+	postRetry := func(s *redactionServer, id int64) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/ocap/api/v1/operations/"+strconv.FormatInt(id, 10)+"/retry", nil)
+		req.Header.Set("Authorization", "Bearer "+admin)
+		return s.serve(req)
+	}
+
+	writeNativeOnly := func(t *testing.T, s *redactionServer, filename string) (int64, string, []byte) {
+		t.Helper()
+		op := &Operation{
+			WorldName: "altis", MissionName: "NativeOnly", Filename: filename, Date: "2026-01-01",
+			StorageFormat: "protobuf", SchemaVersion: 2, ConversionStatus: ConversionStatusStreaming,
+		}
+		require.NoError(t, s.repo.Store(t.Context(), op))
+		// Startup marks interrupted streaming rows failed even when manifest.pb is already on disk.
+		_, err := FailInterruptedStreams(t.Context(), s.repo)
+		require.NoError(t, err)
+		manifestDir := filepath.Join(s.dataDir, filename)
+		require.NoError(t, os.MkdirAll(manifestDir, 0o755))
+		manifestPath := filepath.Join(manifestDir, "manifest.pb")
+		manifestBytes := []byte{0x08, 0x02}
+		require.NoError(t, os.WriteFile(manifestPath, manifestBytes, 0o600))
+		return op.ID, manifestPath, manifestBytes
+	}
+
+	t.Run("waits for upload rollback and preserves restored native directory", func(t *testing.T) {
+		s := newRedactionServer(t)
+		const filename = "native-only-rollback"
+		id, manifestPath, manifestBytes := writeNativeOnly(t, s, filename)
+
+		_, err := s.repo.db.Exec(`CREATE TRIGGER reject_native_upload BEFORE INSERT ON operations
+			WHEN NEW.mission_name = 'Synthetic upload' BEGIN SELECT RAISE(ABORT, 'rejected upload'); END`)
+		require.NoError(t, err)
+
+		staged := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		originalRename := renameUploadArtifact
+		t.Cleanup(func() { unblock(); renameUploadArtifact = originalRename })
+		renameUploadArtifact = func(from, to string) error {
+			err := originalRename(from, to)
+			if err == nil && filepath.Base(to) == "previous-protobuf" {
+				close(staged)
+				<-release
+			}
+			return err
+		}
+
+		uploadDone := make(chan int, 1)
+		go func() { uploadDone <- s.upload(t, filename, []byte(`{"missionName":"Replacement","events":[]}`)).Code }()
+		<-staged
+		assert.NoFileExists(t, manifestPath, "native directory is temporarily in staging")
+
+		// RetryConversion starts while manifest.pb is hidden in staging and must block until rollback finishes.
+		retryDone := make(chan *httptest.ResponseRecorder, 1)
+		go func() { retryDone <- postRetry(s, id) }()
+		select {
+		case rec := <-retryDone:
+			t.Fatalf("RetryConversion did not wait on publication reservation (status %d)", rec.Code)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		unblock()
+		require.Equal(t, http.StatusInternalServerError, <-uploadDone)
+		retryRec := <-retryDone
+		require.Equal(t, http.StatusConflict, retryRec.Code)
+		assert.Contains(t, retryRec.Body.String(), "native v2")
+
+		gotBytes, err := os.ReadFile(manifestPath)
+		require.NoError(t, err)
+		assert.Equal(t, manifestBytes, gotBytes, "restored native manifest must survive retry")
+		row, err := s.repo.GetByID(t.Context(), strconv.FormatInt(id, 10))
+		require.NoError(t, err)
+		assert.Equal(t, ConversionStatusFailed, row.ConversionStatus)
+	})
+
+	t.Run("rejects retry when upload recovery journal remains pending", func(t *testing.T) {
+		s := newRedactionServer(t)
+		const filename = "native-only-pending"
+		id, manifestPath, _ := writeNativeOnly(t, s, filename)
+
+		_, err := s.repo.db.Exec(`CREATE TRIGGER reject_native_upload BEFORE INSERT ON operations
+			WHEN NEW.mission_name = 'Synthetic upload' BEGIN SELECT RAISE(ABORT, 'rejected upload'); END`)
+		require.NoError(t, err)
+		originalRename := renameUploadArtifact
+		t.Cleanup(func() { renameUploadArtifact = originalRename })
+		renameUploadArtifact = func(from, to string) error {
+			if filepath.Base(from) == filename+".json.gz" && filepath.Base(to) == uploadStagedGzip {
+				return os.ErrPermission
+			}
+			return originalRename(from, to)
+		}
+		require.Equal(t, http.StatusInternalServerError, s.upload(t, filename, []byte(`{"events":[]}`)).Code)
+		assert.NoFileExists(t, manifestPath)
+
+		retryRec := postRetry(s, id)
+		require.Equal(t, http.StatusConflict, retryRec.Code)
+		assert.Contains(t, retryRec.Body.String(), "upload recovery is pending")
+	})
+
+	t.Run("returns 404 without deleting files when replacement upload wins while retry waits", func(t *testing.T) {
+		s := newRedactionServer(t)
+		const filename = "native-only-replaced"
+		id, _, _ := writeNativeOnly(t, s, filename)
+
+		staged := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		originalRename := renameUploadArtifact
+		t.Cleanup(func() { unblock(); renameUploadArtifact = originalRename })
+		renameUploadArtifact = func(from, to string) error {
+			err := originalRename(from, to)
+			if err == nil && filepath.Base(to) == "previous-protobuf" {
+				close(staged)
+				<-release
+			}
+			return err
+		}
+
+		uploadDone := make(chan int, 1)
+		go func() { uploadDone <- s.upload(t, filename, []byte(`{"missionName":"Replacement","events":[]}`)).Code }()
+		<-staged
+
+		retryDone := make(chan *httptest.ResponseRecorder, 1)
+		go func() { retryDone <- postRetry(s, id) }()
+		select {
+		case rec := <-retryDone:
+			t.Fatalf("RetryConversion did not wait on publication reservation (status %d)", rec.Code)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		unblock()
+		require.Equal(t, http.StatusOK, <-uploadDone)
+		retryRec := <-retryDone
+		require.Equal(t, http.StatusNotFound, retryRec.Code)
+	})
+
+	t.Run("returns 500 when re-reading row under lock hits DB error", func(t *testing.T) {
+		s := newRedactionServer(t)
+		const filename = "retry-reread-err"
+		id, _, _ := writeNativeOnly(t, s, filename)
+
+		releasePub := s.repo.holdPublication(filename)
+		retryDone := make(chan *httptest.ResponseRecorder, 1)
+		go func() { retryDone <- postRetry(s, id) }()
+		time.Sleep(30 * time.Millisecond)
+		// Break the second GetByID read while retry is waiting for the publication lock.
+		_, err := s.repo.db.Exec(`ALTER TABLE operations RENAME COLUMN mission_author TO inaccessible_author`)
+		require.NoError(t, err)
+		releasePub()
+		retryRec := <-retryDone
+		require.Equal(t, http.StatusInternalServerError, retryRec.Code)
+	})
+}
+
+func TestUploadRollbackReservesNeighborConversionOutput(t *testing.T) {
+	for _, suffix := range []string{".json", ".json.gz"} {
+		t.Run(suffix, func(t *testing.T) {
+			dir := t.TempDir()
+			s := newRedactionServerAt(t, dir)
+			const filename = "debrief"
+			const oldReplay = `{"missionName":"Earlier","events":[]}`
+			oldID := storePlayerOp(t, s.repo, filename, "Earlier", "altis", "2026-01-01")
+			require.NoError(t, os.WriteFile(filepath.Join(s.dataDir, filename+".json"), []byte(oldReplay), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(s.dataDir, filename+".json.gz"), gzipBytes(t, oldReplay), 0o600))
+
+			neighbor := Operation{Filename: filename + suffix, MissionName: "Neighbor", ConversionStatus: ConversionStatusPending}
+			require.NoError(t, s.repo.Store(t.Context(), &neighbor))
+			output := filepath.Join(s.dataDir, neighbor.Filename)
+			source := output + ".json.gz"
+			require.NoError(t, os.WriteFile(source, gzipBytes(t, `{"worldName":"altis","missionName":"Neighbor","endFrame":1,"captureDelay":1,"entities":[],"events":[]}`), 0o600))
+			pathStripe := s.repo.publicationStripe(publicationPaths(neighbor.Filename)[0])
+			require.NotEqual(t, s.repo.publicationStripe(publicationPaths(filename)[0]), pathStripe,
+				"the distinct filenames cannot rely on a filename-lock collision")
+
+			originalRename := renameUploadFile
+			t.Cleanup(func() { renameUploadFile = originalRename })
+			converted := make(chan error, 1)
+			renameUploadFile = func(_, _ string) error {
+				_, err := os.Lstat(output)
+				require.ErrorIs(t, err, os.ErrNotExist, "the upload has quarantined the shared path")
+				lock := &s.repo.publicationLocks[pathStripe]
+				free := lock.TryLock()
+				if free {
+					lock.Unlock()
+				}
+				started := make(chan struct{})
+				go func() {
+					close(started)
+					converted <- s.repo.WithCurrentRecording(t.Context(), neighbor.ID, neighbor.Filename, func() error {
+						return storage.NewProtobufEngine(s.dataDir).Convert(t.Context(), source, output)
+					})
+				}()
+				<-started
+				if free {
+					// With filename-only locks the real converter could finish
+					// before the upload attempted to restore the shared path.
+					err := <-converted
+					converted <- err
+				}
+				assert.False(t, free, "the shared path stays reserved until rollback completes")
+				return os.ErrPermission
+			}
+
+			response := s.upload(t, filename, []byte(`{"missionName":"Replacement","events":[]}`))
+			require.Equal(t, http.StatusInternalServerError, response.Code)
+			assert.ErrorIs(t, <-converted, storage.ErrOutputNotDirectory)
+			require.NoError(t, s.repo.Close())
+
+			reopened := newRedactionServerAt(t, dir)
+			kept, err := reopened.repo.GetByFilename(t.Context(), filename)
+			require.NoError(t, err)
+			assert.Equal(t, oldID, kept.ID)
+			replay := reopened.get("/ocap/data/"+neighbor.Filename, "")
+			require.Equal(t, http.StatusOK, replay.Code)
+			assert.Equal(t, oldReplay, string(responseBody(t, replay)))
+		})
+	}
+}
+
 // Uploading a recording removes a stale plain .json file and protobuf directory
 // belonging to that recording, but leaves a neighboring recording's protobuf
 // directory (e.g. a separate recording keyed "debrief.json") or plain .json
@@ -1258,6 +1844,49 @@ func TestUploadCleanupPreservesNeighboringRecordings(t *testing.T) {
 		got := s.get("/ocap/data/debrief.json.gz", "")
 		require.Equal(t, http.StatusOK, got.Code)
 		assert.Contains(t, string(responseBody(t, got)), "Fresh upload")
+	})
+
+	// The conversion worker finishes a pending row from a native manifest it
+	// finds and indexes it from that manifest, so the replaced recording's
+	// files go before the new row can be selected.
+	t.Run("removes the replaced recording before writing its row", func(t *testing.T) {
+		s := newRedactionServer(t)
+		native := filepath.Join(s.dataDir, "debrief")
+		require.NoError(t, os.MkdirAll(native, 0o755))
+		manifest, err := proto.Marshal(&pbv2.Manifest{Version: uint32(storage.SchemaVersionV2), FrameCount: 1,
+			Soldiers: []*pbv2.SoldierDef{{Id: 1, Name: "Earlier player", IsPlayer: true}}})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(native, "manifest.pb"), manifest, 0o644))
+		replaced := storePlayerOp(t, s.repo, "debrief", "Earlier", "altis", "2026-01-01")
+
+		originalRename := renameUploadFile
+		t.Cleanup(func() { renameUploadFile = originalRename })
+		originalCleanup := removeUploadStage
+		t.Cleanup(func() { removeUploadStage = originalCleanup })
+		var quarantinedManifest string
+		removeUploadStage = func(stage string) error {
+			quarantinedManifest = filepath.Join(stage, "previous-protobuf", "manifest.pb")
+			require.FileExists(t, quarantinedManifest)
+			return os.ErrPermission
+		}
+		var rowBeforePublish int64
+		renameUploadFile = func(from, to string) error {
+			require.NoDirExists(t, native)
+			op, err := s.repo.GetByFilename(t.Context(), "debrief")
+			require.NoError(t, err)
+			rowBeforePublish = op.ID
+			return originalRename(from, to)
+		}
+
+		require.Equal(t, http.StatusOK, s.upload(t, "debrief", []byte(`{"missionName":"Replacement","events":[]}`)).Code)
+
+		assert.Equal(t, replaced, rowBeforePublish, "the replacement's row is written after the removal")
+		assert.NoDirExists(t, native)
+		require.FileExists(t, quarantinedManifest, "cleanup failure leaves only the private copy")
+		assert.Equal(t, http.StatusNotFound, s.get("/ocap/data/debrief/manifest.pb", "").Code)
+		op, err := s.repo.GetByFilename(t.Context(), "debrief")
+		require.NoError(t, err)
+		assert.NotEqual(t, replaced, op.ID)
 	})
 
 	t.Run("preserves neighboring recording directory keyed with .json suffix", func(t *testing.T) {

@@ -1,6 +1,10 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { render, screen, cleanup, fireEvent, within } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
+import type { ApiClient } from "../../../data/apiClient";
+import { ChunkManager } from "../../../data/chunkManager";
+import { ProtobufDecoder } from "../../../data/decoders/protobufDecoder";
+import { Chunk, EntityType, Manifest, PlayerSnapshotSeries, Side } from "../../../data/decoders/generated/ocap.pb";
 import { UnitsTab } from "../components/UnitsTab";
 import {
   createTestEngine,
@@ -17,6 +21,219 @@ afterEach(() => {
 });
 
 describe("UnitsTab", () => {
+  it("opens the body at the playhead and switches snapshot sidecars when the player respawns", async () => {
+    const { engine, renderer } = createTestEngine();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({}));
+    const bytes = (data: Uint8Array) => new Uint8Array(data).buffer;
+    const bodies = [
+      { id: 1, startFrame: 0, endFrame: 3 },
+      { id: 2, startFrame: 3, endFrame: 9 },
+    ];
+    const getPlayerSnapshots = vi.fn(async (_filename: string, unitId: number) => {
+      const first = unitId === 1;
+      return bytes(PlayerSnapshotSeries.encode(PlayerSnapshotSeries.fromPartial({
+        unitId,
+        events: [
+          { frameNum: first ? 0 : 4, type: "inventorySnapshot", message: JSON.stringify({
+            unitId, weapons: [], magazines: [], assignedItems: [],
+            headgear: { class: first ? "FirstHelmet" : "RespawnHelmet" },
+          }) },
+          ...(first ? [{ frameNum: 1, type: "inventorySnapshot", message: JSON.stringify({
+            unitId, diffOf: 0, set: { headgear: { class: "UpdatedFirstHelmet" } },
+          }) }] : []),
+          { frameNum: first ? 1 : 4, type: "staminaSnapshot", message: JSON.stringify({
+            unitId, vanilla: { load: first ? 0.25 : 0.5 },
+          }) },
+        ],
+      })).finish());
+    });
+    const api = {
+      getManifest: async () => bytes(Manifest.encode(Manifest.fromPartial({
+        version: 1, endFrame: 9, chunkCount: 1, chunkSize: 10, captureDelayMs: 1000,
+        snapshotUnitIds: [1, 2],
+        entities: bodies.map(body => ({
+          ...body, name: "Synthetic player", groupName: "Alpha", isPlayer: true,
+          type: EntityType.ENTITY_TYPE_UNIT, side: Side.SIDE_WEST,
+        })),
+      })).finish()),
+      getChunk: async () => bytes(Chunk.encode(Chunk.fromPartial({
+        frameCount: 10,
+        frames: Array.from({ length: 10 }, (_, frameNum) => ({
+          frameNum,
+          entities: [
+            ...(frameNum <= 3 ? [{ entityId: 1, alive: frameNum >= 2 ? 0 : 1 }] : []),
+            ...(frameNum >= 3 ? [{ entityId: 2, alive: 1 }] : []),
+          ],
+        })),
+      })).finish()),
+      getPlayerSnapshots,
+    } as unknown as ApiClient;
+    const chunks = new ChunkManager(new ProtobufDecoder(), api);
+    const manifest = await chunks.loadManifest("synthetic-respawn");
+    await chunks.ensureLoaded(0);
+    engine.loadRecording(manifest, chunks);
+    engine.seekTo(1);
+    setActiveSide("WEST");
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <UnitsTab />
+      </TestProviders>
+    ));
+
+    const row = screen.getByRole("button", { name: /open.*synthetic player/i });
+    expect(row.className).not.toMatch(/unitRowInactive/);
+    fireEvent.click(row);
+    const profile = screen.getByRole("complementary", { name: /synthetic player/i });
+    await within(profile).findByText(/Updated First Helmet/);
+    expect(within(profile).getByText("25%")).toBeTruthy();
+    expect(getPlayerSnapshots).toHaveBeenCalledExactlyOnceWith("synthetic-respawn", 1);
+
+    engine.seekTo(2);
+    expect(row.className).toMatch(/unitRowDead/);
+    expect(within(profile).getByText(/Updated First Helmet/)).toBeTruthy();
+
+    engine.seekTo(3);
+    await within(profile).findByText(/First gear snapshot is at frame 4/);
+    expect(row.className).not.toMatch(/unitRowDead/);
+    expect(within(profile).queryByText(/Updated First Helmet/)).toBeNull();
+    expect(within(profile).queryByText("25%")).toBeNull();
+    engine.seekTo(4);
+    await within(profile).findByText(/Respawn Helmet/);
+    expect(within(profile).getByText("50%")).toBeTruthy();
+    fireEvent.click(within(profile).getByRole("button", { name: "Follow" }));
+    expect(engine.followTarget()).toBe(2);
+
+    engine.seekTo(1);
+    await within(profile).findByText(/Updated First Helmet/);
+    expect(within(profile).getByText("25%")).toBeTruthy();
+    expect(within(profile).queryByText(/Respawn Helmet/)).toBeNull();
+    expect(getPlayerSnapshots.mock.calls).toEqual([["synthetic-respawn", 1], ["synthetic-respawn", 2]]);
+    engine.dispose();
+  });
+
+  it("keeps the open profile attached to a known player across groups", async () => {
+    const { engine, renderer } = createTestEngine();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({}));
+    const loadSnapshots = vi.spyOn(engine, "ensurePlayerSnapshots");
+    const alive = { position: [100, 200] as [number, number], direction: 0, alive: 1 as const };
+    const dead = { ...alive, alive: 0 as const };
+    engine.loadRecording(makeManifest([
+      unitDef({ id: 1, name: "Pat", playerUid: "synthetic-pat", groupName: "Alpha",
+        startFrame: 0, endFrame: 2, positions: [alive, dead, dead] }),
+      unitDef({ id: 2, name: "Pat", playerUid: "synthetic-pat", groupName: "Bravo",
+        startFrame: 2, endFrame: 4, positions: [alive, alive, alive] }),
+      unitDef({ id: 3, name: "Pat", playerUid: "synthetic-other", groupName: "Bravo",
+        startFrame: 3, endFrame: 4, positions: [alive, alive] }),
+    ], [], 4));
+    setActiveSide("WEST");
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <UnitsTab />
+      </TestProviders>
+    ));
+
+    const alphaRow = screen.getAllByRole("button", { name: /open.*Pat/i })[0];
+    fireEvent.click(alphaRow);
+    const profile = screen.getByRole("complementary", { name: /Pat player profile/i });
+    expect(within(profile).getByText(/Alpha/)).toBeTruthy();
+    engine.seekTo(3);
+    fireEvent.click(within(profile).getByRole("button", { name: "Follow" }));
+    expect(engine.followTarget()).toBe(2);
+    expect(within(profile).getByText(/Bravo/)).toBeTruthy();
+    expect(alphaRow.className).not.toMatch(/unitRowSelected/);
+    expect(screen.getAllByRole("button", { name: /open.*Pat/i })[1].className).toMatch(/unitRowSelected/);
+    engine.seekTo(0);
+    expect(within(profile).getByText(/Alpha/)).toBeTruthy();
+    expect(loadSnapshots.mock.calls).toEqual([[1], [2], [1]]);
+    engine.dispose();
+  });
+
+  it("keeps the open profile on the current life in converted v1 protobuf and after death with an abandoned AI body", async () => {
+    const { engine, renderer } = createTestEngine();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({}));
+    const bytes = (data: Uint8Array) => new Uint8Array(data).buffer;
+    const api = {
+      getManifest: async () => bytes(Manifest.encode(Manifest.fromPartial({
+        version: 1, endFrame: 4, chunkCount: 1, chunkSize: 10, captureDelayMs: 1000,
+        entities: [
+          {
+            id: 1, type: EntityType.ENTITY_TYPE_UNIT, name: "Pat", side: Side.SIDE_WEST,
+            groupName: "Alpha", isPlayer: true, startFrame: 0, endFrame: 4,
+            playerControlRecorded: true, playerUid: "76561190000000099",
+          },
+          {
+            id: 2, type: EntityType.ENTITY_TYPE_UNIT, name: "Pat", side: Side.SIDE_WEST,
+            groupName: "Bravo", isPlayer: true, startFrame: 2, endFrame: 4,
+            playerControlRecorded: true, playerUid: "76561190000000099",
+          },
+        ],
+      })).finish()),
+      getChunk: async () => bytes(Chunk.encode(Chunk.fromPartial({
+        index: 0, startFrame: 0, frameCount: 5,
+        frames: [
+          { frameNum: 0, entities: [{ entityId: 1, posX: 10, posY: 20, alive: 1, isPlayer: true }] },
+          { frameNum: 1, entities: [{ entityId: 1, posX: 10, posY: 20, alive: 1, isPlayer: true }] },
+          {
+            frameNum: 2,
+            entities: [
+              // Unit 1 stays alive under explicit AI control while Pat respawns into unit 2 (Bravo).
+              { entityId: 1, posX: 10, posY: 20, alive: 1, isPlayer: false },
+              { entityId: 2, posX: 50, posY: 60, alive: 1, isPlayer: true },
+            ],
+          },
+          {
+            frameNum: 3,
+            entities: [
+              // Unit 2 dies while unit 1 is still an alive abandoned AI body.
+              { entityId: 1, posX: 10, posY: 20, alive: 1, isPlayer: false },
+              { entityId: 2, posX: 50, posY: 60, alive: 0, isPlayer: false },
+            ],
+          },
+          {
+            frameNum: 4,
+            entities: [
+              { entityId: 1, posX: 10, posY: 20, alive: 1, isPlayer: false },
+              { entityId: 2, posX: 50, posY: 60, alive: 0, isPlayer: false },
+            ],
+          },
+        ],
+      })).finish()),
+    } as unknown as ApiClient;
+    const chunks = new ChunkManager(new ProtobufDecoder(), api);
+    const manifest = await chunks.loadManifest("converted-respawn");
+    await chunks.ensureLoaded(0);
+    engine.loadRecording(manifest, chunks);
+    engine.seekTo(0);
+    setActiveSide("WEST");
+
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <UnitsTab />
+      </TestProviders>
+    ));
+
+    // Open profile on unit 1 in Alpha.
+    fireEvent.click(screen.getAllByRole("button", { name: /open.*Pat/i })[0]);
+    const profile = screen.getByRole("complementary", { name: /Pat player profile/i });
+    expect(within(profile).getByText(/Alpha/)).toBeTruthy();
+
+    // After respawn into Bravo, Follow targets unit 2 (resolved via converted playerUid).
+    engine.seekTo(2);
+    expect(within(profile).getByText(/Bravo/)).toBeTruthy();
+    fireEvent.click(within(profile).getByRole("button", { name: "Follow" }));
+    expect(engine.followTarget()).toBe(2);
+
+    // Once unit 2 dies, the abandoned AI body (unit 1) must not displace unit 2.
+    engine.seekTo(3);
+    expect(within(profile).getByText(/Bravo/)).toBeTruthy();
+    expect(within(profile).getByRole("button", { name: "Following" })).toBeTruthy();
+    expect(engine.followTarget()).toBe(2);
+    engine.unfollowEntity();
+    fireEvent.click(within(profile).getByRole("button", { name: "Follow" }));
+    expect(engine.followTarget()).toBe(2);
+    engine.dispose();
+  });
+
   it("renders side tabs only for populated sides", () => {
     const { engine, renderer } = createTestEngine();
     engine.loadRecording(

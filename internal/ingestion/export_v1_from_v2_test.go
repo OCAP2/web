@@ -220,6 +220,42 @@ func TestAppendV2ChunkAddsUndeclaredEntitiesAndHandlesNilPositions(t *testing.T)
 	require.NotNil(t, s.vehicles[5].States[0].Crew)
 }
 
+func TestExportV2AsV1JSONKeepsLeadingDisconnectBreakWithoutPosition(t *testing.T) {
+	dir := t.TempDir()
+	session := NewSession()
+	session.frameCount = 21
+	session.HandleAddSoldier(core.Soldier{ID: 1, JoinFrame: 0, UnitName: "Player", IsPlayer: true})
+	flusher, err := NewChunkFlusher(dir, 100)
+	require.NoError(t, err)
+	session.SetChunkFlusher(flusher)
+	session.deleteSoldier(session.soldiers[1], 1, 5)
+	session.HandleSoldierState(core.SoldierState{SoldierID: 1, CaptureFrame: 20, Position: core.Position3D{X: 100, Y: 200}, IsPlayer: true})
+	require.NoError(t, flusher.FlushThrough(21))
+	require.NoError(t, WriteV2Manifest(session, dir, flusher.ChunkCount()))
+
+	got, err := ExportV2AsV1JSON(context.Background(), dir)
+	require.NoError(t, err)
+	want := session.ToV1JSON()
+	gotEntity := got["entities"].([]any)[1].(map[string]any)
+	wantEntity := want["entities"].([]any)[1].(map[string]any)
+	gotPositions := gotEntity["positions"]
+	wantPositions := wantEntity["positions"]
+	require.Equal(t, wantEntity["startFrameNum"], gotEntity["startFrameNum"])
+	require.JSONEq(t, mustJSON(t, wantPositions), mustJSON(t, gotPositions))
+	require.Len(t, gotPositions, 1, "the leading disconnect marker must not create origin positions")
+}
+
+func TestDeleteSoldierAfterLaterStateAddsDisconnectBreak(t *testing.T) {
+	session := NewSession()
+	session.HandleAddSoldier(core.Soldier{ID: 1, JoinFrame: 0})
+	session.HandleSoldierState(core.SoldierState{SoldierID: 1, CaptureFrame: 20})
+	session.deleteSoldier(session.soldiers[1], 1, 5)
+
+	require.Equal(t, []core.Frame{6}, session.soldiers[1].breakFrames)
+	require.False(t, session.soldiers[1].deleted)
+	require.Zero(t, session.soldiers[1].Soldier.DeleteFrame)
+}
+
 func TestAppendV2ChunkVehicleOccupancy(t *testing.T) {
 	s := NewSession()
 	appendV2Chunk(s, &pbv2.Chunk{Frames: []*pbv2.Frame{{FrameNum: 0, Soldiers: []*pbv2.SoldierState{
@@ -288,6 +324,37 @@ func TestExportV2AsV1JSONEntityEndFrames(t *testing.T) {
 	session := sessionFromV2Manifest(&pbv2.Manifest{Version: 2, FrameCount: 5, Vehicles: []*pbv2.VehicleDef{{Id: 3, EndFrame: 2}, {Id: 4, EndFrame: 4}}})
 	require.Equal(t, core.Frame(2), session.vehicles[3].Vehicle.DeleteFrame)
 	require.Zero(t, session.vehicles[4].Vehicle.DeleteFrame)
+}
+
+func TestExportV2AsV1JSONRepairsHistoricalReconnectBounds(t *testing.T) {
+	dir := t.TempDir()
+	manifest := &pbv2.Manifest{
+		Version: 2, FrameCount: 30, ChunkSize: 30, ChunkCount: 1,
+		Soldiers: []*pbv2.SoldierDef{{Id: 1, Name: "Pat", Side: pbv2.Side_SIDE_WEST, StartFrame: 20, EndFrame: 6, IsPlayer: true}},
+	}
+	writeManifestFixture(t, dir, manifest)
+	chunkDir := filepath.Join(dir, "chunks")
+	require.NoError(t, os.MkdirAll(chunkDir, 0700))
+	chunk, err := proto.Marshal(&pbv2.Chunk{StartFrame: 0, FrameCount: 30, Frames: []*pbv2.Frame{
+		{FrameNum: 0, Soldiers: []*pbv2.SoldierState{{Id: 1, Name: "Pat", Side: "WEST", IsPlayer: true, Lifestate: 1, Position: &pbv2.Position3D{X: 10}}}},
+		{FrameNum: 20, Soldiers: []*pbv2.SoldierState{{Id: 1, Name: "Pat", Side: "WEST", IsPlayer: true, Lifestate: 1, Position: &pbv2.Position3D{X: 20}}}},
+	}})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(chunkDir, "0000.pb"), chunk, 0600))
+
+	got, err := ExportV2AsV1JSON(context.Background(), dir)
+	require.NoError(t, err)
+	entity := got["entities"].([]any)[1].(map[string]any)
+	positions := entity["positions"].([][]any)
+	require.Equal(t, core.Frame(0), entity["startFrameNum"], "the earlier recorded stint must define the exported start")
+	_, hasEnd := entity["endFrameNum"]
+	require.False(t, hasEnd, "the stale end frame must not terminate the resumed soldier")
+	require.Len(t, positions, 30)
+	require.NotEmpty(t, positions[0], "first stint remains visible")
+	require.NotEmpty(t, positions[6], "first stint reaches the recorded deletion boundary")
+	require.Empty(t, positions[7], "the deletion gap remains absent")
+	require.Empty(t, positions[19], "the deletion gap lasts until the resumed sample")
+	require.NotEmpty(t, positions[20], "the resumed stint remains visible")
 }
 
 func TestMarkerRecordProtoVariantsAndSideNames(t *testing.T) {

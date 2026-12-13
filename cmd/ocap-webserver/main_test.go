@@ -162,27 +162,29 @@ func TestRunApp_EarlyErrors(t *testing.T) {
 }
 
 func TestRunApp_FullPaths(t *testing.T) {
-	// Path A: Logger=true, Static dir, Conversion=false, invalid interval, FailInterruptedStreams > 0, all tools found
-	dirA := t.TempDir()
-	t.Chdir(dirA)
-	sA := baseTestSetting(t, dirA)
-	sA.Logger = true
-	sA.Static = filepath.Join(dirA, "static")
-	require.NoError(t, os.MkdirAll(sA.Static, 0755))
-	sA.Conversion.Enabled = false
-	sA.Conversion.Interval = "not-a-duration"
-
-	dA := testAppDeps(t, dirA, sA)
-	dA.failInterrupted = func(context.Context, *server.RepoOperation) (int64, error) { return 2, nil }
-	dA.detectTools = func() maptool.ToolSet {
-		return maptool.ToolSet{
-			{Name: "gdal", Found: true, Path: "/usr/bin/gdal", Required: true},
-			{Name: "opt", Found: false, Required: false},
-		}
+	for _, interval := range []string{"not-a-duration", "0s", "-1s"} {
+		t.Run(interval, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Chdir(dir)
+			setting := baseTestSetting(t, dir)
+			setting.Logger = true
+			setting.Static = filepath.Join(dir, "static")
+			require.NoError(t, os.MkdirAll(setting.Static, 0755))
+			setting.Conversion.Enabled = false
+			setting.Conversion.Interval = interval
+			deps := testAppDeps(t, dir, setting)
+			deps.failInterrupted = func(context.Context, *server.RepoOperation) (int64, error) { return 2, nil }
+			deps.detectTools = func() maptool.ToolSet {
+				return maptool.ToolSet{
+					{Name: "gdal", Found: true, Path: "/usr/bin/gdal", Required: true},
+					{Name: "opt", Found: false, Required: false},
+				}
+			}
+			require.NoError(t, runApp(deps))
+		})
 	}
-	assert.NoError(t, runApp(dA))
 
-	// Path B: Embedded frontend, Conversion=true, FailInterruptedStreams error, missing tools, real s.Run() with shutdown
+	// Embedded frontend, conversion enabled and graceful shutdown of the real server.
 	dirB := t.TempDir()
 	t.Chdir(dirB)
 	sB := baseTestSetting(t, dirB)

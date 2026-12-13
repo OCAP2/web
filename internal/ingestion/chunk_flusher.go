@@ -1,6 +1,7 @@
 package ingestion
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"os"
@@ -19,6 +20,7 @@ type ChunkFlusher struct {
 	chunkSize     uint32
 	current       *pbv2.Chunk
 	flushedChunks uint32
+	chunkSHA256   map[uint32][]byte
 }
 
 func NewChunkFlusher(outputDir string, chunkSize uint32) (*ChunkFlusher, error) {
@@ -29,11 +31,19 @@ func NewChunkFlusher(outputDir string, chunkSize uint32) (*ChunkFlusher, error) 
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, err
 	}
-	return &ChunkFlusher{chunksDir: dir, chunkSize: chunkSize}, nil
+	return &ChunkFlusher{chunksDir: dir, chunkSize: chunkSize, chunkSHA256: make(map[uint32][]byte)}, nil
 }
 
 func (cf *ChunkFlusher) ChunkSize() uint32  { return cf.chunkSize }
 func (cf *ChunkFlusher) ChunkCount() uint32 { return cf.flushedChunks }
+
+func (cf *ChunkFlusher) ChunkSHA256() [][]byte {
+	digests := make([][]byte, cf.flushedChunks)
+	for index := uint32(0); index < cf.flushedChunks; index++ {
+		digests[index] = append([]byte(nil), cf.chunkSHA256[index]...)
+	}
+	return digests
+}
 
 func (cf *ChunkFlusher) AddSoldierState(frame uint32, state *pbv2.SoldierState) error {
 	return cf.add(frame, func(f *pbv2.Frame) {
@@ -175,7 +185,12 @@ func (cf *ChunkFlusher) writeChunk(chunk *pbv2.Chunk) error {
 	if err != nil {
 		return err
 	}
-	return writeAtomic(cf.chunkPath(chunk.Index), data)
+	if err := writeAtomic(cf.chunkPath(chunk.Index), data); err != nil {
+		return err
+	}
+	digest := sha256.Sum256(data)
+	cf.chunkSHA256[chunk.Index] = append([]byte(nil), digest[:]...)
+	return nil
 }
 
 type tempWriteCloser interface {

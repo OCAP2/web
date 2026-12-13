@@ -56,6 +56,7 @@ func queryInt(c queryParams, name string, max int) (int, error) {
 // operationFilter reads and validates the recording list query.
 func (h *Handler) operationFilter(c fuego.Context[any, Filter]) (Filter, error) {
 	f := Filter{
+		Filename:  c.QueryParam("filename"),
 		Name:      c.QueryParam("name"),
 		Older:     c.QueryParam("older"),
 		Newer:     c.QueryParam("newer"),
@@ -128,6 +129,26 @@ func (h *Handler) SearchPlayers(c fuego.Context[any, PlayerSearchParams]) ([]Pla
 	return h.repoOperation.SearchPlayers(c.Context(), c.QueryParam("q"), limit)
 }
 
+func (h *Handler) GetPlayersSummary(c ContextNoBody) (*PlayersSummary, error) {
+	return h.repoOperation.PlayersSummary(c.Context())
+}
+
+func (h *Handler) GetArchiveStatistics(c ContextNoBody) (*ArchiveStatistics, error) {
+	return h.repoOperation.ArchiveStatistics(c.Context())
+}
+
+func (h *Handler) GetMissionStatistics(c ContextNoBody) (*MissionStatistics, error) {
+	id, err := strconv.ParseInt(c.PathParam("id"), 10, 64)
+	if err != nil || id < 1 {
+		return nil, fuego.BadRequestError{Detail: "id must be a positive integer"}
+	}
+	report, err := h.repoOperation.MissionStatistics(c.Context(), id)
+	if errors.Is(err, ErrNotFound) {
+		return nil, fuego.NotFoundError{Err: err, Detail: "recording not found"}
+	}
+	return report, err
+}
+
 // GetPlayerProfile returns a player's record across all indexed recordings.
 func (h *Handler) GetPlayerProfile(c fuego.Context[any, PlayerProfileParams]) (*PlayerProfile, error) {
 	uid, name := c.QueryParam("uid"), c.QueryParam("name")
@@ -142,12 +163,12 @@ func (h *Handler) GetPlayerProfile(c fuego.Context[any, PlayerProfileParams]) (*
 }
 
 // indexPlayers adds a saved recording to player search when an indexer is
-// set. A failure only delays it to the next startup backfill.
-func (h *Handler) indexPlayers(ctx context.Context, id int64, filename string) {
+// set. A failure leaves it eligible for the next backfill.
+func (h *Handler) indexPlayers(ctx context.Context, op Operation) {
 	if h.playerIndexer == nil {
 		return
 	}
-	if err := h.playerIndexer.IndexPlayersFor(ctx, id, filename); err != nil {
-		slog.Warn("failed to index recording players", "operation_id", id, "error", err)
+	if err := h.playerIndexer.IndexPlayersFor(ctx, op); err != nil {
+		slog.Warn("failed to index recording players", "operation_id", op.ID, "error", err)
 	}
 }

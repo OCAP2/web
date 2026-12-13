@@ -114,8 +114,9 @@ describe("useAuth", () => {
       value: {
         ...window.location,
         pathname: "/recording/42/my-mission",
-        search: "",
-        get href() { return "http://localhost/recording/42/my-mission"; },
+        search: "?tab=events",
+        hash: "#mission-weapons-title",
+        get href() { return "http://localhost/recording/42/my-mission?tab=events#mission-weapons-title"; },
         set href(v: string) { hrefSetter(v); },
       },
       writable: true,
@@ -131,7 +132,7 @@ describe("useAuth", () => {
 
     authRef.loginWithSteam();
     expect(hrefSetter).toHaveBeenCalledWith("/api/v1/auth/steam");
-    expect(mockGetSteamLoginUrl).toHaveBeenCalledWith("/recording/42/my-mission");
+    expect(mockGetSteamLoginUrl).toHaveBeenCalledWith("/recording/42/my-mission?tab=events#mission-weapons-title");
   });
 
   it("restores saved path after successful auth callback", async () => {
@@ -156,6 +157,25 @@ describe("useAuth", () => {
 
     replaceStateSpy.mockRestore();
     dispatchEventSpy.mockRestore();
+  });
+
+  it("restores a protected statistics bookmark after a prefixed Steam callback", async () => {
+    const bookmark = "/archive/statistics?mission=1&view=weapons";
+    mockConsumeAuthToken.mockReturnValue(true);
+    mockPopReturnTo.mockReturnValue(bookmark);
+    const replaceStateSpy = vi.spyOn(window.history, "replaceState");
+    Object.defineProperty(window, "location", {
+      value: { ...window.location, search: "?auth_token=jwt123", href: window.location.origin + "/archive/?auth_token=jwt123", pathname: "/archive/" },
+      writable: true,
+      configurable: true,
+    });
+
+    const { findByTestId } = renderAuth(() => {
+      expect(mockConsumeAuthToken).toHaveBeenCalledWith(new URLSearchParams("auth_token=jwt123"));
+    });
+    await findByTestId("authenticated");
+    expect(replaceStateSpy).toHaveBeenCalledWith({}, "", bookmark);
+    replaceStateSpy.mockRestore();
   });
 
   it("reads auth_error from URL and sets authError signal", async () => {
@@ -234,6 +254,23 @@ describe("useAuth", () => {
     expect(authRef.steamName()).toBeNull();
     expect(authRef.steamAvatar()).toBeNull();
     expect(mockLogout).toHaveBeenCalledOnce();
+  });
+
+  it("logout clears the session without waiting for the server", async () => {
+    setAuthToken("stored-jwt");
+    mockGetMe.mockResolvedValue({ authenticated: true, role: "viewer", steamId: "76561198012345678" });
+    mockLogout.mockReturnValue(new Promise(() => {}));
+
+    let authRef!: Auth;
+    const { findByText } = renderAuth((a) => { authRef = a; });
+    await findByText("true");
+    const version = authRef.sessionVersion();
+
+    void authRef.logout();
+    expect(authRef.authenticated()).toBe(false);
+    expect(authRef.role()).toBeNull();
+    expect(authRef.steamId()).toBeNull();
+    expect(authRef.sessionVersion()).toBe(version + 1);
   });
 
   it("exposes role and isAdmin from getMe", async () => {
@@ -349,6 +386,39 @@ describe("useAuth", () => {
     expect(authRef.role()).toBeNull();
   });
 
+  it("loginWithPassword restores saved return-to path including query and fragment", async () => {
+    mockPasswordLogin.mockResolvedValue("pw-token");
+    mockGetMe.mockResolvedValue({ authenticated: true, role: "viewer" });
+    mockPopReturnTo.mockReturnValue("/archive/statistics?mission=7#mission-weapons-title");
+
+    const replaceStateSpy = vi.spyOn(window.history, "replaceState");
+    const dispatchEventSpy = vi.spyOn(window, "dispatchEvent");
+
+    let authRef!: Auth;
+    const { findByTestId } = renderAuth((a) => { authRef = a; });
+    await findByTestId("authenticated");
+    await authRef.loginWithPassword("secret123");
+
+    expect(mockPopReturnTo).toHaveBeenCalled();
+    expect(replaceStateSpy).toHaveBeenCalledWith({}, "", "/archive/statistics?mission=7#mission-weapons-title");
+    expect(dispatchEventSpy).toHaveBeenCalledWith(expect.any(PopStateEvent));
+  });
+
+  it("loginWithPassword keeps the saved return-to path when the session is not authenticated", async () => {
+    mockPasswordLogin.mockResolvedValue("pw-token");
+    mockGetMe.mockResolvedValue({ authenticated: false });
+
+    let authRef!: Auth;
+    const { findByTestId } = renderAuth((a) => { authRef = a; });
+    await findByTestId("authenticated");
+    const version = authRef.sessionVersion();
+    await authRef.loginWithPassword("secret123");
+
+    expect(authRef.authenticated()).toBe(false);
+    expect(authRef.sessionVersion()).toBe(version);
+    expect(mockPopReturnTo).not.toHaveBeenCalled();
+  });
+
   it("loginWithPassword failure sets authError", async () => {
     mockPasswordLogin.mockRejectedValue(new Error("Invalid password"));
 
@@ -367,16 +437,34 @@ describe("useAuth", () => {
     ["unknown", "Authentication failed."],
   ])("displays the error for %s while keeping unrelated query parameters", async (code, message) => {
     Object.defineProperty(window, "location", {
-      value: { ...window.location, search: `?auth_error=${code}&view=list`, href: window.location.origin + `/?auth_error=${code}&view=list`, pathname: "/" },
+      value: { ...window.location, search: `?auth_error=${code}&view=list`, hash: "", href: window.location.origin + `/?auth_error=${code}&view=list`, pathname: "/" },
       writable: true,
       configurable: true,
     });
 
     const replace = vi.spyOn(window.history, "replaceState");
+    const state = window.history.state;
     let authRef!: Auth;
     renderAuth((a) => { authRef = a; });
     await vi.waitFor(() => expect(authRef.authError()).toBe(message));
-    expect(replace).toHaveBeenCalledWith({}, "", "/?view=list");
+    expect(replace).toHaveBeenCalledWith(state, "", "/?view=list");
+  });
+
+  it("strips the callback token from history before auth configuration loads", async () => {
+    mockConsumeAuthToken.mockReturnValue(true);
+    mockGetAuthConfig.mockReturnValue(new Promise(() => {}));
+    Object.defineProperty(window, "location", {
+      value: { ...window.location, search: "?auth_token=jwt123&view=list", hash: "#top", href: window.location.origin + "/archive/?auth_token=jwt123&view=list#top", pathname: "/archive/" },
+      writable: true,
+      configurable: true,
+    });
+    const replace = vi.spyOn(window.history, "replaceState");
+    const state = window.history.state;
+
+    const { findByTestId } = renderAuth();
+    await findByTestId("authenticated");
+    expect(replace).toHaveBeenCalledExactlyOnceWith(state, "", "/archive/?view=list#top");
+    expect(mockGetMe).not.toHaveBeenCalled();
   });
 });
 

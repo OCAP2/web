@@ -130,6 +130,98 @@ func TestFinalize_EmptyRecordingWritesChunkZero(t *testing.T) {
 	assert.Empty(t, chunk.Frames)
 }
 
+func TestDeleteSoldier_ReconcilesOutOfOrderDeletesAndRejoin(t *testing.T) {
+	dir := t.TempDir()
+	s := NewSession()
+	s.frameBase = 0
+	cf, err := NewChunkFlusher(dir, 10)
+	require.NoError(t, err)
+	s.SetChunkFlusher(cf)
+	s.HandleAddSoldier(core.Soldier{ID: 1, JoinFrame: 0, IsPlayer: true, UnitName: "Alpha"})
+	s.HandleSoldierState(core.SoldierState{SoldierID: 1, CaptureFrame: 0, Position: core.Position3D{X: 1}})
+	s.HandleSoldierState(core.SoldierState{SoldierID: 1, CaptureFrame: 5, Position: core.Position3D{X: 5}})
+
+	for _, frame := range []core.Frame{5, 25} {
+		payload, marshalErr := json.Marshal(map[string]any{"id": 1, "frame": frame})
+		require.NoError(t, marshalErr)
+		require.NoError(t, s.HandleMessage(streaming.Envelope{Type: streaming.TypeDeleteSoldier, Payload: payload}))
+	}
+	s.HandleSoldierState(core.SoldierState{SoldierID: 1, CaptureFrame: 20, Position: core.Position3D{X: 20}})
+	require.NoError(t, s.Finalize(dir))
+
+	chunk := readChunk(t, dir, 0)
+	var breakState *pb.SoldierState
+	for _, frame := range chunk.Frames {
+		if frame.FrameNum != 6 {
+			continue
+		}
+		for _, state := range frame.Soldiers {
+			if state.Id == 1 {
+				breakState = state
+			}
+		}
+	}
+	require.NotNil(t, breakState, "native playback needs a break at the first deleted frame")
+	assert.Nil(t, breakState.Position)
+
+	entity := s.ToV1JSON()["entities"].([]any)[1].(map[string]any)
+	positions := entity["positions"].([][]any)
+	require.Greater(t, len(positions), 6)
+	assert.Empty(t, positions[6], "the stored JSON copy must not bridge the disconnect gap")
+	assert.Equal(t, []float64{20, 0, 0}, positions[20][0])
+}
+
+func TestDeleteSoldier_AddAtDeletePlusOneKeepsLaterGap(t *testing.T) {
+	for name, resumedAt := range map[string]core.Frame{"same frame": 6, "later frame": 20} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			s := NewSession()
+			s.frameBase = 0
+			cf, err := NewChunkFlusher(dir, 10)
+			require.NoError(t, err)
+			s.SetChunkFlusher(cf)
+			s.HandleAddSoldier(core.Soldier{ID: 1, JoinFrame: 0})
+			s.HandleSoldierState(core.SoldierState{SoldierID: 1, CaptureFrame: 0, Position: core.Position3D{X: 1}})
+			s.HandleSoldierState(core.SoldierState{SoldierID: 1, CaptureFrame: 5, Position: core.Position3D{X: 5}})
+			payload, err := json.Marshal(map[string]any{"id": 1, "frame": 5})
+			require.NoError(t, err)
+			require.NoError(t, s.HandleMessage(streaming.Envelope{Type: streaming.TypeDeleteSoldier, Payload: payload}))
+			s.HandleAddSoldier(core.Soldier{ID: 1, JoinFrame: 6})
+			assert.Equal(t, uint32(5), soldierDefToProto(s.soldiers[1]).EndFrame, "a re-add without state leaves the soldier absent")
+			s.HandleSoldierState(core.SoldierState{SoldierID: 1, CaptureFrame: resumedAt, Position: core.Position3D{X: float64(resumedAt)}})
+			require.NoError(t, s.Finalize(dir))
+
+			frame := frameAt(t, readChunk(t, dir, 0), 6)
+			require.Len(t, frame.Soldiers, 1)
+			assert.Equal(t, resumedAt == 6, frame.Soldiers[0].Position != nil, "presence starts with the first resumed state")
+		})
+	}
+}
+
+func TestDeleteSoldier_LateStateAtBreakFrameReplacesBreak(t *testing.T) {
+	dir := t.TempDir()
+	s := NewSession()
+	s.frameBase = 0
+	cf, err := NewChunkFlusher(dir, 10)
+	require.NoError(t, err)
+	s.SetChunkFlusher(cf)
+	s.HandleAddSoldier(core.Soldier{ID: 1, JoinFrame: 0})
+	s.HandleSoldierState(core.SoldierState{SoldierID: 1, CaptureFrame: 0, Position: core.Position3D{X: 1}})
+	s.HandleSoldierState(core.SoldierState{SoldierID: 1, CaptureFrame: 5, Position: core.Position3D{X: 5}})
+	payload, err := json.Marshal(map[string]any{"id": 1, "frame": 5})
+	require.NoError(t, err)
+	require.NoError(t, s.HandleMessage(streaming.Envelope{Type: streaming.TypeDeleteSoldier, Payload: payload}))
+	s.HandleSoldierState(core.SoldierState{SoldierID: 1, CaptureFrame: 20, Position: core.Position3D{X: 20}})
+	// This delayed state is the actual sample at the inserted break frame.
+	s.HandleSoldierState(core.SoldierState{SoldierID: 1, CaptureFrame: 6, Position: core.Position3D{X: 6}})
+	require.NoError(t, s.Finalize(dir))
+
+	frame := frameAt(t, readChunk(t, dir, 0), 6)
+	require.Len(t, frame.Soldiers, 1)
+	require.NotNil(t, frame.Soldiers[0].Position)
+	assert.Equal(t, float32(6), frame.Soldiers[0].Position.X)
+}
+
 // Chunk boundaries re-seed the last known state of every surviving entity, so
 // seeking into a later chunk does not need the chunks before it. Entities whose
 // last state predates the boundary are re-added from their newest sample, and

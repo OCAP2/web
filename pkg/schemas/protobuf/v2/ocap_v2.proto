@@ -40,6 +40,7 @@ message Manifest {
   repeated FocusRange focus_ranges = 17;
   bytes metadata_json = 18; // complete shared Mission/World metadata
   repeated uint32 snapshot_unit_ids = 19; // v1-compatible player snapshot sidecars
+  repeated bytes chunk_sha256 = 20; // SHA-256 digest of each chunk in index order
 }
 
 message WorldMeta {
@@ -148,6 +149,9 @@ message KillEvent {
   float distance = 8;
   bool victim_is_vehicle = 9;
   bool killer_is_vehicle = 10;
+  // Writers set this even when false. Older files lack the flag and use the
+  // legacy scalar ID convention, in which an absent soldier and ID 0 coincide.
+  optional bool has_killer_soldier = 11;
 }
 
 message HitEvent {

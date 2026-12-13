@@ -3,6 +3,8 @@ package storage
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,6 +14,10 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
+
+// ErrManifestUnversioned reports a protobuf manifest that declares no schema
+// version, such as an empty or truncated file.
+var ErrManifestUnversioned = errors.New("unmarshal manifest: no schema version")
 
 // ProtobufEngine reads chunked protobuf recordings
 type ProtobufEngine struct {
@@ -43,30 +49,47 @@ func (e *ProtobufEngine) GetManifest(ctx context.Context, filename string) (*Man
 	if err := proto.Unmarshal(data, &pbManifest); err != nil {
 		return nil, fmt.Errorf("unmarshal manifest: %w", err)
 	}
+	// Every converter declared version 1. A manifest that declares none, such
+	// as an empty file, decodes as an empty recording and cannot be read.
+	if pbManifest.Version == 0 {
+		return nil, ErrManifestUnversioned
+	}
 
 	// Convert protobuf to storage types
+	canonical, _ := proto.MarshalOptions{Deterministic: true}.Marshal(&pbManifest) // the decoded message is already valid
+	diskSum := sha256.Sum256(data)
 	manifest := &Manifest{
-		Version:        pbManifest.Version,
-		WorldName:      pbManifest.WorldName,
-		MissionName:    pbManifest.MissionName,
-		EndFrame:       pbManifest.EndFrame,
-		ChunkSize:      pbManifest.ChunkSize,
-		CaptureDelayMs: pbManifest.CaptureDelayMs,
-		ChunkCount:     pbManifest.ChunkCount,
+		Version:         pbManifest.Version,
+		WorldName:       pbManifest.WorldName,
+		MissionName:     pbManifest.MissionName,
+		EndFrame:        pbManifest.EndFrame,
+		ChunkSize:       pbManifest.ChunkSize,
+		CaptureDelayMs:  pbManifest.CaptureDelayMs,
+		ChunkCount:      pbManifest.ChunkCount,
+		SnapshotUnitIDs: pbManifest.SnapshotUnitIds,
+
+		indexManifestBytes: canonical,
+		manifestDiskLength: len(data),
+		manifestDiskSHA256: diskSum[:],
 	}
 
 	for _, ent := range pbManifest.Entities {
 		manifest.Entities = append(manifest.Entities, EntityDef{
-			ID:           ent.Id,
-			Type:         entityTypeToString(ent.Type),
-			Name:         ent.Name,
-			Side:         sideToString(ent.Side),
-			Group:        ent.GroupName,
-			Role:         ent.Role,
-			StartFrame:   ent.StartFrame,
-			EndFrame:     ent.EndFrame,
-			IsPlayer:     ent.IsPlayer,
-			VehicleClass: ent.VehicleClass,
+			ID:             ent.Id,
+			Type:           entityTypeToString(ent.Type),
+			Name:           ent.Name,
+			Side:           sideToString(ent.Side),
+			Group:          ent.GroupName,
+			Role:           ent.Role,
+			StartFrame:     ent.StartFrame,
+			EndFrame:       ent.EndFrame,
+			IsPlayer:       ent.IsPlayer,
+			VehicleClass:   ent.VehicleClass,
+			FramesFired:    firedFramesV1(ent.FramesFired),
+			HasFramesFired: len(ent.FramesFired) > 0,
+
+			PlayerControlRecorded: ent.PlayerControlRecorded,
+			PlayerUID:             ent.PlayerUid,
 		})
 	}
 
@@ -88,6 +111,20 @@ func (e *ProtobufEngine) GetManifest(ctx context.Context, filename string) (*Man
 	}
 
 	return manifest, nil
+}
+
+func firedFramesV1(frames []*pbv1.FiredFrame) []FiredFrame {
+	if len(frames) == 0 {
+		return nil
+	}
+	result := make([]FiredFrame, 0, len(frames))
+	for _, frame := range frames {
+		if frame == nil {
+			continue
+		}
+		result = append(result, FiredFrame{FrameNum: frame.FrameNum, PosX: frame.PosX, PosY: frame.PosY, PosZ: frame.PosZ})
+	}
+	return result
 }
 
 // ManifestVersion returns the schema version a protobuf manifest declares, 1

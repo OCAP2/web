@@ -97,6 +97,29 @@ func TestWritePlayerSnapshotsNoSnapshots(t *testing.T) {
 	require.NoDirExists(t, filepath.Join(dir, SnapshotsDirName))
 }
 
+func TestReadPlayerMedicalSnapshots(t *testing.T) {
+	dir := t.TempDir()
+	engine := NewProtobufEngine(dir)
+	recording := filepath.Join(dir, "test")
+	const payload = `{"unitId":0,"vanilla":{"incapacitated":false}}`
+	require.NoError(t, WritePlayerSnapshots(recording, map[uint32][]*pbv1.Event{
+		0: {{Type: "medicalSnapshot", FrameNum: 12, Message: payload}, {Type: "inventorySnapshot"}},
+	}))
+	events, err := engine.ReadPlayerMedicalSnapshots("test", 0)
+	require.NoError(t, err)
+	require.Equal(t, []Event{{Type: "medicalSnapshot", FrameNum: 12, Message: payload}}, events)
+
+	_, err = engine.ReadPlayerMedicalSnapshots("test", 1)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	snapshots := filepath.Join(recording, SnapshotsDirName)
+	require.NoError(t, os.Rename(filepath.Join(snapshots, "0.pb"), filepath.Join(snapshots, "1.pb")))
+	_, err = engine.ReadPlayerMedicalSnapshots("test", 1)
+	require.ErrorContains(t, err, "belongs to unit 0")
+	require.NoError(t, os.WriteFile(filepath.Join(snapshots, "1.pb"), []byte{0xff}, 0o644))
+	_, err = engine.ReadPlayerMedicalSnapshots("test", 1)
+	require.Error(t, err)
+}
+
 // End-to-end through the streaming converter: snapshots leave the manifest,
 // land in per-unit sidecars, and the manifest indexes exactly those units.
 func TestConverterWritesPlayerSnapshotSidecars(t *testing.T) {

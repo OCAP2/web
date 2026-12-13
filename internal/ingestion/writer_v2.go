@@ -1,6 +1,7 @@
 package ingestion
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -22,6 +23,17 @@ const defaultChunkSize = 300
 // Chunks are expected to have been written already by the ChunkFlusher.
 func WriteV2Manifest(session *Session, outputDir string, chunkCount uint32) error {
 	manifest := buildManifest(session, chunkCount)
+	if session.chunkFlusher != nil {
+		manifest.ChunkSha256 = session.chunkFlusher.ChunkSHA256()
+		if len(manifest.ChunkSha256) != int(chunkCount) {
+			return fmt.Errorf("write manifest.pb: chunk digest count %d does not match chunk count %d", len(manifest.ChunkSha256), chunkCount)
+		}
+		for index, digest := range manifest.ChunkSha256 {
+			if len(digest) != sha256.Size {
+				return fmt.Errorf("write manifest.pb: chunk %d has no SHA-256 digest", index)
+			}
+		}
+	}
 	if err := writePlayerSnapshots(outputDir, manifest); err != nil {
 		return err
 	}
@@ -275,10 +287,11 @@ func eventToProto(rec eventRecord) *pbv2.Event {
 		}
 		k := rec.kill
 		kill := &pbv2.KillEvent{
-			WeaponName:     k.WeaponName,
-			WeaponMagazine: k.WeaponMagazine,
-			EventText:      k.EventText,
-			Distance:       k.Distance,
+			HasKillerSoldier: new(k.KillerSoldierID != nil),
+			WeaponName:       k.WeaponName,
+			WeaponMagazine:   k.WeaponMagazine,
+			EventText:        k.EventText,
+			Distance:         k.Distance,
 		}
 		if k.VictimSoldierID != nil {
 			kill.VictimSoldierId = uint32(*k.VictimSoldierID)

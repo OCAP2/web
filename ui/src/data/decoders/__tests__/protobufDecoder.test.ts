@@ -1461,3 +1461,94 @@ it("handles sparse fields, malformed extensions, and unknown wire enum values", 
   expect(manifest.markers[0]).toMatchObject({ shape: "ICON", alpha: 1, positions: [] });
   expect(manifest.markers[1].positions[0][6]).toBeUndefined();
 });
+
+it("decodes v1 playerUid, recorded AI control, and skips positionMissing frames without treating origin as missing", async () => {
+  const { ChunkManager } = await import("../../chunkManager");
+  const { PlaybackEngine } = await import("../../../playback/engine");
+  const { MockRenderer } = await import("../../../renderers/mockRenderer");
+  const { buildMovementStats } = await import("../../../pages/recording-playback/movement");
+
+  const decoder = new ProtobufDecoder();
+  const manifestBuf = encodePb(PbManifest, {
+    version: 1,
+    worldName: "Altis",
+    missionName: "Missing Coords",
+    endFrame: 2,
+    chunkSize: 10,
+    chunkCount: 1,
+    captureDelayMs: 1000,
+    entities: [
+      {
+        id: 1, type: PbEntityType.ENTITY_TYPE_UNIT, name: "Stationary", side: PbSide.SIDE_WEST,
+        isPlayer: true, startFrame: 0, endFrame: 2, playerControlRecorded: true, playerUid: "76561190000000111",
+      },
+      {
+        id: 2, type: PbEntityType.ENTITY_TYPE_UNIT, name: "OriginWalker", side: PbSide.SIDE_WEST,
+        isPlayer: true, startFrame: 0, endFrame: 2, playerControlRecorded: true,
+      },
+      {
+        id: 3, type: PbEntityType.ENTITY_TYPE_UNIT, name: "LegacyNoFlag", side: PbSide.SIDE_WEST,
+        isPlayer: true, startFrame: 0, endFrame: 1, playerControlRecorded: false,
+      },
+    ],
+  });
+  const chunkBuf = encodePb(PbChunk, {
+    index: 0,
+    startFrame: 0,
+    frameCount: 3,
+    frames: [
+      {
+        frameNum: 0,
+        entities: [
+          { entityId: 1, posX: 100, posY: 200, alive: 1, isPlayer: true },
+          { entityId: 2, posX: 0, posY: 0, alive: 1, isPlayer: true, positionMissing: false },
+          { entityId: 3, posX: 5, posY: 5, alive: 1, isPlayer: false },
+        ],
+      },
+      {
+        frameNum: 1,
+        entities: [
+          { entityId: 1, posX: 0, posY: 0, alive: 1, isPlayer: true, positionMissing: true },
+          { entityId: 2, posX: 10, posY: 0, alive: 1, isPlayer: false, playerFlagMissing: false },
+          { entityId: 3, posX: 5, posY: 5, alive: 1, isPlayer: false, playerFlagMissing: true },
+        ],
+      },
+      {
+        frameNum: 2,
+        entities: [
+          { entityId: 1, posX: 100, posY: 200, alive: 1, isPlayer: true },
+          { entityId: 2, posX: 10, posY: 0, alive: 1, isPlayer: false, playerFlagMissing: true },
+        ],
+      },
+    ],
+  });
+
+  const api = {
+    getManifest: async () => manifestBuf,
+    getChunk: async () => chunkBuf,
+  } as unknown as import("../../apiClient").ApiClient;
+  const chunks = new ChunkManager(decoder, api);
+  const manifest = await chunks.loadManifest("missing-coords");
+  await chunks.ensureLoaded(0);
+  expect(manifest.entities[0].playerUid).toBe("76561190000000111");
+  expect(manifest.entities[1].playerUid).toBeUndefined();
+
+  const engine = new PlaybackEngine(new MockRenderer());
+  try {
+    engine.loadRecording(manifest, chunks);
+    expect(engine.getStateAt(1, 0)?.position).toEqual([100, 200, 0]);
+    expect(engine.getStateAt(1, 1)).toBeNull();
+    expect(engine.getStateAt(1, 2)?.position).toEqual([100, 200, 0]);
+    expect(engine.getStateAt(2, 0)?.position).toEqual([0, 0, 0]);
+    expect(engine.getStateAt(2, 1)?.isPlayer).toBe(false);
+    expect(engine.getStateAt(2, 2)?.isPlayer).toBeUndefined();
+    expect(engine.getStateAt(3, 0)?.isPlayer).toBeUndefined();
+
+    const movement = await buildMovementStats(engine, { step: 1 });
+    expect(movement).toHaveLength(1);
+    expect(movement[0].unitId).toBe(2);
+    expect(Math.round(movement[0].total)).toBe(10);
+  } finally {
+    engine.dispose();
+  }
+});

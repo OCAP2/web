@@ -31,6 +31,7 @@ func (e *JSONEngine) GetManifest(ctx context.Context, filename string) (*Manifes
 		Version:        1,
 		WorldName:      getString(data, "worldName"),
 		MissionName:    getString(data, "missionName"),
+		MissionAuthor:  getString(data, "missionAuthor"),
 		EndFrame:       getUint32(data, "endFrame"),
 		ChunkSize:      300,
 		CaptureDelayMs: CaptureDelayMillis(getFloat64(data, "captureDelay")),
@@ -70,21 +71,28 @@ func (e *JSONEngine) GetManifest(ctx context.Context, filename string) (*Manifes
 // It tries <filename>.json.gz first and falls back to <filename>.json when
 // the gzipped copy is missing or unreadable, matching playback order.
 func (e *JSONEngine) StreamManifest(ctx context.Context, filename string) (*Manifest, error) {
+	manifest, _, err := e.StreamManifestWithPath(ctx, filename)
+	return manifest, err
+}
+
+// StreamManifestWithPath also returns the selected copy so telemetry can be
+// read from the same file if both legacy copies exist.
+func (e *JSONEngine) StreamManifestWithPath(ctx context.Context, filename string) (*Manifest, string, error) {
 	paths := e.jsonPaths(filename)
 	if len(paths) == 0 {
-		return nil, fmt.Errorf("recording not found: %s", filename)
+		return nil, "", fmt.Errorf("recording not found: %s", filename)
 	}
 	var firstErr error
 	for _, path := range paths {
 		manifest, err := streamManifestFile(path)
 		if err == nil {
-			return manifest, nil
+			return manifest, path, nil
 		}
 		if firstErr == nil {
 			firstErr = err
 		}
 	}
-	return nil, firstErr
+	return nil, "", firstErr
 }
 
 func streamManifestFile(path string) (*Manifest, error) {
@@ -113,6 +121,7 @@ func streamManifestFile(path string) (*Manifest, error) {
 	}
 	manifest.WorldName = meta.WorldName
 	manifest.MissionName = meta.MissionName
+	manifest.MissionAuthor = meta.MissionAuthor
 	manifest.EndFrame = meta.EndFrame
 	manifest.CaptureDelayMs = meta.CaptureDelayMs
 	return manifest, nil
@@ -131,10 +140,21 @@ func entityDefFromJSON(em map[string]interface{}) EntityDef {
 		IsPlayer:   getFloat64(em, "isPlayer") == 1,
 		PlayerUID:  getString(em, "playerUid"),
 	}
+	def.EndFrame = (&ParserV1{}).calculateEndFrame(em, def.StartFrame)
+	if framesFired, ok := em["framesFired"].([]interface{}); ok {
+		def.HasFramesFired = true
+		def.FramesFired = parseFramesFired(framesFired)
+	}
 	if em["class"] != nil {
 		def.VehicleClass = getString(em, "class")
 	}
 	return def
+}
+
+// HasJSONSource reports whether a regular-file JSON copy (.json.gz or .json)
+// exists for filename.
+func (e *JSONEngine) HasJSONSource(filename string) bool {
+	return len(e.jsonPaths(filename)) > 0
 }
 
 // jsonPaths returns existing regular-file JSON candidates for filename,

@@ -61,6 +61,7 @@ func TestAgentWorkflowDocs(t *testing.T) {
 		"docs/context-evidence.md",
 		"docs/maintainer-context.md",
 		"docs/operational-verification.md",
+		"docs/recording-recovery.md",
 		"docs/streaming-architecture.md",
 		"docs/testkit.md",
 	}

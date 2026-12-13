@@ -6,6 +6,8 @@ Contextual debt appears here when a route, fixture, or state transition shows wh
 
 Start with the [workflow evidence](context-evidence.md), the [streaming and storage contract](streaming-architecture.md), and the [operational verification runbook](operational-verification.md). Follow the affected input to its consumers, including SQLite, recording directories, UI decoders, and operator-facing status. Use the [testkit](testkit.md) to run the named case or locate its existing tests.
 
+For upload publication, stream cleanup, or statistics backfill, read the [recording recovery regressions](recording-recovery.md). They document the failure sequences that passed normal-path tests and the checks that exercise those sequences.
+
 For changes to a contract, boundary, failure path, or guard, capture the intended change, affected consumers or versions, constraints that must survive, and planned check before editing. Review the diff against four questions.
 
 1. Does the rationale connect a recorded requirement or failure to the changed code?

@@ -65,7 +65,7 @@ describe("ProtobufDecoderV2.decodeManifest", () => {
         endFrame: 999,
         isPlayer: true,
         className: "B_Soldier_F",
-        playerUid: "76561198000000000",
+        playerUid: "synthetic-player-uid",
       }],
     });
 
@@ -80,6 +80,7 @@ describe("ProtobufDecoderV2.decodeManifest", () => {
     expect(entity.groupName).toBe("Alpha 1");
     expect(entity.role).toBe("Rifleman");
     expect(entity.isPlayer).toBe(true);
+    expect(entity.playerUid).toBe("synthetic-player-uid");
   });
 
   it("decodes vehicle definitions", () => {
@@ -191,6 +192,18 @@ describe("ProtobufDecoderV2.decodeManifest", () => {
       expect(event.weapon).toBe("Player1 killed Player2");
       expect(event.distance).toBeCloseTo(150.0);
     }
+  });
+
+  it("distinguishes an unidentified killer from soldier zero on the wire", () => {
+    const manifest = decoder.decodeManifest(encodePb(PbManifest, {
+      version: 2,
+      events: [false, true, undefined].map((hasKillerSoldier, frameNum) => ({
+        frameNum, kill: { victimSoldierId: 1, killerSoldierId: 0, hasKillerSoldier },
+      })),
+    }));
+
+    expect(manifest.events.map((event) => event.type === "killed" && event.causedById))
+      .toEqual([0xffffffff, 0, 0]);
   });
 
   it("decodes connect/disconnect events", () => {
@@ -409,6 +422,50 @@ describe("ProtobufDecoderV2.decodeChunk", () => {
     expect(vehicleStates![0].crewIds).toEqual([1]);
     expect(vehicleStates![0].fuel).toBeCloseTo(0.75);
     expect(vehicleStates![1]).toEqual(vehicleStates![0]); // unchanged state carries forward
+  });
+
+  it("breaks carry-forward across disconnect gaps and resumes on reconnect", () => {
+    const buffer = encodePb(PbChunk, {
+      index: 0,
+      startFrame: 0,
+      frameCount: 5,
+      frames: [
+        {
+          frameNum: 0,
+          soldiers: [{
+            id: 1,
+            position: { x: 10, y: 20, z: 0 },
+            bearing: 90,
+            lifestate: 1,
+            name: "Player1",
+            isPlayer: true,
+            side: "WEST",
+          }],
+        },
+        { frameNum: 2, soldiers: [{ id: 1 }] },
+        { frameNum: 3, soldiers: [{ id: 1 }] },
+        {
+          frameNum: 4,
+          soldiers: [{
+            id: 1,
+            position: { x: 50, y: 60, z: 0 },
+            bearing: 180,
+            lifestate: 1,
+            name: "Player1",
+            isPlayer: true,
+            side: "WEST",
+          }],
+        },
+      ],
+    });
+
+    const chunk = decoder.decodeChunk(buffer);
+    const states = chunk.entities.get(1)!;
+    expect(states[0]?.position).toEqual([10, 20, 0]);
+    expect(states[1]?.position).toEqual([10, 20, 0]);
+    expect(states[2]).toBeUndefined();
+    expect(states[3]).toBeUndefined();
+    expect(states[4]?.position).toEqual([50, 60, 0]);
   });
 
   it("maps VIRTUAL/LOGIC per-frame sides to the VIRTUAL faction (backport parity with v1)", () => {

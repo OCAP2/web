@@ -269,7 +269,7 @@ type failingStatsComputer struct {
 	err error
 }
 
-func (f *failingStatsComputer) ComputeStatsFor(context.Context, int64, string) error {
+func (f *failingStatsComputer) ComputeStatsFor(context.Context, Operation) error {
 	return f.err
 }
 
@@ -337,25 +337,6 @@ func TestHandler_ExtraBranches(t *testing.T) {
 	s.Mux.ServeHTTP(recM, reqM)
 	assert.Equal(t, http.StatusInternalServerError, recM.Code)
 
-	// Failing to remove what is left of a replaced recording must not fail the
-	// upload.
-	stale := filepath.Join(dataDir, "upload_test")
-	originalRemoveDir := removeStaleUploadDir
-	originalRemoveFile := removeStaleUploadFile
-	t.Cleanup(func() {
-		removeStaleUploadDir = originalRemoveDir
-		removeStaleUploadFile = originalRemoveFile
-	})
-	var removedDirs, removedFiles []string
-	removeStaleUploadDir = func(path string) error {
-		removedDirs = append(removedDirs, path)
-		return os.ErrPermission
-	}
-	removeStaleUploadFile = func(path string) error {
-		removedFiles = append(removedFiles, path)
-		return os.ErrPermission
-	}
-
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 	_ = mw.WriteField("secret", "test-secret")
@@ -373,8 +354,6 @@ func TestHandler_ExtraBranches(t *testing.T) {
 	reqU.Header.Set("Content-Type", mw.FormDataContentType())
 	recU := httptest.NewRecorder()
 	s.Mux.ServeHTTP(recU, reqU)
-	assert.Equal(t, []string{stale}, removedDirs)
-	assert.Equal(t, []string{stale + ".json"}, removedFiles)
 	assert.Equal(t, http.StatusOK, recU.Code)
 }
 
@@ -597,12 +576,15 @@ func TestHandlerAndAuthAndMaptool_100(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
 	renameUploadFile = origRenameUp
 
-	// UpdateConversionStatus failure after upload when trigger aborts UPDATE
+	// An upload with conversion disabled is completed in its publication transaction.
 	_, err = repoOp.db.Exec(`CREATE TRIGGER abort_op_upd BEFORE UPDATE ON operations BEGIN SELECT RAISE(ABORT, 'upd fail'); END;`)
 	require.NoError(t, err)
 	rec = httptest.NewRecorder()
 	s.Mux.ServeHTTP(rec, makeUploadReq("u_upd_err"))
-	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	require.Equal(t, http.StatusOK, rec.Code)
+	op, err := repoOp.GetByFilename(t.Context(), "u_upd_err")
+	require.NoError(t, err)
+	assert.Equal(t, ConversionStatusCompleted, op.ConversionStatus)
 	_, _ = repoOp.db.Exec(`DROP TRIGGER abort_op_upd;`)
 
 	// handler_auth.go: 34, 50, 70, 152, 195, 374
@@ -961,20 +943,23 @@ func TestHandlerStream_100PercentCoverage(t *testing.T) {
 
 	_, err = h.repoOperation.db.Exec(`CREATE TRIGGER abort_del BEFORE DELETE ON operations BEGIN SELECT RAISE(ABORT, 'del fail'); END;`)
 	require.NoError(t, err)
-	assert.Error(t, h.removeStreamOperation(context.Background(), 1, "x"))
+	segment, err := h.repoOperation.GetByFilename(t.Context(), "seg_f")
+	require.NoError(t, err)
+	assert.ErrorContains(t, h.removeStreamOperation(t.Context(), segment.ID, segment.Filename), "del fail")
 	_, _ = h.repoOperation.db.Exec(`DROP TRIGGER abort_del;`)
 
-	// streamLoop: endTakenOver (201) & discardTakenOver (226) & ingestStream returns false (247)
-	// Test over real websocket with conn takeover inside beforeSave / beforeDiscardSession!
-	wsSrv := httptest.NewServer(mux)
+	// Use a fresh handler with normal keepalive timing for the ownership cases.
+	takeoverHandler, takeoverMux, _ := newTestStreamHandlerWithRepo(t)
+	takeoverRegistry := takeoverHandler.streamRegistry()
+	wsSrv := httptest.NewServer(takeoverMux)
 	defer wsSrv.Close()
 	wsURL2 := "ws" + strings.TrimPrefix(wsSrv.URL, "http") + "/api/v1/stream?secret=test-secret"
 
-	// 201: endTakenOver when connection closes or taken over before end
-	// Note: start a session, take it over from wsB, then wsA sends end_mission / discard_mission / state!
 	for _, msgType := range []string{streaming.TypeEndMission, streaming.TypeDiscardMission, streaming.TypeTimeState} {
 		wsA, _, err := websocket.DefaultDialer.Dial(wsURL2, nil)
 		require.NoError(t, err)
+		t.Cleanup(func() { _ = wsA.Close() })
+		require.NoError(t, wsA.SetReadDeadline(time.Now().Add(5*time.Second)))
 		mID := "take-" + msgType
 		sp, _ := json.Marshal(streaming.StartMissionPayload{
 			Mission: &core.Mission{MissionName: "Take", CaptureDelay: 1}, World: &core.World{WorldName: "altis"},
@@ -984,18 +969,19 @@ func TestHandlerStream_100PercentCoverage(t *testing.T) {
 		var a1 streaming.AckMessage
 		require.NoError(t, wsA.ReadJSON(&a1))
 
-		// Take over by directly mutating ss.owner to a dummy conn via registry (keep wsA open!)
-		reg.mu.Lock()
-		ssTarget := reg.sessions[mID]
-		reg.mu.Unlock()
+		require.Equal(t, streaming.TypeStartMission, a1.For)
+
+		// Keep the old socket open while changing its session owner.
+		ssTarget := takeoverRegistry.get(mID)
 		require.NotNil(t, ssTarget)
 		ssTarget.mu.Lock()
 		ssTarget.owner = &streamConn{} // simulate another connection took over
 		ssTarget.mu.Unlock()
 
 		require.NoError(t, wsA.WriteJSON(streaming.Envelope{Type: msgType, Seq: 2, Payload: json.RawMessage(`{}`)}))
-		_, _, _ = wsA.ReadMessage()
-		wsA.Close()
+		_, _, err = wsA.ReadMessage()
+		require.True(t, websocket.IsCloseError(err, websocket.CloseAbnormalClosure), "old owner must be disconnected after %s: %v", msgType, err)
+		require.NoError(t, wsA.Close())
 	}
 
 	// finalizeSession branches: 900, 925, 967-970, 977, 980-982, 994, 1010, 1013
@@ -1019,14 +1005,16 @@ func TestHandlerStream_100PercentCoverage(t *testing.T) {
 	// Update error (977) & Store error (980-982) & UpdateOperationStats error (994) & UpdateConversionStatus error (1013)
 	hNoTrig := &Handler{setting: Setting{Data: t.TempDir()}, repoOperation: h.repoOperation}
 	_, _ = h.repoOperation.db.Exec(`CREATE TRIGGER abort_ins_fin BEFORE INSERT ON operations BEGIN SELECT RAISE(ABORT, 'ins'); END;`)
-	assert.ErrorContains(t, hNoTrig.finalizeSession(sessV1, "", "", 0), "store operation")
+	assert.ErrorContains(t, hNoTrig.finalizeSession(sessV1, "", "", 0), "save finalized operation")
 	_, _ = h.repoOperation.db.Exec(`DROP TRIGGER abort_ins_fin;`)
 
 	sessV1b := ingestion.NewSession()
 	sessV1b.SetMission(&core.Mission{MissionName: "V1Only2", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+	op1, err := h.repoOperation.GetByID(context.Background(), "1")
+	require.NoError(t, err)
 	_, _ = h.repoOperation.db.Exec(`CREATE TRIGGER abort_upd_fin BEFORE UPDATE ON operations BEGIN SELECT RAISE(ABORT, 'upd'); END;`)
-	assert.ErrorContains(t, hNoTrig.finalizeSession(sessV1b, "", "", 1), "update operation")
-	// Store succeeds (streamingOpID == 0), then UpdateOperationStats & UpdateConversionStatus fail (994, 1013)!
+	assert.ErrorContains(t, hNoTrig.finalizeSession(sessV1b, "", filepath.Join(hNoTrig.setting.Data, op1.Filename), 1), "save finalized operation")
+	// A new recording's final metadata and counters are stored in one insert.
 	assert.NoError(t, hNoTrig.finalizeSession(sessV1b, "", "", 0))
 	_, _ = h.repoOperation.db.Exec(`DROP TRIGGER abort_upd_fin;`)
 }

@@ -734,6 +734,16 @@ describe("EntityManager", () => {
       mgr.addEntity(vehicleDef({ id: 10, side: "WEST" }));
       expect(mgr.getBySide("WEST")).toHaveLength(0);
     });
+
+    it("groups player lives by UID where available and keeps same-name players separate", () => {
+      mgr.addEntity(unitDef({ id: 1, name: "Walker", playerUid: "synthetic-uid-a" }));
+      mgr.addEntity(unitDef({ id: 2, name: "Walker renamed", playerUid: "synthetic-uid-a" }));
+      mgr.addEntity(unitDef({ id: 3, name: "Walker", playerUid: "synthetic-uid-b" }));
+      mgr.addEntity(unitDef({ id: 4, name: "Walker", isPlayer: false }));
+
+      expect(mgr.getUnitSlotsBySide("WEST", (unit) => unit.side).map((slot) => slot.map((unit) => unit.id)))
+        .toEqual([[1, 2], [3], [4]]);
+    });
   });
 
   describe("group management", () => {

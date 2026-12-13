@@ -279,6 +279,7 @@ The recording list is paged on the server. `GET /api/v1/operations` takes these 
 | `world` | Recorded on one of these worlds; repeat or comma-separate |
 | `player` | Recordings a player of this in-game name took part in |
 | `playerUid` | Recordings the player with this Steam UID took part in |
+| `filename` | Exact stored recording filename (unambiguous even for numeric filenames) |
 | `tagExact` | Tag equals, in the same case, as a tag chip in the UI selects |
 | `name`, `tag`, `newer`, `older` | Mission name contains, tag contains, date range |
 
@@ -286,7 +287,21 @@ The recording list is paged on the server. `GET /api/v1/operations` takes these 
 
 Players are indexed per recording by Steam UID when the recording has one and by in-game name otherwise, so a player keeps one profile under every name they play as, including several names in one recording, which still counts once. The UID and every name come from the player's units, connections and Zeus slots, though a connection alone does not count as taking part. A unit recorded without a UID takes the one its name was seen with in the same recording. A player recorded without any UID has a separate profile by name. Converted recordings are indexed from their JSON source, because the v1 protobuf has no UIDs. The index is built when a recording is converted, streamed or uploaded, and recordings stored before it existed are indexed once at startup.
 
-`GET /api/v1/players?q=` searches players by any name they used or by exact Steam UID. `GET /api/v1/players/profile?uid=` returns one player's missions, kills, deaths, sides and other names across recordings; `?name=` finds a player recorded without a UID. The **Players** page in the UI, reached from the header or from player matches under the recording search, shows the same data.
+`GET /api/v1/players?q=` searches players by any name they used or by exact Steam UID. `GET /api/v1/players/summary` gives totals across the player index, with one participation per player and recording. `GET /api/v1/players/profile?uid=` returns one player's missions, kills, deaths, sides and other names across recordings. Use `?name=` to find a player recorded without a UID.
+
+`GET /api/v1/players/leaderboard` returns a page of `players`, the total matching players in `total`, and the selected mission types' index coverage in `indexedRecordings` and `recordings`. Use `q` for names and aliases, repeat `tag` to select one or more mission types, and page with `limit` (maximum 100) and `offset`. Use `sort` with `dir=asc` or `dir=desc` to order the entire result before paging. The firing ratios use the recordings that have observed shot totals. Multiple hit events can be credited to one shot.
+
+The **Players** page uses this data for recording activity, mission credits, medical coverage and combat averages. Recording time is the full duration of the relevant replays. Mission author credits match the exact recorded name or an unambiguous alias, and can include recordings the maker did not play in. Medical figures count samples and incapacitations observed in the recorded snapshots. The profile omits a recording's medical figures when there is no usable snapshot.
+
+The **Statistics** page uses `GET /api/v1/statistics` for archive totals, activity by month, maps, roles, groups, authors, weapons and recorded assets. `GET /api/v1/operations/{id}/statistics` gives the indexed player roster, weapon and asset totals for one mission. Player shot totals require firing observations. Hit counts come from recorded events, which may contain several hits per shot. Weapon distance averages use events with a measured distance.
+
+Player participation time uses observed player-controlled frames when available and recorded slot intervals for older captures. Distance uses sampled unit positions and skips gaps and large position jumps. Command roles are recognized from explicitly named mission slots such as platoon and squad leader. Weapon breakdowns credit players when the recording identifies the owner of the source unit.
+
+### Moving statistics consumers to OCAP
+
+- For a newly saved recording, look it up unambiguously by its stored filename with `GET /api/v1/operations?filename={storedFilename}` (unlike `GET /api/v1/operations/{id}`, which tries numeric IDs before filenames and can match a different recording when a stored filename is numeric). Use the matching entry's numeric `id` with `GET /api/v1/operations/{id}/statistics` and wait for `indexReady: true` before consuming the completed rollups. Both routes use the configured viewer authentication. OCAP indexes recordings on save, backfills at startup, and retries incomplete indexes at the conversion worker interval even when conversion is disabled.
+- Compare the archive's expected recording filenames and IDs with the paginated `GET /api/v1/operations` results. Check that `indexedRecordings` matches `recordings` in `GET /api/v1/statistics`. Verify representative old and new recordings before switching consumers, especially ones with sparse telemetry or reused player slots.
+- Point the archive page at `/statistics` and player comparisons at `/players`. Existing mission links to `/op/{id}`, `/op/{id}/events` and `/op/{id}/weapons` redirect under the configured prefix. They use the original numeric IDs, so preserve those IDs or map them by filename in the redirecting proxy. `/assorted-data` redirects to the archive summary.
 
 ## Large Recording Support
 

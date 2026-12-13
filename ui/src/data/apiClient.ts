@@ -1,8 +1,14 @@
 import type {
+  ArchiveStatistics,
+  MissionStatistics,
   PlayerMission,
+  PlayerAuthoredRecording,
+  PlayerLeaderboardPage,
+  PlayerLeaderboardQuery,
   PlayerProfile,
   PlayerRef,
   PlayerSummary,
+  PlayersSummary,
   Recording,
   RecordingPage,
   RecordingsSummary,
@@ -113,8 +119,19 @@ function redirectToLogin(): void {
   if (here === target || here === target.replace(/\/$/, "") || here === "/") {
     return;
   }
-  sessionStorage.setItem("ocap_return_to", here + window.location.search);
+  sessionStorage.setItem("ocap_return_to", here + window.location.search + window.location.hash);
   window.location.href = target;
+}
+
+/**
+ * Redirect to sign in on a 401 to a request sent under the current auth state.
+ * A request sent before a later sign-in, such as one started on the sign-in
+ * page, answers for a state that no longer applies.
+ */
+function redirectIfSessionExpired(err: unknown, generation: number): void {
+  if (err instanceof ApiError && err.status === 401 && generation === authGeneration) {
+    redirectToLogin();
+  }
 }
 
 // ─── Raw server response shape (snake_case from Go JSON tags) ───
@@ -123,6 +140,7 @@ interface RawRecording {
   id: number;
   world_name: string;
   mission_name: string;
+  mission_author?: string;
   mission_duration: number;
   filename: string;
   date: string;
@@ -144,6 +162,7 @@ function mapRecording(raw: RawRecording): Recording {
     id: String(raw.id),
     worldName: raw.world_name,
     missionName: raw.mission_name,
+    missionAuthor: raw.mission_author,
     missionDuration: raw.mission_duration,
     date: raw.date,
     tag: raw.tag,
@@ -162,10 +181,17 @@ function mapRecording(raw: RawRecording): Recording {
 }
 
 type RawPlayerMission = Omit<PlayerMission, "operationId"> & { operationId: number };
+type RawPlayerAuthoredRecording = Omit<PlayerAuthoredRecording, "operationId"> & { operationId: number };
 
-interface RawPlayerProfile extends Omit<PlayerProfile, "recordings" | "aliases"> {
+interface RawPlayerProfile extends Omit<PlayerProfile, "recordings" | "aliases" | "authoredRecordings"> {
   aliases?: string[];
   recordings: RawPlayerMission[];
+  authoredRecordings?: RawPlayerAuthoredRecording[];
+}
+
+interface RawMissionStatistics extends Omit<MissionStatistics, "operationId" | "players"> {
+  operationId: number;
+  players: RawPlayerMission[];
 }
 
 // ─── Query filter parameters for recordings endpoint ───
@@ -213,8 +239,14 @@ const TOKEN_KEY = "ocap_token";
 
 let authToken: string | null = sessionStorage.getItem(TOKEN_KEY);
 
+// Advances whenever the token changes. A failed request compares it with its
+// value when the request was sent, so a 401 answering an earlier sign-in state
+// is not mistaken for an expired session.
+let authGeneration = 0;
+
 export function setAuthToken(token: string | null): void {
   authToken = token;
+  authGeneration++;
   if (token) {
     sessionStorage.setItem(TOKEN_KEY, token);
   } else {
@@ -320,6 +352,43 @@ export class ApiClient {
     return this.fetchJson<PlayerSummary[]>(`${this.baseUrl}/api/v1/players?${params}`);
   }
 
+  async getPlayerLeaderboard(query: PlayerLeaderboardQuery): Promise<PlayerLeaderboardPage> {
+    const params = new URLSearchParams();
+    if (query.query) params.set("q", query.query);
+    for (const tag of query.tags ?? []) params.append("tag", tag);
+    if (query.sort) params.set("sort", query.sort);
+    if (query.dir) params.set("dir", query.dir);
+    if (query.limit != null) params.set("limit", String(query.limit));
+    if (query.offset != null) params.set("offset", String(query.offset));
+    return this.fetchJson<PlayerLeaderboardPage>(`${this.baseUrl}/api/v1/players/leaderboard?${params}`);
+  }
+
+  /** Fetch totals from the player index across all stored recordings. */
+  async getPlayersSummary(): Promise<PlayersSummary> {
+    const raw = await this.fetchJson<Partial<PlayersSummary>>(`${this.baseUrl}/api/v1/players/summary`);
+    return {
+      players: raw.players ?? 0,
+      recordings: raw.recordings ?? 0,
+      participations: raw.participations ?? 0,
+      kills: raw.kills ?? 0,
+      deaths: raw.deaths ?? 0,
+    };
+  }
+
+  async getArchiveStatistics(): Promise<ArchiveStatistics> {
+    return this.fetchJson<ArchiveStatistics>(`${this.baseUrl}/api/v1/statistics`);
+  }
+
+  async getMissionStatistics(id: string): Promise<MissionStatistics> {
+    const url = `${this.baseUrl}/api/v1/operations/${encodeURIComponent(id)}/statistics`;
+    const raw = await this.fetchJson<RawMissionStatistics>(url);
+    return {
+      ...raw,
+      operationId: String(raw.operationId),
+      players: raw.players.map((player) => ({ ...player, operationId: String(player.operationId) })),
+    };
+  }
+
   /**
    * Fetch a player's record across every indexed recording, by Steam UID when
    * the player has one, otherwise by in-game name.
@@ -332,6 +401,7 @@ export class ApiClient {
       ...raw,
       aliases: raw.aliases ?? [],
       recordings: raw.recordings.map((r) => ({ ...r, operationId: String(r.operationId) })),
+      authoredRecordings: (raw.authoredRecordings ?? []).map((r) => ({ ...r, operationId: String(r.operationId) })),
     };
   }
 
@@ -501,7 +571,10 @@ export class ApiClient {
   // ─── Auth methods ───
 
   getSteamLoginUrl(returnTo?: string): string {
-    if (returnTo) {
+    const rootPath = `${this.baseUrl || ""}/`;
+    const returnPath = returnTo?.split(/[?#]/, 1)[0];
+    const isRootReturn = returnPath === rootPath || returnPath === rootPath.replace(/\/$/, "") || returnPath === "/";
+    if (returnTo && (!isRootReturn || !sessionStorage.getItem("ocap_return_to"))) {
       sessionStorage.setItem("ocap_return_to", returnTo);
     }
     return `${this.baseUrl}/api/v1/auth/steam`;
@@ -569,15 +642,22 @@ export class ApiClient {
     }
   }
 
+  /**
+   * Discards the stored token at once, then tells the server. The server does
+   * not revoke tokens, so a stalled or failed request must not keep the
+   * session in this browser.
+   */
   async logout(): Promise<void> {
+    const headers = authHeaders();
+    setAuthToken(null);
     try {
       await this.request(`${this.baseUrl}/api/v1/auth/logout`, {
         method: "POST",
+        headers,
       });
     } catch {
       // logout is fire-and-forget
     }
-    setAuthToken(null);
   }
 
   // ─── Admin recording methods ───
@@ -800,25 +880,23 @@ export class ApiClient {
 
   /** The viewer-flow GET behind fetchJson, for callers that read headers. */
   private async fetchViewer(url: string): Promise<Response> {
+    const generation = authGeneration;
     try {
       return await this.request(url, { cache: "no-store" });
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        redirectToLogin();
-      }
+      redirectIfSessionExpired(err, generation);
       throw err;
     }
   }
 
   /** Same shape as fetchJson but for binary payloads (gzipped JSON, protobuf). */
   private async fetchBuffer(url: string): Promise<ArrayBuffer> {
+    const generation = authGeneration;
     try {
       const response = await this.request(url);
       return await response.arrayBuffer();
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        redirectToLogin();
-      }
+      redirectIfSessionExpired(err, generation);
       throw err;
     }
   }

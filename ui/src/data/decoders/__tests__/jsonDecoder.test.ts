@@ -10,6 +10,16 @@ function toBuffer(obj: unknown): ArrayBuffer {
 describe("JsonDecoder.decodeManifest", () => {
   const decoder = new JsonDecoder();
 
+  it("preserves a recorded player UID on the unit definition", () => {
+    const manifest = decoder.decodeManifest(toBuffer({
+      entities: ["synthetic-player-uid", "", 123].map((playerUid, id) => ({
+        id, type: "unit", name: "Synthetic player", side: "WEST", isPlayer: 1, playerUid,
+      })),
+    }));
+
+    expect(manifest.entities.map((unit) => unit.playerUid)).toEqual(["synthetic-player-uid", undefined, undefined]);
+  });
+
   it("decodes additive player snapshot events", () => {
     const manifest = decoder.decodeManifest(toBuffer({
       worldName: "Altis",
@@ -362,6 +372,87 @@ describe("JsonDecoder.decodeManifest", () => {
     expect(entity.startFrame).toBe(0);
     expect(entity.endFrame).toBe(1); // startFrame + positions.length - 1
     expect(entity.role).toBe("Rifleman");
+  });
+
+  it("leaves a disconnected unit's empty rows absent and keeps the frame index", () => {
+    const manifest = decoder.decodeManifest(toBuffer({
+      worldName: "Altis",
+      missionName: "Reconnect",
+      endFrame: 5,
+      captureDelay: 1,
+      entities: [{
+        id: 1,
+        type: "unit",
+        name: "Reconnector",
+        side: "WEST",
+        isPlayer: 1,
+        startFrameNum: 2,
+        positions: [
+          [[10, 20], 0, 1, 0, "Reconnector", 1],
+          [],
+          [],
+          [[50, 60], 0, 1, 0, "Reconnector", 1],
+        ],
+      }],
+    }));
+
+    const entity = manifest.entities[0];
+    expect(entity.endFrame).toBe(5);
+    expect(entity.positions).toHaveLength(4);
+    expect(entity.positions?.[0]?.position).toEqual([10, 20]);
+    expect(entity.positions?.[1]).toBeUndefined();
+    expect(entity.positions?.[2]).toBeUndefined();
+    expect(entity.positions?.[3]?.position).toEqual([50, 60]);
+  });
+
+  it("treats [null, null] coordinates as missing without creating replay movement and keeps real origin [0, 0]", async () => {
+    const { PlaybackEngine } = await import("../../../playback/engine");
+    const { MockRenderer } = await import("../../../renderers/mockRenderer");
+    const { buildMovementStats } = await import("../../../pages/recording-playback/movement");
+
+    const manifest = decoder.decodeManifest(toBuffer({
+      worldName: "Altis",
+      missionName: "Missing Coords JSON",
+      endFrame: 2,
+      captureDelay: 1,
+      entities: [
+        {
+          id: 1, type: "unit", name: "Stationary", side: "WEST", isPlayer: 1, startFrameNum: 0,
+          positions: [
+            [[100, 200], 0, 1, 0, "Stationary", 1],
+            [[null, null], 0, 1, 0, "Stationary", 1],
+            [[100, 200], 0, 1, 0, "Stationary", 1],
+          ],
+        },
+        {
+          id: 2, type: "unit", name: "OriginWalker", side: "WEST", isPlayer: 1, startFrameNum: 0,
+          positions: [
+            [[0, 0], 0, 1, 0, "OriginWalker", 1],
+            [[10, 0], 0, 1, 0, "OriginWalker", 0],
+            [[10, 0], 0, 1],
+          ],
+        },
+      ],
+    }));
+
+    const engine = new PlaybackEngine(new MockRenderer());
+    try {
+      engine.loadRecording(manifest);
+      expect(engine.getStateAt(1, 0)?.position).toEqual([100, 200]);
+      expect(engine.getStateAt(1, 1)).toBeNull();
+      expect(engine.getStateAt(1, 2)?.position).toEqual([100, 200]);
+      expect(engine.getStateAt(2, 0)?.position).toEqual([0, 0]);
+      expect(engine.getStateAt(2, 0)?.isPlayer).toBe(true);
+      expect(engine.getStateAt(2, 1)?.isPlayer).toBe(false);
+      expect(engine.getStateAt(2, 2)?.isPlayer).toBeUndefined();
+
+      const movement = await buildMovementStats(engine, { step: 1 });
+      expect(movement).toHaveLength(1);
+      expect(movement[0].unitId).toBe(2);
+      expect(Math.round(movement[0].total)).toBe(10);
+    } finally {
+      engine.dispose();
+    }
   });
 
   it("preserves Z coordinate in unit positions", () => {

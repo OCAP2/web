@@ -1,6 +1,7 @@
 package ingestion
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -252,8 +253,21 @@ func TestChunkFlusher_SeedFrameLateAmendReachesFlushedChunk(t *testing.T) {
 	require.NoError(t, cf.AddSoldierState(2, &pbv2.SoldierState{Id: 1, Bearing: 30}))
 	require.Equal(t, uint32(1), cf.ChunkCount())
 	require.Len(t, frameAt(t, readChunk(t, dir, 0), 0).Soldiers, 1)
+	initialData, err := os.ReadFile(cf.chunkPath(0))
+	require.NoError(t, err)
+	initialDigest := sha256.Sum256(initialData)
+	initialDigests := cf.ChunkSHA256()
+	require.Len(t, initialDigests, 1)
+	assert.Equal(t, initialDigest[:], initialDigests[0])
 
 	require.NoError(t, cf.SeedFrame(0, []*pbv2.SoldierState{{Id: 2, Bearing: 40}}, nil))
+	amendedData, err := os.ReadFile(cf.chunkPath(0))
+	require.NoError(t, err)
+	amendedDigest := sha256.Sum256(amendedData)
+	amendedDigests := cf.ChunkSHA256()
+	require.Len(t, amendedDigests, int(cf.ChunkCount()))
+	assert.Equal(t, amendedDigest[:], amendedDigests[0])
+	assert.NotEqual(t, initialDigests[0], amendedDigests[0], "a late chunk rewrite replaces its digest")
 
 	frame := frameAt(t, readChunk(t, dir, 0), 0)
 	require.Len(t, frame.Soldiers, 2, "the late seed is written back into the flushed chunk")

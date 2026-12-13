@@ -7,11 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/mattn/go-sqlite3"
 )
@@ -44,7 +47,7 @@ const (
 
 // operationColumns is the canonical SELECT column list for the operations table.
 // Every query that feeds into scan() must use this exact list.
-const operationColumns = `id, world_name, mission_name, mission_duration, filename, date, tag, storage_format, conversion_status, schema_version, chunk_count, player_count, kill_count, side_composition, player_kill_count, focus_start, focus_end`
+const operationColumns = `id, world_name, mission_name, mission_duration, filename, date, tag, storage_format, conversion_status, schema_version, chunk_count, player_count, kill_count, side_composition, player_kill_count, focus_start, focus_end, mission_author, COALESCE(stats_revision, 0)`
 
 // SideCounts holds per-side breakdown of units, players, casualties, and kills.
 type SideCounts struct {
@@ -63,34 +66,37 @@ type SideComposition map[string]SideCounts
 const CurrentStatsRevision = 1
 
 type Operation struct {
-	ID               int64   `json:"id"`
-	WorldName        string  `json:"world_name"`
-	MissionName      string  `json:"mission_name"`
-	MissionDuration  float64 `json:"mission_duration"`
-	Filename         string  `json:"filename"`
-	Date             string  `json:"date"`
-	Tag              string  `json:"tag"`
-	StorageFormat    string  `json:"storageFormat"`
-	ConversionStatus string  `json:"conversionStatus"`
-	SchemaVersion    uint32  `json:"schemaVersion"`
-	ChunkCount       int     `json:"chunkCount"`
+	ID               int64           `json:"id"`
+	WorldName        string          `json:"world_name"`
+	MissionName      string          `json:"mission_name"`
+	MissionDuration  float64         `json:"mission_duration"`
+	Filename         string          `json:"filename"`
+	Date             string          `json:"date"`
+	Tag              string          `json:"tag"`
+	StorageFormat    string          `json:"storageFormat"`
+	ConversionStatus string          `json:"conversionStatus"`
+	SchemaVersion    uint32          `json:"schemaVersion"`
+	ChunkCount       int             `json:"chunkCount"`
 	PlayerCount      int             `json:"player_count"`
 	KillCount        int             `json:"kill_count"`
 	SideComposition  SideComposition `json:"side_composition"`
 	PlayerKillCount  int             `json:"player_kill_count"`
 	FocusStart       *int64          `json:"focusStart"`
 	FocusEnd         *int64          `json:"focusEnd"`
+	MissionAuthor    string          `json:"mission_author,omitempty"`
+	StatsRevision    int             `json:"-"`
 }
 
 // Filter selects, orders and pages recordings. Its zero value returns every
 // recording in id order, which is what clients that do not page rely on.
 type Filter struct {
+	Filename  string   `query:"filename" description:"Exact stored recording filename"`
 	Name      string   `query:"name" description:"Mission name contains"`
 	Older     string   `query:"older" description:"Recorded on or before this date (YYYY-MM-DD)"`
 	Newer     string   `query:"newer" description:"Recorded on or after this date (YYYY-MM-DD)"`
 	Tag       string   `query:"tag" description:"Tag contains"`
 	TagExact  string   `query:"tagExact" description:"Tag equals, in the same case"`
-	Query     string   `query:"q" description:"Mission name, world name or world display name contains"`
+	Query     string   `query:"q" description:"Mission name, author, world name or world display name contains"`
 	Worlds    []string `query:"world" description:"Recorded on one of these worlds; repeat or comma-separate"`
 	Player    string   `query:"player" description:"Recordings a player of this in-game name, any case, took part in"`
 	PlayerUID string   `query:"playerUid" description:"Recordings the player with this Steam UID took part in"`
@@ -130,10 +136,15 @@ var operationSorts = map[string]operationSort{
 		value: func(op Operation) any { return op.MissionName },
 	},
 	"duration": {
-		column: "mission_duration", bound: "?",
+		column: finiteDurationSQL, bound: "?",
 		value: func(op Operation) any { return op.MissionDuration },
 	},
 }
+
+// finiteDurationSQL is mission_duration as finiteDuration reads it. A legacy
+// row may hold a negative, infinite or missing duration, which counts as zero,
+// so the sort order and a page cursor's value agree.
+const finiteDurationSQL = `CASE WHEN mission_duration >= 0 AND mission_duration < 9e999 THEN mission_duration ELSE 0 END`
 
 // ErrInvalidCursor is returned for an After that no page produced.
 var ErrInvalidCursor = errors.New("invalid page cursor")
@@ -177,8 +188,48 @@ func decodeCursor(encoded string) (pageCursor, error) {
 var escapeLike = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace
 
 type RepoOperation struct {
-	db      *sql.DB
-	dataDir string
+	db                *sql.DB
+	dataDir           string
+	publicationLocks [64]sync.Mutex
+}
+
+func (r *RepoOperation) publicationStripe(path string) int {
+	hash := fnv.New32a()
+	hash.Write([]byte(path))
+	return int(hash.Sum32() % uint32(len(r.publicationLocks)))
+}
+
+func (r *RepoOperation) holdPublication(filename string) func() {
+	paths := publicationPaths(filename)
+	stripes := []int{r.publicationStripe(paths[0]), r.publicationStripe(paths[1]), r.publicationStripe(paths[2])}
+	// An upload's JSON path can be another recording's native output path.
+	// Acquire each shared stripe once, in the same order for every recording.
+	slices.Sort(stripes)
+	stripes = slices.Compact(stripes)
+	for _, stripe := range stripes {
+		r.publicationLocks[stripe].Lock()
+	}
+	return func() {
+		for _, stripe := range stripes {
+			r.publicationLocks[stripe].Unlock()
+		}
+	}
+}
+
+// WithCurrentRecording runs work while the recording's artifact paths are
+// reserved. Jobs skip replaced rows and paths with a pending upload rollback.
+func (r *RepoOperation) WithCurrentRecording(ctx context.Context, id int64, filename string, work func() error) error {
+	defer r.holdPublication(filename)()
+	var current bool
+	paths := publicationPaths(filename)
+	if err := r.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM operations WHERE id = ?4 AND filename = ?5
+		AND NOT `+overlappingUploadSwap+`)`, paths[0], paths[1], paths[2], id, filename).Scan(&current); err != nil {
+		return err
+	}
+	if !current {
+		return nil
+	}
+	return work()
 }
 
 func NewRepoOperation(pathDB string) (*RepoOperation, error) {
@@ -197,8 +248,8 @@ var repoTestHooks struct {
 }
 
 // NewRepoOperationWithDataDir opens the operation repository and runs migrations,
-// including filesystem migrations that rename mission data files/directories
-// under dataDir. If dataDir is empty, filesystem migrations are skipped.
+// including filesystem migrations and recovery of interrupted uploads under
+// dataDir. If dataDir is empty, only database work runs.
 func NewRepoOperationWithDataDir(pathDB, dataDir string) (*RepoOperation, error) {
 	db, err := sqlOpen(operationsDriver, pathDB)
 	if err != nil {
@@ -213,6 +264,12 @@ func NewRepoOperationWithDataDir(pathDB, dataDir string) (*RepoOperation, error)
 	if err := r.migration(); err != nil {
 		db.Close()
 		return nil, err
+	}
+	if dataDir != "" {
+		if err := r.recoverUploadSwaps(context.Background()); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("recover interrupted uploads: %w", err)
+		}
 	}
 
 	return r, nil
@@ -480,6 +537,99 @@ func (r *RepoOperation) migration() (err error) {
 		}
 	}
 
+	if version < 20 {
+		var stmts []string
+		if !r.hasColumn("operations", "mission_author_key") {
+			stmts = append(stmts, `ALTER TABLE operations ADD COLUMN mission_author_key TEXT NOT NULL DEFAULT ''`)
+		}
+		if !r.hasColumn("operation_players", "medical_samples") {
+			stmts = append(stmts, `ALTER TABLE operation_players ADD COLUMN medical_samples INTEGER NOT NULL DEFAULT 0`)
+		}
+		if !r.hasColumn("operation_players", "incapacitations") {
+			stmts = append(stmts, `ALTER TABLE operation_players ADD COLUMN incapacitations INTEGER NOT NULL DEFAULT 0`)
+		}
+		stmts = append(stmts, `CREATE INDEX IF NOT EXISTS idx_operations_mission_author ON operations(mission_author_key) WHERE mission_author_key != ''`)
+		if err = r.runMigration(20, stmts...); err != nil {
+			return err
+		}
+	}
+
+	if version < 21 {
+		var stmts []string
+		if !r.hasColumn("operations", "mission_author") {
+			stmts = append(stmts, `ALTER TABLE operations ADD COLUMN mission_author TEXT NOT NULL DEFAULT ''`)
+		}
+		if !r.hasColumn("operations", "statistics_json") {
+			stmts = append(stmts, `ALTER TABLE operations ADD COLUMN statistics_json TEXT NOT NULL DEFAULT '{}'`)
+		}
+		if !r.hasColumn("operation_players", "combat_json") {
+			stmts = append(stmts, `ALTER TABLE operation_players ADD COLUMN combat_json TEXT`)
+		}
+		if err = r.runMigration(21, stmts...); err != nil {
+			return err
+		}
+	}
+
+	if version < 22 {
+		// player_index_source records which copy of the recording the player
+		// index was read from (see PlayerIndexSource), so that a fallback copy
+		// does not replace it while the better copy is unavailable. Indexes
+		// stored before have no recorded source.
+		var stmts []string
+		if !r.hasColumn("operations", "player_index_source") {
+			stmts = append(stmts, `ALTER TABLE operations ADD COLUMN player_index_source INTEGER NOT NULL DEFAULT 0`)
+		}
+		if err = r.runMigration(22, stmts...); err != nil {
+			return err
+		}
+	}
+
+	if version < 23 {
+		// player_index_incomplete marks an index to read again because part of
+		// the recording was unavailable, so player_index_revision keeps naming
+		// the rules the stored index was read with. Until now an incomplete
+		// index lowered the revision instead; those indexes are read again as
+		// for any older revision. Zero is complete; playerIndexPartial and
+		// playerIndexKept tell partial figures from whole ones awaiting a read.
+		var stmts []string
+		if !r.hasColumn("operations", "player_index_incomplete") {
+			stmts = append(stmts, `ALTER TABLE operations ADD COLUMN player_index_incomplete INTEGER NOT NULL DEFAULT 0`)
+		}
+		if err = r.runMigration(23, stmts...); err != nil {
+			return err
+		}
+	}
+
+	if version < 24 {
+		if err = r.runMigration(24, `CREATE TABLE IF NOT EXISTS upload_swaps (
+			filename TEXT PRIMARY KEY NOT NULL, stage TEXT NOT NULL
+		)`); err != nil {
+			return err
+		}
+	}
+	if version < 25 {
+		if err = r.runMigration(25, `CREATE TABLE IF NOT EXISTS player_index_artifacts (
+			operation_id INTEGER NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+			path TEXT NOT NULL, disk_path TEXT NOT NULL, disk_length INTEGER NOT NULL,
+			byte_length INTEGER NOT NULL, sha256 BLOB NOT NULL,
+			PRIMARY KEY (operation_id, path)
+		)`); err != nil {
+			return err
+		}
+	}
+	if version < 26 {
+		var stmts []string
+		if !r.hasColumn("operations", "mission_duration_inferred") {
+			stmts = append(stmts, `ALTER TABLE operations ADD COLUMN mission_duration_inferred INTEGER NOT NULL DEFAULT 0`)
+		}
+		if !r.hasColumn("player_index_artifacts", "disk_sha256") {
+			stmts = append(stmts, `ALTER TABLE player_index_artifacts ADD COLUMN disk_sha256 BLOB NOT NULL DEFAULT x''`)
+		}
+		if err = r.runMigration(26, stmts...); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
@@ -741,9 +891,9 @@ func (r *RepoOperation) insertOperation(ctx context.Context, ex execer, operatio
 
 	query := `
 		INSERT INTO operations
-			(world_name, mission_name, mission_duration, filename, date, tag, storage_format, conversion_status, schema_version, chunk_count, player_count, kill_count, side_composition, player_kill_count, focus_start, focus_end)
+			(world_name, mission_name, mission_duration, filename, date, tag, storage_format, conversion_status, schema_version, chunk_count, player_count, kill_count, side_composition, player_kill_count, focus_start, focus_end, stats_revision)
 		VALUES
-			($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+			($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
 	`
 	result, err := ex.ExecContext(
 		ctx,
@@ -764,6 +914,7 @@ func (r *RepoOperation) insertOperation(ctx context.Context, ex execer, operatio
 		operation.PlayerKillCount,
 		operation.FocusStart,
 		operation.FocusEnd,
+		operation.StatsRevision,
 	)
 	if err != nil {
 		return err
@@ -789,6 +940,10 @@ func (r *RepoOperation) Store(ctx context.Context, operation *Operation) error {
 // insert fails, the transaction rolls back and the old row is preserved. On
 // success operation.ID is set to the new row's ID.
 func (r *RepoOperation) StoreReplacingByFilename(ctx context.Context, operation *Operation) error {
+	return r.storeReplacingByFilename(ctx, operation, "")
+}
+
+func (r *RepoOperation) storeReplacingByFilename(ctx context.Context, operation *Operation, uploadStage string) error {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -810,6 +965,11 @@ func (r *RepoOperation) StoreReplacingByFilename(ctx context.Context, operation 
 	}
 	if err := r.insertOperation(ctx, tx, operation); err != nil {
 		return err
+	}
+	if uploadStage != "" {
+		if err := clearUploadSwap(ctx, tx, operation.Filename, uploadStage); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -887,9 +1047,9 @@ func (f Filter) where() (string, []any) {
 	args := []any{f.Name, older, newer, f.Tag}
 
 	if f.Query != "" {
-		match := `instr(ocap_fold(mission_name), ?) > 0 OR instr(ocap_fold(world_name), ?) > 0`
+		match := `instr(ocap_fold(mission_name), ?) > 0 OR instr(ocap_fold(world_name), ?) > 0 OR instr(ocap_fold(mission_author), ?) > 0`
 		q := foldText(f.Query)
-		args = append(args, q, q)
+		args = append(args, q, q, q)
 		if len(f.queryWorlds) > 0 {
 			match += ` OR world_name IN (` + placeholders(len(f.queryWorlds)) + `)`
 			for _, w := range f.queryWorlds {
@@ -903,6 +1063,10 @@ func (f Filter) where() (string, []any) {
 		for _, w := range f.Worlds {
 			args = append(args, strings.ToLower(w))
 		}
+	}
+	if f.Filename != "" {
+		clauses = append(clauses, `filename = ?`)
+		args = append(args, f.Filename)
 	}
 	if f.TagExact != "" {
 		clauses = append(clauses, `tag = ?`)
@@ -950,10 +1114,13 @@ func (*RepoOperation) scan(ctx context.Context, rows *sql.Rows) ([]Operation, er
 			&o.PlayerKillCount,
 			&o.FocusStart,
 			&o.FocusEnd,
+			&o.MissionAuthor,
+			&o.StatsRevision,
 		)
 		if err != nil {
 			return nil, err
 		}
+		o.MissionDuration = finiteDuration(o.MissionDuration)
 		o.SideComposition = unmarshalSideComposition(sideRaw)
 		ops = append(ops, o)
 	}
@@ -973,10 +1140,11 @@ func (r *RepoOperation) GetByID(ctx context.Context, id string) (*Operation, err
 	var sideRaw string
 	err := row.Scan(&op.ID, &op.WorldName, &op.MissionName, &op.MissionDuration,
 		&op.Filename, &op.Date, &op.Tag, &op.StorageFormat, &op.ConversionStatus, &op.SchemaVersion, &op.ChunkCount,
-		&op.PlayerCount, &op.KillCount, &sideRaw, &op.PlayerKillCount, &op.FocusStart, &op.FocusEnd)
+		&op.PlayerCount, &op.KillCount, &sideRaw, &op.PlayerKillCount, &op.FocusStart, &op.FocusEnd, &op.MissionAuthor, &op.StatsRevision)
 	if err != nil {
 		return nil, err
 	}
+	op.MissionDuration = finiteDuration(op.MissionDuration)
 	op.SideComposition = unmarshalSideComposition(sideRaw)
 	return &op, nil
 }
@@ -991,10 +1159,11 @@ func (r *RepoOperation) GetByFilename(ctx context.Context, filename string) (*Op
 	var sideRaw string
 	err := row.Scan(&op.ID, &op.WorldName, &op.MissionName, &op.MissionDuration,
 		&op.Filename, &op.Date, &op.Tag, &op.StorageFormat, &op.ConversionStatus, &op.SchemaVersion, &op.ChunkCount,
-		&op.PlayerCount, &op.KillCount, &sideRaw, &op.PlayerKillCount, &op.FocusStart, &op.FocusEnd)
+		&op.PlayerCount, &op.KillCount, &sideRaw, &op.PlayerKillCount, &op.FocusStart, &op.FocusEnd, &op.MissionAuthor, &op.StatsRevision)
 	if err != nil {
 		return nil, err
 	}
+	op.MissionDuration = finiteDuration(op.MissionDuration)
 	op.SideComposition = unmarshalSideComposition(sideRaw)
 	return &op, nil
 }
@@ -1116,15 +1285,15 @@ func (r *RepoOperation) UpdateSchemaVersion(ctx context.Context, id int64, versi
 // UpdateStreamingMeta updates duration and player count for a live streaming operation.
 func (r *RepoOperation) UpdateStreamingMeta(ctx context.Context, id int64, duration float64, playerCount int) error {
 	_, err := r.db.ExecContext(ctx,
-		`UPDATE operations SET mission_duration = ?, player_count = ? WHERE id = ?`,
-		duration, playerCount, id)
+		`UPDATE operations SET mission_duration = ?, player_count = ? WHERE id = ? AND conversion_status = ?`,
+		duration, playerCount, id, ConversionStatusStreaming)
 	return err
 }
 
 // UpdateMissionDuration updates the mission duration for an operation
 func (r *RepoOperation) UpdateMissionDuration(ctx context.Context, id int64, duration float64) error {
 	_, err := r.db.ExecContext(ctx,
-		`UPDATE operations SET mission_duration = ? WHERE id = ?`, duration, id)
+		`UPDATE operations SET mission_duration = ?, mission_duration_inferred = 0 WHERE id = ?`, duration, id)
 	return err
 }
 
@@ -1137,10 +1306,13 @@ func (r *RepoOperation) UpdateChunkCount(ctx context.Context, id int64, count in
 
 // UpdateOperationStats updates player count, kill count, player kill count and side composition for an operation
 func (r *RepoOperation) UpdateOperationStats(ctx context.Context, id int64, playerCount, killCount, playerKillCount int, sideComposition SideComposition) error {
-	sideJSON := marshalSideComposition(sideComposition)
-	_, err := r.db.ExecContext(ctx,
+	return updateOperationStats(ctx, r.db, id, playerCount, killCount, playerKillCount, sideComposition)
+}
+
+func updateOperationStats(ctx context.Context, db execer, id int64, playerCount, killCount, playerKillCount int, sideComposition SideComposition) error {
+	_, err := db.ExecContext(ctx,
 		`UPDATE operations SET player_count = ?, kill_count = ?, player_kill_count = ?, side_composition = ?, stats_revision = ? WHERE id = ?`,
-		playerCount, killCount, playerKillCount, sideJSON, CurrentStatsRevision, id)
+		playerCount, killCount, playerKillCount, marshalSideComposition(sideComposition), CurrentStatsRevision, id)
 	return err
 }
 
@@ -1174,12 +1346,15 @@ func unmarshalSideComposition(raw string) SideComposition {
 	return sc
 }
 
-// Update writes the streaming-finalize mutable fields for an existing operation.
+// Update writes the mutable metadata for an existing operation.
 // The world name is lowercased, as Store does, so the world filter matches it.
-// Stats columns (player_count, kill_count, side_composition, player_kill_count)
-// are owned by UpdateStreamingMeta / UpdateOperationStats and not touched here.
 func (r *RepoOperation) Update(ctx context.Context, op *Operation) error {
-	_, err := r.db.ExecContext(ctx, `
+	_, err := updateOperation(ctx, r.db, op)
+	return err
+}
+
+func updateOperation(ctx context.Context, db execer, op *Operation) (sql.Result, error) {
+	return db.ExecContext(ctx, `
 		UPDATE operations SET
 			world_name = ?, mission_name = ?, mission_duration = ?, filename = ?,
 			date = ?, tag = ?, storage_format = ?, conversion_status = ?,
@@ -1188,7 +1363,37 @@ func (r *RepoOperation) Update(ctx context.Context, op *Operation) error {
 		strings.ToLower(op.WorldName), op.MissionName, op.MissionDuration, op.Filename,
 		op.Date, op.Tag, op.StorageFormat, op.ConversionStatus,
 		op.SchemaVersion, op.ChunkCount, op.FocusStart, op.FocusEnd, op.ID)
-	return err
+}
+
+// SaveFinalizedStream commits the final counters and status together.
+// Advancing the stats revision distinguishes the final counts from live ones.
+func (r *RepoOperation) SaveFinalizedStream(ctx context.Context, op *Operation, playerCount, killCount, playerKillCount int, sideComposition SideComposition) error {
+	op.PlayerCount = playerCount
+	op.KillCount = killCount
+	op.PlayerKillCount = playerKillCount
+	op.SideComposition = sideComposition
+	op.StatsRevision = CurrentStatsRevision
+
+	if op.ID == 0 {
+		return r.Store(ctx, op)
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	result, err := updateOperation(ctx, tx, op)
+	if err != nil {
+		return err
+	}
+	if rows, _ := result.RowsAffected(); rows == 0 {
+		return ErrNotFound
+	}
+	if err := updateOperationStats(ctx, tx, op.ID, playerCount, killCount, playerKillCount, sideComposition); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SelectStatsBackfill returns completed operations whose derived stats are stale

@@ -17,6 +17,7 @@ import type { CounterState } from "./events/counterEvent";
 import { EntityManager } from "./entityManager";
 import { EventManager } from "./eventManager";
 import { EventSideIndex } from "./eventSides";
+import { chunkStateAt } from "./chunkState";
 import { HitKilledEvent } from "./events/hitKilledEvent";
 import { ConnectEvent } from "./events/connectEvent";
 import { EndMissionEvent } from "./events/endMissionEvent";
@@ -266,6 +267,10 @@ export class PlaybackEngine {
   }
   get captureDelayMs(): Accessor<number> {
     return this._captureDelayMs;
+  }
+  /** Schema version of the loaded manifest (1 for JSON/converted, 2 for native). */
+  manifestVersion(): number {
+    return this.manifest?.version ?? 1;
   }
   /** Bumped whenever a player's snapshots finish loading, so the card re-reads. */
   get playerSnapshotsVersion(): Accessor<number> {
@@ -568,16 +573,13 @@ export class PlaybackEngine {
   getStateAt(entityId: number, frame: number): EntityState | null {
     const entity = this.entityManager.getEntity(entityId);
     if (!entity) return null;
-    if (frame < entity.startFrame || frame > entity.endFrame) return null;
 
     const chunkSize = this.manifest?.chunkSize || 300;
-    const chunk = this.chunkManager?.getChunkForFrame(frame);
-    if (chunk) {
-      const states = chunk.entities.get(entityId);
-      const state = states?.[frame - Math.floor(frame / chunkSize) * chunkSize];
-      if (state) return state;
-    }
-
+    const chunkStart = Math.floor(frame / chunkSize) * chunkSize;
+    const chunk = this.chunkManager?.getChunkForFrame(frame) ?? null;
+    const state = chunkStateAt(chunk, entity, frame, chunkStart, this.manifest?.version ?? 1);
+    if (state) return state;
+    if (frame < entity.startFrame || frame > entity.endFrame) return null;
     return entity.positions?.[entity.getRelativeFrameIndex(frame)] ?? null;
   }
 
@@ -622,6 +624,7 @@ export class PlaybackEngine {
     }
 
     const chunkSize = this.manifest?.chunkSize || 300;
+    const version = this.manifest?.version ?? 1;
     try {
       for (let index = 0; index < count; index++) {
         const firstFrame = index * chunkSize;
@@ -632,12 +635,11 @@ export class PlaybackEngine {
         const lastFrame = Math.min(firstFrame + chunkSize - 1, endFrame);
         visit(firstFrame, lastFrame, (entityId, frame) => {
           const entity = this.entityManager.getEntity(entityId);
-          if (!entity || frame < entity.startFrame || frame > entity.endFrame) return null;
-          return (
-            chunk.entities.get(entityId)?.[frame - firstFrame] ??
-            entity.positions?.[entity.getRelativeFrameIndex(frame)] ??
-            null
-          );
+          if (!entity) return null;
+          const state = chunkStateAt(chunk, entity, frame, firstFrame, version);
+          if (state) return state;
+          if (frame < entity.startFrame || frame > entity.endFrame) return null;
+          return entity.positions?.[entity.getRelativeFrameIndex(frame)] ?? null;
         });
       }
     } finally {
@@ -773,55 +775,46 @@ export class PlaybackEngine {
     }
 
     const chunkSize = this.manifest.chunkSize || 300;
-    const chunkIndex = Math.floor(frame / chunkSize);
-    const frameInChunk = frame - chunkIndex * chunkSize;
+    const chunkStart = Math.floor(frame / chunkSize) * chunkSize;
 
     const chunkData = this.chunkManager?.getChunkForFrame(frame) ?? null;
 
     for (const entity of this.entityManager.getAll()) {
-      // Check entity lifespan
-      if (frame < entity.startFrame || frame > entity.endFrame) {
+      const state = chunkStateAt(chunkData, entity, frame, chunkStart, this.manifest.version);
+      if (state) {
+        let side: Side | null = entity instanceof Unit ? (state.side ?? entity.side) : null;
+        let isPlayer = entity instanceof Unit ? entity.isPlayer : false;
+        if (entity instanceof Vehicle) {
+          entity.setCrew(state.crewIds?.length ? state.crewIds : []);
+          if (state.crewIds?.length) {
+            side = entity.getSideFromCrew((id) => this.entityManager.getEntity(id));
+            isPlayer = state.crewIds.some((id) => {
+              const crew = this.entityManager.getEntity(id);
+              return crew instanceof Unit && crew.isPlayer;
+            });
+          }
+        }
+        const snapshot: EntitySnapshot = {
+          id: entity.id,
+          position: state.position,
+          direction: state.direction,
+          alive: state.alive,
+          side,
+          name: state.name ?? entity.name,
+          iconType: entity.iconType,
+          isPlayer,
+          isInVehicle: state.isInVehicle ?? false,
+        };
+        if (entity instanceof Unit) {
+          const targets = entity.firedOnFrame(frame);
+          if (targets) snapshot.firedTargets = targets;
+        }
+        snapshots.set(entity.id, snapshot);
         continue;
       }
 
-      // Try chunk data first
-      if (chunkData) {
-        const states = chunkData.entities.get(entity.id);
-        if (states && states[frameInChunk]) {
-          const state = states[frameInChunk];
-          let side: import("../data/types").Side | null = entity instanceof Unit ? (state.side ?? entity.side) : null;
-          let isPlayer = entity instanceof Unit ? entity.isPlayer : false;
-          if (entity instanceof Vehicle) {
-            entity.setCrew(state.crewIds?.length ? state.crewIds : []);
-            if (state.crewIds?.length) {
-              side = entity.getSideFromCrew((id) => this.entityManager.getEntity(id));
-              isPlayer = state.crewIds.some((id) => {
-                const crew = this.entityManager.getEntity(id);
-                return crew instanceof Unit && crew.isPlayer;
-              });
-            }
-          }
-          const snapshot: EntitySnapshot = {
-            id: entity.id,
-            position: state.position,
-            direction: state.direction,
-            alive: state.alive,
-            side,
-            name: state.name ?? entity.name,
-            iconType: entity.iconType,
-            isPlayer,
-            isInVehicle: state.isInVehicle ?? false,
-          };
-          if (entity instanceof Unit) {
-            const targets = entity.firedOnFrame(frame);
-            if (targets) snapshot.firedTargets = targets;
-          }
-          snapshots.set(entity.id, snapshot);
-          continue;
-        }
-      }
-
       // Fallback to entity's own positions (if loaded)
+      if (frame < entity.startFrame || frame > entity.endFrame) continue;
       const relativeFrame = entity.getRelativeFrameIndex(frame);
       const snap = entity.getStateAtFrame(relativeFrame);
       if (snap) {

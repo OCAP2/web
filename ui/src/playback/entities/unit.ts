@@ -31,6 +31,7 @@ export class Unit extends Entity {
     positions: EntityState[] | null = null,
     iconType: string = "man",
     framesFired: Array<[number, ArmaCoord]> | null = null,
+    readonly playerUid?: string,
   ) {
     super(id, name, type, startFrame, endFrame, positions, iconType);
     this.side = side;

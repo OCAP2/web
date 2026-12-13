@@ -91,7 +91,6 @@ export async function buildPopulationSamples(
       const frame = sorted[cursor];
       const sample: PopulationSample = { frame, units: 0, players: 0, ai: 0, vehicles: 0 };
       for (const entity of entities) {
-        if (frame < entity.startFrame || frame > entity.endFrame) continue;
         const state = stateAt(entity.id, frame);
         if (!state || state.alive === 0) continue;
         if (entity instanceof Unit) {

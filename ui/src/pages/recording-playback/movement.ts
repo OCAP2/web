@@ -63,16 +63,57 @@ export async function buildMovementStats(
     topSpeed: 0,
   }));
   const previous = new Map<number, { x: number; y: number }>();
+  const nextSample = new Map<number, number>();
+  const sampleNative = (engine.manifestVersion?.() ?? 1) >= 2;
+  const recordSample = (
+    stats: MovementStats,
+    entityId: number,
+    state: { position: readonly number[]; isInVehicle?: boolean },
+  ) => {
+    stats.trackedFrames += 1;
+    if (state.isInVehicle) stats.mountedFrames += 1;
+
+    const position = { x: state.position[0], y: state.position[1] };
+    const prior = previous.get(entityId);
+    if (prior) {
+      const distance = Math.hypot(position.x - prior.x, position.y - prior.y);
+      if (distance <= MAX_STEP_METRES) {
+        if (state.isInVehicle) stats.mounted += distance;
+        else stats.onFoot += distance;
+        stats.topSpeed = Math.max(stats.topSpeed, distance / secondsPerStep);
+      }
+    }
+    previous.set(entityId, position);
+  };
 
   // Keep only totals and the previous sample across chunks. In particular, a
   // sample on either side of a chunk boundary must still count as one step.
   await engine.visitAllFrames((firstFrame, lastFrame, stateAt) => {
+    const chunkLast = Math.min(endFrame, lastFrame);
     for (let i = 0; i < units.length; i++) {
       const entity = units[i];
       const stats = totals[i];
+      if (sampleNative && entity.type === "man") {
+        // Native soldier samples can live outside stale historical manifest
+        // bounds; walk frames directly so gaps break the chain and resumed
+        // stints start a fresh sampling cadence.
+        for (let frame = firstFrame; frame <= chunkLast; frame++) {
+          const state = stateAt(entity.id, frame);
+          if (!state) {
+            previous.delete(entity.id);
+            nextSample.delete(entity.id);
+            continue;
+          }
+          const due = nextSample.get(entity.id);
+          if (due !== undefined && frame < due) continue;
+          nextSample.set(entity.id, frame + step);
+          recordSample(stats, entity.id, state);
+        }
+        continue;
+      }
       const offset = Math.max(0, Math.ceil((firstFrame - entity.startFrame) / step));
       const first = entity.startFrame + offset * step;
-      const last = Math.min(entity.endFrame, endFrame, lastFrame);
+      const last = Math.min(entity.endFrame, chunkLast);
       for (let frame = first; frame <= last; frame += step) {
         const state = stateAt(entity.id, frame);
         if (!state) {
@@ -81,21 +122,7 @@ export async function buildMovementStats(
           previous.delete(entity.id);
           continue;
         }
-
-        stats.trackedFrames += 1;
-        if (state.isInVehicle) stats.mountedFrames += 1;
-
-        const position = { x: state.position[0], y: state.position[1] };
-        const prior = previous.get(entity.id);
-        if (prior) {
-          const distance = Math.hypot(position.x - prior.x, position.y - prior.y);
-          if (distance <= MAX_STEP_METRES) {
-            if (state.isInVehicle) stats.mounted += distance;
-            else stats.onFoot += distance;
-            stats.topSpeed = Math.max(stats.topSpeed, distance / secondsPerStep);
-          }
-        }
-        previous.set(entity.id, position);
+        recordSample(stats, entity.id, state);
       }
     }
   });

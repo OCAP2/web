@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/OCAP2/extension/v5/pkg/core"
@@ -74,7 +75,38 @@ func ExportV2AsV1JSON(ctx context.Context, recordingDir string) (map[string]any,
 		}
 		appendV2Chunk(session, chunk)
 	}
+	repairReconnectedSoldierBounds(session, manifest.Soldiers)
 	return session.ToV1JSON(), nil
+}
+
+// repairReconnectedSoldierBounds handles historical manifests whose bounds
+// describe the later stint while chunks still contain samples from an earlier
+// stint. Preserve the old deletion boundary as a gap, but do not expose it as
+// the entity's terminal end frame.
+func repairReconnectedSoldierBounds(s *Session, defs []*pbv2.SoldierDef) {
+	for _, def := range defs {
+		rec := s.soldiers[uint16(def.Id)]
+		if rec == nil || len(rec.States) == 0 {
+			continue
+		}
+		lastState := core.Frame(0)
+		for _, state := range rec.States {
+			if state.CaptureFrame > lastState {
+				lastState = state.CaptureFrame
+			}
+		}
+		end := core.Frame(def.EndFrame)
+		if lastState <= end {
+			continue
+		}
+		// A later sample proves that this end bound belongs to a prior stint.
+		// Keep the boundary so JSON readers leave the disconnected frames empty.
+		if !slices.Contains(rec.deleteFrames, end) {
+			rec.deleteFrames = append(rec.deleteFrames, end)
+		}
+		rec.deleted = false
+		rec.Soldier.DeleteFrame = 0
+	}
 }
 
 func sessionFromV2Manifest(m *pbv2.Manifest) *Session {
@@ -171,6 +203,13 @@ func appendV2Chunk(s *Session, chunk *pbv2.Chunk) {
 				rec = &soldierRecord{Soldier: core.Soldier{ID: id, JoinFrame: f}}
 				s.soldiers[id] = rec
 			}
+			if f > 0 && state.Position == nil && !state.IsPlayer &&
+				state.Lifestate == 0 && state.Side == "" && state.Name == "" &&
+				state.VehicleId == 0 && !state.InVehicle && state.Bearing == 0 &&
+				state.GroupName == "" && state.Role == "" && state.Scores == nil {
+				rec.deleteFrames = append(rec.deleteFrames, f-1)
+				continue
+			}
 			// The extension reports occupancy through the vehicle id alone and
 			// leaves InVehicle unset, so either field marks a mounted unit, as
 			// in the v2 playback decoder.
@@ -209,7 +248,11 @@ func appendV2Event(s *Session, e *pbv2.Event) {
 		if k.KillerIsVehicle {
 			killer = uint(k.KillerVehicleId)
 		}
-		s.events = append(s.events, eventRecord{eventType: "killed", frame: frame, kill: &core.KillEvent{CaptureFrame: frame, VictimSoldierID: ptrUnlessVehicle(victim, k.VictimIsVehicle), VictimVehicleID: ptrIfVehicle(victim, k.VictimIsVehicle), KillerSoldierID: ptrUnlessVehicle(killer, k.KillerIsVehicle), KillerVehicleID: ptrIfVehicle(killer, k.KillerIsVehicle), WeaponName: k.WeaponName, WeaponMagazine: k.WeaponMagazine, EventText: k.EventText, Distance: k.Distance}})
+		killerSoldierID := ptrUnlessVehicle(killer, k.KillerIsVehicle)
+		if k.HasKillerSoldier != nil && !k.GetHasKillerSoldier() {
+			killerSoldierID = nil
+		}
+		s.events = append(s.events, eventRecord{eventType: "killed", frame: frame, kill: &core.KillEvent{CaptureFrame: frame, VictimSoldierID: ptrUnlessVehicle(victim, k.VictimIsVehicle), VictimVehicleID: ptrIfVehicle(victim, k.VictimIsVehicle), KillerSoldierID: killerSoldierID, KillerVehicleID: ptrIfVehicle(killer, k.KillerIsVehicle), WeaponName: k.WeaponName, WeaponMagazine: k.WeaponMagazine, EventText: k.EventText, Distance: k.Distance}})
 	case *pbv2.Event_Hit:
 		h := ev.Hit
 		victim, source := uint(h.VictimSoldierId), uint(h.ShooterSoldierId)

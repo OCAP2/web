@@ -179,9 +179,9 @@ func runApp(d appDeps) error {
 	handlerOpts = append(handlerOpts, server.WithStaticFS(staticFS))
 
 	interval, err := time.ParseDuration(setting.Conversion.Interval)
-	if err != nil {
-		log.Printf("Invalid conversion interval %q, using default 5m", setting.Conversion.Interval)
-		interval = 5 * time.Minute
+	if err != nil || interval <= 0 {
+		interval = conversion.DefaultConfig().Interval
+		log.Printf("Invalid conversion interval %q, using default %v", setting.Conversion.Interval, interval)
 	}
 
 	// The worker is built either way. Conversion is only one of the things it
@@ -214,7 +214,7 @@ func runApp(d appDeps) error {
 		// No conversion, so nothing else would ever fill in the stats: compute
 		// them on upload, and sweep the recordings already stored without them.
 		handlerOpts = append(handlerOpts, server.WithStatsComputer(worker))
-		go worker.BackfillStats(ctx)
+		go worker.StartStatsBackfill(ctx)
 	}
 
 	// Auto-detect maptool: enable if all required tools are available.

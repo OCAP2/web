@@ -2,22 +2,19 @@ import { createSignal, createMemo, createEffect, Show, For, onMount, onCleanup, 
 import type { JSX } from "solid-js";
 import { useNavigate } from "@solidjs/router";
 import { createVirtualizer } from "@tanstack/solid-virtual";
-import type { PlayerSummary, Recording, RecordingsSummary } from "../../data/types";
-import { ApiClient, type BuildInfo, type RecordingQuery, type RecordingSort } from "../../data/apiClient";
+import type { PlayerSummary, Recording } from "../../data/types";
+import { ApiClient, type RecordingQuery, type RecordingSort } from "../../data/apiClient";
 import { useI18n } from "../../hooks/useLocale";
 import { useCustomize } from "../../hooks/useCustomize";
 import { useAuth } from "../../hooks/useAuth";
 import { useClickOutside } from "../../hooks/useClickOutside";
-import { LOCALES } from "../../i18n/i18n";
-import { LOCALE_LABELS } from "./constants";
-import { GlobeIcon, UsersIcon, CrosshairIcon, ChevronDownIcon, UploadIcon, SearchIcon, TagIcon, MapIcon, XIcon, GitHubIcon, ExternalLinkIcon, HeartIcon, AlertTriangleIcon, BookOpenIcon, ShieldCheckIcon, RefreshCwIcon } from "../../components/Icons";
-import { AuthBadge } from "../../components/AuthBadge";
-import { getMapColor, isRecordingReady, stripRecordingExtension } from "./helpers";
-import { StatPill, TagBadge, SortHeader } from "./components";
+import { UsersIcon, ChevronDownIcon, SearchIcon, TagIcon, MapIcon, XIcon, GitHubIcon, ExternalLinkIcon, HeartIcon, AlertTriangleIcon, RefreshCwIcon } from "../../components/Icons";
+import { useDashboard } from "./DashboardLayout";
+import { getMapColor, isRecordingReady } from "./helpers";
+import { TagBadge, SortHeader } from "./components";
 import { RecordingRow } from "./RecordingRow";
 import { DetailSidebar } from "./DetailSidebar";
-import { EditModal, DeleteConfirm, UploadDialog } from "./dialogs";
-import { basePath } from "../../data/basePath";
+import { EditModal, DeleteConfirm } from "./dialogs";
 import { playerPath } from "../../data/players";
 import styles from "./RecordingSelector.module.css";
 
@@ -34,19 +31,17 @@ const PLAYER_SUGGESTIONS = 5;
 /** Shortest search that also looks for players. */
 const MIN_PLAYER_QUERY = 2;
 
-const EMPTY_SUMMARY: RecordingsSummary = { total: 0, worlds: [], tags: [], maxPlayers: 0, totalKills: 0 };
-
 // ─── Main Component ───
 
 export function RecordingSelector(): JSX.Element {
-  const { t, locale, setLocale } = useI18n();
+  const { t } = useI18n();
   const navigate = useNavigate();
   const api = new ApiClient();
   const customize = useCustomize();
-  const { authenticated, isAdmin, authError, dismissAuthError } = useAuth();
+  const { authenticated, isAdmin } = useAuth();
+  const { summary, buildInfo, uploadRevision, refreshSummary } = useDashboard();
 
   // State
-  const [showUpload, setShowUpload] = createSignal(false);
   const [recordings, setRecordings] = createSignal<Recording[]>([]);
   const [loading, setLoading] = createSignal(false);
   const [search, setSearch] = createSignal("");
@@ -55,12 +50,8 @@ export function RecordingSelector(): JSX.Element {
   const [selectedId, setSelectedId] = createSignal<string | null>(null);
   const [sortBy, setSortBy] = createSignal("date");
   const [sortDir, setSortDir] = createSignal("desc");
-  const [langOpen, setLangOpen] = createSignal(false);
-  const [buildInfo, setBuildInfo] = createSignal<BuildInfo | null>(null);
   const [editingRec, setEditingRec] = createSignal<Recording | null>(null);
   const [deletingRec, setDeletingRec] = createSignal<Recording | null>(null);
-  const [uploading, setUploading] = createSignal(false);
-  const [mapToolEnabled, setMapToolEnabled] = createSignal(false);
   const [worldNames, setWorldNames] = createSignal<Map<string, string>>(new Map());
 
   const worldDisplayName = (systemName: string) => worldNames().get(systemName) ?? systemName;
@@ -73,7 +64,6 @@ export function RecordingSelector(): JSX.Element {
 
   // The list is paged on the server: `recordings` holds the pages loaded so
   // far, `total` the matches across all pages and `summary` every recording.
-  const [summary, setSummary] = createSignal<RecordingsSummary>(EMPTY_SUMMARY);
   const [total, setTotal] = createSignal(0);
   // Where the next page starts: right behind the last recording loaded, so a
   // recording added or deleted meanwhile neither repeats nor skips one.
@@ -90,26 +80,10 @@ export function RecordingSelector(): JSX.Element {
   // dropped and changes nothing, its loading state included.
   let pageGeneration = 0;
 
-  const refreshSummary = async () => {
-    setSummary(await api.getRecordingsSummary().catch(() => EMPTY_SUMMARY));
-  };
-
-  // Refetch the header data whenever the auth state changes (login, logout,
-  // initial getMe resolving). Tracking authenticated() ties the effect to the
-  // signal; the empty initial run still fires on mount.
   createEffect(() => {
     void authenticated();
-    void refreshSummary();
-    void Promise.all([
-      api.getVersion().catch(() => null),
-      api.getWorlds().catch(() => []),
-    ]).then(([info, worlds]) => {
-      if (info) setBuildInfo(info);
-      const lookup = new Map<string, string>();
-      for (const w of worlds) {
-        lookup.set(w.name, w.displayName);
-      }
-      setWorldNames(lookup);
+    void api.getWorlds().catch(() => []).then((worlds) => {
+      setWorldNames(new Map(worlds.map((world) => [world.name, world.displayName])));
     });
   });
 
@@ -169,9 +143,8 @@ export function RecordingSelector(): JSX.Element {
     });
   };
 
-  // Reload from the first page whenever the filters, the order or the auth
-  // state change.
-  createEffect(on([authenticated, query, tagFilter, mapFilter, sortBy, sortDir], () => {
+  // Reload from the first page when the query, auth state or uploads change.
+  createEffect(on([authenticated, query, tagFilter, mapFilter, sortBy, sortDir, uploadRevision], () => {
     void loadFirstPage();
   }));
 
@@ -205,20 +178,17 @@ export function RecordingSelector(): JSX.Element {
     navigate(playerPath(player));
   };
 
-  createEffect(() => {
-    void authenticated();
-    api.getMapToolTools().then(() => setMapToolEnabled(true)).catch(() => setMapToolEnabled(false));
-  });
-
   // Keyboard shortcuts
   const handleKeydown = (e: KeyboardEvent) => {
+    const target = e.target;
+    if (e.key !== "Escape" && target instanceof Element &&
+      target.closest("a, button, input, select, textarea, summary, [contenteditable]:not([contenteditable='false'])")) return;
     if (e.key === "/" && document.activeElement !== searchRef) {
       e.preventDefault();
       searchRef!.focus();
     }
     if (e.key === "Escape") {
       setSelectedId(null);
-      setLangOpen(false);
       setEditingRec(null);
       setDeletingRec(null);
       setSuggestionsOpen(false);
@@ -373,159 +343,9 @@ export function RecordingSelector(): JSX.Element {
     await refreshRecordings();
   };
 
-  const handleUpload = async (data: { file: File; name: string; map: string; tag: string; date: string }) => {
-    setUploading(true);
-    try {
-      const formData = new FormData();
-      formData.append("file", data.file);
-
-      const baseName = stripRecordingExtension(data.file.name);
-      formData.append("filename", baseName);
-      formData.append("worldName", data.map || "unknown");
-      formData.append("missionName", data.name);
-      formData.append("missionDuration", "0");
-      if (data.tag) formData.append("tag", data.tag);
-      if (data.date) formData.append("date", data.date);
-
-      await api.uploadRecording(formData);
-      setShowUpload(false);
-      await refreshRecordings();
-    } finally {
-      setUploading(false);
-    }
-  };
-
   return (
       <div data-testid="recording-selector" class={styles.page}>
-        {/* ── Auth error toast ── */}
-        <Show when={authError()}>
-          {(msg) => <Toast message={msg()} onDismiss={() => dismissAuthError()} />}
-        </Show>
-
-        {/* ── Header ── */}
-        <header class={styles.header}>
-          <div class={styles.headerRow}>
-            <div class={styles.logoArea}>
-              <img src={`${basePath}ocap-logo.png`} height="60" alt="OCAP" />
-              <Show when={customize().websiteLogo}>
-                {(logo) => {
-                  const img = <img src={logo()} height="60" alt="" />;
-                  return customize().websiteURL
-                    ? <a href={customize().websiteURL} target="_blank" rel="noopener noreferrer">{img}</a>
-                    : img;
-                }}
-              </Show>
-              <div>
-                <div class={styles.titleGroup}>
-                  <span class={styles.title}>{customize().headerTitle || "OCAP"}</span>
-                  <Show when={!customize().headerTitle}>
-                    <span class={styles.versionBadge}>v2</span>
-                  </Show>
-                </div>
-                <div class={styles.subtitle}>
-                  {customize().headerSubtitle || <>Operation Capture and Playback &middot; {summary().total} {t("recordings")}</>}
-                </div>
-              </div>
-            </div>
-
-            {/* Right side: stats + language */}
-            <div class={styles.statsArea}>
-              <div class={styles.statPills}>
-                <StatPill icon={<GlobeIcon />} value={uniqueMaps().length} label={t("maps_label")} />
-                <Show when={hasPlayerData()}>
-                  <StatPill icon={<UsersIcon />} value={maxPlayers()} label={t("max_players")} />
-                </Show>
-                <Show when={hasKillData()}>
-                  <StatPill icon={<CrosshairIcon />} value={totalKills()} label={t("total_kills")} />
-                </Show>
-              </div>
-
-              <div class={styles.divider} />
-
-              {/* Language Selector */}
-              <div class={styles.langSelector}>
-                <button class={styles.langButton} onClick={() => setLangOpen(!langOpen())}>
-                  <span class={styles.langFlag}>{LOCALE_LABELS[locale()]?.flag}</span>
-                  <span class={styles.langLabel}>{LOCALE_LABELS[locale()]?.label}</span>
-                  <span class={`${styles.langChevron} ${langOpen() ? styles.langChevronOpen : ""}`}>
-                    <ChevronDownIcon />
-                  </span>
-                </button>
-                <Show when={langOpen()}>
-                  <div class={styles.langOverlay} onClick={() => setLangOpen(false)} />
-                  <div class={styles.langDropdown}>
-                    <div class={styles.langDropdownTitle}>{t("language_label")}</div>
-                    <For each={LOCALES}>
-                      {(loc) => (
-                        <button
-                          class={`${styles.langOption} ${locale() === loc ? styles.langOptionActive : ""}`}
-                          onClick={() => { setLocale(loc); setLangOpen(false); }}
-                        >
-                          <span class={styles.langOptionFlag}>{LOCALE_LABELS[loc]?.flag}</span>
-                          <span class={`${styles.langOptionLabel} ${locale() === loc ? styles.langOptionLabelActive : ""}`}>
-                            {LOCALE_LABELS[loc]?.label}
-                          </span>
-                          <Show when={locale() === loc}>
-                            <span class={styles.langOptionCheck}>{"\u2713"}</span>
-                          </Show>
-                        </button>
-                      )}
-                    </For>
-                  </div>
-                </Show>
-              </div>
-
-              <div class={styles.divider} />
-
-              <div class={styles.adminArea}>
-                <AuthBadge />
-                <button
-                  class={styles.adminIconButton}
-                  data-testid="players-button"
-                  onClick={() => navigate("/players")}
-                  title={t("players_button")}
-                >
-                  <UsersIcon />
-                </button>
-                <Show when={isAdmin()}>
-                  <button
-                    class={styles.adminIconButton}
-                    onClick={() => navigate("/admin")}
-                    title={t("admin_icon_button_tooltip")}
-                  >
-                    <ShieldCheckIcon />
-                  </button>
-                  <a
-                    class={styles.adminIconButton}
-                    href={`${basePath}swagger/`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    title={t("api_docs")}
-                  >
-                    <BookOpenIcon />
-                  </a>
-                  <Show when={mapToolEnabled()}>
-                    <button
-                      class={styles.adminIconButton}
-                      onClick={() => navigate("/map-manager")}
-                      title={t("map_manager")}
-                    >
-                      <GlobeIcon />
-                    </button>
-                  </Show>
-                  <button
-                    class={`${styles.adminIconButton} ${showUpload() ? styles.adminIconButtonActive : ""}`}
-                    onClick={() => setShowUpload(u => !u)}
-                    title={t("upload_recording")}
-                  >
-                    <UploadIcon />
-                  </button>
-                </Show>
-              </div>
-            </div>
-          </div>
-
-          {/* ── Filter bar ── */}
+        <div class={styles.filters}>
           <div class={styles.filterBar}>
             {/* Search */}
             <div class={styles.searchWrap}>
@@ -607,18 +427,7 @@ export function RecordingSelector(): JSX.Element {
               </button>
             </Show>
           </div>
-        </header>
-
-        {/* ── Upload Dialog (modal) ── */}
-        <Show when={showUpload() && isAdmin()}>
-          <UploadDialog
-            maps={uniqueMaps()}
-            tags={uniqueTags()}
-            onUpload={handleUpload}
-            onCancel={() => setShowUpload(false)}
-            uploading={uploading()}
-          />
-        </Show>
+        </div>
 
         {/* ── Main Content ── */}
         <div class={styles.mainContent}>
@@ -944,27 +753,5 @@ function MapFilterDropdown(props: MapFilterDropdownProps): JSX.Element {
         </div>
         </Show>
       </div>
-  );
-}
-
-// ─── Toast notification ───
-
-function Toast(props: { message: string; onDismiss: () => void }): JSX.Element {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-
-  onMount(() => {
-    timer = setTimeout(() => props.onDismiss(), 5000);
-  });
-
-  onCleanup(() => clearTimeout(timer));
-
-  return (
-    <div class={styles.toast} data-testid="auth-toast">
-      <AlertTriangleIcon />
-      <span>{props.message}</span>
-      <button class={styles.toastClose} onClick={() => props.onDismiss()} data-testid="auth-toast-dismiss">
-        <XIcon />
-      </button>
-    </div>
   );
 }

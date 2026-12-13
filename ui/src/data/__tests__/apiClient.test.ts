@@ -663,6 +663,18 @@ describe("ApiClient", () => {
       client.getSteamLoginUrl();
       expect(sessionStorage.getItem("ocap_return_to")).toBeNull();
     });
+
+    it("keeps a protected prefixed destination when sign-in starts at the prefixed root", () => {
+      sessionStorage.setItem("ocap_return_to", "/archive/op/1/weapons");
+      new ApiClient("/archive/").getSteamLoginUrl("/archive/");
+      expect(sessionStorage.getItem("ocap_return_to")).toBe("/archive/op/1/weapons");
+    });
+
+    it("keeps the queued destination when the prefixed root has no trailing slash", () => {
+      sessionStorage.setItem("ocap_return_to", "/archive/op/1/weapons");
+      new ApiClient("/archive/").getSteamLoginUrl("/archive");
+      expect(sessionStorage.getItem("ocap_return_to")).toBe("/archive/op/1/weapons");
+    });
   });
 
   // ─── popReturnTo ───
@@ -755,6 +767,19 @@ describe("ApiClient", () => {
         headers: { Authorization: "Bearer my-jwt" },
       });
       expect(getAuthToken()).toBeNull();
+    });
+
+    it("clears the token before the request settles", async () => {
+      setAuthToken("my-jwt");
+      vi.stubGlobal("fetch", vi.fn().mockReturnValue(new Promise(() => {})));
+
+      void new ApiClient("/aar/").logout();
+
+      expect(getAuthToken()).toBeNull();
+      expect(fetch).toHaveBeenCalledWith("/aar/api/v1/auth/logout", {
+        method: "POST",
+        headers: { Authorization: "Bearer my-jwt" },
+      });
     });
   });
 
@@ -1405,7 +1430,8 @@ describe("ApiClient", () => {
           ...window.location,
           pathname: "/recording/7/mission",
           search: "?t=100",
-          get href() { return "http://localhost/recording/7/mission?t=100"; },
+          hash: "#mission-weapons-title",
+          get href() { return "http://localhost/recording/7/mission?t=100#mission-weapons-title"; },
           set href(v: string) { hrefSetter(v); },
         },
         writable: true,
@@ -1415,7 +1441,7 @@ describe("ApiClient", () => {
       const client = new ApiClient("/aar/");
       await expect(client.getRecordingData("test")).rejects.toMatchObject({ status: 401 });
 
-      expect(sessionStorage.getItem("ocap_return_to")).toBe("/recording/7/mission?t=100");
+      expect(sessionStorage.getItem("ocap_return_to")).toBe("/recording/7/mission?t=100#mission-weapons-title");
       expect(hrefSetter).toHaveBeenCalledWith("/");
     });
 
@@ -1441,6 +1467,75 @@ describe("ApiClient", () => {
 
       expect(hrefSetter).not.toHaveBeenCalled();
       expect(sessionStorage.getItem("ocap_return_to")).toBeNull();
+    });
+
+    function setLocation(pathname: string, search: string, hrefSetter: (v: string) => void): void {
+      Object.defineProperty(window, "location", {
+        value: {
+          ...window.location,
+          pathname,
+          search,
+          hash: "",
+          get href() { return `http://localhost${pathname}${search}`; },
+          set href(v: string) { hrefSetter(v); },
+        },
+        writable: true,
+        configurable: true,
+      });
+    }
+
+    function deferredUnauthorized(): () => void {
+      let respond!: () => void;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(() => new Promise((resolve) => {
+          respond = () => resolve({
+            ok: false,
+            status: 401,
+            statusText: "Unauthorized",
+            text: () => Promise.resolve(""),
+            arrayBuffer: () => Promise.reject(new Error("should not read body")),
+          });
+        })),
+      );
+      return () => respond();
+    }
+
+    it.each([
+      ["fetchJson", (client: ApiClient) => client.getRecordings()],
+      ["fetchBuffer", (client: ApiClient) => client.getRecordingData("test")],
+    ])("ignores a delayed 401 from before a password sign-in (%s)", async (_, load) => {
+      sessionStorage.removeItem("ocap_return_to");
+      const hrefSetter = vi.fn();
+      setLocation("/ocap/", "", hrefSetter);
+      const respond = deferredUnauthorized();
+
+      // The sign-in page starts an unauthenticated request...
+      const pending = load(new ApiClient("/ocap/"));
+      // ...then password sign-in succeeds and restores the bookmark.
+      setAuthToken("fresh-jwt");
+      setLocation("/ocap/statistics", "?mission=7", hrefSetter);
+      respond();
+
+      await expect(pending).rejects.toMatchObject({ status: 401 });
+      expect(hrefSetter).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem("ocap_return_to")).toBeNull();
+      expect(getAuthToken()).toBe("fresh-jwt");
+    });
+
+    it("redirects a delayed 401 when the session it was sent with expired", async () => {
+      sessionStorage.removeItem("ocap_return_to");
+      setAuthToken("expired-jwt");
+      const hrefSetter = vi.fn();
+      setLocation("/ocap/statistics", "?mission=7", hrefSetter);
+      const respond = deferredUnauthorized();
+
+      const pending = new ApiClient("/ocap/").getRecordings();
+      respond();
+
+      await expect(pending).rejects.toMatchObject({ status: 401 });
+      expect(sessionStorage.getItem("ocap_return_to")).toBe("/ocap/statistics?mission=7");
+      expect(hrefSetter).toHaveBeenCalledWith("/");
     });
   });
 
@@ -1648,6 +1743,57 @@ describe("ApiClient", () => {
 
 describe("additional API responses", () => {
   afterEach(() => vi.unstubAllGlobals());
+
+  it("encodes leaderboard filters and paging under the configured prefix", async () => {
+    mockFetchJson({ players: [], total: 0 });
+    const client = new ApiClient("/aar/");
+    expect(await client.getPlayerLeaderboard({
+      query: "Player One", tags: ["Sci-fi", "World War II"], sort: "accuracy", dir: "desc", limit: 50, offset: 0,
+    })).toEqual({ players: [], total: 0 });
+    expect(fetch).toHaveBeenCalledWith(
+      "/aar/api/v1/players/leaderboard?q=Player+One&tag=Sci-fi&tag=World+War+II&sort=accuracy&dir=desc&limit=50&offset=0",
+      expect.anything(),
+    );
+    await client.getPlayerLeaderboard({});
+    expect(fetch).toHaveBeenCalledWith("/aar/api/v1/players/leaderboard?", expect.anything());
+  });
+
+  it("loads player index totals and supplies defaults for missing counts", async () => {
+    mockFetchJson({ players: 12, recordings: 4, participations: 39, kills: 18 });
+    expect(await new ApiClient("/aar/").getPlayersSummary()).toEqual({ players: 12, recordings: 4, participations: 39, kills: 18, deaths: 0 });
+    expect(fetch).toHaveBeenCalledWith("/aar/api/v1/players/summary", expect.anything());
+  });
+
+  it("requests archive statistics under the configured prefix", async () => {
+    mockFetchJson({ recordings: 2, combatRecordings: 1, shotRecordings: 0 });
+    expect(await new ApiClient("/aar/").getArchiveStatistics()).toMatchObject({
+      recordings: 2,
+      combatRecordings: 1,
+      shotRecordings: 0,
+    });
+    expect(fetch).toHaveBeenCalledWith("/aar/api/v1/statistics", expect.anything());
+  });
+
+  it("normalizes mission statistics IDs for replay and player links", async () => {
+    mockFetchJson({ operationId: 7, players: [{ operationId: 7, name: "Synthetic", combat: { shots: 0, hits: 1 } }], weapons: [], assets: [] });
+    const report = await new ApiClient("/aar/").getMissionStatistics("7");
+    expect(report.operationId).toBe("7");
+    expect(report.players[0]).toMatchObject({ operationId: "7", combat: { shots: 0 } });
+    expect(fetch).toHaveBeenCalledWith("/aar/api/v1/operations/7/statistics", expect.anything());
+  });
+
+  it("normalizes player recording IDs and optional authored mission IDs", async () => {
+    mockFetchJson({
+      name: "Nosey", aliases: [], missions: 1, kills: 1, vehicleKills: 0, teamKills: 0, deaths: 0,
+      firstPlayed: "2024-01-01", lastPlayed: "2024-01-01", sides: {},
+      recordings: [{ operationId: 7, missionName: "Op Thunder", worldName: "altis", date: "2024-01-01", tag: "", filename: "op_thunder", missionDuration: 600, name: "Nosey", side: "WEST", role: "Rifleman", group: "Alpha", kills: 1, vehicleKills: 0, teamKills: 0, deaths: 0, medical: { samples: 8, incapacitations: 1 } }],
+      authoredRecordings: [{ operationId: 8, missionName: "Op Zeus", worldName: "stratis", date: "2024-01-01", tag: "", filename: "op_zeus", missionDuration: 900, playerCount: 12 }],
+    });
+    const profile = await new ApiClient().getPlayerProfile({ name: "Nosey" });
+    expect(profile.recordings[0].operationId).toBe("7");
+    expect(profile.recordings[0].medical).toEqual({ samples: 8, incapacitations: 1 });
+    expect(profile.authoredRecordings?.[0].operationId).toBe("8");
+  });
 
   it("loads recording snapshot sidecars as binary data", async () => {
     const data = new Uint8Array([1, 2, 3]).buffer;

@@ -84,6 +84,23 @@ func TestProtobufEngineGetManifestInvalidData(t *testing.T) {
 	assert.Contains(t, err.Error(), "unmarshal manifest")
 }
 
+// TestProtobufEngineGetManifestUnversioned rejects a manifest that declares
+// no version, such as an empty file or one holding only other fields, rather
+// than reading it as an empty recording.
+func TestProtobufEngineGetManifestUnversioned(t *testing.T) {
+	unversioned, err := proto.Marshal(&pbv1.Manifest{WorldName: "altis"})
+	require.NoError(t, err)
+	for name, data := range map[string][]byte{"empty": nil, "no version": unversioned} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, os.MkdirAll(filepath.Join(dir, "test_mission"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "test_mission", "manifest.pb"), data, 0o644))
+			_, err := NewProtobufEngine(dir).GetManifest(t.Context(), "test_mission")
+			require.ErrorIs(t, err, ErrManifestUnversioned)
+		})
+	}
+}
+
 func TestProtobufEngineConvert(t *testing.T) {
 	dir := t.TempDir()
 	engine := NewProtobufEngine(dir)
@@ -158,6 +175,7 @@ func TestProtobufEngineFullEntityDef(t *testing.T) {
 				EndFrame:     450,
 				IsPlayer:     true,
 				VehicleClass: "",
+				FramesFired:  []*pbv1.FiredFrame{{FrameNum: 12, PosX: 20, PosY: 30, PosZ: 5}},
 			},
 		},
 	}
@@ -183,5 +201,7 @@ func TestProtobufEngineFullEntityDef(t *testing.T) {
 	assert.Equal(t, uint32(450), ent.EndFrame)
 	assert.True(t, ent.IsPlayer)
 	assert.Empty(t, ent.VehicleClass)
+	assert.True(t, ent.HasFramesFired)
+	require.Len(t, ent.FramesFired, 1)
+	assert.Equal(t, uint32(12), ent.FramesFired[0].FrameNum)
 }
-

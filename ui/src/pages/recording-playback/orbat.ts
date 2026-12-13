@@ -86,7 +86,6 @@ export function buildOrbat(
 
   for (const entity of engine.entityManager.getAll()) {
     if (!(entity instanceof Unit)) continue;
-    if (frame < entity.startFrame || frame > entity.endFrame) continue;
 
     const state = engine.getStateAt(entity.id, frame);
     if (!state) continue;
