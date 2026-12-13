@@ -7,6 +7,7 @@ import { AuthProvider } from "../../../hooks/useAuth";
 import { getAuthToken, setAuthToken } from "../../../data/apiClient";
 import { RecordingSelector } from "..";
 import { DashboardLayout } from "../DashboardLayout";
+import { PlayersPage } from "../../players";
 import { StatisticsPage } from "../../statistics";
 import { SEARCH_DEBOUNCE_MS } from "../RecordingSelector";
 import type { PlayerSummary, Recording } from "../../../data/types";
@@ -1948,6 +1949,147 @@ describe("DashboardLayout (sign-out)", () => {
     expect(screen.queryByTestId("mission-statistics")).toBeNull();
     expect(screen.queryByRole("link", { name: "Open replay" })).toBeNull();
     expect(missionRequests).toBe(2);
+  });
+
+  it("refreshes the open player profile and leaderboard after a header upload retires recording 7", async () => {
+    setAuthToken("valid-token");
+    let replaced = false;
+    let profileRequests = 0;
+    let leaderboardRequests = 0;
+    let profileRefreshesAfterUpload = 0;
+    let leaderboardRefreshesAfterUpload = 0;
+    const mockPlayersServer = () => vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname === "/api/v1/auth/config") return Promise.resolve(jsonResponse({ mode: "public" }));
+      if (url.pathname === "/api/v1/auth/me") return Promise.resolve(jsonResponse({ authenticated: true, role: "admin" }));
+      if (url.pathname === "/api/v1/customize") return Promise.resolve(jsonResponse({}));
+      if (url.pathname === "/api/v1/operations/add" && init?.method === "POST") {
+        replaced = true;
+        return Promise.resolve(jsonResponse({ id: 8 }));
+      }
+      if (url.pathname === "/api/v1/players/summary") {
+        return Promise.resolve(jsonResponse({
+          players: replaced ? 0 : 1,
+          recordings: replaced ? 0 : 1,
+          participations: replaced ? 0 : 1,
+          kills: replaced ? 0 : 3,
+          deaths: replaced ? 0 : 1,
+        }));
+      }
+      if (url.pathname === "/api/v1/players") {
+        return Promise.resolve(jsonResponse(replaced ? [] : [
+          { name: "Nosey", missions: 1, kills: 3, deaths: 1, lastPlayed: "2026-01-01", teamKills: 0, vehicleKills: 0 },
+        ]));
+      }
+      if (url.pathname === "/api/v1/players/leaderboard") {
+        leaderboardRequests++;
+        if (replaced) leaderboardRefreshesAfterUpload++;
+        return Promise.resolve(jsonResponse({
+          players: replaced ? [] : [
+            { name: "Nosey", missions: 1, kills: 3, deaths: 1, lastPlayed: "2026-01-01", teamKills: 0, vehicleKills: 0 },
+          ],
+          total: replaced ? 0 : 1,
+          recordings: 1,
+          indexedRecordings: replaced ? 0 : 1,
+        }));
+      }
+      if (url.pathname === "/api/v1/players/profile") {
+        profileRequests++;
+        if (replaced) {
+          profileRefreshesAfterUpload++;
+          return Promise.resolve({
+            ok: false, status: 404, statusText: "Not Found", text: () => Promise.resolve(""),
+          } as unknown as Response);
+        }
+        return Promise.resolve(jsonResponse({
+          name: "Nosey",
+          aliases: [],
+          missions: 1,
+          kills: 3,
+          deaths: 1,
+          teamKills: 0,
+          vehicleKills: 0,
+          firstPlayed: "2026-01-01",
+          lastPlayed: "2026-01-01",
+          sides: { WEST: 1 },
+          recordings: [{
+            operationId: "7",
+            missionName: "Old recording",
+            worldName: "altis",
+            filename: "old_recording",
+            date: "2026-01-01",
+            tag: "",
+            missionDuration: 120,
+            name: "Nosey",
+            side: "WEST",
+            role: "Rifleman",
+            group: "Alpha",
+            kills: 3,
+            deaths: 1,
+            teamKills: 0,
+            vehicleKills: 0,
+          }],
+          authoredRecordings: [],
+        }));
+      }
+      if (url.pathname === "/api/v1/operations/summary") return Promise.resolve(jsonResponse(summaryOf([])));
+      if (url.pathname === "/api/v1/worlds") return Promise.resolve(jsonResponse([]));
+      if (url.pathname === "/api/v1/maptool/tools") return Promise.resolve(jsonResponse([]));
+      if (url.pathname === "/api/version") return Promise.resolve(jsonResponse({}));
+      return Promise.resolve(jsonResponse([]));
+    });
+
+    // 1. Open player profile: retiring recording 7 drops the old activity link and sidebar entry.
+    mockPlayersServer();
+    window.history.replaceState(null, "", "/players?name=Nosey");
+    const uploadViaHeader = async () => {
+      fireEvent.click(await screen.findByTitle("Upload Recording"));
+      const fileInput = await screen.findByTestId("upload-file-input") as HTMLInputElement;
+      const file = new File(["replacement"], "old_recording.json.gz", { type: "application/gzip" });
+      Object.defineProperty(fileInput, "files", { value: [file], writable: false });
+      fireEvent.change(fileInput);
+      fireEvent.click(await screen.findByTestId("upload-submit"));
+    };
+
+    const renderPlayers = () => render(() => (
+      <Router root={(p) => <I18nProvider locale="en"><CustomizeProvider><AuthProvider>{p.children}</AuthProvider></CustomizeProvider></I18nProvider>}>
+        <Route path="/" component={DashboardLayout}>
+          <Route path="/players" component={PlayersPage} />
+        </Route>
+      </Router>
+    ));
+
+    renderPlayers();
+    const card = await screen.findByTestId("player-profile");
+    const link = within(card).getByRole("link", { name: "Old recording" });
+    expect(link.getAttribute("href")).toBe("/recording/7/old_recording");
+    expect(screen.getByTestId("player-Nosey")).toBeDefined();
+
+    expect(profileRequests).toBe(1);
+    expect(leaderboardRequests).toBeGreaterThanOrEqual(1);
+
+    await uploadViaHeader();
+    await vi.waitFor(() => expect(profileRefreshesAfterUpload).toBe(1));
+    await vi.waitFor(() => expect(leaderboardRefreshesAfterUpload).toBe(1));
+    await screen.findByTestId("player-missing");
+    expect(screen.queryByTestId("player-recording-7")).toBeNull();
+    expect(screen.queryByRole("link", { name: "Old recording" })).toBeNull();
+    expect(screen.queryByTestId("player-Nosey")).toBeNull();
+
+    // 2. Open leaderboard: retiring recording 7 clears stale leaderboard rows even before re-indexing.
+    cleanup();
+    vi.restoreAllMocks();
+    replaced = false;
+    leaderboardRequests = 0;
+    leaderboardRefreshesAfterUpload = 0;
+    mockPlayersServer();
+    window.history.replaceState(null, "", "/players");
+
+    renderPlayers();
+    await screen.findByTestId("leaderboard-player-Nosey");
+    await uploadViaHeader();
+    await vi.waitFor(() => expect(leaderboardRefreshesAfterUpload).toBe(1));
+    await vi.waitFor(() => expect(screen.queryByTestId("leaderboard-player-Nosey")).toBeNull());
   });
 
   it("reloads statistics after password sign-in while an anonymous request is pending", async () => {

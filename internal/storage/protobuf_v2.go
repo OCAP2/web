@@ -2,6 +2,7 @@ package storage
 
 import (
 	"cmp"
+	"crypto/sha256"
 	"encoding/json"
 	"math"
 	"strings"
@@ -31,7 +32,8 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 		}
 	}
 	canonical, _ := proto.MarshalOptions{Deterministic: true}.Marshal(&p) // the decoded message is already valid
-	m.indexManifestBytes, m.manifestDiskLength = canonical, len(data)
+	diskSum := sha256.Sum256(data)
+	m.indexManifestBytes, m.manifestDiskLength, m.manifestDiskSHA256 = canonical, len(data), diskSum[:]
 	soldierIDs := make(map[uint32]struct{}, len(p.Soldiers))
 	fireLines := make(map[nativeFireLine]int)
 	projectileHits := collectProjectileHits(p.Events)

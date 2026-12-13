@@ -920,7 +920,7 @@ func TestPlayerIndexArtifactDatabaseErrorsKeepStoredIndex(t *testing.T) {
 	id := storePlayerOp(t, repo, "op", "Op", "altis", "2026-01-01")
 	players := []OperationPlayer{{Name: "Pat"}}
 	options := PlayerIndexOptions{Source: PlayerIndexSourceNative, ArtifactSignatures: []storage.PlayerIndexArtifact{{
-		Path: "manifest.pb", DiskPath: "manifest.pb", DiskLength: 4, ByteLength: 4, SHA256: make([]byte, 32),
+		Path: "manifest.pb", DiskPath: "manifest.pb", DiskLength: 4, DiskSHA256: make([]byte, 32), ByteLength: 4, SHA256: make([]byte, 32),
 	}}}
 	require.NoError(t, repo.ReplaceOperationPlayers(ctx, id, "", options, IndexedMissionStatistics{}, players))
 	mustExec(t, repo.db, `CREATE TRIGGER reject_artifact BEFORE INSERT ON player_index_artifacts
@@ -1617,7 +1617,7 @@ func TestSelectFiltersSortsAndPages(t *testing.T) {
 }
 
 func TestMigrationsSinceV17(t *testing.T) {
-	for _, version := range []string{"17", "18", "19", "20", "21", "22", "23", "24", "25"} {
+	for _, version := range []string{"17", "18", "19", "20", "21", "22", "23", "24", "25", "26"} {
 		t.Run(version, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "operations.db")
 			repo, err := NewRepoOperation(path)
@@ -1635,14 +1635,16 @@ func TestMigrationsSinceV17(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, repo.Close()) })
 			var latest int
 			require.NoError(t, repo.db.QueryRow(`SELECT MAX(db) FROM version`).Scan(&latest))
-			assert.Equal(t, 25, latest)
+			assert.Equal(t, 26, latest)
 			assert.True(t, repo.hasColumn("operations", "player_index_revision"))
 			assert.True(t, repo.hasColumn("operations", "player_index_incomplete"))
 			assert.True(t, repo.hasColumn("operations", "player_index_source"))
 			assert.True(t, repo.hasColumn("operations", "chat_redaction_revision"))
 			assert.True(t, repo.hasColumn("operations", "mission_author_key"))
+			assert.True(t, repo.hasColumn("operations", "mission_duration_inferred"))
 			assert.True(t, repo.hasColumn("operation_players", "medical_samples"))
 			assert.True(t, repo.hasColumn("operation_players", "combat_json"))
+			assert.True(t, repo.hasColumn("player_index_artifacts", "disk_sha256"))
 		})
 	}
 }

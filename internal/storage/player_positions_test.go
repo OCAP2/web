@@ -983,8 +983,11 @@ func TestReadPlayerPositionSamplesExcludesAIMovementAndSplitsControlStints(t *te
 		manifest := &pbv2.Manifest{
 			Version: 2, FrameCount: 31, ChunkSize: 31, ChunkCount: 1, CaptureDelayMs: 1000,
 			Soldiers: []*pbv2.SoldierDef{
-				{Id: 1, Name: "Reconnector", IsPlayer: true, StartFrame: 0, EndFrame: 5},
-				{Id: 2, Name: "LateStart", IsPlayer: true, StartFrame: 2, EndFrame: 3},
+				{Id: 1, Name: "Reconnector", IsPlayer: true, StartFrame: 20, EndFrame: 5},
+				{Id: 2, Name: "AITarget", IsPlayer: false, StartFrame: 0, EndFrame: 3},
+			},
+			Events: []*pbv2.Event{
+				{FrameNum: 2, Event: &pbv2.Event_Hit{Hit: &pbv2.HitEvent{ShooterSoldierId: 1, VictimSoldierId: 2}}},
 			},
 		}
 		recordingDir := filepath.Join(dir, "stored_reconnect")
@@ -994,16 +997,16 @@ func TestReadPlayerPositionSamplesExcludesAIMovementAndSplitsControlStints(t *te
 		require.NoError(t, os.WriteFile(filepath.Join(recordingDir, "manifest.pb"), mData, 0o600))
 		var frames []*pbv2.Frame
 		for f := uint32(0); f <= 5; f++ {
-			soldiers := []*pbv2.SoldierState{{Id: 1, IsPlayer: true, Lifestate: 1, Position: &pbv2.Position3D{X: float32(f * 10)}}}
+			soldiers := []*pbv2.SoldierState{{Id: 1, IsPlayer: true, Lifestate: 1, Side: "EAST", Position: &pbv2.Position3D{X: float32(f * 10)}}}
 			if f == 0 {
-				soldiers = append(soldiers, &pbv2.SoldierState{Id: 2, IsPlayer: true, Lifestate: 1, Position: &pbv2.Position3D{X: 10}})
+				soldiers = append(soldiers, &pbv2.SoldierState{Id: 2, IsPlayer: false, Lifestate: 1, Side: "WEST", Position: &pbv2.Position3D{X: 10}})
 			}
 			frames = append(frames, &pbv2.Frame{FrameNum: f, Soldiers: soldiers})
 		}
 		for f := uint32(20); f <= 30; f++ {
 			frames = append(frames, &pbv2.Frame{
 				FrameNum: f,
-				Soldiers: []*pbv2.SoldierState{{Id: 1, IsPlayer: true, Lifestate: 1, Position: &pbv2.Position3D{X: float32(50 + (f-20)*10)}}},
+				Soldiers: []*pbv2.SoldierState{{Id: 1, IsPlayer: true, Lifestate: 1, Side: "EAST", Position: &pbv2.Position3D{X: float32(50 + (f-20)*10)}}},
 			})
 		}
 		cData, err := proto.Marshal(&pbv2.Chunk{Index: 0, StartFrame: 0, FrameCount: 31, Frames: frames})
@@ -1013,16 +1016,15 @@ func TestReadPlayerPositionSamplesExcludesAIMovementAndSplitsControlStints(t *te
 		engine := NewProtobufEngine(dir)
 		storageManifest, err := engine.GetManifest(t.Context(), "stored_reconnect")
 		require.NoError(t, err)
-		stats, err := engine.ReadPlayerPositionSamples(t.Context(), "stored_reconnect", storageManifest, map[uint32]string{
-			1: "name:reconnector", 2: "name:latestart",
+		telemetry, err := engine.ReadPlayerTelemetry(t.Context(), "stored_reconnect", storageManifest, map[uint32]string{
+			1: "name:reconnector",
 		})
 		require.NoError(t, err)
 		assert.Equal(t, PlayerPositionStatistics{
 			HasPlayerControlStates: true, PlayTimeSeconds: 17, HasDistance: true, DistanceTraveledMeters: 150,
-		}, stats["name:reconnector"])
-		assert.Equal(t, PlayerPositionStatistics{
-			HasPlayerControlStates: true, PlayTimeSeconds: 2,
-		}, stats["name:latestart"])
+		}, telemetry.Movement["name:reconnector"])
+		assert.Equal(t, "EAST", telemetry.EventSides[2][1], "first-stint hit before stale StartFrame uses recorded side")
+		assert.Equal(t, "WEST", telemetry.EventSides[2][2])
 	})
 }
 

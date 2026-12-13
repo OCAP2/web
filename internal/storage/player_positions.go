@@ -317,14 +317,14 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 		}
 		name := fmt.Sprintf("%04d.pb", index)
 		path := filepath.Join(chunksDir, name)
-		data, err := readMovementChunk(path, func(suffix string, diskLength int, data []byte) {
+		data, err := readMovementChunk(path, func(suffix string, diskBytes, data []byte) {
 			if len(artifacts) != 0 {
 				tracker := artifacts[0]
 				relative := "chunks/" + name
 				// A restored manifest can supply digests a previous parse lacked.
 				// Compare those chunks to the saved byte baselines as well.
 				if _, observed := tracker.previous[relative]; observed || len(manifest.ChunkSHA256) == 0 {
-					tracker.record(indexArtifact(relative, relative+suffix, diskLength, data), data)
+					tracker.record(indexArtifact(relative, relative+suffix, diskBytes, data), data)
 				}
 			}
 		})
@@ -524,7 +524,7 @@ func collectV2TelemetrySamples(chunk *pbv2.Chunk, manifest *Manifest, units, tra
 		// carry across the disconnected gap while still allowing later resumed
 		// states for the same ID to register.
 		for id := range states {
-			if unit, ok := units[id]; ok && frameNum == unit.EndFrame+1 {
+			if unit, ok := trackedUnits[id]; ok && frameNum == unit.EndFrame+1 {
 				delete(states, id)
 				st := stints[id]
 				st.active = false
@@ -553,8 +553,7 @@ func collectV2TelemetrySamples(chunk *pbv2.Chunk, manifest *Manifest, units, tra
 			}
 		}
 		for id, state := range states {
-			unit, ok := units[id]
-			if !ok || frameNum < unit.StartFrame {
+			if _, ok := units[id]; !ok {
 				continue
 			}
 			control.add(id, frameNum, state.IsPlayer)
@@ -613,11 +612,10 @@ func wantedCombatSides(manifest *Manifest) (map[uint32]map[uint32]struct{}, map[
 		}
 		for _, id := range []uint32{event.SourceID, event.TargetID} {
 			unit, ok := units[id]
-			// Older recordings can retain a deletion as the unit's EndFrame
-			// even when later states resume the same entity after a reconnect.
-			// Let the telemetry reader check those event frames for a resumed
-			// state, while keeping events before the entity's start out.
-			if !ok || event.FrameNum < unit.StartFrame || event.FrameNum > manifest.EndFrame {
+			// Older native recordings can retain a later join StartFrame or an
+			// earlier deletion EndFrame when states exist on both sides of a
+			// reconnect; trust recorded chunk samples instead of stale bounds.
+			if !ok || (manifest.Version < 2 && event.FrameNum < unit.StartFrame) || event.FrameNum > manifest.EndFrame {
 				continue
 			}
 			if byEntity[id] == nil {
@@ -819,10 +817,10 @@ func addActivePlayerFrame(activeFrames map[string]map[uint32]struct{}, owner str
 	activeFrames[owner][frame] = struct{}{}
 }
 
-func readMovementChunk(path string, observe ...func(string, int, []byte)) ([]byte, error) {
+func readMovementChunk(path string, observe ...func(string, []byte, []byte)) ([]byte, error) {
 	if data, err := os.ReadFile(path); err == nil {
 		if len(observe) != 0 {
-			observe[0]("", len(data), data)
+			observe[0]("", data, data)
 		}
 		return data, nil
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -834,7 +832,7 @@ func readMovementChunk(path string, observe ...func(string, int, []byte)) ([]byt
 		if err == nil {
 			data, err := decompress(encoding, encoded)
 			if err == nil && len(observe) != 0 {
-				observe[0](suffix, len(encoded), data)
+				observe[0](suffix, encoded, data)
 			}
 			return data, err
 		}

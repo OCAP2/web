@@ -153,7 +153,7 @@ func (e *ProtobufEngine) ReadPlayerMedicalSnapshots(filename string, unitID uint
 		return nil, fmt.Errorf("snapshot sidecar for unit %d has no events", unitID)
 	}
 	if len(artifacts) != 0 {
-		artifacts[0].record(indexArtifact(relative, relative, len(data), data), data)
+		artifacts[0].record(indexArtifact(relative, relative, data, data), data)
 	}
 	for _, event := range series.Events {
 		if event.GetType() == "medicalSnapshot" {

@@ -1533,6 +1533,9 @@ func TestDeleteRejectsRecordingWithPendingUploadRecovery(t *testing.T) {
 	h := &Handler{repoOperation: s.repo, chatRedactor: s.redactor, setting: Setting{Data: s.dataDir}}
 	require.ErrorContains(t, h.removeStreamOperation(t.Context(), id, filename), "upload recovery is pending")
 	assert.FileExists(t, gzipPath, "stream cleanup also preserves the journal's incoming artifact")
+	sess := ingestion.NewSession()
+	sess.SetMission(&core.Mission{MissionName: "Earlier", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+	require.ErrorContains(t, h.finalizeSession(sess, "", filepath.Join(s.dataDir, filename), id), "upload recovery is pending")
 
 	admin, err := NewJWTManager(redactionSecret, time.Hour).Create("synthetic-admin", WithRole("admin"))
 	require.NoError(t, err)
@@ -1571,8 +1574,14 @@ func TestDeleteKeepsRecordingWhenUploadJournalCannotBeRead(t *testing.T) {
 
 	h := &Handler{repoOperation: s.repo, chatRedactor: s.redactor, setting: Setting{Data: s.dataDir}}
 	require.ErrorContains(t, h.removeStreamOperation(t.Context(), id, filename), "no such table: upload_swaps")
+	sess := ingestion.NewSession()
+	sess.SetMission(&core.Mission{MissionName: "Earlier", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+	require.ErrorContains(t, h.finalizeSession(sess, "", filepath.Join(s.dataDir, filename), id), "no such table: upload_swaps")
 	admin, err := NewJWTManager(redactionSecret, time.Hour).Create("synthetic-admin", WithRole("admin"))
 	require.NoError(t, err)
+	retryReq := httptest.NewRequest(http.MethodPost, "/ocap/api/v1/operations/"+strconv.FormatInt(id, 10)+"/retry", nil)
+	retryReq.Header.Set("Authorization", "Bearer "+admin)
+	require.Equal(t, http.StatusInternalServerError, s.serve(retryReq).Code)
 	req := httptest.NewRequest(http.MethodDelete, "/ocap/api/v1/operations/"+strconv.FormatInt(id, 10), nil)
 	req.Header.Set("Authorization", "Bearer "+admin)
 	require.Equal(t, http.StatusInternalServerError, s.serve(req).Code)
@@ -1580,6 +1589,166 @@ func TestDeleteKeepsRecordingWhenUploadJournalCannotBeRead(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, id, kept.ID)
 	assert.FileExists(t, gzipPath)
+}
+
+func TestRetryConversionRespectsUploadRollbackForNativeOnlyRecording(t *testing.T) {
+	admin, err := NewJWTManager(redactionSecret, time.Hour).Create("synthetic-admin", WithRole("admin"))
+	require.NoError(t, err)
+
+	postRetry := func(s *redactionServer, id int64) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/ocap/api/v1/operations/"+strconv.FormatInt(id, 10)+"/retry", nil)
+		req.Header.Set("Authorization", "Bearer "+admin)
+		return s.serve(req)
+	}
+
+	writeNativeOnly := func(t *testing.T, s *redactionServer, filename string) (int64, string, []byte) {
+		t.Helper()
+		op := &Operation{
+			WorldName: "altis", MissionName: "NativeOnly", Filename: filename, Date: "2026-01-01",
+			StorageFormat: "protobuf", SchemaVersion: 2, ConversionStatus: ConversionStatusStreaming,
+		}
+		require.NoError(t, s.repo.Store(t.Context(), op))
+		// Startup marks interrupted streaming rows failed even when manifest.pb is already on disk.
+		_, err := FailInterruptedStreams(t.Context(), s.repo)
+		require.NoError(t, err)
+		manifestDir := filepath.Join(s.dataDir, filename)
+		require.NoError(t, os.MkdirAll(manifestDir, 0o755))
+		manifestPath := filepath.Join(manifestDir, "manifest.pb")
+		manifestBytes := []byte{0x08, 0x02}
+		require.NoError(t, os.WriteFile(manifestPath, manifestBytes, 0o600))
+		return op.ID, manifestPath, manifestBytes
+	}
+
+	t.Run("waits for upload rollback and preserves restored native directory", func(t *testing.T) {
+		s := newRedactionServer(t)
+		const filename = "native-only-rollback"
+		id, manifestPath, manifestBytes := writeNativeOnly(t, s, filename)
+
+		_, err := s.repo.db.Exec(`CREATE TRIGGER reject_native_upload BEFORE INSERT ON operations
+			WHEN NEW.mission_name = 'Synthetic upload' BEGIN SELECT RAISE(ABORT, 'rejected upload'); END`)
+		require.NoError(t, err)
+
+		staged := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		originalRename := renameUploadArtifact
+		t.Cleanup(func() { unblock(); renameUploadArtifact = originalRename })
+		renameUploadArtifact = func(from, to string) error {
+			err := originalRename(from, to)
+			if err == nil && filepath.Base(to) == "previous-protobuf" {
+				close(staged)
+				<-release
+			}
+			return err
+		}
+
+		uploadDone := make(chan int, 1)
+		go func() { uploadDone <- s.upload(t, filename, []byte(`{"missionName":"Replacement","events":[]}`)).Code }()
+		<-staged
+		assert.NoFileExists(t, manifestPath, "native directory is temporarily in staging")
+
+		// RetryConversion starts while manifest.pb is hidden in staging and must block until rollback finishes.
+		retryDone := make(chan *httptest.ResponseRecorder, 1)
+		go func() { retryDone <- postRetry(s, id) }()
+		select {
+		case rec := <-retryDone:
+			t.Fatalf("RetryConversion did not wait on publication reservation (status %d)", rec.Code)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		unblock()
+		require.Equal(t, http.StatusInternalServerError, <-uploadDone)
+		retryRec := <-retryDone
+		require.Equal(t, http.StatusConflict, retryRec.Code)
+		assert.Contains(t, retryRec.Body.String(), "native v2")
+
+		gotBytes, err := os.ReadFile(manifestPath)
+		require.NoError(t, err)
+		assert.Equal(t, manifestBytes, gotBytes, "restored native manifest must survive retry")
+		row, err := s.repo.GetByID(t.Context(), strconv.FormatInt(id, 10))
+		require.NoError(t, err)
+		assert.Equal(t, ConversionStatusFailed, row.ConversionStatus)
+	})
+
+	t.Run("rejects retry when upload recovery journal remains pending", func(t *testing.T) {
+		s := newRedactionServer(t)
+		const filename = "native-only-pending"
+		id, manifestPath, _ := writeNativeOnly(t, s, filename)
+
+		_, err := s.repo.db.Exec(`CREATE TRIGGER reject_native_upload BEFORE INSERT ON operations
+			WHEN NEW.mission_name = 'Synthetic upload' BEGIN SELECT RAISE(ABORT, 'rejected upload'); END`)
+		require.NoError(t, err)
+		originalRename := renameUploadArtifact
+		t.Cleanup(func() { renameUploadArtifact = originalRename })
+		renameUploadArtifact = func(from, to string) error {
+			if filepath.Base(from) == filename+".json.gz" && filepath.Base(to) == uploadStagedGzip {
+				return os.ErrPermission
+			}
+			return originalRename(from, to)
+		}
+		require.Equal(t, http.StatusInternalServerError, s.upload(t, filename, []byte(`{"events":[]}`)).Code)
+		assert.NoFileExists(t, manifestPath)
+
+		retryRec := postRetry(s, id)
+		require.Equal(t, http.StatusConflict, retryRec.Code)
+		assert.Contains(t, retryRec.Body.String(), "upload recovery is pending")
+	})
+
+	t.Run("returns 404 without deleting files when replacement upload wins while retry waits", func(t *testing.T) {
+		s := newRedactionServer(t)
+		const filename = "native-only-replaced"
+		id, _, _ := writeNativeOnly(t, s, filename)
+
+		staged := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		originalRename := renameUploadArtifact
+		t.Cleanup(func() { unblock(); renameUploadArtifact = originalRename })
+		renameUploadArtifact = func(from, to string) error {
+			err := originalRename(from, to)
+			if err == nil && filepath.Base(to) == "previous-protobuf" {
+				close(staged)
+				<-release
+			}
+			return err
+		}
+
+		uploadDone := make(chan int, 1)
+		go func() { uploadDone <- s.upload(t, filename, []byte(`{"missionName":"Replacement","events":[]}`)).Code }()
+		<-staged
+
+		retryDone := make(chan *httptest.ResponseRecorder, 1)
+		go func() { retryDone <- postRetry(s, id) }()
+		select {
+		case rec := <-retryDone:
+			t.Fatalf("RetryConversion did not wait on publication reservation (status %d)", rec.Code)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		unblock()
+		require.Equal(t, http.StatusOK, <-uploadDone)
+		retryRec := <-retryDone
+		require.Equal(t, http.StatusNotFound, retryRec.Code)
+	})
+
+	t.Run("returns 500 when re-reading row under lock hits DB error", func(t *testing.T) {
+		s := newRedactionServer(t)
+		const filename = "retry-reread-err"
+		id, _, _ := writeNativeOnly(t, s, filename)
+
+		releasePub := s.repo.holdPublication(filename)
+		retryDone := make(chan *httptest.ResponseRecorder, 1)
+		go func() { retryDone <- postRetry(s, id) }()
+		time.Sleep(30 * time.Millisecond)
+		// Break the second GetByID read while retry is waiting for the publication lock.
+		_, err := s.repo.db.Exec(`ALTER TABLE operations RENAME COLUMN mission_author TO inaccessible_author`)
+		require.NoError(t, err)
+		releasePub()
+		retryRec := <-retryDone
+		require.Equal(t, http.StatusInternalServerError, retryRec.Code)
+	})
 }
 
 func TestUploadRollbackReservesNeighborConversionOutput(t *testing.T) {

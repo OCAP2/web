@@ -268,6 +268,10 @@ export class PlaybackEngine {
   get captureDelayMs(): Accessor<number> {
     return this._captureDelayMs;
   }
+  /** Schema version of the loaded manifest (1 for JSON/converted, 2 for native). */
+  manifestVersion(): number {
+    return this.manifest?.version ?? 1;
+  }
   /** Bumped whenever a player's snapshots finish loading, so the card re-reads. */
   get playerSnapshotsVersion(): Accessor<number> {
     return this._playerSnapshotsVersion;

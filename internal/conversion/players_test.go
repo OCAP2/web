@@ -410,7 +410,8 @@ func TestReadManifestSources(t *testing.T) {
 	assert.Equal(t, server.PlayerIndexSourceConvertedProtobuf, src.source)
 	assert.False(t, src.fallback)
 	assert.Equal(t, "Synthetic UIDs", src.manifest.MissionName)
-	assert.Equal(t, []string{"", ""}, uidsOf(src.manifest), "without its JSON the converted protobuf has no UIDs")
+	assert.Equal(t, []string{"76561190000000001", ""}, uidsOf(src.manifest), "newly converted v1 protobuf carries entity player UIDs")
+	assert.Empty(t, src.manifest.Events[0].PlayerUID, "converted v1 protobuf still omits connected-event UIDs")
 
 	writeRecording(t, dir, "snapshots", playersRecording)
 	legacyJSON := filepath.Join(dir, "snapshots.json.gz")

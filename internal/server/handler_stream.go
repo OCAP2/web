@@ -956,87 +956,122 @@ func (h *Handler) finalizeSession(session *ingestion.Session, tag string, v2Outp
 	if v2OutputDir == "" {
 		filename = ingestion.MakeFilename(missionName)
 	}
-
-	writeV1 := func() error {
-		if err := session.WriteJSONGzNamed(h.setting.Data, filename); err != nil {
-			return fmt.Errorf("write JSON.gz: %w", err)
-		}
-		return nil
-	}
-
-	// A native v2 recording gets its v1 copy first, ready to stand in for it,
-	// unless streaming.protobufOnly leaves it out.
-	opts := h.setting.Streaming
-	hasV2 := session.ChunkFlusher() != nil && v2OutputDir != ""
-	wroteV1 := !hasV2 || !opts.ProtobufOnly
-	if wroteV1 {
-		if err := writeV1(); err != nil {
-			return err
-		}
-	}
-
-	// Write v2 protobuf (manifest + finalize chunks).
-	var chunkCount int
-	if hasV2 {
-		session.SetManifestJSON(!opts.ProtobufOnly)
-		if err := session.Finalize(v2OutputDir); err != nil {
-			if opts.DisableV1Fallback {
-				if wroteV1 {
-					// Nothing may be served or converted from a failed save.
-					_ = os.Remove(filepath.Join(h.setting.Data, filename+".json.gz"))
-				}
-				return fmt.Errorf("finalize v2 recording: %w", err)
-			}
-			slog.Error("stream: v2 finalization failed, falling back to v1 only", "error", err)
-			if !wroteV1 {
-				if err := writeV1(); err != nil {
-					return err
-				}
-			}
-			hasV2 = false
-		} else {
-			chunkCount = int(session.ChunkFlusher().ChunkCount())
-		}
-	}
-
-	storageFormat := "json"
-	schemaVersion := uint32(storage.SchemaVersionV1)
-	conversionStatus := ConversionStatusPending
-
-	if hasV2 {
-		storageFormat = "protobuf"
-		schemaVersion = uint32(storage.SchemaVersionV2)
-		conversionStatus = ConversionStatusCompleted // v2 is already in final format
-	}
-
-	op := Operation{
-		WorldName:        worldName,
-		MissionName:      missionName,
-		MissionDuration:  duration,
-		Filename:         filename,
-		Date:             time.Now().Format("2006-01-02"),
-		Tag:              tag,
-		StorageFormat:    storageFormat,
-		ConversionStatus: conversionStatus,
-		SchemaVersion:    schemaVersion,
-		ChunkCount:       chunkCount,
-	}
-	if ranges := session.FocusRanges(); len(ranges) > 0 {
-		start, end := int64(ranges[0].Start), int64(ranges[0].End)
-		op.FocusStart = &start
-		op.FocusEnd = &end
-	}
 	ctx := context.TODO()
 
-	stats := session.Stats()
-	sideComp := make(SideComposition, len(stats.Sides))
-	for side, sc := range stats.Sides {
-		sideComp[side] = SideCounts{Players: sc.Players, Units: sc.Units, Dead: sc.Dead, Kills: sc.Kills}
-	}
-	op.ID = streamingOpID
-	if err := h.repoOperation.SaveFinalizedStream(ctx, &op,
-		stats.PlayerCount, stats.KillCount, stats.PlayerKillCount, sideComp); err != nil {
-		return fmt.Errorf("save finalized operation: %w", err)
+	var (
+		hasV2      bool
+		chunkCount int
+		op         Operation
+	)
+	saveErr := func() error {
+		// Reserve overlapping publication paths and the recording lock before
+		// touching any files, matching upload, delete, and stream cleanup order.
+		if h.repoOperation != nil {
+			defer h.repoOperation.holdPublication(filename)()
+		}
+		defer h.holdRecording(filename)()
+		if h.repoOperation != nil {
+			pending, err := h.repoOperation.uploadSwapPending(ctx, filename)
+			if err != nil {
+				return err
+			}
+			if pending {
+				return errors.New("recording upload recovery is pending")
+			}
+			if streamingOpID > 0 {
+				current, err := h.repoOperation.GetByFilename(ctx, filename)
+				if errors.Is(err, sql.ErrNoRows) || (err == nil && current.ID != streamingOpID) {
+					return fmt.Errorf("save finalized operation: %w", ErrNotFound)
+				}
+				if err != nil {
+					return fmt.Errorf("check stream ownership: %w", err)
+				}
+			}
+		}
+
+		writeV1 := func() error {
+			if err := session.WriteJSONGzNamed(h.setting.Data, filename); err != nil {
+				return fmt.Errorf("write JSON.gz: %w", err)
+			}
+			return nil
+		}
+
+		// A native v2 recording gets its v1 copy first, ready to stand in for it,
+		// unless streaming.protobufOnly leaves it out.
+		opts := h.setting.Streaming
+		hasV2 = session.ChunkFlusher() != nil && v2OutputDir != ""
+		wroteV1 := !hasV2 || !opts.ProtobufOnly
+		if wroteV1 {
+			if err := writeV1(); err != nil {
+				return err
+			}
+		}
+
+		// Write v2 protobuf (manifest + finalize chunks).
+		if hasV2 {
+			session.SetManifestJSON(!opts.ProtobufOnly)
+			if err := session.Finalize(v2OutputDir); err != nil {
+				if opts.DisableV1Fallback {
+					if wroteV1 {
+						// Nothing may be served or converted from a failed save.
+						_ = os.Remove(filepath.Join(h.setting.Data, filename+".json.gz"))
+					}
+					return fmt.Errorf("finalize v2 recording: %w", err)
+				}
+				slog.Error("stream: v2 finalization failed, falling back to v1 only", "error", err)
+				if !wroteV1 {
+					if err := writeV1(); err != nil {
+						return err
+					}
+				}
+				hasV2 = false
+			} else {
+				chunkCount = int(session.ChunkFlusher().ChunkCount())
+			}
+		}
+
+		storageFormat := "json"
+		schemaVersion := uint32(storage.SchemaVersionV1)
+		conversionStatus := ConversionStatusPending
+
+		if hasV2 {
+			storageFormat = "protobuf"
+			schemaVersion = uint32(storage.SchemaVersionV2)
+			conversionStatus = ConversionStatusCompleted // v2 is already in final format
+		}
+
+		op = Operation{
+			WorldName:        worldName,
+			MissionName:      missionName,
+			MissionDuration:  duration,
+			Filename:         filename,
+			Date:             time.Now().Format("2006-01-02"),
+			Tag:              tag,
+			StorageFormat:    storageFormat,
+			ConversionStatus: conversionStatus,
+			SchemaVersion:    schemaVersion,
+			ChunkCount:       chunkCount,
+		}
+		if ranges := session.FocusRanges(); len(ranges) > 0 {
+			start, end := int64(ranges[0].Start), int64(ranges[0].End)
+			op.FocusStart = &start
+			op.FocusEnd = &end
+		}
+
+		stats := session.Stats()
+		sideComp := make(SideComposition, len(stats.Sides))
+		for side, sc := range stats.Sides {
+			sideComp[side] = SideCounts{Players: sc.Players, Units: sc.Units, Dead: sc.Dead, Kills: sc.Kills}
+		}
+		op.ID = streamingOpID
+		if err := h.repoOperation.SaveFinalizedStream(ctx, &op,
+			stats.PlayerCount, stats.KillCount, stats.PlayerKillCount, sideComp); err != nil {
+			return fmt.Errorf("save finalized operation: %w", err)
+		}
+		return nil
+	}()
+	if saveErr != nil {
+		return saveErr
 	}
 	// A v1 recording handed to conversion is indexed when it converts.
 	if hasV2 || h.conversionTrigger == nil {
@@ -1046,8 +1081,8 @@ func (h *Handler) finalizeSession(session *ingestion.Session, tag string, v2Outp
 	slog.Info("stream: finalized",
 		"id", op.ID,
 		"filename", filename,
-		"format", storageFormat,
-		"schemaVersion", schemaVersion,
+		"format", op.StorageFormat,
+		"schemaVersion", op.SchemaVersion,
 		"frames", session.FrameCount(),
 		"chunks", chunkCount,
 		"duration", duration,

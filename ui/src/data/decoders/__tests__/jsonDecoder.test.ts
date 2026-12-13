@@ -405,6 +405,56 @@ describe("JsonDecoder.decodeManifest", () => {
     expect(entity.positions?.[3]?.position).toEqual([50, 60]);
   });
 
+  it("treats [null, null] coordinates as missing without creating replay movement and keeps real origin [0, 0]", async () => {
+    const { PlaybackEngine } = await import("../../../playback/engine");
+    const { MockRenderer } = await import("../../../renderers/mockRenderer");
+    const { buildMovementStats } = await import("../../../pages/recording-playback/movement");
+
+    const manifest = decoder.decodeManifest(toBuffer({
+      worldName: "Altis",
+      missionName: "Missing Coords JSON",
+      endFrame: 2,
+      captureDelay: 1,
+      entities: [
+        {
+          id: 1, type: "unit", name: "Stationary", side: "WEST", isPlayer: 1, startFrameNum: 0,
+          positions: [
+            [[100, 200], 0, 1, 0, "Stationary", 1],
+            [[null, null], 0, 1, 0, "Stationary", 1],
+            [[100, 200], 0, 1, 0, "Stationary", 1],
+          ],
+        },
+        {
+          id: 2, type: "unit", name: "OriginWalker", side: "WEST", isPlayer: 1, startFrameNum: 0,
+          positions: [
+            [[0, 0], 0, 1, 0, "OriginWalker", 1],
+            [[10, 0], 0, 1, 0, "OriginWalker", 0],
+            [[10, 0], 0, 1],
+          ],
+        },
+      ],
+    }));
+
+    const engine = new PlaybackEngine(new MockRenderer());
+    try {
+      engine.loadRecording(manifest);
+      expect(engine.getStateAt(1, 0)?.position).toEqual([100, 200]);
+      expect(engine.getStateAt(1, 1)).toBeNull();
+      expect(engine.getStateAt(1, 2)?.position).toEqual([100, 200]);
+      expect(engine.getStateAt(2, 0)?.position).toEqual([0, 0]);
+      expect(engine.getStateAt(2, 0)?.isPlayer).toBe(true);
+      expect(engine.getStateAt(2, 1)?.isPlayer).toBe(false);
+      expect(engine.getStateAt(2, 2)?.isPlayer).toBeUndefined();
+
+      const movement = await buildMovementStats(engine, { step: 1 });
+      expect(movement).toHaveLength(1);
+      expect(movement[0].unitId).toBe(2);
+      expect(Math.round(movement[0].total)).toBe(10);
+    } finally {
+      engine.dispose();
+    }
+  });
+
   it("preserves Z coordinate in unit positions", () => {
     const data = {
       worldName: "Altis",

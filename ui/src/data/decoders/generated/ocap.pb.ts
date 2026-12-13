@@ -163,6 +163,11 @@ export interface EntityDef {
    * control was not recorded.
    */
   playerControlRecorded: boolean;
+  /**
+   * Steam UID recorded on the source unit entity, when present. Unset in
+   * recordings converted before this field was added.
+   */
+  playerUid: string;
 }
 
 /** FiredFrame represents a projectile fired at a specific frame */
@@ -702,6 +707,7 @@ function createBaseEntityDef(): EntityDef {
     vehicleClass: "",
     framesFired: [],
     playerControlRecorded: false,
+    playerUid: "",
   };
 }
 
@@ -742,6 +748,9 @@ export const EntityDef: MessageFns<EntityDef> = {
     }
     if (message.playerControlRecorded !== false) {
       writer.uint32(96).bool(message.playerControlRecorded);
+    }
+    if (message.playerUid !== "") {
+      writer.uint32(106).string(message.playerUid);
     }
     return writer;
   },
@@ -849,6 +858,14 @@ export const EntityDef: MessageFns<EntityDef> = {
           message.playerControlRecorded = reader.bool();
           continue;
         }
+        case 13: {
+          if (tag !== 106) {
+            break;
+          }
+
+          message.playerUid = reader.string();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -900,6 +917,11 @@ export const EntityDef: MessageFns<EntityDef> = {
         : isSet(object.player_control_recorded)
         ? globalThis.Boolean(object.player_control_recorded)
         : false,
+      playerUid: isSet(object.playerUid)
+        ? globalThis.String(object.playerUid)
+        : isSet(object.player_uid)
+        ? globalThis.String(object.player_uid)
+        : "",
     };
   },
 
@@ -941,6 +963,9 @@ export const EntityDef: MessageFns<EntityDef> = {
     if (message.playerControlRecorded !== false) {
       obj.playerControlRecorded = message.playerControlRecorded;
     }
+    if (message.playerUid !== "") {
+      obj.playerUid = message.playerUid;
+    }
     return obj;
   },
 
@@ -961,6 +986,7 @@ export const EntityDef: MessageFns<EntityDef> = {
     message.vehicleClass = object.vehicleClass ?? "";
     message.framesFired = object.framesFired?.map((e) => FiredFrame.fromPartial(e)) || [];
     message.playerControlRecorded = object.playerControlRecorded ?? false;
+    message.playerUid = object.playerUid ?? "";
     return message;
   },
 };

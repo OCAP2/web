@@ -987,7 +987,8 @@ func (w *Worker) backfillPlayerIndex(ctx context.Context) {
 }
 
 // refreshPlayerIndexes checks ready reports for repaired files or a returning
-// higher-priority source. Routine sweeps only stat the relevant paths.
+// higher-priority source. Routine sweeps verify path, length, and raw on-disk
+// digest without decompressing or decoding unchanged artifacts.
 func (w *Worker) refreshPlayerIndexes(ctx context.Context) {
 	ops, err := w.repo.SelectReadyPlayerIndexesForRepair(ctx)
 	if err != nil {

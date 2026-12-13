@@ -98,6 +98,7 @@ function convertEntityDef(pb: PbEntityDef): AppEntityDef {
     startFrame: pb.startFrame,
     endFrame: pb.endFrame,
   };
+  if (pb.playerUid) def.playerUid = pb.playerUid;
   if (pb.role) def.role = pb.role;
   if (pb.framesFired.length > 0) {
     def.framesFired = pb.framesFired.map((ff) => [
@@ -108,7 +109,7 @@ function convertEntityDef(pb: PbEntityDef): AppEntityDef {
   return def;
 }
 
-function convertEntityState(pb: PbEntityState): AppEntityState {
+function convertEntityState(pb: PbEntityState, playerControlRecorded: boolean): AppEntityState {
   const state: AppEntityState = {
     position: [pb.posX, pb.posY, pb.posZ] as ArmaCoord,
     direction: pb.direction,
@@ -118,7 +119,8 @@ function convertEntityState(pb: PbEntityState): AppEntityState {
   if (pb.crewIds.length > 0) state.crewIds = [...pb.crewIds];
   if (pb.vehicleId) state.vehicleId = pb.vehicleId;
   if (pb.isInVehicle) state.isInVehicle = pb.isInVehicle;
-  if (pb.isPlayer) state.isPlayer = pb.isPlayer;
+  if (pb.isPlayer) state.isPlayer = true;
+  else if (playerControlRecorded && !pb.playerFlagMissing) state.isPlayer = false;
   if (pb.groupName) state.groupName = pb.groupName;
   if (pb.side) state.side = mapSideString(pb.side);
   return state;
@@ -362,8 +364,14 @@ function convertMarkerDef(pb: PbMarkerDef): AppMarkerDef {
 // ───────── Public decoder ─────────
 
 export class ProtobufDecoder implements DecoderStrategy {
+  private readonly playerControlRecorded = new Set<number>();
+
   decodeManifest(buffer: ArrayBuffer): AppManifest {
     const pb = PbManifest.decode(new Uint8Array(buffer));
+    this.playerControlRecorded.clear();
+    for (const raw of pb.entities) {
+      if (raw.playerControlRecorded) this.playerControlRecorded.add(raw.id);
+    }
     const extracted = extractRadioPropagation(
       pb.events.map(convertEvent).filter((e): e is EventDef => e !== null),
     );
@@ -413,12 +421,13 @@ export class ProtobufDecoder implements DecoderStrategy {
     for (const frame of pb.frames) {
       const idx = frame.frameNum - pb.startFrame;
       for (const raw of frame.entities) {
+        if (raw.positionMissing) continue;
         let arr = entities.get(raw.entityId);
         if (!arr) {
           arr = new Array(pb.frameCount);
           entities.set(raw.entityId, arr);
         }
-        arr[idx] = convertEntityState(raw);
+        arr[idx] = convertEntityState(raw, this.playerControlRecorded.has(raw.entityId));
       }
     }
 

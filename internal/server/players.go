@@ -22,7 +22,7 @@ const CurrentPlayerIndexRevision = 12
 // OperationPlayer is one player's part in one recording. A player is
 // identified by Steam UID when the recording has one and by in-game name
 // otherwise (see PlayerKey): recordings from addons that sent no UID have
-// none, and converted v1 protobuf without its JSON source keeps none.
+// none, and historical converted v1 protobuf without its JSON source keeps none.
 type OperationPlayer struct {
 	UID  string `json:"uid,omitempty"`
 	Name string `json:"name"`
@@ -167,7 +167,7 @@ type PlayerIndexBaseline struct {
 // PlayerIndexArtifacts returns the saved file baselines and the index status.
 func (r *RepoOperation) PlayerIndexArtifacts(ctx context.Context, id int64) (PlayerIndexBaseline, error) {
 	rows, err := r.db.QueryContext(ctx, `SELECT o.player_index_revision = ? AND o.player_index_incomplete = 0,
-		o.player_index_source, COALESCE(a.path, ''), COALESCE(a.disk_path, ''), COALESCE(a.disk_length, 0), COALESCE(a.byte_length, 0), a.sha256
+		o.player_index_source, COALESCE(a.path, ''), COALESCE(a.disk_path, ''), COALESCE(a.disk_length, 0), a.disk_sha256, COALESCE(a.byte_length, 0), a.sha256
 		FROM operations o LEFT JOIN player_index_artifacts a ON a.operation_id = o.id WHERE o.id = ?`, CurrentPlayerIndexRevision, id)
 	if err != nil {
 		return PlayerIndexBaseline{}, err
@@ -176,7 +176,7 @@ func (r *RepoOperation) PlayerIndexArtifacts(ctx context.Context, id int64) (Pla
 	var baseline PlayerIndexBaseline
 	for rows.Next() {
 		var artifact storage.PlayerIndexArtifact
-		if err := rows.Scan(&baseline.Ready, &baseline.Source, &artifact.Path, &artifact.DiskPath, &artifact.DiskLength, &artifact.ByteLength, &artifact.SHA256); err != nil {
+		if err := rows.Scan(&baseline.Ready, &baseline.Source, &artifact.Path, &artifact.DiskPath, &artifact.DiskLength, &artifact.DiskSHA256, &artifact.ByteLength, &artifact.SHA256); err != nil {
 			return PlayerIndexBaseline{}, err
 		}
 		if artifact.Path != "" {
@@ -204,7 +204,8 @@ func PlayerKey(uid, name string) string {
 // from, worst first. A native v2 recording has every raw projectile and
 // control state; its v1 copy and an uploaded .json.gz have neither but keep
 // the Steam UIDs and author; a plain .json beside them may be a less complete
-// copy; and a converted v1 protobuf has no Steam UIDs or author.
+// copy; and a converted v1 protobuf omits author credits and connected-event
+// UIDs (and historical conversions omit entity UIDs too).
 type PlayerIndexSource int
 
 const (
@@ -240,9 +241,10 @@ type PlayerIndexOptions struct {
 	// Schema19Kills recounts kills using the recording's spawn sides and unit
 	// owners, if a first-sweep comparison needs the old indexer's rules.
 	Schema19Kills func() (kills, vehicleKills, teamKills int)
-	// MissionDuration is the duration inferred from this copy. It repairs a
-	// missing duration only when the copy replaces the index and is not a
-	// fallback: a later better copy cannot correct a duration once it is set.
+	// MissionDuration is the duration inferred from this copy. It fills a
+	// missing duration and can be corrected by a later preferred copy while the
+	// stored duration remains inferred, without overwriting a producer-supplied
+	// duration.
 	MissionDuration float64
 	// An artifact extension proves this copy has everything the previous read
 	// contained, plus additional observations from a restored file.
@@ -382,11 +384,16 @@ func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, m
 	if fallback {
 		duration = 0
 	}
+	replaceInferred := 0
+	if options.Source > storedSource || options.ArtifactExtension {
+		replaceInferred = 1
+	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE operations SET player_index_revision = ?, player_index_incomplete = ?, player_index_source = ?, mission_author_key = ?, mission_author = ?, statistics_json = ?,
-		 mission_duration = CASE WHEN ? > 0 AND `+finiteDurationSQL+` <= 0 THEN ? ELSE mission_duration END
+		 mission_duration_inferred = CASE WHEN ? > 0 AND (`+finiteDurationSQL+` <= 0 OR (? = 1 AND mission_duration_inferred != 0)) THEN 1 ELSE mission_duration_inferred END,
+		 mission_duration = CASE WHEN ? > 0 AND (`+finiteDurationSQL+` <= 0 OR (? = 1 AND mission_duration_inferred != 0)) THEN ? ELSE mission_duration END
 		 WHERE id = ?`,
-		CurrentPlayerIndexRevision, incomplete, options.Source, NameKey(missionAuthor), missionAuthor, string(statsJSON), duration, duration, id,
+		CurrentPlayerIndexRevision, incomplete, options.Source, NameKey(missionAuthor), missionAuthor, string(statsJSON), duration, replaceInferred, duration, replaceInferred, duration, id,
 	); err != nil {
 		return err
 	}
@@ -399,8 +406,8 @@ func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, m
 		return err
 	}
 	for _, artifact := range options.ArtifactSignatures {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO player_index_artifacts(operation_id, path, disk_path, disk_length, byte_length, sha256)
-			VALUES (?, ?, ?, ?, ?, ?)`, id, artifact.Path, artifact.DiskPath, artifact.DiskLength, artifact.ByteLength, artifact.SHA256); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO player_index_artifacts(operation_id, path, disk_path, disk_length, disk_sha256, byte_length, sha256)
+			VALUES (?, ?, ?, ?, ?, ?, ?)`, id, artifact.Path, artifact.DiskPath, artifact.DiskLength, artifact.DiskSHA256, artifact.ByteLength, artifact.SHA256); err != nil {
 			return err
 		}
 	}

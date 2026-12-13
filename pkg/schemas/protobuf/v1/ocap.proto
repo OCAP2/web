@@ -53,6 +53,9 @@ message EntityDef {
   // recordings converted before: there a false is_player may only mean that
   // control was not recorded.
   bool player_control_recorded = 12;
+  // Steam UID recorded on the source unit entity, when present. Unset in
+  // recordings converted before this field was added.
+  string player_uid = 13;
 }
 
 // FiredFrame represents a projectile fired at a specific frame

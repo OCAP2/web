@@ -24,6 +24,7 @@ type Manifest struct {
 
 	indexManifestBytes []byte
 	manifestDiskLength int
+	manifestDiskSHA256 []byte
 }
 
 // Event represents a game event
@@ -81,8 +82,8 @@ type EntityDef struct {
 	// HasFramesFired preserves the v1 JSON distinction between a present empty
 	// framesFired array (zero observed shots) and a missing field (unknown).
 	HasFramesFired bool `json:"-"`
-	// PlayerUID is the Steam UID of a player unit. v1 JSON and v2 recordings
-	// carry it when the addon sent one; converted v1 protobuf has none.
+	// PlayerUID is the Steam UID of a player unit. v1 JSON, v2, and newly
+	// converted v1 protobuf carry it when present; older converted v1 protobuf has none.
 	PlayerUID string `json:"playerUid,omitempty"`
 	// PlayerControlRecorded marks a unit whose v1 conversion records, per
 	// state, whether its row carried the player-control flag, so a state with

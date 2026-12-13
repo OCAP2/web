@@ -2,9 +2,11 @@ package conversion
 
 import (
 	"bytes"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/OCAP2/extension/v5/pkg/core"
@@ -13,6 +15,7 @@ import (
 	"github.com/OCAP2/web/internal/storage"
 	pbv1 "github.com/OCAP2/web/pkg/schemas/protobuf/v1"
 	pbv2 "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
@@ -172,33 +175,39 @@ func TestFirstBackfillRetriesPlainJSONWhenGzipReturns(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
 	const filename = "plain-source-restore"
+	const producerFilename = "producer-duration"
 	const plainOnly = "plain-only"
 	const uid = "76561190000000304"
 	const plain = `{"worldName":"altis","missionName":"Restored gzip","captureDelay":1,"endFrame":1,
 		"entities":[{"id":1,"type":"unit","name":"Walker","side":"WEST","isPlayer":1,
 			"positions":[[[0,0],0,1,0,"Walker",1]]}],"events":[]}`
-	const gzipJSON = `{"worldName":"altis","missionName":"Restored gzip","missionAuthor":"MissionMaker","captureDelay":1,"endFrame":1,
+	const gzipJSON = `{"worldName":"altis","missionName":"Restored gzip","missionAuthor":"MissionMaker","captureDelay":1,"endFrame":89,
 		"entities":[{"id":1,"type":"unit","name":"Walker","side":"WEST","isPlayer":1,"playerUid":"` + uid + `",
 			"positions":[[[0,0],0,1,0,"Walker",1]]}],"events":[]}`
 	require.NoError(t, os.WriteFile(filepath.Join(dir, filename+".json"), []byte(plain), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, producerFilename+".json"), []byte(plain), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, plainOnly+".json"), []byte(plain), 0o600))
 	// A directory at the gzip candidate path is another recording, not a source.
 	require.NoError(t, os.Mkdir(filepath.Join(dir, plainOnly+".json.gz"), 0o700))
 	repo := openRepairTestRepo(t, dir)
 	op := server.Operation{Filename: filename, StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted}
+	producerOp := server.Operation{Filename: producerFilename, MissionDuration: 45, StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted}
 	plainOnlyOp := server.Operation{Filename: plainOnly, StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted}
 	require.NoError(t, repo.Store(ctx, &op))
+	require.NoError(t, repo.Store(ctx, &producerOp))
 	require.NoError(t, repo.Store(ctx, &plainOnlyOp))
 	NewWorker(repo, Config{DataDir: dir}).BackfillStats(ctx)
 	before, err := repo.MissionStatistics(ctx, op.ID)
 	require.NoError(t, err)
 	require.True(t, before.IndexReady)
 	require.Empty(t, before.Author)
+	require.Equal(t, 2.0, before.MissionDuration)
 	require.Len(t, before.Players, 1)
 	require.Empty(t, before.Players[0].UID)
 	require.NoError(t, repo.Close())
 
 	writeRecording(t, dir, filename, gzipJSON)
+	writeRecording(t, dir, producerFilename, gzipJSON)
 	repo = openRepairTestRepo(t, dir)
 	worker := NewWorker(repo, Config{DataDir: dir})
 	worker.BackfillStats(ctx)
@@ -207,10 +216,125 @@ func TestFirstBackfillRetriesPlainJSONWhenGzipReturns(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, after.IndexReady)
 	require.Equal(t, "MissionMaker", after.Author)
+	require.Equal(t, 90.0, after.MissionDuration, "returning preferred gzip must correct an inferred duration")
 	require.Len(t, after.Players, 1)
 	require.Equal(t, uid, after.Players[0].UID)
+
+	storedOp, err := repo.GetByID(ctx, strconv.FormatInt(op.ID, 10))
+	require.NoError(t, err)
+	require.Equal(t, 90.0, storedOp.MissionDuration)
+
+	producerAfter, err := repo.MissionStatistics(ctx, producerOp.ID)
+	require.NoError(t, err)
+	require.Equal(t, 45.0, producerAfter.MissionDuration, "producer-supplied duration must not be overwritten")
+
+	archive, err := repo.ArchiveStatistics(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 90.0+45.0+2.0, archive.DurationSeconds)
+
 	unchanged, err := repo.MissionStatistics(ctx, plainOnlyOp.ID)
 	require.NoError(t, err)
 	require.True(t, unchanged.IndexReady)
 	require.Empty(t, unchanged.Author)
+	require.Equal(t, 2.0, unchanged.MissionDuration)
+}
+
+func TestFirstBackfillRepairsSameSizeCompressedArtifactAfterRestart(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	const filename = "same-size-zst"
+	const uid = "76561190000000305"
+	output := filepath.Join(dir, filename)
+	chunksDir := filepath.Join(output, "chunks")
+	require.NoError(t, os.MkdirAll(chunksDir, 0o700))
+
+	// Digest-less historical native archive with movement across 5-second steps:
+	// prefix measures 65 m (frames 0..10), restored chunk measures 69 m (frames 0..15).
+	manifest := &pbv2.Manifest{
+		Version: 2, FrameCount: 16, ChunkSize: 16, ChunkCount: 1, CaptureDelayMs: 1000,
+		World:   &pbv2.WorldMeta{WorldName: "altis"},
+		Mission: &pbv2.MissionMeta{MissionName: "Same Size Zst"},
+		Soldiers: []*pbv2.SoldierDef{{
+			Id: 1, Name: "Walker", Side: pbv2.Side_SIDE_WEST, IsPlayer: true,
+			StartFrame: 0, EndFrame: 15, PlayerUid: uid,
+		}},
+	}
+	manifestBytes, err := proto.Marshal(manifest)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(output, "manifest.pb"), manifestBytes, 0o600))
+
+	prefixChunk := &pbv2.Chunk{
+		Index: 0, StartFrame: 0, FrameCount: 16,
+		Frames: []*pbv2.Frame{
+			{FrameNum: 0, Soldiers: []*pbv2.SoldierState{{Id: 1, IsPlayer: true, Lifestate: 1, Position: &pbv2.Position3D{X: 0}}}},
+			{FrameNum: 5, Soldiers: []*pbv2.SoldierState{{Id: 1, IsPlayer: true, Lifestate: 1, Position: &pbv2.Position3D{X: 30}}}},
+			{FrameNum: 10, Soldiers: []*pbv2.SoldierState{{Id: 1, IsPlayer: true, Lifestate: 1, Position: &pbv2.Position3D{X: 65}}}},
+		},
+	}
+	fullChunk := &pbv2.Chunk{
+		Index: 0, StartFrame: 0, FrameCount: 16,
+		Frames: append(slices.Clone(prefixChunk.Frames), &pbv2.Frame{
+			FrameNum: 15, Soldiers: []*pbv2.SoldierState{{Id: 1, IsPlayer: true, Lifestate: 1, Position: &pbv2.Position3D{X: 69}}},
+		}),
+	}
+	prefixRaw, err := proto.Marshal(prefixChunk)
+	require.NoError(t, err)
+	fullRaw, err := proto.Marshal(fullChunk)
+	require.NoError(t, err)
+	require.True(t, bytes.HasPrefix(fullRaw, prefixRaw), "full chunk must extend prefix bytes")
+
+	enc, err := zstd.NewWriter(nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = enc.Close() })
+	prefixZst := enc.EncodeAll(prefixRaw, nil)
+	fullZst := enc.EncodeAll(fullRaw, nil)
+
+	// Pad the shorter zstd stream with a valid RFC 8878 skippable frame so both
+	// compressed files have the exact same on-disk byte length.
+	padZstd := func(stream []byte, target int) []byte {
+		pad := target - len(stream)
+		require.GreaterOrEqual(t, pad, 8)
+		frame := make([]byte, pad)
+		binary.LittleEndian.PutUint32(frame[0:4], 0x184D2A50)
+		binary.LittleEndian.PutUint32(frame[4:8], uint32(pad-8))
+		return append(slices.Clone(stream), frame...)
+	}
+	targetLen := max(len(prefixZst), len(fullZst)) + 8
+	prefixZst = padZstd(prefixZst, targetLen)
+	fullZst = padZstd(fullZst, targetLen)
+	require.Equal(t, len(prefixZst), len(fullZst))
+
+	zstPath := filepath.Join(chunksDir, "0000.pb.zst")
+	require.NoError(t, os.WriteFile(zstPath, prefixZst, 0o600))
+
+	repo := openRepairTestRepo(t, dir)
+	op := server.Operation{
+		Filename: filename, WorldName: "altis", MissionName: "Same Size Zst",
+		StorageFormat: "protobuf", SchemaVersion: uint32(storage.SchemaVersionV2),
+		ConversionStatus: server.ConversionStatusCompleted,
+	}
+	require.NoError(t, repo.Store(ctx, &op))
+	NewWorker(repo, Config{DataDir: dir}).BackfillStats(ctx)
+
+	before, err := repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	require.True(t, before.IndexReady)
+	require.Len(t, before.Players, 1)
+	require.NotNil(t, before.Players[0].Participation)
+	require.NotNil(t, before.Players[0].Participation.DistanceTraveledMeters)
+	require.Equal(t, 65.0, *before.Players[0].Participation.DistanceTraveledMeters)
+	require.NoError(t, repo.Close())
+
+	// Replace with the full compressed chunk of identical on-disk length, reopen SQLite, and sweep.
+	require.NoError(t, os.WriteFile(zstPath, fullZst, 0o600))
+	repo = openRepairTestRepo(t, dir)
+	NewWorker(repo, Config{DataDir: dir}).BackfillStats(ctx)
+
+	after, err := repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	require.True(t, after.IndexReady)
+	require.Len(t, after.Players, 1)
+	require.NotNil(t, after.Players[0].Participation)
+	require.NotNil(t, after.Players[0].Participation.DistanceTraveledMeters)
+	require.Equal(t, 69.0, *after.Players[0].Participation.DistanceTraveledMeters)
 }

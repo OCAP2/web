@@ -131,6 +131,7 @@ func (sc *Converter) Convert(ctx context.Context, jsonPath, outputPath string) e
 				VehicleClass: getString(em, "class"),
 
 				PlayerControlRecorded: entityType == "unit",
+				PlayerUid:             getString(em, "playerUid"),
 			}
 
 			// Parse frames fired

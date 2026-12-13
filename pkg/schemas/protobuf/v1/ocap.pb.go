@@ -359,8 +359,11 @@ type EntityDef struct {
 	// recordings converted before: there a false is_player may only mean that
 	// control was not recorded.
 	PlayerControlRecorded bool `protobuf:"varint,12,opt,name=player_control_recorded,json=playerControlRecorded,proto3" json:"player_control_recorded,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// Steam UID recorded on the source unit entity, when present. Unset in
+	// recordings converted before this field was added.
+	PlayerUid     string `protobuf:"bytes,13,opt,name=player_uid,json=playerUid,proto3" json:"player_uid,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *EntityDef) Reset() {
@@ -475,6 +478,13 @@ func (x *EntityDef) GetPlayerControlRecorded() bool {
 		return x.PlayerControlRecorded
 	}
 	return false
+}
+
+func (x *EntityDef) GetPlayerUid() string {
+	if x != nil {
+		return x.PlayerUid
+	}
+	return ""
 }
 
 // FiredFrame represents a projectile fired at a specific frame
@@ -1328,7 +1338,7 @@ const file_ocap_proto_rawDesc = "" +
 	"\x11snapshot_unit_ids\x18\x0e \x03(\rR\x0fsnapshotUnitIds\"W\n" +
 	"\x14PlayerSnapshotSeries\x12\x17\n" +
 	"\aunit_id\x18\x01 \x01(\rR\x06unitId\x12&\n" +
-	"\x06events\x18\x02 \x03(\v2\x0e.ocap.v1.EventR\x06events\"\x9e\x03\n" +
+	"\x06events\x18\x02 \x03(\v2\x0e.ocap.v1.EventR\x06events\"\xbd\x03\n" +
 	"\tEntityDef\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\rR\x02id\x12'\n" +
 	"\x04type\x18\x02 \x01(\x0e2\x13.ocap.v1.EntityTypeR\x04type\x12\x12\n" +
@@ -1344,7 +1354,9 @@ const file_ocap_proto_rawDesc = "" +
 	"\rvehicle_class\x18\n" +
 	" \x01(\tR\fvehicleClass\x126\n" +
 	"\fframes_fired\x18\v \x03(\v2\x13.ocap.v1.FiredFrameR\vframesFired\x126\n" +
-	"\x17player_control_recorded\x18\f \x01(\bR\x15playerControlRecorded\"h\n" +
+	"\x17player_control_recorded\x18\f \x01(\bR\x15playerControlRecorded\x12\x1d\n" +
+	"\n" +
+	"player_uid\x18\r \x01(\tR\tplayerUid\"h\n" +
 	"\n" +
 	"FiredFrame\x12\x1b\n" +
 	"\tframe_num\x18\x01 \x01(\rR\bframeNum\x12\x13\n" +

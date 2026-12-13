@@ -171,3 +171,33 @@ func TestV2ManifestCarriesPlayerUIDs(t *testing.T) {
 	assert.Equal(t, "76561190000000002", m.Events[0].PlayerUID)
 	assert.Empty(t, m.Events[1].PlayerUID)
 }
+
+func TestConvertedV1ProtobufPreservesPlayerUIDAcrossRespawnGroups(t *testing.T) {
+	dir := t.TempDir()
+	const respawnJSON = `{
+		"worldName": "altis",
+		"missionName": "Alpha to Bravo Respawn",
+		"endFrame": 5,
+		"captureDelay": 1,
+		"entities": [
+			{"id": 1, "type": "unit", "name": "Pat", "side": "WEST", "group": "Alpha", "isPlayer": 1, "playerUid": "76561190000000099", "startFrameNum": 0,
+				"positions": [[[10, 20], 0, 1, 0, "Pat", 1], [[10, 20], 0, 1, 0, "Pat", 0], [[10, 20], 0, 1, 0, "Pat", 0]], "framesFired": []},
+			{"id": 2, "type": "unit", "name": "Pat", "side": "WEST", "group": "Bravo", "isPlayer": 1, "playerUid": "76561190000000099", "startFrameNum": 1,
+				"positions": [[[50, 60], 0, 1, 0, "Pat", 1], [[50, 60], 0, 0, 0, "Pat", 0]], "framesFired": []}
+		],
+		"events": [], "Markers": [], "times": []
+	}`
+	writeJSONRecording(t, dir, "respawn", respawnJSON, true)
+	engine := NewProtobufEngine(dir)
+	require.NoError(t, engine.Convert(context.Background(), filepath.Join(dir, "respawn.json.gz"), filepath.Join(dir, "respawn")))
+
+	manifest, err := engine.GetManifest(context.Background(), "respawn")
+	require.NoError(t, err)
+	require.Len(t, manifest.Entities, 2)
+	assert.Equal(t, "76561190000000099", manifest.Entities[0].PlayerUID)
+	assert.Equal(t, "Alpha", manifest.Entities[0].Group)
+	assert.True(t, manifest.Entities[0].PlayerControlRecorded)
+	assert.Equal(t, "76561190000000099", manifest.Entities[1].PlayerUID)
+	assert.Equal(t, "Bravo", manifest.Entities[1].Group)
+	assert.True(t, manifest.Entities[1].PlayerControlRecorded)
+}

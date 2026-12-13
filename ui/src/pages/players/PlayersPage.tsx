@@ -9,6 +9,7 @@ import { useCustomize, useCustomizeReady } from "../../hooks/useCustomize";
 import { SIDE_COLORS_UI, SIDE_LABELS } from "../../config/sideColors";
 import { SearchIcon } from "../../components/Icons";
 import { formatDistance } from "../recording-playback/movement";
+import { useDashboardUploadRevision } from "../recording-selector/DashboardLayout";
 import styles from "./PlayersPage.module.css";
 
 /** Wait for typing to pause before searching on the server. */
@@ -103,6 +104,7 @@ export function PlayersPage(): JSX.Element {
 
   const [search, setSearch] = createSignal("");
   const [query, setQuery] = createSignal("");
+  const uploadRevision = useDashboardUploadRevision();
   // Results and profiles are kept per query and per player, so a response
   // that arrives after the user moved on only fills its own entry. Each entry
   // takes the answer to the last request made for it: going back to a player
@@ -139,14 +141,26 @@ export function PlayersPage(): JSX.Element {
     hideKillCount() && KILL_DERIVED_SORTS.includes(leaderboardSort()) ? "missions" : leaderboardSort();
 
   onMount(() => {
-    void api.getPlayersSummary().then(setPlayerSummary).catch(() => undefined);
-    void api.getRecordingsSummary().then((summary) => setRecordingTags(summary.tags)).catch(() => setRecordingTags([]));
     void api.getWorlds().catch(() => []).then((worlds) => {
       setWorldNames(new Map(worlds.map((w) => [w.name, w.displayName])));
     });
   });
 
-  createEffect(on(query, (q) => {
+  createEffect(on(uploadRevision, () => {
+    let active = true;
+    void api.getPlayersSummary().then((summary) => {
+      if (active) setPlayerSummary(summary);
+    }).catch(() => undefined);
+    void api.getRecordingsSummary().then((summary) => {
+      if (active) setRecordingTags(summary.tags);
+    }).catch(() => {
+      if (active) setRecordingTags([]);
+    });
+    onCleanup(() => { active = false; });
+  }));
+
+  createEffect(on([query, uploadRevision], ([q, rev], prev) => {
+    if (prev && prev[1] !== rev) setResults({});
     const current = searchRequest(q);
     void api.searchPlayers(q, PLAYER_RESULTS).catch(() => []).then((found) => {
       if (current()) setResults((r) => ({ ...r, [q]: found }));
@@ -154,7 +168,7 @@ export function PlayersPage(): JSX.Element {
   }));
 
   let leaderboardRequest = 0;
-  createEffect(on([query, selectedTags, leaderboardPage, effectiveLeaderboardSort, leaderboardDir], () => {
+  createEffect(on([query, selectedTags, leaderboardPage, effectiveLeaderboardSort, leaderboardDir, uploadRevision], () => {
     const request = ++leaderboardRequest;
     setLeaderboardLoading(true);
     setLeaderboardFailed(false);
@@ -188,7 +202,8 @@ export function PlayersPage(): JSX.Element {
     });
   }));
 
-  createEffect(on(selectedKey, (key) => {
+  createEffect(on([selectedKey, uploadRevision], ([key, rev], prev) => {
+    if (prev && prev[1] !== rev) setProfiles({});
     if (!key) return;
     const current = profileRequest(key);
     setProfiles((p) => ({ ...p, [key]: { status: "loading" } }));

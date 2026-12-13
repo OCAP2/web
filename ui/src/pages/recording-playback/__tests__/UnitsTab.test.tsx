@@ -148,6 +148,92 @@ describe("UnitsTab", () => {
     engine.dispose();
   });
 
+  it("keeps the open profile on the current life in converted v1 protobuf and after death with an abandoned AI body", async () => {
+    const { engine, renderer } = createTestEngine();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({}));
+    const bytes = (data: Uint8Array) => new Uint8Array(data).buffer;
+    const api = {
+      getManifest: async () => bytes(Manifest.encode(Manifest.fromPartial({
+        version: 1, endFrame: 4, chunkCount: 1, chunkSize: 10, captureDelayMs: 1000,
+        entities: [
+          {
+            id: 1, type: EntityType.ENTITY_TYPE_UNIT, name: "Pat", side: Side.SIDE_WEST,
+            groupName: "Alpha", isPlayer: true, startFrame: 0, endFrame: 4,
+            playerControlRecorded: true, playerUid: "76561190000000099",
+          },
+          {
+            id: 2, type: EntityType.ENTITY_TYPE_UNIT, name: "Pat", side: Side.SIDE_WEST,
+            groupName: "Bravo", isPlayer: true, startFrame: 2, endFrame: 4,
+            playerControlRecorded: true, playerUid: "76561190000000099",
+          },
+        ],
+      })).finish()),
+      getChunk: async () => bytes(Chunk.encode(Chunk.fromPartial({
+        index: 0, startFrame: 0, frameCount: 5,
+        frames: [
+          { frameNum: 0, entities: [{ entityId: 1, posX: 10, posY: 20, alive: 1, isPlayer: true }] },
+          { frameNum: 1, entities: [{ entityId: 1, posX: 10, posY: 20, alive: 1, isPlayer: true }] },
+          {
+            frameNum: 2,
+            entities: [
+              // Unit 1 stays alive under explicit AI control while Pat respawns into unit 2 (Bravo).
+              { entityId: 1, posX: 10, posY: 20, alive: 1, isPlayer: false },
+              { entityId: 2, posX: 50, posY: 60, alive: 1, isPlayer: true },
+            ],
+          },
+          {
+            frameNum: 3,
+            entities: [
+              // Unit 2 dies while unit 1 is still an alive abandoned AI body.
+              { entityId: 1, posX: 10, posY: 20, alive: 1, isPlayer: false },
+              { entityId: 2, posX: 50, posY: 60, alive: 0, isPlayer: false },
+            ],
+          },
+          {
+            frameNum: 4,
+            entities: [
+              { entityId: 1, posX: 10, posY: 20, alive: 1, isPlayer: false },
+              { entityId: 2, posX: 50, posY: 60, alive: 0, isPlayer: false },
+            ],
+          },
+        ],
+      })).finish()),
+    } as unknown as ApiClient;
+    const chunks = new ChunkManager(new ProtobufDecoder(), api);
+    const manifest = await chunks.loadManifest("converted-respawn");
+    await chunks.ensureLoaded(0);
+    engine.loadRecording(manifest, chunks);
+    engine.seekTo(0);
+    setActiveSide("WEST");
+
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <UnitsTab />
+      </TestProviders>
+    ));
+
+    // Open profile on unit 1 in Alpha.
+    fireEvent.click(screen.getAllByRole("button", { name: /open.*Pat/i })[0]);
+    const profile = screen.getByRole("complementary", { name: /Pat player profile/i });
+    expect(within(profile).getByText(/Alpha/)).toBeTruthy();
+
+    // After respawn into Bravo, Follow targets unit 2 (resolved via converted playerUid).
+    engine.seekTo(2);
+    expect(within(profile).getByText(/Bravo/)).toBeTruthy();
+    fireEvent.click(within(profile).getByRole("button", { name: "Follow" }));
+    expect(engine.followTarget()).toBe(2);
+
+    // Once unit 2 dies, the abandoned AI body (unit 1) must not displace unit 2.
+    engine.seekTo(3);
+    expect(within(profile).getByText(/Bravo/)).toBeTruthy();
+    expect(within(profile).getByRole("button", { name: "Following" })).toBeTruthy();
+    expect(engine.followTarget()).toBe(2);
+    engine.unfollowEntity();
+    fireEvent.click(within(profile).getByRole("button", { name: "Follow" }));
+    expect(engine.followTarget()).toBe(2);
+    engine.dispose();
+  });
+
   it("renders side tabs only for populated sides", () => {
     const { engine, renderer } = createTestEngine();
     engine.loadRecording(

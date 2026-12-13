@@ -1,6 +1,8 @@
 package storage
 
 import (
+	"crypto/sha256"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,7 +13,7 @@ import (
 
 func TestPlayerIndexArtifactPrefix(t *testing.T) {
 	const path = "chunks/0000.pb"
-	old := indexArtifact(path, path, 4, []byte("base"))
+	old := indexArtifact(path, path, []byte("base"), []byte("base"))
 	for _, test := range []struct {
 		name, data        string
 		matches, extended bool
@@ -24,7 +26,7 @@ func TestPlayerIndexArtifactPrefix(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			data := []byte(test.data)
 			tracker := TrackPlayerIndexArtifacts([]PlayerIndexArtifact{old})
-			current := indexArtifact(path, path, len(data), data)
+			current := indexArtifact(path, path, data, data)
 			tracker.record(current, data)
 			artifacts, matches, extended := tracker.Result()
 			assert.Equal(t, []PlayerIndexArtifact{current}, artifacts)
@@ -37,9 +39,9 @@ func TestPlayerIndexArtifactPrefix(t *testing.T) {
 func TestManifestExtensionRequiresEveryPreviouslyIndexedArtifact(t *testing.T) {
 	const chunk = "chunks/0000.pb"
 	const snapshot = "snapshots/1.pb"
-	oldManifest := indexArtifact(manifestArtifact, manifestArtifact, 4, []byte("base"))
-	oldChunk := indexArtifact(chunk, chunk, 4, []byte("unit"))
-	newSidecar := indexArtifact(snapshot, snapshot, 7, []byte("medical"))
+	oldManifest := indexArtifact(manifestArtifact, manifestArtifact, []byte("base"), []byte("base"))
+	oldChunk := indexArtifact(chunk, chunk, []byte("unit"), []byte("unit"))
+	newSidecar := indexArtifact(snapshot, snapshot, []byte("medical"), []byte("medical"))
 	for _, test := range []struct {
 		name, manifest, chunk string
 		wantExtension         bool
@@ -52,9 +54,11 @@ func TestManifestExtensionRequiresEveryPreviouslyIndexedArtifact(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			tracker := TrackPlayerIndexArtifacts([]PlayerIndexArtifact{oldManifest, oldChunk})
-			tracker.RecordManifest(&Manifest{indexManifestBytes: []byte(test.manifest), manifestDiskLength: len(test.manifest)})
+			manifestBytes := []byte(test.manifest)
+			manifestSum := sha256.Sum256(manifestBytes)
+			tracker.RecordManifest(&Manifest{indexManifestBytes: manifestBytes, manifestDiskLength: len(manifestBytes), manifestDiskSHA256: manifestSum[:]})
 			if test.chunk != "" {
-				tracker.record(indexArtifact(chunk, chunk, len(test.chunk), []byte(test.chunk)), []byte(test.chunk))
+				tracker.record(indexArtifact(chunk, chunk, []byte(test.chunk), []byte(test.chunk)), []byte(test.chunk))
 			}
 			tracker.record(newSidecar, []byte("medical"))
 			_, matches, extended := tracker.Result()
@@ -75,7 +79,7 @@ func TestPlayerIndexArtifactTracksUnavailableSnapshot(t *testing.T) {
 
 	restored := TrackPlayerIndexArtifacts(baseline)
 	data := []byte("medical snapshots")
-	restored.record(indexArtifact(sidecar, sidecar, len(data), data), data)
+	restored.record(indexArtifact(sidecar, sidecar, data, data), data)
 	complete, matches, extended := restored.Result()
 	assert.True(t, matches)
 	assert.True(t, extended)
@@ -98,8 +102,8 @@ func TestPlayerIndexArtifactsUsePreferredChunkCopy(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(path+".gz", encoded, 0o600))
 	var observed PlayerIndexArtifact
-	got, err := readMovementChunk(path, func(suffix string, diskLength int, raw []byte) {
-		observed = indexArtifact(relative, relative+suffix, diskLength, raw)
+	got, err := readMovementChunk(path, func(suffix string, diskBytes, raw []byte) {
+		observed = indexArtifact(relative, relative+suffix, diskBytes, raw)
 	})
 	require.NoError(t, err)
 	assert.Equal(t, data, got)
@@ -108,6 +112,26 @@ func TestPlayerIndexArtifactsUsePreferredChunkCopy(t *testing.T) {
 	assert.Equal(t, int64(len(data)), observed.ByteLength)
 	assert.False(t, PlayerIndexArtifactsChanged(root, []PlayerIndexArtifact{observed}))
 
+	// Missing DiskSHA256 (e.g., upgraded row from schema 25) forces a recheck.
+	withoutDiskDigest := observed
+	withoutDiskDigest.DiskSHA256 = nil
+	assert.True(t, PlayerIndexArtifactsChanged(root, []PlayerIndexArtifact{withoutDiskDigest}))
+
+	// Read error while hashing on-disk artifact reports changed.
+	origRead := readArtifactDisk
+	readArtifactDisk = func(string) ([]byte, error) { return nil, errors.New("read failed") }
+	assert.True(t, PlayerIndexArtifactsChanged(root, []PlayerIndexArtifact{observed}))
+	readArtifactDisk = origRead
+
+	// Same-length different on-disk bytes must be detected as changed.
+	mutated := append([]byte(nil), encoded...)
+	mutated[len(mutated)-1] ^= 0xff
+	require.NoError(t, os.WriteFile(path+".gz", mutated, 0o600))
+	assert.True(t, PlayerIndexArtifactsChanged(root, []PlayerIndexArtifact{observed}))
+
+	// Restoring original bytes matches again; adding higher-priority raw file changes it.
+	require.NoError(t, os.WriteFile(path+".gz", encoded, 0o600))
+	assert.False(t, PlayerIndexArtifactsChanged(root, []PlayerIndexArtifact{observed}))
 	require.NoError(t, os.WriteFile(path, append(data, '!'), 0o600))
 	assert.True(t, PlayerIndexArtifactsChanged(root, []PlayerIndexArtifact{observed}))
 }

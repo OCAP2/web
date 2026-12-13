@@ -10,17 +10,22 @@ import (
 	"strings"
 )
 
+var readArtifactDisk = os.ReadFile
+
 const manifestArtifact = "manifest.pb"
 
 // unavailableArtifactLength marks a declared input that produced no usable bytes.
 const unavailableArtifactLength = -1
 
 // PlayerIndexArtifact describes the bytes used for one indexed artifact and
-// the on-disk copy to check for changes. A compressed chunk is hashed decoded.
+// the on-disk copy to check for changes. SHA256 hashes the decoded bytes while
+// DiskSHA256 hashes the raw on-disk file so same-size compressed restores are
+// detected without decompressing.
 type PlayerIndexArtifact struct {
 	Path       string
 	DiskPath   string
 	DiskLength int64
+	DiskSHA256 []byte
 	ByteLength int64
 	SHA256     []byte
 }
@@ -42,15 +47,30 @@ func TrackPlayerIndexArtifacts(previous []PlayerIndexArtifact) *PlayerIndexArtif
 	return tracker
 }
 
-func indexArtifact(path, diskPath string, diskLength int, data []byte) PlayerIndexArtifact {
+func indexArtifact(path, diskPath string, diskBytes, data []byte) PlayerIndexArtifact {
+	diskDigest := sha256.Sum256(diskBytes)
 	digest := sha256.Sum256(data)
-	return PlayerIndexArtifact{Path: filepath.ToSlash(path), DiskPath: filepath.ToSlash(diskPath),
-		DiskLength: int64(diskLength), ByteLength: int64(len(data)), SHA256: digest[:]}
+	return PlayerIndexArtifact{
+		Path:       filepath.ToSlash(path),
+		DiskPath:   filepath.ToSlash(diskPath),
+		DiskLength: int64(len(diskBytes)),
+		DiskSHA256: diskDigest[:],
+		ByteLength: int64(len(data)),
+		SHA256:     digest[:],
+	}
 }
 
 func (t *PlayerIndexArtifacts) RecordManifest(manifest *Manifest) {
 	if data := manifest.indexManifestBytes; len(data) != 0 {
-		t.record(indexArtifact(manifestArtifact, manifestArtifact, manifest.manifestDiskLength, data), data)
+		digest := sha256.Sum256(data)
+		t.record(PlayerIndexArtifact{
+			Path:       manifestArtifact,
+			DiskPath:   manifestArtifact,
+			DiskLength: int64(manifest.manifestDiskLength),
+			DiskSHA256: manifest.manifestDiskSHA256,
+			ByteLength: int64(len(data)),
+			SHA256:     digest[:],
+		}, data)
 	}
 }
 
@@ -63,7 +83,7 @@ func (t *PlayerIndexArtifacts) recordUnavailable(path string) {
 		return
 	}
 	t.record(PlayerIndexArtifact{Path: path, DiskPath: path, DiskLength: unavailableArtifactLength,
-		ByteLength: unavailableArtifactLength, SHA256: []byte{}}, nil)
+		DiskSHA256: []byte{}, ByteLength: unavailableArtifactLength, SHA256: []byte{}}, nil)
 }
 
 func (t *PlayerIndexArtifacts) record(artifact PlayerIndexArtifact, data []byte) {
@@ -104,7 +124,8 @@ func (t *PlayerIndexArtifacts) Result() (artifacts []PlayerIndexArtifact, matche
 }
 
 // PlayerIndexArtifactsChanged avoids decoding an unchanged ready recording.
-// It uses the same raw/zstd/gzip preference as the chunk reader.
+// It uses the same raw/zstd/gzip preference as the chunk reader and compares
+// the raw on-disk digest so a same-size compressed restore is detected.
 func PlayerIndexArtifactsChanged(root string, artifacts []PlayerIndexArtifact) bool {
 	for _, artifact := range artifacts {
 		path := filepath.Join(root, filepath.FromSlash(artifact.Path))
@@ -119,7 +140,15 @@ func PlayerIndexArtifactsChanged(root string, artifacts []PlayerIndexArtifact) b
 			}
 		}
 		if err != nil || !info.Mode().IsRegular() || info.Size() != artifact.DiskLength ||
-			path != filepath.Join(root, filepath.FromSlash(artifact.DiskPath)) {
+			path != filepath.Join(root, filepath.FromSlash(artifact.DiskPath)) || len(artifact.DiskSHA256) == 0 {
+			return true
+		}
+		raw, err := readArtifactDisk(path)
+		if err != nil {
+			return true
+		}
+		digest := sha256.Sum256(raw)
+		if !bytes.Equal(digest[:], artifact.DiskSHA256) {
 			return true
 		}
 	}

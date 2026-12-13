@@ -1,6 +1,7 @@
 package server
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -169,25 +170,55 @@ func (h *Handler) RetryConversion(c ContextNoBody) (RetryResponse, error) {
 		return RetryResponse{}, fuego.NotFoundError{Err: err, Detail: "recording not found"}
 	}
 
-	if op.ConversionStatus != ConversionStatusFailed {
-		return RetryResponse{}, fuego.ConflictError{Detail: "operation is not in failed state"}
-	}
-	if m, err := storage.NewProtobufEngine(h.setting.Data).GetManifest(ctx, op.Filename); err == nil && m.Version >= 2 {
-		return RetryResponse{}, fuego.ConflictError{Detail: "native v2 recording cannot be replaced by legacy conversion"}
-	}
+	// Hold the same publication and recording locks as DELETE across ownership,
+	// upload-swap journal, native-manifest check, directory removal, and status
+	// reset so a concurrent or rolled-back upload cannot hide a native manifest
+	// or have its restored directory deleted.
+	var filename string
+	retryErr := func() error {
+		defer h.repoOperation.holdPublication(op.Filename)()
+		release := h.holdRecording(op.Filename)
+		defer release()
 
-	// Remove partial protobuf output
-	pbDir := filepath.Join(h.setting.Data, op.Filename)
-	_ = removeRecordingDir(pbDir)
+		pending, err := h.repoOperation.uploadSwapPending(ctx, op.Filename)
+		if err != nil {
+			return err
+		}
+		if pending {
+			return fuego.ConflictError{Err: errors.New("recording upload recovery is pending"), Detail: "recording upload recovery is pending"}
+		}
+		current, err := h.repoOperation.GetByID(ctx, c.PathParam("id"))
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fuego.NotFoundError{Err: err, Detail: "recording not found"}
+			}
+			return err
+		}
+		if current.ConversionStatus != ConversionStatusFailed {
+			return fuego.ConflictError{Detail: "operation is not in failed state"}
+		}
+		if m, err := storage.NewProtobufEngine(h.setting.Data).GetManifest(ctx, current.Filename); err == nil && m.Version >= 2 {
+			return fuego.ConflictError{Detail: "native v2 recording cannot be replaced by legacy conversion"}
+		}
 
-	// Reset to pending so the conversion worker picks it up
-	if err := h.repoOperation.UpdateConversionStatus(ctx, id, ConversionStatusPending); err != nil {
-		return RetryResponse{}, err
+		// Remove partial protobuf output
+		pbDir := filepath.Join(h.setting.Data, current.Filename)
+		_ = removeRecordingDir(pbDir)
+
+		// Reset to pending so the conversion worker picks it up
+		if err := h.repoOperation.UpdateConversionStatus(ctx, id, ConversionStatusPending); err != nil {
+			return err
+		}
+		filename = current.Filename
+		return nil
+	}()
+	if retryErr != nil {
+		return RetryResponse{}, retryErr
 	}
 
 	// Trigger immediate conversion if available
 	if h.conversionTrigger != nil {
-		h.conversionTrigger.TriggerConversion(id, op.Filename)
+		h.conversionTrigger.TriggerConversion(id, filename)
 	}
 
 	return RetryResponse{Status: ConversionStatusPending}, nil

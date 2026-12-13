@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,7 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OCAP2/extension/v5/pkg/core"
 	"github.com/OCAP2/extension/v5/pkg/streaming"
+	"github.com/OCAP2/web/internal/ingestion"
+	"github.com/go-fuego/fuego"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -291,6 +295,74 @@ func TestStreamCleanupPreservesRecordingReplacedWhileWaitingForItsLock(t *testin
 	playback = s.get("/ocap/data/"+filename+".json.gz", "")
 	require.Equal(t, http.StatusOK, playback.Code)
 	assert.Equal(t, replacement, string(responseBody(t, playback)))
+
+	// Late end_mission save from an older stream whose row was replaced by an
+	// upload must reject the retired ID before writing or removing replay files.
+	t.Run("late stream save preserves replacement ID and replay bytes", func(t *testing.T) {
+		dir := t.TempDir()
+		dataDir := filepath.Join(dir, "data")
+		require.NoError(t, os.MkdirAll(dataDir, 0o755))
+		repo, err := NewRepoOperationWithDataDir(filepath.Join(dir, "operations.db"), dataDir)
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+		for _, sub := range []string{"markers", "ammo"} {
+			require.NoError(t, os.MkdirAll(filepath.Join(dir, sub), 0o755))
+		}
+		repoMarker, err := NewRepoMarker(filepath.Join(dir, "markers"))
+		require.NoError(t, err)
+		repoAmmo, err := NewRepoAmmo(filepath.Join(dir, "ammo"))
+		require.NoError(t, err)
+		setting := Setting{
+			PrefixURL: "/ocap", Secret: redactionSecret, Data: dataDir,
+			Auth:      Auth{Mode: "password", SessionTTL: time.Hour},
+			Streaming: Streaming{Enabled: true, ResumeGrace: time.Minute, AckInterval: 20 * time.Millisecond},
+		}
+		redactor := NewChatRedactor(repo, dataDir)
+		fuegoSrv := fuego.NewServer(fuego.WithoutStartupMessages(), fuego.WithoutAutoGroupTags(), fuego.WithSecurity(OpenAPISecuritySchemes))
+		NewHandler(fuegoSrv, repo, repoMarker, repoAmmo, setting, WithChatRedactor(redactor))
+		viewer, err := NewJWTManager(setting.Secret, setting.Auth.SessionTTL).Create("synthetic-viewer", WithRole("viewer"))
+		require.NoError(t, err)
+		rs := &redactionServer{dataDir: dataDir, repo: repo, redactor: redactor, srv: fuegoSrv, viewer: viewer}
+
+		srv := httptest.NewServer(rs.srv.Mux)
+		t.Cleanup(srv.Close)
+
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ocap/api/v1/stream?secret=" + redactionSecret
+		c, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = c.Close() })
+
+		startResumable(t, c, "Earlier stream", "m-late-save", "p-late")
+		sendEnv(t, c, streaming.TypeAddSoldier, 1, map[string]any{"id": 1, "unitName": "Earlier", "side": "WEST", "isPlayer": true})
+
+		ops, err := rs.repo.Select(t.Context(), Filter{})
+		require.NoError(t, err)
+		require.Len(t, ops, 1)
+		streamOp := ops[0]
+
+		const replacementJSON = `{"missionName":"Replacement","events":[]}`
+		require.Equal(t, http.StatusOK, rs.upload(t, streamOp.Filename, []byte(replacementJSON)).Code)
+
+		replacedOp, err := rs.repo.GetByFilename(t.Context(), streamOp.Filename)
+		require.NoError(t, err)
+		require.NotEqual(t, streamOp.ID, replacedOp.ID)
+
+		readReplay := func() string {
+			rec := rs.get("/ocap/data/"+streamOp.Filename+".json.gz", "")
+			require.Equal(t, http.StatusOK, rec.Code)
+			return string(responseBody(t, rec))
+		}
+		require.Equal(t, replacementJSON, readReplay())
+
+		// Old stream sends end_mission after its ID was retired.
+		sendEnv(t, c, streaming.TypeEndMission, 2, map[string]any{})
+		requireClosed(t, c)
+
+		surviving, err := rs.repo.GetByFilename(t.Context(), streamOp.Filename)
+		require.NoError(t, err)
+		assert.Equal(t, replacedOp.ID, surviving.ID, "replacement operation ID must survive late stream save")
+		assert.Equal(t, replacementJSON, readReplay(), "late stream save must not overwrite replacement replay bytes")
+	})
 }
 
 func TestStreamCleanupKeepsArtifactsWhenOwnershipCannotBeRead(t *testing.T) {
@@ -304,6 +376,9 @@ func TestStreamCleanupKeepsArtifactsWhenOwnershipCannotBeRead(t *testing.T) {
 	require.NoError(t, err)
 	h := &Handler{repoOperation: s.repo, chatRedactor: s.redactor, setting: Setting{Data: s.dataDir}}
 	require.ErrorContains(t, h.removeStreamOperation(t.Context(), id, filename), "no such column: mission_author")
+	sess := ingestion.NewSession()
+	sess.SetMission(&core.Mission{MissionName: "Earlier segment", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+	require.ErrorContains(t, h.finalizeSession(sess, "", filepath.Join(s.dataDir, filename), id), "check stream ownership")
 	saved, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.Equal(t, recording, saved)

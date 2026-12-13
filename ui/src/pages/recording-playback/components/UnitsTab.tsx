@@ -56,16 +56,22 @@ export function UnitsTab(props: UnitsTabProps): JSX.Element {
     const frame = engine.currentFrame();
     const snapshots = engine.entitySnapshots();
     let latest: Unit | undefined;
+    let aliveFallback: Unit | undefined;
     for (let i = slot.length - 1; i >= 0; i--) {
       const unit = slot[i];
-      if (unit.startFrame > frame) continue;
       const snapshot = snapshots.get(unit.id);
-      if (snapshot && snapshot.alive !== 0) return unit;
+      if (!snapshot && unit.startFrame > frame) continue;
+      if (snapshot && snapshot.alive !== 0) {
+        const state = engine.getStateAt(unit.id, frame);
+        if (state?.isPlayer === true) return unit;
+        if (state?.isPlayer !== false) aliveFallback ??= unit;
+      }
       latest ??= unit;
     }
-    // Keep the last body through the respawn gap. Before the player's first
-    // spawn, its first body gives the profile the correct snapshot timeline.
-    return latest ?? slot[0];
+    // Keep the last body through death or the respawn gap; a known abandoned AI
+    // body from an earlier life must not displace the current life. Before the
+    // player's first spawn, its first body gives the profile its snapshot timeline.
+    return aliveFallback ?? latest ?? slot[0];
   };
   const profileUnits = createMemo(() => {
     const id = selectedUnit();

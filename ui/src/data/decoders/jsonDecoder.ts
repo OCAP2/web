@@ -77,8 +77,12 @@ const MARKER_SIDE_MAP: string[] = ["GLOBAL", "EAST", "WEST", "GUER", "CIV"];
 
 // ───────── Conversion helpers ─────────
 
+function hasFiniteCoords(pos: unknown): pos is number[] {
+  return Array.isArray(pos) && pos.length >= 2 && Number.isFinite(pos[0]) && Number.isFinite(pos[1]);
+}
+
 function toArmaCoord(pos: number[]): ArmaCoord {
-  return pos.length > 2 ? [pos[0], pos[1], pos[2]] : [pos[0], pos[1]];
+  return pos.length > 2 && Number.isFinite(pos[2]) ? [pos[0], pos[1], pos[2]] : [pos[0], pos[1]];
 }
 
 function mapEntityType(rawType: string): EntityType {
@@ -138,7 +142,13 @@ function convertUnitPosition(frame: unknown[]): EntityState {
   const vehicleField = typeof frame[3] === "number" ? frame[3] : 0;
   const isInVehicle = vehicleField !== 0;
   const name = typeof frame[4] === "string" ? frame[4] : undefined;
-  const isPlayer = frame[5] === 1 || frame[5] === true;
+  const isPlayerField = frame[5];
+  const isPlayer =
+    isPlayerField === 1 || isPlayerField === true
+      ? true
+      : isPlayerField === 0 || isPlayerField === false
+        ? false
+        : undefined;
   // field[6] is currentRole, field[7] is groupID, field[8] is side
   const groupName = typeof frame[7] === "string" ? frame[7] : undefined;
   const rawSide = typeof frame[8] === "string" ? frame[8] : undefined;
@@ -150,8 +160,8 @@ function convertUnitPosition(frame: unknown[]): EntityState {
     isInVehicle,
     vehicleId: isInVehicle ? vehicleField : undefined,
     name: name || undefined,
-    isPlayer,
   };
+  if (isPlayer !== undefined) state.isPlayer = isPlayer;
   if (role) state.role = role;
   if (groupName) state.groupName = groupName;
   if (rawSide) state.side = mapSide(rawSide);
@@ -189,13 +199,13 @@ function convertEntity(raw: RawJsonEntity): EntityDef {
   // Parse positions into EntityState array
   if (raw.positions && raw.positions.length > 0) {
     if (isUnit) {
-      // Units: dense format — one position per frame. A row without
-      // coordinates is a frame the unit was disconnected and stays a hole,
+      // Units: dense format — one position per frame. A row without finite
+      // coordinates is a disconnected or unpositioned frame and stays a hole,
       // which playback treats as absent.
       def.endFrame = def.startFrame + raw.positions.length - 1;
       const positions: EntityState[] = new Array(raw.positions.length);
       raw.positions.forEach((frame, i) => {
-        if (Array.isArray(frame) && Array.isArray(frame[0])) positions[i] = convertUnitPosition(frame);
+        if (Array.isArray(frame) && hasFiniteCoords(frame[0])) positions[i] = convertUnitPosition(frame);
       });
       def.positions = positions;
     } else {

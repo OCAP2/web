@@ -1010,8 +1010,10 @@ func TestHandlerStream_100PercentCoverage(t *testing.T) {
 
 	sessV1b := ingestion.NewSession()
 	sessV1b.SetMission(&core.Mission{MissionName: "V1Only2", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+	op1, err := h.repoOperation.GetByID(context.Background(), "1")
+	require.NoError(t, err)
 	_, _ = h.repoOperation.db.Exec(`CREATE TRIGGER abort_upd_fin BEFORE UPDATE ON operations BEGIN SELECT RAISE(ABORT, 'upd'); END;`)
-	assert.ErrorContains(t, hNoTrig.finalizeSession(sessV1b, "", "", 1), "save finalized operation")
+	assert.ErrorContains(t, hNoTrig.finalizeSession(sessV1b, "", filepath.Join(hNoTrig.setting.Data, op1.Filename), 1), "save finalized operation")
 	// A new recording's final metadata and counters are stored in one insert.
 	assert.NoError(t, hNoTrig.finalizeSession(sessV1b, "", "", 0))
 	_, _ = h.repoOperation.db.Exec(`DROP TRIGGER abort_upd_fin;`)

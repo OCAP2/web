@@ -3,6 +3,7 @@ package storage
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -56,6 +57,7 @@ func (e *ProtobufEngine) GetManifest(ctx context.Context, filename string) (*Man
 
 	// Convert protobuf to storage types
 	canonical, _ := proto.MarshalOptions{Deterministic: true}.Marshal(&pbManifest) // the decoded message is already valid
+	diskSum := sha256.Sum256(data)
 	manifest := &Manifest{
 		Version:         pbManifest.Version,
 		WorldName:       pbManifest.WorldName,
@@ -68,6 +70,7 @@ func (e *ProtobufEngine) GetManifest(ctx context.Context, filename string) (*Man
 
 		indexManifestBytes: canonical,
 		manifestDiskLength: len(data),
+		manifestDiskSHA256: diskSum[:],
 	}
 
 	for _, ent := range pbManifest.Entities {
@@ -86,6 +89,7 @@ func (e *ProtobufEngine) GetManifest(ctx context.Context, filename string) (*Man
 			HasFramesFired: len(ent.FramesFired) > 0,
 
 			PlayerControlRecorded: ent.PlayerControlRecorded,
+			PlayerUID:             ent.PlayerUid,
 		})
 	}
 

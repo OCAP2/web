@@ -617,6 +617,18 @@ func (r *RepoOperation) migration() (err error) {
 			return err
 		}
 	}
+	if version < 26 {
+		var stmts []string
+		if !r.hasColumn("operations", "mission_duration_inferred") {
+			stmts = append(stmts, `ALTER TABLE operations ADD COLUMN mission_duration_inferred INTEGER NOT NULL DEFAULT 0`)
+		}
+		if !r.hasColumn("player_index_artifacts", "disk_sha256") {
+			stmts = append(stmts, `ALTER TABLE player_index_artifacts ADD COLUMN disk_sha256 BLOB NOT NULL DEFAULT x''`)
+		}
+		if err = r.runMigration(26, stmts...); err != nil {
+			return err
+		}
+	}
 
 	return nil
 }
@@ -1281,7 +1293,7 @@ func (r *RepoOperation) UpdateStreamingMeta(ctx context.Context, id int64, durat
 // UpdateMissionDuration updates the mission duration for an operation
 func (r *RepoOperation) UpdateMissionDuration(ctx context.Context, id int64, duration float64) error {
 	_, err := r.db.ExecContext(ctx,
-		`UPDATE operations SET mission_duration = ? WHERE id = ?`, duration, id)
+		`UPDATE operations SET mission_duration = ?, mission_duration_inferred = 0 WHERE id = ?`, duration, id)
 	return err
 }
 
