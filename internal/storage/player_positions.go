@@ -490,6 +490,12 @@ func validateMovementChunk(index uint32, data []byte, chunkIndex, startFrame, fr
 		if expectedStart < totalFrames && totalFrames-expectedStart < expectedFrames {
 			expectedFrames = totalFrames - expectedStart
 		}
+		// Before schema v1 renamed frame_count to end_frame, writers persisted
+		// an exclusive bound on the same wire field. Its final chunk has one
+		// fewer frame. The v1 dense-frame check verifies the header's count.
+		if manifest.Version == 1 && expectedStart < uint64(manifest.EndFrame) && totalFrames-expectedStart <= uint64(manifest.ChunkSize) {
+			expectedFrames--
+		}
 		if uint64(startFrame) != expectedStart || uint64(frameCount) < expectedFrames || uint64(frameCount) > uint64(manifest.ChunkSize) {
 			return fmt.Errorf("movement chunk %d: %w", index, ErrIncompletePlayerPositionData)
 		}

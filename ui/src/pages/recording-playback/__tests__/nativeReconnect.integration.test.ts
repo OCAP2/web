@@ -7,12 +7,16 @@ import { MarkerManager } from "../../../playback/markerManager";
 import { MockRenderer } from "../../../renderers/mockRenderer";
 import { loadRecording } from "../loadRecording";
 
-it.each([false, true])("renders and classifies a historical reconnect (explicit break: %s)", async (explicitBreak) => {
+it.each([
+  { explicitBreak: false, startFrame: 0 },
+  { explicitBreak: true, startFrame: 0 },
+  { explicitBreak: false, startFrame: 20 },
+])("renders and classifies a historical reconnect (start %s, explicit break %s)", async ({ explicitBreak, startFrame }) => {
   const buffer = (data: Uint8Array) => new Uint8Array(data).buffer;
   const manifest = Manifest.fromPartial({
     version: 2, frameCount: 30, chunkSize: 10, chunkCount: 3, captureDelayMs: 1000,
     soldiers: [
-      { id: 1, name: "Shooter", side: Side.SIDE_WEST, startFrame: 0, endFrame: 6, isPlayer: true },
+      { id: 1, name: "Shooter", side: Side.SIDE_WEST, startFrame, endFrame: 6, isPlayer: true },
       { id: 2, name: "Target", side: Side.SIDE_WEST, startFrame: 0, endFrame: 29 },
     ],
     vehicles: [{ id: 3, name: "Retired vehicle", vehicleClass: "car", startFrame: 0, endFrame: 6 }],

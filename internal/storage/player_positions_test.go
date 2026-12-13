@@ -244,6 +244,40 @@ func TestReadPlayerTelemetryRejectsV1ChunkWithoutEveryFrame(t *testing.T) {
 	}
 }
 
+func TestReadPlayerTelemetryAcceptsHistoricalV1ExclusiveEndFrame(t *testing.T) {
+	dir := t.TempDir()
+	manifest := &pbv1.Manifest{
+		Version: 1, EndFrame: 10, ChunkSize: 300, ChunkCount: 1, CaptureDelayMs: 1000,
+		Entities: []*pbv1.EntityDef{{Id: 1, Type: pbv1.EntityType_ENTITY_TYPE_UNIT, Name: "Walker", IsPlayer: true, StartFrame: 0, EndFrame: 9}},
+	}
+	frames := make([]*pbv1.Frame, 0, 10)
+	for frame := uint32(0); frame < 10; frame++ {
+		frames = append(frames, &pbv1.Frame{FrameNum: frame, Entities: []*pbv1.EntityState{{EntityId: 1, PosX: float32(frame), IsPlayer: true}}})
+	}
+	writeMovementProtobuf(t, filepath.Join(dir, "historical"), manifest, &pbv1.Chunk{
+		Index: 0, StartFrame: 0, FrameCount: 10, Frames: frames,
+	})
+
+	engine := NewProtobufEngine(dir)
+	storageManifest, err := engine.GetManifest(t.Context(), "historical")
+	require.NoError(t, err)
+	telemetry, err := engine.ReadPlayerTelemetry(t.Context(), "historical", storageManifest, map[uint32]string{1: "player"})
+	require.NoError(t, err)
+	assert.Greater(t, telemetry.Movement["player"].DistanceTraveledMeters, 0.0)
+
+	// The chunk header's count is its completeness claim. A cut with a shorter
+	// header remains invalid even when it resembles a legacy end bound.
+	partialDir := t.TempDir()
+	writeMovementProtobuf(t, filepath.Join(partialDir, "historical"), manifest, &pbv1.Chunk{
+		Index: 0, StartFrame: 0, FrameCount: 9, Frames: frames[:9],
+	})
+	partialEngine := NewProtobufEngine(partialDir)
+	partialManifest, err := partialEngine.GetManifest(t.Context(), "historical")
+	require.NoError(t, err)
+	_, err = partialEngine.ReadPlayerTelemetry(t.Context(), "historical", partialManifest, map[uint32]string{1: "player"})
+	assert.ErrorIs(t, err, ErrIncompletePlayerPositionData)
+}
+
 func TestReadPlayerPositionSamplesFromSparseProtobufV1BreaksMovementStints(t *testing.T) {
 	dir := t.TempDir()
 	manifest := &pbv1.Manifest{

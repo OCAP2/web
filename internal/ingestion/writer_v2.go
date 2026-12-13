@@ -287,10 +287,11 @@ func eventToProto(rec eventRecord) *pbv2.Event {
 		}
 		k := rec.kill
 		kill := &pbv2.KillEvent{
-			WeaponName:     k.WeaponName,
-			WeaponMagazine: k.WeaponMagazine,
-			EventText:      k.EventText,
-			Distance:       k.Distance,
+			HasKillerSoldier: new(k.KillerSoldierID != nil),
+			WeaponName:       k.WeaponName,
+			WeaponMagazine:   k.WeaponMagazine,
+			EventText:        k.EventText,
+			Distance:         k.Distance,
 		}
 		if k.VictimSoldierID != nil {
 			kill.VictimSoldierId = uint32(*k.VictimSoldierID)

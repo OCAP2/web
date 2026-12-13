@@ -326,6 +326,37 @@ func TestExportV2AsV1JSONEntityEndFrames(t *testing.T) {
 	require.Zero(t, session.vehicles[4].Vehicle.DeleteFrame)
 }
 
+func TestExportV2AsV1JSONRepairsHistoricalReconnectBounds(t *testing.T) {
+	dir := t.TempDir()
+	manifest := &pbv2.Manifest{
+		Version: 2, FrameCount: 30, ChunkSize: 30, ChunkCount: 1,
+		Soldiers: []*pbv2.SoldierDef{{Id: 1, Name: "Pat", Side: pbv2.Side_SIDE_WEST, StartFrame: 20, EndFrame: 6, IsPlayer: true}},
+	}
+	writeManifestFixture(t, dir, manifest)
+	chunkDir := filepath.Join(dir, "chunks")
+	require.NoError(t, os.MkdirAll(chunkDir, 0700))
+	chunk, err := proto.Marshal(&pbv2.Chunk{StartFrame: 0, FrameCount: 30, Frames: []*pbv2.Frame{
+		{FrameNum: 0, Soldiers: []*pbv2.SoldierState{{Id: 1, Name: "Pat", Side: "WEST", IsPlayer: true, Lifestate: 1, Position: &pbv2.Position3D{X: 10}}}},
+		{FrameNum: 20, Soldiers: []*pbv2.SoldierState{{Id: 1, Name: "Pat", Side: "WEST", IsPlayer: true, Lifestate: 1, Position: &pbv2.Position3D{X: 20}}}},
+	}})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(chunkDir, "0000.pb"), chunk, 0600))
+
+	got, err := ExportV2AsV1JSON(context.Background(), dir)
+	require.NoError(t, err)
+	entity := got["entities"].([]any)[1].(map[string]any)
+	positions := entity["positions"].([][]any)
+	require.Equal(t, core.Frame(0), entity["startFrameNum"], "the earlier recorded stint must define the exported start")
+	_, hasEnd := entity["endFrameNum"]
+	require.False(t, hasEnd, "the stale end frame must not terminate the resumed soldier")
+	require.Len(t, positions, 30)
+	require.NotEmpty(t, positions[0], "first stint remains visible")
+	require.NotEmpty(t, positions[6], "first stint reaches the recorded deletion boundary")
+	require.Empty(t, positions[7], "the deletion gap remains absent")
+	require.Empty(t, positions[19], "the deletion gap lasts until the resumed sample")
+	require.NotEmpty(t, positions[20], "the resumed stint remains visible")
+}
+
 func TestMarkerRecordProtoVariantsAndSideNames(t *testing.T) {
 	marker := markerRecordFromProto(&pbv2.MarkerDef{StartFrame: 1, DeletedFrame: proto.Uint32(3), Size: []float32{2, 4}, Positions: []*pbv2.MarkerPosition{{LineCoords: []float32{1, 2, 3, 4}}, {FrameNum: 2, Position: &pbv2.Position3D{X: 5}, Text: "changed"}}})
 	require.True(t, marker.Marker.IsDeleted)

@@ -41,9 +41,10 @@ export class EventSideIndex {
         : [event.victimId, event.causedById];
       for (const id of ids) {
         const entity = this.entities.get(id);
-        if (!entity || event.frameNum < entity.startFrame) continue;
+        if (!entity) continue;
         const state = chunkStateAt(chunk, entity, event.frameNum, index * this.chunkSize, this.version);
-        if (state || event.frameNum <= entity.endFrame) {
+        const withinDeclaredBounds = event.frameNum >= entity.startFrame && event.frameNum <= entity.endFrame;
+        if (state || withinDeclaredBounds) {
           atFrame.set(id, state?.side ?? entity.side);
         }
       }

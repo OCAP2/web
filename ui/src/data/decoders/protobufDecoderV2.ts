@@ -181,11 +181,12 @@ function convertEvent(pb: PbEvent): EventDef | null {
 
   if (pb.kill) {
     const k = pb.kill;
+    const soldierId = k.hasKillerSoldier === false ? 0xffffffff : k.killerSoldierId;
     return {
       frameNum,
       type: "killed",
       victimId: k.victimIsVehicle ? k.victimVehicleId : k.victimSoldierId,
-      causedById: k.killerIsVehicle ? k.killerVehicleId : k.killerSoldierId,
+      causedById: k.killerIsVehicle ? k.killerVehicleId : soldierId,
       distance: k.distance,
       weapon: k.eventText || k.weaponName,
     };

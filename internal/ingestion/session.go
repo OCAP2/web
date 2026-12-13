@@ -1016,7 +1016,9 @@ func (s *Session) eventsToV1() []any {
 			} else if evt.VictimSoldierID != nil {
 				victimID = *evt.VictimSoldierID
 			}
-			var killerID uint
+			// Keep an unknown killer outside the legacy entity ID range so
+			// converting or playing this JSON cannot credit unit zero.
+			killerID := uint(math.MaxUint32)
 			if evt.KillerVehicleID != nil {
 				killerID = *evt.KillerVehicleID
 			} else if evt.KillerSoldierID != nil {

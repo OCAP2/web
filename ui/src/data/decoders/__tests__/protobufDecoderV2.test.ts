@@ -194,6 +194,18 @@ describe("ProtobufDecoderV2.decodeManifest", () => {
     }
   });
 
+  it("distinguishes an unidentified killer from soldier zero on the wire", () => {
+    const manifest = decoder.decodeManifest(encodePb(PbManifest, {
+      version: 2,
+      events: [false, true, undefined].map((hasKillerSoldier, frameNum) => ({
+        frameNum, kill: { victimSoldierId: 1, killerSoldierId: 0, hasKillerSoldier },
+      })),
+    }));
+
+    expect(manifest.events.map((event) => event.type === "killed" && event.causedById))
+      .toEqual([0xffffffff, 0, 0]);
+  });
+
   it("decodes connect/disconnect events", () => {
     const buffer = encodePb(PbManifest, {
       version: 2,

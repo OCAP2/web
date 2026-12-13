@@ -2,7 +2,7 @@ import type { ChunkData, EntityDef, EntityState } from "../data/types";
 
 type ChunkEntity = Pick<EntityDef, "id" | "type" | "startFrame" | "endFrame">;
 
-/** Native soldier samples can resume after the end of a historical stint. */
+/** Native soldier samples can resume outside stale historical manifest bounds. */
 export function chunkStateAt(
   chunk: ChunkData | null,
   entity: ChunkEntity,
@@ -10,7 +10,7 @@ export function chunkStateAt(
   chunkStart: number,
   version: number,
 ): EntityState | undefined {
-  const canResume = version >= 2 && entity.type === "man";
-  if (frame < entity.startFrame || (frame > entity.endFrame && !canResume)) return;
+  const trustsNativeSamples = version >= 2 && entity.type === "man";
+  if (!trustsNativeSamples && (frame < entity.startFrame || frame > entity.endFrame)) return;
   return chunk?.entities.get(entity.id)?.[frame - chunkStart];
 }

@@ -209,6 +209,26 @@ func TestGetManifestV2_MountedZeroSoldierDistinguishesKnownFromAbsent(t *testing
 	assert.Equal(t, uint32(11), manifest.Events[4].SourceID, "legacy vehicle kill with zero soldier ID falls back to vehicle 11")
 }
 
+func TestGetManifestV2DistinguishesMountedSoldierZeroFromVehicleOnlyKill(t *testing.T) {
+	dir := t.TempDir()
+	engine := writeV2Manifest(t, dir, "rec", &pbv2.Manifest{
+		Version: 2, Soldiers: []*pbv2.SoldierDef{{Id: 0}},
+		Events: []*pbv2.Event{
+			{Event: &pbv2.Event_Kill{Kill: &pbv2.KillEvent{
+				KillerIsVehicle: true, KillerVehicleId: 11, HasKillerSoldier: new(true),
+			}}},
+			{Event: &pbv2.Event_Kill{Kill: &pbv2.KillEvent{
+				KillerIsVehicle: true, KillerVehicleId: 11, HasKillerSoldier: new(false),
+			}}},
+		},
+	})
+	manifest := getV2(t, engine, "rec")
+	require.Len(t, manifest.Events, 2)
+	assert.Equal(t, uint32(0), manifest.Events[0].SourceID)
+	assert.Equal(t, uint32(11), manifest.Events[0].SourceVehicleID)
+	assert.Equal(t, uint32(11), manifest.Events[1].SourceID)
+}
+
 // A frame count of zero means no frames were captured. It must not be
 // decremented, or the unsigned subtraction wraps to a huge end frame and
 // playback probes chunks that do not exist.

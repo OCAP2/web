@@ -3,6 +3,7 @@ package storage
 import (
 	"cmp"
 	"encoding/json"
+	"math"
 	"strings"
 
 	pb "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
@@ -60,14 +61,13 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 		case e.GetKill() != nil:
 			k := e.GetKill()
 			evt.Type = "killed"
-			evt.SourceID = k.KillerSoldierId
+			evt.SourceID = killSourceID(k, soldierIDs)
 			evt.TargetID = k.VictimSoldierId
 			// The free-form text may describe a kill rather than name a weapon.
 			evt.Weapon = cmp.Or(strings.TrimSpace(k.WeaponName), k.EventText)
 			evt.Distance = k.Distance
 			if k.KillerIsVehicle {
 				evt.SourceVehicleID = k.KillerVehicleId
-				evt.SourceID = mountedSourceID(k.KillerSoldierId, k.KillerVehicleId, soldierIDs)
 			}
 			if k.VictimIsVehicle {
 				evt.TargetID = k.VictimVehicleId
@@ -137,12 +137,24 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 	return m, nil
 }
 
-func mountedSourceID(soldierID, vehicleID uint32, soldierIDs map[uint32]struct{}) uint32 {
-	// Legacy v2 scalar IDs do not distinguish an absent soldier ID from zero.
-	if _, exists := soldierIDs[soldierID]; soldierID != 0 && exists {
+func killSourceID(kill *pb.KillEvent, soldierIDs map[uint32]struct{}) uint32 {
+	soldierID := kill.KillerSoldierId
+	if !kill.KillerIsVehicle {
+		if kill.HasKillerSoldier != nil && !kill.GetHasKillerSoldier() {
+			// Native unit IDs are uint16. Use a reserved ID for an unknown source.
+			return math.MaxUint32
+		}
 		return soldierID
 	}
-	return vehicleID
+	// Older mounted kills used zero when there was no known soldier.
+	hasSoldier := soldierID != 0
+	if kill.HasKillerSoldier != nil {
+		hasSoldier = kill.GetHasKillerSoldier()
+	}
+	if _, exists := soldierIDs[soldierID]; hasSoldier && exists {
+		return soldierID
+	}
+	return kill.KillerVehicleId
 }
 
 // projectileHitKey holds the fields ingestion copies from a raw projectile hit

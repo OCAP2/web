@@ -149,6 +149,9 @@ message KillEvent {
   float distance = 8;
   bool victim_is_vehicle = 9;
   bool killer_is_vehicle = 10;
+  // Writers set this even when false. Older files lack the flag and use the
+  // legacy scalar ID convention, in which an absent soldier and ID 0 coincide.
+  optional bool has_killer_soldier = 11;
 }
 
 message HitEvent {
