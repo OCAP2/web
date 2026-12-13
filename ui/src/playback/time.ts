@@ -1,10 +1,12 @@
 /** Time display mode for the playback UI. */
 export type TimeMode = "elapsed" | "mission" | "system";
 
-/** A known system-time sample point from the mission manifest. */
+/** A known time sample point from the mission manifest. */
 export interface TimeSample {
   frameNum: number;
   systemTimeUtc: string;
+  date?: string;
+  timeMultiplier?: number;
 }
 
 /** Configuration passed to the unified `formatTime` dispatcher. */
@@ -33,6 +35,20 @@ function msToHHMMSS(ms: number): string {
   const minutes = totalMinutes % 60;
   const hours = Math.floor(totalMinutes / 60);
   return hours + ":" + pad2(minutes) + ":" + pad2(seconds);
+}
+
+const TZ_SUFFIX_RE = /(?:[zZ]|[+-]\d{2}:?\d{2})$/;
+
+/**
+ * Parse an ISO-8601 date/time string as UTC whether or not it has a trailing
+ * timezone suffix. Arma 3 emits timezone-less timestamps (e.g.
+ * "2035-06-10T05:30:00"), which `new Date()` would otherwise parse in the
+ * browser's local timezone while `dateToHHMMSS` reads UTC components.
+ */
+function parseUtcMs(iso: string): number {
+  const trimmed = iso.trim();
+  if (!trimmed) return Number.NaN;
+  return new Date(TZ_SUFFIX_RE.test(trimmed) ? trimmed : trimmed + "Z").getTime();
 }
 
 /**
@@ -90,9 +106,73 @@ export function formatMissionTime(
   missionTimeMultiplier: number,
   captureDelayMs: number,
 ): string {
-  const base = new Date(missionDate).getTime();
+  const base = parseUtcMs(missionDate);
+  if (Number.isNaN(base)) {
+    return "0:00:00";
+  }
   const elapsed = frame * captureDelayMs * missionTimeMultiplier;
   return dateToHHMMSS(new Date(base + elapsed));
+}
+
+/**
+ * Format the in-game mission time using per-frame `times` samples when
+ * available so mid-mission `timeMultiplier` changes, `skipTime`/`setDate`
+ * jumps, and server FPS drift stay accurate.
+ *
+ * Arma 3's `date` has minute granularity, so consecutive samples in the same
+ * minute share the same `date` string. We anchor to the first sample of the
+ * active minute and advance from there with the active `timeMultiplier`,
+ * clamping below the next recorded minute boundary to avoid overshooting and
+ * jumping backward.
+ */
+function formatMissionTimeFromSamples(
+  frame: number,
+  times: TimeSample[],
+  fallbackDate: string,
+  fallbackMultiplier: number,
+  captureDelayMs: number,
+): string {
+  const dated = times.filter((t) => t.date && !Number.isNaN(parseUtcMs(t.date)));
+  if (dated.length === 0) {
+    return formatMissionTime(frame, fallbackDate, fallbackMultiplier, captureDelayMs);
+  }
+
+  let lo = 0;
+  let hi = dated.length - 1;
+  let idx = 0;
+
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (dated[mid].frameNum <= frame) {
+      idx = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  let anchorIdx = idx;
+  while (anchorIdx > 0 && dated[anchorIdx - 1].date === dated[idx].date) {
+    anchorIdx--;
+  }
+
+  const anchor = dated[anchorIdx];
+  const baseMs = parseUtcMs(anchor.date!);
+  const mult = dated[idx].timeMultiplier ?? anchor.timeMultiplier ?? fallbackMultiplier;
+  let elapsed = (frame - anchor.frameNum) * captureDelayMs * mult;
+
+  let nextIdx = idx + 1;
+  while (nextIdx < dated.length && dated[nextIdx].date === anchor.date) {
+    nextIdx++;
+  }
+  if (nextIdx < dated.length) {
+    const spanMs = parseUtcMs(dated[nextIdx].date!) - baseMs;
+    if (spanMs > 0 && elapsed >= spanMs) {
+      elapsed = Math.max(0, spanMs - 1000);
+    }
+  }
+
+  return dateToHHMMSS(new Date(baseMs + elapsed));
 }
 
 /**
@@ -134,7 +214,7 @@ export function formatSystemTime(
   }
 
   const entry = times[idx];
-  const baseMs = new Date(entry.systemTimeUtc + "Z").getTime();
+  const baseMs = parseUtcMs(entry.systemTimeUtc);
   const frameDelta = frame - entry.frameNum;
 
   if (frameDelta === 0) {
@@ -147,12 +227,12 @@ export function formatSystemTime(
   if (idx + 1 < times.length) {
     // Forward rate from next sample.
     const next = times[idx + 1];
-    const nextMs = new Date(next.systemTimeUtc + "Z").getTime();
+    const nextMs = parseUtcMs(next.systemTimeUtc);
     msPerFrame = (nextMs - baseMs) / (next.frameNum - entry.frameNum);
   } else if (idx > 0) {
     // Backward rate from previous sample.
     const prev = times[idx - 1];
-    const prevMs = new Date(prev.systemTimeUtc + "Z").getTime();
+    const prevMs = parseUtcMs(prev.systemTimeUtc);
     msPerFrame = (baseMs - prevMs) / (entry.frameNum - prev.frameNum);
   } else {
     // Single entry — assume the OCAP default of 1 000 ms/frame.
@@ -181,8 +261,9 @@ export function formatTime(
       return formatElapsedTime(frame, config.captureDelayMs);
 
     case "mission":
-      return formatMissionTime(
+      return formatMissionTimeFromSamples(
         frame,
+        config.times ?? [],
         config.missionDate ?? "",
         config.missionTimeMultiplier ?? 1,
         config.captureDelayMs,

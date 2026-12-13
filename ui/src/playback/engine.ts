@@ -294,9 +294,7 @@ export class PlaybackEngine {
   }
   get timeConfig(): TimeConfig {
     const times = this.manifest?.times;
-    // Extract mission date and time multiplier from the first time sample
-    // (matches the old system's detectTimes logic)
-    const first = times?.[0];
+    const first = times?.find((t) => t.date) ?? times?.[0];
     return {
       captureDelayMs: this._captureDelayMs(),
       times,
