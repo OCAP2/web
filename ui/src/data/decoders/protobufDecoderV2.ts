@@ -425,7 +425,7 @@ export class ProtobufDecoderV2 implements DecoderStrategy {
     return manifest;
   }
 
-  decodeChunk(buffer: ArrayBuffer): ChunkData {
+  decodeChunk(buffer: ArrayBuffer, manifest?: AppManifest): ChunkData {
     const pb = PbChunk.decode(new Uint8Array(buffer));
 
     const entities = new Map<number, AppEntityState[]>();
@@ -469,12 +469,24 @@ export class ProtobufDecoderV2 implements DecoderStrategy {
 
     // v2 stores changes and a seed at each chunk boundary. Expand within this
     // chunk for the existing playback engine, keeping the on-disk format sparse.
+    const soldierEnds = new Map<number, number>();
+    for (const entity of manifest?.entities ?? []) {
+      if (entity.type === "man") soldierEnds.set(entity.id, entity.endFrame);
+    }
     for (const [id, states] of entities) {
       const breaks = disconnectBreaks.get(id);
+      const endFrame = soldierEnds.get(id);
       let previous: AppEntityState | undefined;
-      for (let i=0;i<states.length;i++) {
-        if (breaks?.has(i)) { previous = undefined; continue; }
-        if(states[i]) previous=states[i];else if(previous) states[i]=previous;
+      for (let i = 0; i < states.length; i++) {
+        if (breaks?.has(i)) {
+          previous = undefined;
+          continue;
+        }
+        // Historical manifests can keep a deletion bound after the soldier
+        // reconnects. Stop carrying the old state until a new sample arrives.
+        if (pb.startFrame + i - 1 === endFrame) previous = undefined;
+        if (states[i]) previous = states[i];
+        else if (previous) states[i] = previous;
       }
     }
     return { entities };

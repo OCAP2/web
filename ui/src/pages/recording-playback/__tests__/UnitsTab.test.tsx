@@ -111,6 +111,43 @@ describe("UnitsTab", () => {
     engine.dispose();
   });
 
+  it("keeps the open profile attached to a known player across groups", async () => {
+    const { engine, renderer } = createTestEngine();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({}));
+    const loadSnapshots = vi.spyOn(engine, "ensurePlayerSnapshots");
+    const alive = { position: [100, 200] as [number, number], direction: 0, alive: 1 as const };
+    const dead = { ...alive, alive: 0 as const };
+    engine.loadRecording(makeManifest([
+      unitDef({ id: 1, name: "Pat", playerUid: "synthetic-pat", groupName: "Alpha",
+        startFrame: 0, endFrame: 2, positions: [alive, dead, dead] }),
+      unitDef({ id: 2, name: "Pat", playerUid: "synthetic-pat", groupName: "Bravo",
+        startFrame: 2, endFrame: 4, positions: [alive, alive, alive] }),
+      unitDef({ id: 3, name: "Pat", playerUid: "synthetic-other", groupName: "Bravo",
+        startFrame: 3, endFrame: 4, positions: [alive, alive] }),
+    ], [], 4));
+    setActiveSide("WEST");
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <UnitsTab />
+      </TestProviders>
+    ));
+
+    const alphaRow = screen.getAllByRole("button", { name: /open.*Pat/i })[0];
+    fireEvent.click(alphaRow);
+    const profile = screen.getByRole("complementary", { name: /Pat player profile/i });
+    expect(within(profile).getByText(/Alpha/)).toBeTruthy();
+    engine.seekTo(3);
+    fireEvent.click(within(profile).getByRole("button", { name: "Follow" }));
+    expect(engine.followTarget()).toBe(2);
+    expect(within(profile).getByText(/Bravo/)).toBeTruthy();
+    expect(alphaRow.className).not.toMatch(/unitRowSelected/);
+    expect(screen.getAllByRole("button", { name: /open.*Pat/i })[1].className).toMatch(/unitRowSelected/);
+    engine.seekTo(0);
+    expect(within(profile).getByText(/Alpha/)).toBeTruthy();
+    expect(loadSnapshots.mock.calls).toEqual([[1], [2], [1]]);
+    engine.dispose();
+  });
+
   it("renders side tabs only for populated sides", () => {
     const { engine, renderer } = createTestEngine();
     engine.loadRecording(

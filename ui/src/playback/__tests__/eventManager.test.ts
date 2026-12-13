@@ -1011,9 +1011,10 @@ describe("EventManager", () => {
         captureDelayMs: 1000,
         entities: [
           { id: 1, type: "unit", name: "U1", side: "WEST", startFrame: 0, endFrame: 10, positions: [] } as never,
-          { id: 2, type: "unit", name: "U2", side: "EAST", startFrame: 0, endFrame: 2, positions: [] } as never,
+          { id: 2, type: "unit", name: "U2", side: "EAST", startFrame: 2, endFrame: 2, positions: [] } as never,
         ],
         events: [
+          { frameNum: 1, type: "hit", victimId: 2, causedById: 99, weapon: "AK", distance: 1 } as never,
           { frameNum: 5, type: "hit", victimId: 1, causedById: 2, weapon: "AK", distance: 1 } as never,
           { frameNum: 6, type: "radioTransmission", payload: { unitId: 1, radio: "R", type: "SW", action: "Start", channel: 1, additional: false, frequency: 50, code: "" } } as never,
           { frameNum: 5, type: "generalEvent", message: "ok" } as never,
@@ -1027,6 +1028,8 @@ describe("EventManager", () => {
       chunkEntities.set(1, states);
       expect(index2.sample(0, { entities: chunkEntities })).toBe(true);
       expect(index2.sample(0, { entities: chunkEntities })).toBe(false);
+      expect(index2.sideAt(2, 1)).toBeUndefined();
+      expect(index2.sideAt(99, 1)).toBeUndefined();
       expect(index2.sideAt(1, 5)).toBe("GUER");
       expect(index2.sideAt(1, 6)).toBe("WEST");
       expect(index2.sideAt(2, 5)).toBeUndefined();

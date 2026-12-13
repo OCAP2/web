@@ -1,7 +1,7 @@
 package testkit
 
 // Bump this when case inputs or expected behavior change.
-const fixtureVersion = "ocap-local-v18"
+const fixtureVersion = "ocap-local-v19"
 
 type testStep struct {
 	target string
@@ -63,6 +63,8 @@ var cases = []testCase{
 			"src/data/__tests__/chunkManager.test.ts",
 			"src/pages/recording-playback/__tests__/snapshotReplay.integration.test.ts",
 			"src/pages/recording-playback/__tests__/convertedCombat.integration.test.ts",
+			"src/pages/recording-playback/__tests__/nativeReconnect.integration.test.ts",
+			"src/pages/recording-playback/__tests__/UnitsTab.test.tsx",
 			"src/pages/recording-playback/__tests__/convertedChat.integration.test.ts",
 			"src/pages/recording-playback/__tests__/loadRecording.test.ts",
 			"src/pages/recording-playback/__tests__/protobufFallback.integration.test.ts",

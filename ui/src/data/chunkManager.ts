@@ -179,9 +179,10 @@ export class ChunkManager {
 
   private async loadChunkInternal(chunkIndex: number): Promise<ChunkData> {
     const filename = this.filename!;
+    const manifest = this.manifest ?? undefined;
 
     const buffer = await this.api.getChunk(filename, chunkIndex);
-    const chunk = this.decoder.decodeChunk(buffer);
+    const chunk = this.decoder.decodeChunk(buffer, manifest);
     this.storeInMemory(chunkIndex, chunk);
     return chunk;
   }

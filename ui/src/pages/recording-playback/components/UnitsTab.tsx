@@ -16,6 +16,8 @@ interface GroupData {
   slots: Unit[][];
 }
 
+const byStartFrame = (a: Unit, b: Unit) => a.startFrame - b.startFrame || a.id - b.id;
+
 export interface UnitsTabProps {
   blacklist?: Accessor<Set<number>>;
   markerCounts?: Accessor<Map<number, number>>;
@@ -44,7 +46,7 @@ export function UnitsTab(props: UnitsTabProps): JSX.Element {
     return new Map(populatedSides().map((side) => [
       side,
       engine.entityManager.getUnitSlotsBySide(side, (unit) => overrides.get(unit.id) ?? unit.side)
-        .map((slot) => slot.sort((a, b) => a.startFrame - b.startFrame || a.id - b.id)),
+        .map((slot) => slot.sort(byStartFrame)),
     ]));
   });
   const slotsForSide = () => slotsBySide().get(activeSide()) ?? [];
@@ -65,17 +67,26 @@ export function UnitsTab(props: UnitsTabProps): JSX.Element {
     // spawn, its first body gives the profile the correct snapshot timeline.
     return latest ?? slot[0];
   };
-  const profileSlot = createMemo(() => {
+  const profileUnits = createMemo(() => {
     const id = selectedUnit();
     if (id === null) return;
+    engine.recordingVersion();
+    const selected = engine.entityManager.getEntity(id);
+    if (selected instanceof Unit && selected.playerUid) {
+      // The roster is grouped by faction and group. The open profile follows
+      // a known player's recorded identity across those group boundaries.
+      return engine.entityManager.getUnits()
+        .filter((unit) => unit.type === selected.type && unit.playerUid === selected.playerUid)
+        .sort(byStartFrame);
+    }
     for (const slots of slotsBySide().values()) {
       const slot = slots.find((units) => units.some((unit) => unit.id === id));
       if (slot) return slot;
     }
   });
   const selectedProfileUnit = createMemo(() => {
-    const slot = profileSlot();
-    return slot && unitAtPlayhead(slot);
+    const units = profileUnits();
+    return units && unitAtPlayhead(units);
   });
 
   // Auto-select first populated side
@@ -250,7 +261,7 @@ export function UnitsTab(props: UnitsTabProps): JSX.Element {
                     {(slot) => {
                       const unit = createMemo(() => unitAtPlayhead(slot));
                       const status = () => getUnitStatus(unit().id);
-                      const selected = () => profileSlot() === slot;
+                      const selected = () => selectedProfileUnit()?.id === unit().id;
                       const snap = () => engine.entitySnapshots().get(unit().id);
                       const displayName = () => unitLabel(unit());
                       const displayRole = () => {

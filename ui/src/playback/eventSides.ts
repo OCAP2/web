@@ -1,4 +1,5 @@
 import type { ChunkData, EventDef, Manifest, Side } from "../data/types";
+import { chunkStateAt } from "./chunkState";
 
 type FactionEvent = Extract<EventDef, { type: "hit" | "killed" | "radioTransmission" }>;
 
@@ -9,9 +10,11 @@ export class EventSideIndex {
   private readonly sides = new Map<number, Map<number, Side>>();
   private readonly entities: Map<number, Manifest["entities"][number]>;
   private readonly chunkSize: number;
+  private readonly version: number;
 
   constructor(manifest: Manifest) {
     this.chunkSize = manifest.chunkSize || 300;
+    this.version = manifest.version;
     this.entities = new Map(manifest.entities.map((entity) => [entity.id, entity]));
     for (const event of manifest.events) {
       if (event.type !== "hit" && event.type !== "killed" && event.type !== "radioTransmission") continue;
@@ -38,9 +41,11 @@ export class EventSideIndex {
         : [event.victimId, event.causedById];
       for (const id of ids) {
         const entity = this.entities.get(id);
-        if (!entity || event.frameNum < entity.startFrame || event.frameNum > entity.endFrame) continue;
-        const side = chunk.entities.get(id)?.[event.frameNum - index * this.chunkSize]?.side;
-        atFrame.set(id, side ?? entity.side);
+        if (!entity || event.frameNum < entity.startFrame) continue;
+        const state = chunkStateAt(chunk, entity, event.frameNum, index * this.chunkSize, this.version);
+        if (state || event.frameNum <= entity.endFrame) {
+          atFrame.set(id, state?.side ?? entity.side);
+        }
       }
       this.sides.set(event.frameNum, atFrame);
     }
