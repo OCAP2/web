@@ -254,18 +254,62 @@ describe("formatTime", () => {
     expect(formatTime(7090, "mission", sampleConfig)).toBe("9:00:30");
   });
 
-  it("clamps mission time below the next minute boundary when frames lag behind", () => {
+  it("keeps running estimate for sparse start/stop samples whose minute matches", () => {
+    // Constant 1x recording with only start, early, and stop samples.
+    // Arma truncates seconds on the stop sample (05:02:59 -> 05:02:00), so the
+    // clock must keep advancing through 05:02 instead of freezing at 05:01:59.
+    const sparse = {
+      captureDelayMs: 1000,
+      missionDate: "2035-06-10T05:01:00",
+      missionTimeMultiplier: 1,
+      times: [
+        { frameNum: 0, systemTimeUtc: "2025-01-01T16:00:00", date: "2035-06-10T05:01:00", timeMultiplier: 1 },
+        { frameNum: 9, systemTimeUtc: "2025-01-01T16:00:09", date: "2035-06-10T05:01:00", timeMultiplier: 1 },
+        { frameNum: 119, systemTimeUtc: "2025-01-01T16:01:59", date: "2035-06-10T05:02:00", timeMultiplier: 1 },
+      ],
+    };
+
+    expect(formatTime(0, "mission", sparse)).toBe("5:01:00");
+    expect(formatTime(9, "mission", sparse)).toBe("5:01:09");
+    expect(formatTime(59, "mission", sparse)).toBe("5:01:59");
+    expect(formatTime(60, "mission", sparse)).toBe("5:02:00");
+    expect(formatTime(90, "mission", sparse)).toBe("5:02:30");
+    expect(formatTime(118, "mission", sparse)).toBe("5:02:58");
+    expect(formatTime(119, "mission", sparse)).toBe("5:02:59");
+  });
+
+  it("reconciles mission time when samples prove server lag or drift", () => {
+    // Frame 70 still reports 05:01:00 (proving the game has not reached 05:02
+    // yet), and an invalid date entry in between is skipped.
     const lagged = {
       captureDelayMs: 1000,
       times: [
         { frameNum: 0, systemTimeUtc: "2025-01-01T16:00:00", date: "2035-06-10T05:01:00", timeMultiplier: 1 },
+        { frameNum: 35, systemTimeUtc: "2025-01-01T16:00:35", date: "not-a-date", timeMultiplier: 1 },
+        { frameNum: 70, systemTimeUtc: "2025-01-01T16:01:10", date: "2035-06-10T05:01:00", timeMultiplier: 1 },
         { frameNum: 75, systemTimeUtc: "2025-01-01T16:01:15", date: "2035-06-10T05:02:00", timeMultiplier: 1 },
       ],
     };
 
-    // 70 frames at 1x would overshoot 05:02:00 by 10s, so clamp to 05:01:59
+    expect(formatTime(59, "mission", lagged)).toBe("5:01:59");
+    expect(formatTime(65, "mission", lagged)).toBe("5:01:59");
     expect(formatTime(70, "mission", lagged)).toBe("5:01:59");
-    expect(formatTime(75, "mission", lagged)).toBe("5:02:00");
+    expect(formatTime(74, "mission", lagged)).toBe("5:02:03");
+    expect(formatTime(75, "mission", lagged)).toBe("5:02:04");
+  });
+
+  it("handles backward setDate jumps without clamping earlier frames", () => {
+    const rewound = {
+      captureDelayMs: 1000,
+      times: [
+        { frameNum: 0, systemTimeUtc: "2025-01-01T16:00:00", date: "2035-06-10T09:00:00", timeMultiplier: 1 },
+        { frameNum: 60, systemTimeUtc: "2025-01-01T16:01:00", date: "2035-06-10T05:00:00", timeMultiplier: 1 },
+      ],
+    };
+
+    expect(formatTime(30, "mission", rewound)).toBe("9:00:30");
+    expect(formatTime(60, "mission", rewound)).toBe("5:00:00");
+    expect(formatTime(75, "mission", rewound)).toBe("5:00:15");
   });
 
   it("applies a same-minute timeMultiplier slowdown only from its sample onward", () => {

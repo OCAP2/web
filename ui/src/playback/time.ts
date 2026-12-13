@@ -114,16 +114,93 @@ export function formatMissionTime(
   return dateToHHMMSS(new Date(base + elapsed));
 }
 
+const MINUTE_MS = 60_000;
+const MINUTE_CLAMP_MS = 59_000;
+
+interface MissionTimelineSample {
+  frameNum: number;
+  sampleMs: number;
+  clockMs: number;
+  mult: number;
+}
+
+interface CachedMissionTimeline {
+  captureDelayMs: number;
+  fallbackMultiplier: number;
+  samples: MissionTimelineSample[];
+}
+
+const missionTimelineCache = new WeakMap<TimeSample[], CachedMissionTimeline>();
+
+function buildMissionTimeline(
+  times: TimeSample[],
+  fallbackMultiplier: number,
+  captureDelayMs: number,
+): MissionTimelineSample[] {
+  const cached = missionTimelineCache.get(times);
+  if (
+    cached &&
+    cached.captureDelayMs === captureDelayMs &&
+    cached.fallbackMultiplier === fallbackMultiplier
+  ) {
+    return cached.samples;
+  }
+
+  const samples: MissionTimelineSample[] = [];
+  for (const t of times) {
+    if (!t.date) continue;
+    const sampleMs = parseUtcMs(t.date);
+    if (Number.isNaN(sampleMs)) continue;
+
+    if (samples.length === 0) {
+      samples.push({
+        frameNum: t.frameNum,
+        sampleMs,
+        clockMs: sampleMs,
+        mult: t.timeMultiplier ?? fallbackMultiplier,
+      });
+      continue;
+    }
+
+    const prev = samples[samples.length - 1];
+    let clockMs =
+      prev.clockMs + (t.frameNum - prev.frameNum) * captureDelayMs * prev.mult;
+
+    // Arma 3's `date` truncates seconds, so a sample with `sampleMs` indicates
+    // the true clock lies in [sampleMs, sampleMs + 60s). Keep the running
+    // estimate whenever it agrees with that minute, and only reconcile it when
+    // the recorded minute reveals drift or a skipTime/setDate jump.
+    if (clockMs < sampleMs) {
+      clockMs = sampleMs;
+    } else if (clockMs >= sampleMs + MINUTE_MS) {
+      clockMs = sampleMs < prev.sampleMs ? sampleMs : sampleMs + MINUTE_CLAMP_MS;
+    }
+
+    samples.push({
+      frameNum: t.frameNum,
+      sampleMs,
+      clockMs,
+      mult: t.timeMultiplier ?? prev.mult,
+    });
+  }
+
+  missionTimelineCache.set(times, {
+    captureDelayMs,
+    fallbackMultiplier,
+    samples,
+  });
+  return samples;
+}
+
 /**
  * Format the in-game mission time using per-frame `times` samples when
  * available so mid-mission `timeMultiplier` changes, `skipTime`/`setDate`
  * jumps, and server FPS drift stay accurate.
  *
- * Arma 3's `date` has minute granularity, so consecutive samples in the same
- * minute share the same `date` string. We anchor to the first sample of the
- * active minute and advance from there with the active `timeMultiplier`,
- * clamping below the next recorded minute boundary to avoid overshooting and
- * jumping backward.
+ * Arma 3's `date` has minute granularity (`:00` seconds), so each sample
+ * constrains the clock to `[sampleMs, sampleMs + 60s)` rather than marking an
+ * exact `:00` boundary. The running estimate is kept whenever it agrees with
+ * the recorded minute and only corrected when a sample proves drift or a jump.
  */
 function formatMissionTimeFromSamples(
   frame: number,
@@ -132,18 +209,18 @@ function formatMissionTimeFromSamples(
   fallbackMultiplier: number,
   captureDelayMs: number,
 ): string {
-  const dated = times.filter((t) => t.date && !Number.isNaN(parseUtcMs(t.date)));
-  if (dated.length === 0) {
+  const timeline = buildMissionTimeline(times, fallbackMultiplier, captureDelayMs);
+  if (timeline.length === 0) {
     return formatMissionTime(frame, fallbackDate, fallbackMultiplier, captureDelayMs);
   }
 
   let lo = 0;
-  let hi = dated.length - 1;
+  let hi = timeline.length - 1;
   let idx = 0;
 
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1;
-    if (dated[mid].frameNum <= frame) {
+    if (timeline[mid].frameNum <= frame) {
       idx = mid;
       lo = mid + 1;
     } else {
@@ -151,34 +228,18 @@ function formatMissionTimeFromSamples(
     }
   }
 
-  let anchorIdx = idx;
-  while (anchorIdx > 0 && dated[anchorIdx - 1].date === dated[idx].date) {
-    anchorIdx--;
-  }
+  const entry = timeline[idx];
+  let clockMs =
+    entry.clockMs + (frame - entry.frameNum) * captureDelayMs * entry.mult;
 
-  const anchor = dated[anchorIdx];
-  const baseMs = parseUtcMs(anchor.date!);
-  let elapsed = 0;
-  let activeMult = fallbackMultiplier;
-  for (let i = anchorIdx; i < idx; i++) {
-    activeMult = dated[i].timeMultiplier ?? activeMult;
-    elapsed += (dated[i + 1].frameNum - dated[i].frameNum) * captureDelayMs * activeMult;
-  }
-  activeMult = dated[idx].timeMultiplier ?? activeMult;
-  elapsed += (frame - dated[idx].frameNum) * captureDelayMs * activeMult;
-
-  let nextIdx = idx + 1;
-  while (nextIdx < dated.length && dated[nextIdx].date === anchor.date) {
-    nextIdx++;
-  }
-  if (nextIdx < dated.length) {
-    const spanMs = parseUtcMs(dated[nextIdx].date!) - baseMs;
-    if (spanMs > 0 && elapsed >= spanMs) {
-      elapsed = Math.max(0, spanMs - 1000);
+  if (idx + 1 < timeline.length) {
+    const next = timeline[idx + 1];
+    if (next.sampleMs >= entry.sampleMs && clockMs >= next.sampleMs + MINUTE_MS) {
+      clockMs = next.sampleMs + MINUTE_CLAMP_MS;
     }
   }
 
-  return dateToHHMMSS(new Date(baseMs + elapsed));
+  return dateToHHMMSS(new Date(clockMs));
 }
 
 /**
