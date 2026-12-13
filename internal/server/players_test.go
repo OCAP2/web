@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/OCAP2/web/internal/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -913,6 +914,31 @@ func TestReplaceOperationPlayersErrors(t *testing.T) {
 	}
 }
 
+func TestPlayerIndexArtifactDatabaseErrorsKeepStoredIndex(t *testing.T) {
+	repo := newPlayersRepo(t)
+	ctx := t.Context()
+	id := storePlayerOp(t, repo, "op", "Op", "altis", "2026-01-01")
+	players := []OperationPlayer{{Name: "Pat"}}
+	options := PlayerIndexOptions{Source: PlayerIndexSourceNative, ArtifactSignatures: []storage.PlayerIndexArtifact{{
+		Path: "manifest.pb", DiskPath: "manifest.pb", DiskLength: 4, ByteLength: 4, SHA256: make([]byte, 32),
+	}}}
+	require.NoError(t, repo.ReplaceOperationPlayers(ctx, id, "", options, IndexedMissionStatistics{}, players))
+	mustExec(t, repo.db, `CREATE TRIGGER reject_artifact BEFORE INSERT ON player_index_artifacts
+		BEGIN SELECT RAISE(ABORT, 'artifact write failed'); END`)
+	require.ErrorContains(t, repo.ReplaceOperationPlayers(ctx, id, "", options, IndexedMissionStatistics{}, players), "artifact write failed")
+	artifacts, ready, err := repo.PlayerIndexArtifacts(ctx, id)
+	require.NoError(t, err)
+	assert.True(t, ready)
+	assert.Equal(t, options.ArtifactSignatures, artifacts)
+
+	mustExec(t, repo.db, `UPDATE player_index_artifacts SET byte_length = 'invalid'`)
+	_, _, err = repo.PlayerIndexArtifacts(ctx, id)
+	require.ErrorContains(t, err, "converting driver.Value")
+	mustExec(t, repo.db, `DROP TABLE player_index_artifacts`)
+	_, _, err = repo.PlayerIndexArtifacts(ctx, id)
+	require.ErrorContains(t, err, "no such table")
+}
+
 // TestReplaceOperationPlayersUsesFallbackToProtectUnavailableCopies keeps an
 // index while a known fallback may have lower measurements. A plain-only copy
 // without a saved-source ranking can still correct counts when operation totals
@@ -1590,7 +1616,7 @@ func TestSelectFiltersSortsAndPages(t *testing.T) {
 }
 
 func TestMigrationsSinceV17(t *testing.T) {
-	for _, version := range []string{"17", "18", "19", "20", "21", "22", "23", "24"} {
+	for _, version := range []string{"17", "18", "19", "20", "21", "22", "23", "24", "25"} {
 		t.Run(version, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "operations.db")
 			repo, err := NewRepoOperation(path)
@@ -1608,7 +1634,7 @@ func TestMigrationsSinceV17(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, repo.Close()) })
 			var latest int
 			require.NoError(t, repo.db.QueryRow(`SELECT MAX(db) FROM version`).Scan(&latest))
-			assert.Equal(t, 24, latest)
+			assert.Equal(t, 25, latest)
 			assert.True(t, repo.hasColumn("operations", "player_index_revision"))
 			assert.True(t, repo.hasColumn("operations", "player_index_incomplete"))
 			assert.True(t, repo.hasColumn("operations", "player_index_source"))

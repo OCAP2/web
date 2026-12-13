@@ -1,0 +1,102 @@
+package storage
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const nativeManifestArtifact = "manifest.pb"
+
+// PlayerIndexArtifact describes the bytes used for one indexed artifact and
+// the on-disk copy to check for changes. A compressed chunk is hashed decoded.
+type PlayerIndexArtifact struct {
+	Path       string
+	DiskPath   string
+	DiskLength int64
+	ByteLength int64
+	SHA256     []byte
+}
+
+// PlayerIndexArtifacts observes the exact bytes read during one index pass.
+type PlayerIndexArtifacts struct {
+	previous map[string]PlayerIndexArtifact
+	current  []PlayerIndexArtifact
+	matches  int
+	grew     bool
+}
+
+func TrackPlayerIndexArtifacts(previous []PlayerIndexArtifact) *PlayerIndexArtifacts {
+	tracker := &PlayerIndexArtifacts{previous: make(map[string]PlayerIndexArtifact, len(previous))}
+	for _, artifact := range previous {
+		tracker.previous[artifact.Path] = artifact
+	}
+	return tracker
+}
+
+func indexArtifact(path, diskPath string, diskLength int, data []byte) PlayerIndexArtifact {
+	digest := sha256.Sum256(data)
+	return PlayerIndexArtifact{Path: filepath.ToSlash(path), DiskPath: filepath.ToSlash(diskPath),
+		DiskLength: int64(diskLength), ByteLength: int64(len(data)), SHA256: digest[:]}
+}
+
+func (t *PlayerIndexArtifacts) RecordManifest(manifest *Manifest) {
+	artifact := manifest.indexArtifact
+	if artifact.Path != "" {
+		t.record(artifact, nil)
+	}
+}
+
+func (t *PlayerIndexArtifacts) record(artifact PlayerIndexArtifact, data []byte) {
+	t.current = append(t.current, artifact)
+	old, exists := t.previous[artifact.Path]
+	if !exists {
+		return
+	}
+	if artifact.ByteLength == old.ByteLength && bytes.Equal(artifact.SHA256, old.SHA256) {
+		t.matches++
+		return
+	}
+	if artifact.Path == nativeManifestArtifact || old.ByteLength < 0 || old.ByteLength >= int64(len(data)) {
+		return
+	}
+	prefix := sha256.Sum256(data[:old.ByteLength])
+	if bytes.Equal(prefix[:], old.SHA256) {
+		t.matches++
+		t.grew = true
+	}
+}
+
+// Result verifies that every file matches the baseline and reports whether a
+// non-manifest artifact is a strict extension of the bytes indexed earlier.
+func (t *PlayerIndexArtifacts) Result() (artifacts []PlayerIndexArtifact, matches, extended bool) {
+	matches = t.matches == len(t.previous) && t.matches == len(t.current)
+	return t.current, matches, matches && t.grew
+}
+
+// PlayerIndexArtifactsChanged avoids decoding an unchanged ready recording.
+// It uses the same raw/zstd/gzip preference as the chunk reader.
+func PlayerIndexArtifactsChanged(root string, artifacts []PlayerIndexArtifact) bool {
+	for _, artifact := range artifacts {
+		path := filepath.Join(root, filepath.FromSlash(artifact.Path))
+		info, err := os.Stat(path)
+		if strings.HasPrefix(artifact.Path, "chunks/") && errors.Is(err, fs.ErrNotExist) {
+			for _, encoding := range PrecompressEncodings {
+				path = filepath.Join(root, filepath.FromSlash(artifact.Path)+PrecompressSuffix[encoding])
+				info, err = os.Stat(path)
+				if !errors.Is(err, fs.ErrNotExist) {
+					break
+				}
+			}
+		}
+		if err != nil || !info.Mode().IsRegular() || info.Size() != artifact.DiskLength ||
+			path != filepath.Join(root, filepath.FromSlash(artifact.DiskPath)) {
+			return true
+		}
+	}
+	return false
+}

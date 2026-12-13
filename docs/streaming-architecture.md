@@ -93,8 +93,10 @@ cannot finish or index that row from the old native manifest. SQLite records
 the swap before anything moves and clears it in the transaction that publishes
 the replacement. A failed publication moves the old files back. After a process
 interruption, startup restores any pending swap before opening the recording
-routes or starting workers. Conversion and indexing wait for the
-file swap to finish and skip jobs queued for a replaced row. At the plain
+routes or starting workers. Upload publication and background jobs reserve
+the native and JSON paths, including when a JSON path is a neighboring
+recording's native output path. A pending swap retains that reservation until
+recovery. Workers skip jobs queued for a replaced row. At the plain
 `.json` and protobuf paths, the upload moves only a regular file and a
 directory respectively, preserving neighboring recordings. Conversion and
 interrupted-conversion cleanup enforce
@@ -404,6 +406,7 @@ flowchart TD
 ### Statistics and the player index
 
 - **Native chunk integrity.** Finalized native recordings carry a SHA-256 digest for each chunk in the manifest. Player backfill checks the bytes against those digests before using telemetry, including when a partial chunk still decodes. Older native manifests without digests use the existing sparse chunk checks. [Native writer](../internal/ingestion/chunk_flusher.go) · [Telemetry reader](../internal/storage/player_positions.go)
+- **Restored native artifacts trigger another index pass.** Historical chunks and medical snapshot sidecars can decode from a valid prefix. The index records the bytes it used and checks ready reports for changes during backfill, including after a restart. A replacement can update verified figures when it preserves the indexed bytes as a prefix and the rest of the recording's inputs match. [Artifact tracking](../internal/storage/player_index_artifacts.go) · [Repair tests](../internal/conversion/player_index_repair_test.go)
 - **Index recovery uses the recording source.** The worker reads native v2 first, then gzip JSON, plain JSON, and finally converted v1 protobuf. It checks native metadata against the saved operation before accepting a new index; a converted manifest is checked against the saved totals but not the map, which an upload may leave as `unknown`. An unreadable preferred copy leaves verified figures searchable and the index pending. A Protobuf file cut at a field boundary still decodes, and can change which player receives credit. A refresh with the current index revision from the same copy keeps verified figures and retries unless measurements match for each player and the weapon breakdown agrees. It keeps provisional figures against a read that measures less. A revision bump can change figures. On a first index, a readable fallback can supply provisional figures. When a declared medical sidecar disappears, the affected player keeps their stored medical figures until the sidecar can be read again. [Worker](../internal/conversion/worker.go) · [Player index](../internal/server/players.go)
 - **The first sweep after an upgrade can correct counters.** Older databases may have no source recorded for their player rows. The worker checks whether the available recording accounts for the stored players and events. A plain-only recording can finish backfill with a corrected team-kill count when a player changed sides. An incomplete copy keeps the operation pending for another sweep. [Upgrade and recovery tests](../internal/conversion/players_test.go)
 - **A hit belongs to whoever fired.** A player is credited with a combat event only while they controlled the unit. A native hit is linked to its raw projectile and credited by the frame it was fired on. An AI round landing after a takeover is not the player's, and the player's round landing after a disconnect still is. Event timing, side checks and weapon totals keep the impact frame and every hit. v1 JSON has no raw projectiles, so its hits are credited at impact. [Native reader](../internal/storage/protobuf_v2.go) · [Combat statistics](../internal/conversion/player_combat.go)

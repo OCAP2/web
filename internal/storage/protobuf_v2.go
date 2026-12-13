@@ -21,6 +21,16 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 		endFrame--
 	}
 	m := &Manifest{Version: p.Version, EndFrame: endFrame, ChunkSize: p.ChunkSize, CaptureDelayMs: p.CaptureDelayMs, ChunkCount: p.ChunkCount, SnapshotUnitIDs: p.SnapshotUnitIds, ChunkSHA256: p.ChunkSha256}
+	// Chat redaction can rewrite the manifest of a historical recording while
+	// leaving every input to the index unchanged. Compare its parsed manifest
+	// without chat text so that rewrite does not invalidate a repair baseline.
+	for _, event := range p.Events {
+		if chat := event.GetChat(); chat != nil {
+			chat.Message = ""
+		}
+	}
+	canonical, _ := proto.MarshalOptions{Deterministic: true}.Marshal(&p) // the decoded message is already valid
+	m.indexArtifact = indexArtifact(nativeManifestArtifact, nativeManifestArtifact, len(data), canonical)
 	soldierIDs := make(map[uint32]struct{}, len(p.Soldiers))
 	fireLines := make(map[nativeFireLine]int)
 	projectileHits := collectProjectileHits(p.Events)

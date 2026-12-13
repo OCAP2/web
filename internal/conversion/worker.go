@@ -34,6 +34,8 @@ type OperationRepo interface {
 	ReplaceOperationPlayers(ctx context.Context, id int64, missionAuthor string, options server.PlayerIndexOptions, statistics server.IndexedMissionStatistics, players []server.OperationPlayer) error
 	MarkPlayerIndexIncomplete(ctx context.Context, id int64) error
 	SelectPlayerIndexBackfill(ctx context.Context) ([]server.Operation, error)
+	SelectReadyNativePlayerIndexes(ctx context.Context) ([]server.Operation, error)
+	PlayerIndexArtifacts(ctx context.Context, id int64) ([]storage.PlayerIndexArtifact, bool, error)
 }
 
 type recordingPublication interface {
@@ -815,6 +817,18 @@ func recordingDuration(manifest *storage.Manifest) float64 {
 
 func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, src recordingCopy) error {
 	manifest, jsonPath := src.manifest, src.jsonPath
+	var previousArtifacts []storage.PlayerIndexArtifact
+	var trackers []*storage.PlayerIndexArtifacts
+	if src.source == server.PlayerIndexSourceNative {
+		var err error
+		previousArtifacts, _, err = w.repo.PlayerIndexArtifacts(ctx, op.ID)
+		if err != nil {
+			return err
+		}
+		tracker := storage.TrackPlayerIndexArtifacts(previousArtifacts)
+		tracker.RecordManifest(manifest)
+		trackers = append(trackers, tracker)
+	}
 
 	// Legacy JSON already includes its snapshots. Missing declared Protobuf
 	// sidecars leave the rest of the player index usable while a retry waits.
@@ -827,7 +841,7 @@ func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, src 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		events, err := protobuf.ReadPlayerMedicalSnapshots(filename, unitID)
+		events, err := protobuf.ReadPlayerMedicalSnapshots(filename, unitID, trackers...)
 		if err != nil {
 			incomplete = true
 			if player := roster.owners[unitID]; player != nil {
@@ -847,7 +861,7 @@ func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, src 
 	if jsonPath != "" {
 		telemetry, telemetryErr = storage.ReadJSONPlayerTelemetry(ctx, jsonPath, manifest, entityOwners)
 	} else {
-		telemetry, telemetryErr = protobuf.ReadPlayerTelemetry(ctx, filename, manifest, entityOwners)
+		telemetry, telemetryErr = protobuf.ReadPlayerTelemetry(ctx, filename, manifest, entityOwners, trackers...)
 	}
 	if telemetryErr != nil {
 		if ctx.Err() != nil {
@@ -894,6 +908,18 @@ func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, src 
 		// A plain .json or converted protobuf can lack the author or Steam
 		// UIDs of an index stored before its source was recorded.
 		PreserveAttribution: src.source == server.PlayerIndexSourcePlainJSON || src.source == server.PlayerIndexSourceConvertedProtobuf,
+	}
+	if len(trackers) != 0 {
+		if incomplete {
+			options.ArtifactSignatures = previousArtifacts
+		} else {
+			artifacts, matches, extended := trackers[0].Result()
+			if len(previousArtifacts) != 0 && !matches {
+				return errors.Join(server.ErrPlayerIndexKept, w.repo.MarkPlayerIndexIncomplete(ctx, op.ID))
+			}
+			options.ArtifactSignatures = artifacts
+			options.ArtifactExtension = extended
+		}
 	}
 	if jsonPath != "" && manifest.CaptureDelayMs > 0 {
 		options.MissionDuration = recordingDuration(manifest)
@@ -948,6 +974,34 @@ func (w *Worker) backfillPlayerIndex(ctx context.Context) {
 	}
 }
 
+// refreshNativePlayerIndexes checks ready reports for repaired files. Routine
+// sweeps only stat the observed files. Reindexing verifies the saved byte
+// prefixes before accepting a change to previously indexed measurements.
+func (w *Worker) refreshNativePlayerIndexes(ctx context.Context) {
+	ops, err := w.repo.SelectReadyNativePlayerIndexes(ctx)
+	if err != nil {
+		slog.Error("failed to select native player indexes for repair checks", "error", err)
+		return
+	}
+	for _, op := range ops {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := w.withCurrentRecording(ctx, op, func() error {
+			artifacts, ready, err := w.repo.PlayerIndexArtifacts(ctx, op.ID)
+			if err != nil || !ready {
+				return err
+			}
+			if len(artifacts) == 0 || storage.PlayerIndexArtifactsChanged(filepath.Join(w.dataDir, op.Filename), artifacts) {
+				return w.indexCurrentPlayers(ctx, op)
+			}
+			return nil
+		}); err != nil {
+			slog.Debug("skipping native player index repair check", "operation_id", op.ID, "error", err)
+		}
+	}
+}
+
 // BackfillStats populates stats and the player index for completed operations
 // that don't have them yet. Exported because it has to run whether or not
 // conversion is enabled -- with conversion off it is the only thing that ever
@@ -956,6 +1010,7 @@ func (w *Worker) backfillPlayerIndex(ctx context.Context) {
 func (w *Worker) BackfillStats(ctx context.Context) {
 	w.backfillStats(ctx)
 	w.backfillPlayerIndex(ctx)
+	w.refreshNativePlayerIndexes(ctx)
 }
 
 func (w *Worker) backfillStats(ctx context.Context) {

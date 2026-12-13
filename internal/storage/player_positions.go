@@ -280,7 +280,7 @@ func (e *ProtobufEngine) ReadPlayerPositionSamples(ctx context.Context, filename
 // active control frames, and event-frame unit sides for hit and killed events.
 // Every declared chunk is validated for identity and frame range before results
 // are returned.
-func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename string, manifest *Manifest, entityOwners map[uint32]string) (PlayerTelemetry, error) {
+func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename string, manifest *Manifest, entityOwners map[uint32]string, artifacts ...*PlayerIndexArtifacts) (PlayerTelemetry, error) {
 	if err := validateNativeChunkDigests(manifest); err != nil {
 		return PlayerTelemetry{}, err
 	}
@@ -315,8 +315,14 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 		if err := ctx.Err(); err != nil {
 			return PlayerTelemetry{}, err
 		}
-		path := filepath.Join(chunksDir, fmt.Sprintf("%04d.pb", index))
-		data, err := readMovementChunk(path)
+		name := fmt.Sprintf("%04d.pb", index)
+		path := filepath.Join(chunksDir, name)
+		data, err := readMovementChunk(path, func(suffix string, diskLength int, data []byte) {
+			if len(artifacts) != 0 && manifest.Version >= 2 && len(manifest.ChunkSHA256) == 0 {
+				relative := filepath.Join("chunks", name)
+				artifacts[0].record(indexArtifact(relative, relative+suffix, diskLength, data), data)
+			}
+		})
 		if errors.Is(err, fs.ErrNotExist) {
 			return PlayerTelemetry{}, fmt.Errorf("movement chunk %d: %w", index, ErrIncompletePlayerPositionData)
 		}
@@ -798,16 +804,24 @@ func addActivePlayerFrame(activeFrames map[string]map[uint32]struct{}, owner str
 	activeFrames[owner][frame] = struct{}{}
 }
 
-func readMovementChunk(path string) ([]byte, error) {
+func readMovementChunk(path string, observe ...func(string, int, []byte)) ([]byte, error) {
 	if data, err := os.ReadFile(path); err == nil {
+		if len(observe) != 0 {
+			observe[0]("", len(data), data)
+		}
 		return data, nil
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
 	for _, encoding := range PrecompressEncodings {
-		encoded, err := os.ReadFile(path + PrecompressSuffix[encoding])
+		suffix := PrecompressSuffix[encoding]
+		encoded, err := os.ReadFile(path + suffix)
 		if err == nil {
-			return decompress(encoding, encoded)
+			data, err := decompress(encoding, encoded)
+			if err == nil && len(observe) != 0 {
+				observe[0](suffix, len(encoded), data)
+			}
+			return data, err
 		}
 		if !errors.Is(err, fs.ErrNotExist) {
 			return nil, err

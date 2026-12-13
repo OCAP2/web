@@ -1444,7 +1444,8 @@ func TestUploadRecoveryWaitsForArtifactsToBeRestorable(t *testing.T) {
 	const filename = "blocked-recovery"
 	storeLeakyRecording(t, s.dataDir, filename)
 	id := storePlayerOp(t, s.repo, filename, "Earlier", "altis", "2026-01-01")
-	_, err := s.repo.db.Exec(`CREATE TRIGGER reject_upload BEFORE INSERT ON operations BEGIN SELECT RAISE(ABORT, 'rejected upload'); END`)
+	_, err := s.repo.db.Exec(`CREATE TRIGGER reject_upload BEFORE INSERT ON operations
+		WHEN NEW.mission_name = 'Synthetic upload' BEGIN SELECT RAISE(ABORT, 'rejected upload'); END`)
 	require.NoError(t, err)
 	rename := renameUploadArtifact
 	t.Cleanup(func() { renameUploadArtifact = rename })
@@ -1459,6 +1460,15 @@ func TestUploadRecoveryWaitsForArtifactsToBeRestorable(t *testing.T) {
 		t.Fatal("indexing started during an unresolved swap")
 		return nil
 	}))
+	neighbor := Operation{Filename: filename + ".json"}
+	require.NoError(t, s.repo.Store(t.Context(), &neighbor))
+	require.NoError(t, s.repo.WithCurrentRecording(t.Context(), neighbor.ID, neighbor.Filename, func() error {
+		t.Fatal("conversion started on a path still reserved for recovery")
+		return nil
+	}))
+	rejected := s.upload(t, neighbor.Filename, []byte(`{"events":[]}`))
+	require.Equal(t, http.StatusInternalServerError, rejected.Code)
+	assert.Contains(t, rejected.Body.String(), "reserved for an interrupted upload")
 	require.NoError(t, s.repo.Close())
 	reopened, err := NewRepoOperationWithDataDir(filepath.Join(dir, "operations.db"), s.dataDir)
 	require.ErrorIs(t, err, os.ErrPermission)
@@ -1470,6 +1480,71 @@ func TestUploadRecoveryWaitsForArtifactsToBeRestorable(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, id, kept.ID)
 	assert.Equal(t, http.StatusOK, s.get("/ocap/data/"+filename+"/manifest.pb", "").Code)
+}
+
+func TestUploadRollbackReservesNeighborConversionOutput(t *testing.T) {
+	for _, suffix := range []string{".json", ".json.gz"} {
+		t.Run(suffix, func(t *testing.T) {
+			dir := t.TempDir()
+			s := newRedactionServerAt(t, dir)
+			const filename = "debrief"
+			const oldReplay = `{"missionName":"Earlier","events":[]}`
+			oldID := storePlayerOp(t, s.repo, filename, "Earlier", "altis", "2026-01-01")
+			require.NoError(t, os.WriteFile(filepath.Join(s.dataDir, filename+".json"), []byte(oldReplay), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(s.dataDir, filename+".json.gz"), gzipBytes(t, oldReplay), 0o600))
+
+			neighbor := Operation{Filename: filename + suffix, MissionName: "Neighbor", ConversionStatus: ConversionStatusPending}
+			require.NoError(t, s.repo.Store(t.Context(), &neighbor))
+			output := filepath.Join(s.dataDir, neighbor.Filename)
+			source := output + ".json.gz"
+			require.NoError(t, os.WriteFile(source, gzipBytes(t, `{"worldName":"altis","missionName":"Neighbor","endFrame":1,"captureDelay":1,"entities":[],"events":[]}`), 0o600))
+			pathStripe := s.repo.publicationStripe(publicationPaths(neighbor.Filename)[0])
+			require.NotEqual(t, s.repo.publicationStripe(publicationPaths(filename)[0]), pathStripe,
+				"the distinct filenames cannot rely on a filename-lock collision")
+
+			originalRename := renameUploadFile
+			t.Cleanup(func() { renameUploadFile = originalRename })
+			converted := make(chan error, 1)
+			renameUploadFile = func(_, _ string) error {
+				_, err := os.Lstat(output)
+				require.ErrorIs(t, err, os.ErrNotExist, "the upload has quarantined the shared path")
+				lock := &s.repo.publicationLocks[pathStripe]
+				free := lock.TryLock()
+				if free {
+					lock.Unlock()
+				}
+				started := make(chan struct{})
+				go func() {
+					close(started)
+					converted <- s.repo.WithCurrentRecording(t.Context(), neighbor.ID, neighbor.Filename, func() error {
+						return storage.NewProtobufEngine(s.dataDir).Convert(t.Context(), source, output)
+					})
+				}()
+				<-started
+				if free {
+					// With filename-only locks the real converter could finish
+					// before the upload attempted to restore the shared path.
+					err := <-converted
+					converted <- err
+				}
+				assert.False(t, free, "the shared path stays reserved until rollback completes")
+				return os.ErrPermission
+			}
+
+			response := s.upload(t, filename, []byte(`{"missionName":"Replacement","events":[]}`))
+			require.Equal(t, http.StatusInternalServerError, response.Code)
+			assert.ErrorIs(t, <-converted, storage.ErrOutputNotDirectory)
+			require.NoError(t, s.repo.Close())
+
+			reopened := newRedactionServerAt(t, dir)
+			kept, err := reopened.repo.GetByFilename(t.Context(), filename)
+			require.NoError(t, err)
+			assert.Equal(t, oldID, kept.ID)
+			replay := reopened.get("/ocap/data/"+neighbor.Filename, "")
+			require.Equal(t, http.StatusOK, replay.Code)
+			assert.Equal(t, oldReplay, string(responseBody(t, replay)))
+		})
+	}
 }
 
 // Uploading a recording removes a stale plain .json file and protobuf directory

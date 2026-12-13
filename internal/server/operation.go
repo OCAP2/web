@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -191,22 +192,37 @@ type RepoOperation struct {
 	publicationLocks [64]sync.Mutex
 }
 
-func (r *RepoOperation) holdPublication(filename string) func() {
+func (r *RepoOperation) publicationStripe(path string) int {
 	hash := fnv.New32a()
-	hash.Write([]byte(filename))
-	lock := &r.publicationLocks[hash.Sum32()%uint32(len(r.publicationLocks))]
-	lock.Lock()
-	return lock.Unlock
+	hash.Write([]byte(path))
+	return int(hash.Sum32() % uint32(len(r.publicationLocks)))
 }
 
-// WithCurrentRecording runs work under the upload publication lock. An upload
-// waits for in-flight work to finish and jobs queued for a replaced row skip
-// the filename once the replacement commits.
+func (r *RepoOperation) holdPublication(filename string) func() {
+	paths := publicationPaths(filename)
+	stripes := []int{r.publicationStripe(paths[0]), r.publicationStripe(paths[1]), r.publicationStripe(paths[2])}
+	// An upload's JSON path can be another recording's native output path.
+	// Acquire each shared stripe once, in the same order for every recording.
+	slices.Sort(stripes)
+	stripes = slices.Compact(stripes)
+	for _, stripe := range stripes {
+		r.publicationLocks[stripe].Lock()
+	}
+	return func() {
+		for _, stripe := range stripes {
+			r.publicationLocks[stripe].Unlock()
+		}
+	}
+}
+
+// WithCurrentRecording runs work while the recording's artifact paths are
+// reserved. Jobs skip replaced rows and paths with a pending upload rollback.
 func (r *RepoOperation) WithCurrentRecording(ctx context.Context, id int64, filename string, work func() error) error {
 	defer r.holdPublication(filename)()
 	var current bool
-	if err := r.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM operations o WHERE o.id = ? AND o.filename = ?
-		AND NOT EXISTS (SELECT 1 FROM upload_swaps s WHERE s.filename = o.filename))`, id, filename).Scan(&current); err != nil {
+	paths := publicationPaths(filename)
+	if err := r.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM operations WHERE id = ?4 AND filename = ?5
+		AND NOT `+overlappingUploadSwap+`)`, paths[0], paths[1], paths[2], id, filename).Scan(&current); err != nil {
 		return err
 	}
 	if !current {
@@ -586,6 +602,16 @@ func (r *RepoOperation) migration() (err error) {
 	if version < 24 {
 		if err = r.runMigration(24, `CREATE TABLE IF NOT EXISTS upload_swaps (
 			filename TEXT PRIMARY KEY NOT NULL, stage TEXT NOT NULL
+		)`); err != nil {
+			return err
+		}
+	}
+	if version < 25 {
+		if err = r.runMigration(25, `CREATE TABLE IF NOT EXISTS player_index_artifacts (
+			operation_id INTEGER NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+			path TEXT NOT NULL, disk_path TEXT NOT NULL, disk_length INTEGER NOT NULL,
+			byte_length INTEGER NOT NULL, sha256 BLOB NOT NULL,
+			PRIMARY KEY (operation_id, path)
 		)`); err != nil {
 			return err
 		}

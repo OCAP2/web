@@ -112,6 +112,14 @@ func (m *mockRepo) SelectPlayerIndexBackfill(ctx context.Context) ([]server.Oper
 	return nil, nil
 }
 
+func (m *mockRepo) PlayerIndexArtifacts(ctx context.Context, id int64) ([]storage.PlayerIndexArtifact, bool, error) {
+	return nil, false, nil
+}
+
+func (*mockRepo) SelectReadyNativePlayerIndexes(context.Context) ([]server.Operation, error) {
+	return nil, nil
+}
+
 func (m *mockRepo) ResetConversionStatus(ctx context.Context, fromStatus, toStatus string) (int64, error) {
 	ops := m.byStatus[fromStatus]
 	delete(m.byStatus, fromStatus)
@@ -540,6 +548,14 @@ func (m *errorMockRepo) MarkPlayerIndexIncomplete(ctx context.Context, id int64)
 }
 
 func (m *errorMockRepo) SelectPlayerIndexBackfill(ctx context.Context) ([]server.Operation, error) {
+	return nil, nil
+}
+
+func (m *errorMockRepo) PlayerIndexArtifacts(ctx context.Context, id int64) ([]storage.PlayerIndexArtifact, bool, error) {
+	return nil, false, nil
+}
+
+func (*errorMockRepo) SelectReadyNativePlayerIndexes(context.Context) ([]server.Operation, error) {
 	return nil, nil
 }
 

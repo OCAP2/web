@@ -9,6 +9,8 @@ import (
 	"math"
 	"slices"
 	"strings"
+
+	"github.com/OCAP2/web/internal/storage"
 )
 
 // CurrentPlayerIndexRevision is stored on each operation when its players were
@@ -146,12 +148,36 @@ func (p *OperationPlayer) AddName(name string) {
 // deletePlayerIndex deletes the player index rows of the operations whose id
 // matches the condition, such as "= ?".
 func deletePlayerIndex(ctx context.Context, db execer, condition string, args ...any) error {
-	for _, table := range []string{"operation_players", "operation_player_names"} {
+	for _, table := range []string{"operation_players", "operation_player_names", "player_index_artifacts"} {
 		if _, err := db.ExecContext(ctx, `DELETE FROM `+table+` WHERE operation_id `+condition, args...); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// PlayerIndexArtifacts returns the saved file baselines and whether the
+// recording is already indexed at the current revision without a pending retry.
+func (r *RepoOperation) PlayerIndexArtifacts(ctx context.Context, id int64) ([]storage.PlayerIndexArtifact, bool, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT o.player_index_revision = ? AND o.player_index_incomplete = 0,
+		COALESCE(a.path, ''), COALESCE(a.disk_path, ''), COALESCE(a.disk_length, 0), COALESCE(a.byte_length, 0), a.sha256
+		FROM operations o LEFT JOIN player_index_artifacts a ON a.operation_id = o.id WHERE o.id = ?`, CurrentPlayerIndexRevision, id)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	var artifacts []storage.PlayerIndexArtifact
+	var ready bool
+	for rows.Next() {
+		var artifact storage.PlayerIndexArtifact
+		if err := rows.Scan(&ready, &artifact.Path, &artifact.DiskPath, &artifact.DiskLength, &artifact.ByteLength, &artifact.SHA256); err != nil {
+			return nil, false, err
+		}
+		if artifact.Path != "" {
+			artifacts = append(artifacts, artifact)
+		}
+	}
+	return artifacts, ready, rows.Err()
 }
 
 // PlayerKey is the identity a player is indexed and looked up under: the Steam
@@ -206,6 +232,10 @@ type PlayerIndexOptions struct {
 	// missing duration only when the copy replaces the index and is not a
 	// fallback: a later better copy cannot correct a duration once it is set.
 	MissionDuration float64
+	// An artifact extension proves this copy has everything the previous read
+	// contained, plus additional observations from a restored file.
+	ArtifactSignatures []storage.PlayerIndexArtifact
+	ArtifactExtension  bool
 }
 
 // Values of player_index_incomplete. An index is read again unless it is
@@ -315,7 +345,7 @@ func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, m
 	// against a read that measures less. A newer revision may change what is
 	// measured.
 	verified := false
-	if storedRevision == CurrentPlayerIndexRevision && options.Source == storedSource {
+	if storedRevision == CurrentPlayerIndexRevision && options.Source == storedSource && !options.ArtifactExtension {
 		verified = storedIncomplete != playerIndexPartial
 		lower, differs, err := compareMeasures(ctx, tx, id, statistics, statsJSON, players, verified)
 		if err != nil {
@@ -348,6 +378,12 @@ func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, m
 	}
 	if err := deletePlayerIndex(ctx, tx, `= ?`, id); err != nil {
 		return err
+	}
+	for _, artifact := range options.ArtifactSignatures {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO player_index_artifacts(operation_id, path, disk_path, disk_length, byte_length, sha256)
+			VALUES (?, ?, ?, ?, ?, ?)`, id, artifact.Path, artifact.DiskPath, artifact.DiskLength, artifact.ByteLength, artifact.SHA256); err != nil {
+			return err
+		}
 	}
 	for _, p := range players {
 		key := PlayerKey(p.UID, p.Name)
@@ -633,15 +669,22 @@ func playerCounts(players []OperationPlayer) [10]int {
 	return counts
 }
 
-// SelectPlayerIndexBackfill returns completed operations whose players were
-// never indexed, were indexed by an older revision, or were indexed from a
-// copy with parts missing.
+// SelectPlayerIndexBackfill returns completed operations that need indexing.
 func (r *RepoOperation) SelectPlayerIndexBackfill(ctx context.Context) ([]Operation, error) {
+	return r.selectPlayerIndexOperations(ctx, `(player_index_revision < ? OR player_index_incomplete != 0)`, CurrentPlayerIndexRevision)
+}
+
+// SelectReadyNativePlayerIndexes finds native indexes to check for repairs.
+func (r *RepoOperation) SelectReadyNativePlayerIndexes(ctx context.Context) ([]Operation, error) {
+	return r.selectPlayerIndexOperations(ctx, `player_index_revision = ? AND player_index_incomplete = 0 AND player_index_source = ?`,
+		CurrentPlayerIndexRevision, PlayerIndexSourceNative)
+}
+
+func (r *RepoOperation) selectPlayerIndexOperations(ctx context.Context, condition string, args ...any) ([]Operation, error) {
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT `+operationColumns+`
 		 FROM operations
-		 WHERE conversion_status = 'completed' AND (player_index_revision < ? OR player_index_incomplete != 0)
-		 ORDER BY id ASC`, CurrentPlayerIndexRevision)
+		 WHERE conversion_status = 'completed' AND `+condition+` ORDER BY id ASC`, args...)
 	if err != nil {
 		return nil, err
 	}

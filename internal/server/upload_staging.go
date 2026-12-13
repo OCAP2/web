@@ -15,6 +15,7 @@ import (
 var (
 	renameUploadArtifact = os.Rename
 	statUploadArtifact   = os.Stat
+	lstatUploadArtifact  = os.Lstat
 	removeUploadStage    = os.RemoveAll
 )
 
@@ -33,6 +34,20 @@ func makeUploadStage(dataDir string) (string, error) {
 	dir := filepath.Join(dataDir, uploadStagingDir, "upload-"+rand.Text())
 	return dir, os.MkdirAll(dir, 0o700)
 }
+
+// Match Windows aliases as well as exact names. On a case-sensitive filesystem
+// this only serializes some otherwise independent operations.
+func publicationPaths(filename string) [3]string {
+	name := foldText(filename)
+	return [3]string{strings.TrimRight(name, ". "), name + ".json", name + ".json.gz"}
+}
+
+// The three parameters are the normalized publication paths. A journal entry
+// left by a failed rollback continues to reserve its paths until recovery.
+const overlappingUploadSwap = `EXISTS (SELECT 1 FROM upload_swaps
+	WHERE ocap_fold(rtrim(filename, '. ')) IN (?1, ?2, ?3)
+	   OR ocap_fold(filename || '.json') IN (?1, ?2, ?3)
+	   OR ocap_fold(filename || '.json.gz') IN (?1, ?2, ?3))`
 
 // publishUpload moves the old artifacts out of the worker's lookup paths before
 // committing the replacement row. The recording lock also keeps a chat check
@@ -54,8 +69,14 @@ func (h *Handler) publishUpload(ctx context.Context, stageDir string, op *Operat
 
 	// This entry survives an interrupted request, including a process exit.
 	// The replacement row and the removal of the entry commit together.
-	if _, err := h.repoOperation.db.ExecContext(ctx, `INSERT INTO upload_swaps (filename, stage) VALUES (?, ?)`, op.Filename, stage); err != nil {
+	paths := publicationPaths(op.Filename)
+	result, err := h.repoOperation.db.ExecContext(ctx, `INSERT INTO upload_swaps (filename, stage)
+		SELECT ?4, ?5 WHERE NOT `+overlappingUploadSwap, paths[0], paths[1], paths[2], op.Filename, stage)
+	if err != nil {
 		return err
+	}
+	if inserted, _ := result.RowsAffected(); inserted == 0 {
+		return errors.New("recording paths are reserved for an interrupted upload")
 	}
 	pending = true
 	for _, file := range uploadArtifacts(h.setting.Data, stageDir, op.Filename) {
@@ -123,7 +144,7 @@ func (r *RepoOperation) restoreUploadSwap(ctx context.Context, dataDir, filename
 		return fmt.Errorf("upload stage is not a directory: %s", stageDir)
 	}
 	staged := filepath.Join(stageDir, uploadStagedGzip)
-	if _, err := os.Lstat(staged); errors.Is(err, fs.ErrNotExist) {
+	if _, err := lstatUploadArtifact(staged); errors.Is(err, fs.ErrNotExist) {
 		if err := renameUploadArtifact(filepath.Join(dataDir, filename+".json.gz"), staged); err != nil {
 			return fmt.Errorf("withdraw incoming upload: %w", err)
 		}
@@ -132,7 +153,7 @@ func (r *RepoOperation) restoreUploadSwap(ctx context.Context, dataDir, filename
 	}
 	var restoreErr error
 	for _, file := range uploadArtifacts(dataDir, stageDir, filename) {
-		if _, err := os.Lstat(file.backup); errors.Is(err, fs.ErrNotExist) {
+		if _, err := lstatUploadArtifact(file.backup); errors.Is(err, fs.ErrNotExist) {
 			continue
 		} else if err != nil {
 			restoreErr = errors.Join(restoreErr, err)

@@ -7,6 +7,7 @@ import (
 
 // Manifest contains mission metadata loaded at playback start
 type Manifest struct {
+	indexArtifact    PlayerIndexArtifact
 	Version          uint32      `json:"version"`
 	WorldName        string      `json:"worldName"`
 	MissionName      string      `json:"missionName"`
