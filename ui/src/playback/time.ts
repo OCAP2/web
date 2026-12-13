@@ -229,13 +229,20 @@ function formatMissionTimeFromSamples(
   }
 
   const entry = timeline[idx];
-  let clockMs =
-    entry.clockMs + (frame - entry.frameNum) * captureDelayMs * entry.mult;
+  const frameDelta = frame - entry.frameNum;
+  let clockMs = entry.clockMs + frameDelta * captureDelayMs * entry.mult;
 
-  if (idx + 1 < timeline.length) {
+  if (frameDelta > 0 && idx + 1 < timeline.length) {
     const next = timeline[idx + 1];
-    if (next.sampleMs >= entry.sampleMs && clockMs >= next.sampleMs + MINUTE_MS) {
-      clockMs = next.sampleMs + MINUTE_CLAMP_MS;
+    const spanFrames = next.frameNum - entry.frameNum;
+    if (
+      next.sampleMs >= entry.sampleMs &&
+      entry.clockMs + spanFrames * captureDelayMs * entry.mult >=
+        next.sampleMs + MINUTE_MS
+    ) {
+      clockMs =
+        entry.clockMs +
+        (frameDelta / spanFrames) * (next.clockMs - entry.clockMs);
     }
   }
 

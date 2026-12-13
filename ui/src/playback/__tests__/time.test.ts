@@ -278,6 +278,30 @@ describe("formatTime", () => {
     expect(formatTime(119, "mission", sparse)).toBe("5:02:59");
   });
 
+  it("reconciles mission time smoothly across sparse slowdowns without freezing", () => {
+    // Default addon behavior (periodic tracking off): samples only at start,
+    // frame 10, and stop. Slowdown from 1x to 0.1x at frame 60 means the stop
+    // sample at frame 1200 reports 05:03:00 (05:03:54 truncated). The clock
+    // must advance across the gap rather than parking at 5:03:59 from frame 179.
+    const sparseSlowdown = {
+      captureDelayMs: 1000,
+      missionDate: "2035-06-10T05:01:00",
+      missionTimeMultiplier: 1,
+      times: [
+        { frameNum: 0, systemTimeUtc: "2025-01-01T16:00:00", date: "2035-06-10T05:01:00", timeMultiplier: 1 },
+        { frameNum: 10, systemTimeUtc: "2025-01-01T16:00:10", date: "2035-06-10T05:01:00", timeMultiplier: 1 },
+        { frameNum: 1200, systemTimeUtc: "2025-01-01T16:20:00", date: "2035-06-10T05:03:00", timeMultiplier: 0.1 },
+      ],
+    };
+
+    expect(formatTime(10, "mission", sparseSlowdown)).toBe("5:01:10");
+    expect(formatTime(180, "mission", sparseSlowdown)).toBe("5:01:34");
+    expect(formatTime(605, "mission", sparseSlowdown)).toBe("5:02:34");
+    expect(formatTime(1000, "mission", sparseSlowdown)).toBe("5:03:30");
+    expect(formatTime(1199, "mission", sparseSlowdown)).toBe("5:03:58");
+    expect(formatTime(1200, "mission", sparseSlowdown)).toBe("5:03:59");
+  });
+
   it("reconciles mission time when samples prove server lag or drift", () => {
     // Frame 70 still reports 05:01:00 (proving the game has not reached 05:02
     // yet), and an invalid date entry in between is skipped.
@@ -291,8 +315,8 @@ describe("formatTime", () => {
       ],
     };
 
-    expect(formatTime(59, "mission", lagged)).toBe("5:01:59");
-    expect(formatTime(65, "mission", lagged)).toBe("5:01:59");
+    expect(formatTime(59, "mission", lagged)).toBe("5:01:49");
+    expect(formatTime(65, "mission", lagged)).toBe("5:01:54");
     expect(formatTime(70, "mission", lagged)).toBe("5:01:59");
     expect(formatTime(74, "mission", lagged)).toBe("5:02:03");
     expect(formatTime(75, "mission", lagged)).toBe("5:02:04");
