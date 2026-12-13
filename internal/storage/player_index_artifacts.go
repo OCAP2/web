@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-const nativeManifestArtifact = "manifest.pb"
+const manifestArtifact = "manifest.pb"
 
 // PlayerIndexArtifact describes the bytes used for one indexed artifact and
 // the on-disk copy to check for changes. A compressed chunk is hashed decoded.
@@ -24,10 +24,11 @@ type PlayerIndexArtifact struct {
 
 // PlayerIndexArtifacts observes the exact bytes read during one index pass.
 type PlayerIndexArtifacts struct {
-	previous map[string]PlayerIndexArtifact
-	current  []PlayerIndexArtifact
-	matches  int
-	grew     bool
+	previous         map[string]PlayerIndexArtifact
+	current          []PlayerIndexArtifact
+	matches          int
+	grew             bool
+	manifestExtended bool
 }
 
 func TrackPlayerIndexArtifacts(previous []PlayerIndexArtifact) *PlayerIndexArtifacts {
@@ -45,9 +46,8 @@ func indexArtifact(path, diskPath string, diskLength int, data []byte) PlayerInd
 }
 
 func (t *PlayerIndexArtifacts) RecordManifest(manifest *Manifest) {
-	artifact := manifest.indexArtifact
-	if artifact.Path != "" {
-		t.record(artifact, nil)
+	if data := manifest.indexManifestBytes; len(data) != 0 {
+		t.record(indexArtifact(manifestArtifact, manifestArtifact, manifest.manifestDiskLength, data), data)
 	}
 }
 
@@ -58,23 +58,26 @@ func (t *PlayerIndexArtifacts) record(artifact PlayerIndexArtifact, data []byte)
 		return
 	}
 	if artifact.ByteLength == old.ByteLength && bytes.Equal(artifact.SHA256, old.SHA256) {
+		delete(t.previous, artifact.Path)
 		t.matches++
 		return
 	}
-	if artifact.Path == nativeManifestArtifact || old.ByteLength < 0 || old.ByteLength >= int64(len(data)) {
+	if old.ByteLength < 0 || old.ByteLength >= int64(len(data)) {
 		return
 	}
 	prefix := sha256.Sum256(data[:old.ByteLength])
 	if bytes.Equal(prefix[:], old.SHA256) {
+		delete(t.previous, artifact.Path)
 		t.matches++
 		t.grew = true
+		t.manifestExtended = t.manifestExtended || artifact.Path == manifestArtifact
 	}
 }
 
-// Result verifies that every file matches the baseline and reports whether a
-// non-manifest artifact is a strict extension of the bytes indexed earlier.
+// Result checks that every previously indexed file matches or extends its
+// baseline. Only a proven manifest extension can introduce new index inputs.
 func (t *PlayerIndexArtifacts) Result() (artifacts []PlayerIndexArtifact, matches, extended bool) {
-	matches = t.matches == len(t.previous) && t.matches == len(t.current)
+	matches = len(t.previous) == 0 && (t.matches == len(t.current) || t.manifestExtended)
 	return t.current, matches, matches && t.grew
 }
 

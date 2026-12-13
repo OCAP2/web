@@ -34,6 +34,36 @@ func TestPlayerIndexArtifactPrefix(t *testing.T) {
 	}
 }
 
+func TestManifestExtensionRequiresEveryPreviouslyIndexedArtifact(t *testing.T) {
+	const chunk = "chunks/0000.pb"
+	const snapshot = "snapshots/1.pb"
+	oldManifest := indexArtifact(manifestArtifact, manifestArtifact, 4, []byte("base"))
+	oldChunk := indexArtifact(chunk, chunk, 4, []byte("unit"))
+	newSidecar := indexArtifact(snapshot, snapshot, 7, []byte("medical"))
+	for _, test := range []struct {
+		name, manifest, chunk string
+		wantExtension         bool
+	}{
+		{"restored inputs", "base more events", "unit more frames", true},
+		{"old chunk absent", "base more events", "", false},
+		{"old chunk replaced", "base more events", "different contents", false},
+		{"old manifest replaced", "different events", "unit", false},
+		{"undeclared extra input", "base", "unit", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tracker := TrackPlayerIndexArtifacts([]PlayerIndexArtifact{oldManifest, oldChunk})
+			tracker.RecordManifest(&Manifest{indexManifestBytes: []byte(test.manifest), manifestDiskLength: len(test.manifest)})
+			if test.chunk != "" {
+				tracker.record(indexArtifact(chunk, chunk, len(test.chunk), []byte(test.chunk)), []byte(test.chunk))
+			}
+			tracker.record(newSidecar, []byte("medical"))
+			_, matches, extended := tracker.Result()
+			assert.Equal(t, test.wantExtension, matches)
+			assert.Equal(t, test.wantExtension, extended)
+		})
+	}
+}
+
 func TestPlayerIndexArtifactsUsePreferredChunkCopy(t *testing.T) {
 	root := t.TempDir()
 	relative := filepath.Join("chunks", "0000.pb")

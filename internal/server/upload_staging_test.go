@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"os"
@@ -145,6 +146,54 @@ func TestRecoverUploadSwapsRetainsTheJournalWhenAnArtifactCannotBeInspected(t *t
 			require.NoError(t, repo.db.QueryRow(`SELECT COUNT(*) FROM upload_swaps`).Scan(&pending))
 			assert.Equal(t, 1, pending)
 			assert.DirExists(t, stageDir)
+		})
+	}
+}
+
+func TestUploadSwapPendingReportsDatabaseErrors(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, db.Close()) })
+	repo := RepoOperation{db: db}
+	_, err = repo.uploadSwapPending(t.Context(), "debrief")
+	assert.ErrorContains(t, err, "no such table: upload_swaps")
+}
+
+func TestFinishUploadSwapRecoveryKeepsJournalAndMarksOnFailure(t *testing.T) {
+	for _, failure := range []string{"begin", "invalidate", "clear"} {
+		t.Run(failure, func(t *testing.T) {
+			repo, err := NewRepoOperation(filepath.Join(t.TempDir(), "operations.db"))
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, repo.Close()) })
+			op := Operation{Filename: "debrief"}
+			require.NoError(t, repo.Store(t.Context(), &op))
+			require.NoError(t, repo.MarkChatRedacted(t.Context(), op.Filename, CurrentChatRedactionRevision))
+			_, err = repo.db.Exec(`INSERT INTO upload_swaps (filename, stage) VALUES ('debrief', 'upload-test')`)
+			require.NoError(t, err)
+			ctx := t.Context()
+			switch failure {
+			case "begin":
+				canceled, cancel := context.WithCancel(ctx)
+				cancel()
+				ctx = canceled
+			case "invalidate":
+				_, err = repo.db.Exec(`CREATE TRIGGER reject_redaction_invalidation BEFORE UPDATE OF chat_redaction_revision ON operations
+					BEGIN SELECT RAISE(FAIL, 'redaction invalidation rejected'); END`)
+				require.NoError(t, err)
+			case "clear":
+				_, err = repo.db.Exec(`CREATE TRIGGER reject_swap_clear BEFORE DELETE ON upload_swaps
+					BEGIN SELECT RAISE(FAIL, 'swap clear rejected'); END`)
+				require.NoError(t, err)
+			}
+			err = repo.finishUploadSwapRecovery(ctx, op.Filename, "upload-test")
+			require.Error(t, err)
+			revision, found, err := repo.ChatRedactionRevision(t.Context(), op.Filename)
+			require.NoError(t, err)
+			require.True(t, found)
+			assert.Equal(t, CurrentChatRedactionRevision, revision, "a failed transaction must leave the prior mark untouched")
+			var pending int
+			require.NoError(t, repo.db.QueryRow(`SELECT COUNT(*) FROM upload_swaps`).Scan(&pending))
+			assert.Equal(t, 1, pending, "a failed transaction must retain the path reservation")
 		})
 	}
 }

@@ -14,6 +14,8 @@ import (
 	"github.com/OCAP2/web/internal/storage"
 )
 
+var errPendingUploadSwap = errors.New("recording files are pending upload recovery")
+
 // CurrentChatRedactionRevision is stored on a recording once its files are
 // known to hold no #login password. Bump it to check every recording again.
 const CurrentChatRedactionRevision = 1
@@ -92,7 +94,18 @@ func (c *ChatRedactor) Ensure(ctx context.Context, filename string, part ingesti
 // not.
 func (c *ChatRedactor) check(ctx context.Context, filename string) ([ingestion.NumChatParts]error, error) {
 	var failed [ingestion.NumChatParts]error
+	// Use the same path reservation as upload publication. A failed rollback
+	// keeps its journal after releasing the in-process locks, so also check the
+	// journal while holding the reservation before trusting or writing a mark.
+	defer c.repo.holdPublication(filename)()
 	defer c.hold(filename)()
+	pending, err := c.repo.uploadSwapPending(ctx, filename)
+	if err != nil {
+		return failed, err
+	}
+	if pending {
+		return failed, errPendingUploadSwap
+	}
 
 	revision, found, err := c.repo.ChatRedactionRevision(ctx, filename)
 	if err != nil {

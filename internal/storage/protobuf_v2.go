@@ -30,7 +30,7 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 		}
 	}
 	canonical, _ := proto.MarshalOptions{Deterministic: true}.Marshal(&p) // the decoded message is already valid
-	m.indexArtifact = indexArtifact(nativeManifestArtifact, nativeManifestArtifact, len(data), canonical)
+	m.indexManifestBytes, m.manifestDiskLength = canonical, len(data)
 	soldierIDs := make(map[uint32]struct{}, len(p.Soldiers))
 	fireLines := make(map[nativeFireLine]int)
 	projectileHits := collectProjectileHits(p.Events)

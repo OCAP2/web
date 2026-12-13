@@ -112,11 +112,11 @@ func (m *mockRepo) SelectPlayerIndexBackfill(ctx context.Context) ([]server.Oper
 	return nil, nil
 }
 
-func (m *mockRepo) PlayerIndexArtifacts(ctx context.Context, id int64) ([]storage.PlayerIndexArtifact, bool, error) {
-	return nil, false, nil
+func (m *mockRepo) PlayerIndexArtifacts(ctx context.Context, id int64) (server.PlayerIndexBaseline, error) {
+	return server.PlayerIndexBaseline{}, nil
 }
 
-func (*mockRepo) SelectReadyNativePlayerIndexes(context.Context) ([]server.Operation, error) {
+func (*mockRepo) SelectReadyProtobufPlayerIndexes(context.Context) ([]server.Operation, error) {
 	return nil, nil
 }
 
@@ -551,11 +551,11 @@ func (m *errorMockRepo) SelectPlayerIndexBackfill(ctx context.Context) ([]server
 	return nil, nil
 }
 
-func (m *errorMockRepo) PlayerIndexArtifacts(ctx context.Context, id int64) ([]storage.PlayerIndexArtifact, bool, error) {
-	return nil, false, nil
+func (m *errorMockRepo) PlayerIndexArtifacts(ctx context.Context, id int64) (server.PlayerIndexBaseline, error) {
+	return server.PlayerIndexBaseline{}, nil
 }
 
-func (*errorMockRepo) SelectReadyNativePlayerIndexes(context.Context) ([]server.Operation, error) {
+func (*errorMockRepo) SelectReadyProtobufPlayerIndexes(context.Context) ([]server.Operation, error) {
 	return nil, nil
 }
 

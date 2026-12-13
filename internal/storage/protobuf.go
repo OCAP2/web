@@ -55,6 +55,7 @@ func (e *ProtobufEngine) GetManifest(ctx context.Context, filename string) (*Man
 	}
 
 	// Convert protobuf to storage types
+	canonical, _ := proto.MarshalOptions{Deterministic: true}.Marshal(&pbManifest) // the decoded message is already valid
 	manifest := &Manifest{
 		Version:         pbManifest.Version,
 		WorldName:       pbManifest.WorldName,
@@ -64,6 +65,9 @@ func (e *ProtobufEngine) GetManifest(ctx context.Context, filename string) (*Man
 		CaptureDelayMs:  pbManifest.CaptureDelayMs,
 		ChunkCount:      pbManifest.ChunkCount,
 		SnapshotUnitIDs: pbManifest.SnapshotUnitIds,
+
+		indexManifestBytes: canonical,
+		manifestDiskLength: len(data),
 	}
 
 	for _, ent := range pbManifest.Entities {

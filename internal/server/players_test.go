@@ -926,16 +926,17 @@ func TestPlayerIndexArtifactDatabaseErrorsKeepStoredIndex(t *testing.T) {
 	mustExec(t, repo.db, `CREATE TRIGGER reject_artifact BEFORE INSERT ON player_index_artifacts
 		BEGIN SELECT RAISE(ABORT, 'artifact write failed'); END`)
 	require.ErrorContains(t, repo.ReplaceOperationPlayers(ctx, id, "", options, IndexedMissionStatistics{}, players), "artifact write failed")
-	artifacts, ready, err := repo.PlayerIndexArtifacts(ctx, id)
+	baseline, err := repo.PlayerIndexArtifacts(ctx, id)
 	require.NoError(t, err)
-	assert.True(t, ready)
-	assert.Equal(t, options.ArtifactSignatures, artifacts)
+	assert.True(t, baseline.Ready)
+	assert.Equal(t, options.Source, baseline.Source)
+	assert.Equal(t, options.ArtifactSignatures, baseline.Artifacts)
 
 	mustExec(t, repo.db, `UPDATE player_index_artifacts SET byte_length = 'invalid'`)
-	_, _, err = repo.PlayerIndexArtifacts(ctx, id)
+	_, err = repo.PlayerIndexArtifacts(ctx, id)
 	require.ErrorContains(t, err, "converting driver.Value")
 	mustExec(t, repo.db, `DROP TABLE player_index_artifacts`)
-	_, _, err = repo.PlayerIndexArtifacts(ctx, id)
+	_, err = repo.PlayerIndexArtifacts(ctx, id)
 	require.ErrorContains(t, err, "no such table")
 }
 

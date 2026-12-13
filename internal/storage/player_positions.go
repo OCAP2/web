@@ -318,9 +318,14 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 		name := fmt.Sprintf("%04d.pb", index)
 		path := filepath.Join(chunksDir, name)
 		data, err := readMovementChunk(path, func(suffix string, diskLength int, data []byte) {
-			if len(artifacts) != 0 && manifest.Version >= 2 && len(manifest.ChunkSHA256) == 0 {
-				relative := filepath.Join("chunks", name)
-				artifacts[0].record(indexArtifact(relative, relative+suffix, diskLength, data), data)
+			if len(artifacts) != 0 {
+				tracker := artifacts[0]
+				relative := "chunks/" + name
+				// A restored manifest can supply digests a previous parse lacked.
+				// Compare those chunks to the saved byte baselines as well.
+				if _, observed := tracker.previous[relative]; observed || len(manifest.ChunkSHA256) == 0 {
+					tracker.record(indexArtifact(relative, relative+suffix, diskLength, data), data)
+				}
 			}
 		})
 		if errors.Is(err, fs.ErrNotExist) {

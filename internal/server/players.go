@@ -156,28 +156,33 @@ func deletePlayerIndex(ctx context.Context, db execer, condition string, args ..
 	return nil
 }
 
-// PlayerIndexArtifacts returns the saved file baselines and whether the
-// recording is already indexed at the current revision without a pending retry.
-func (r *RepoOperation) PlayerIndexArtifacts(ctx context.Context, id int64) ([]storage.PlayerIndexArtifact, bool, error) {
+// PlayerIndexBaseline describes the source and artifact evidence of an index.
+type PlayerIndexBaseline struct {
+	Artifacts []storage.PlayerIndexArtifact
+	Ready     bool
+	Source    PlayerIndexSource
+}
+
+// PlayerIndexArtifacts returns the saved file baselines and the index status.
+func (r *RepoOperation) PlayerIndexArtifacts(ctx context.Context, id int64) (PlayerIndexBaseline, error) {
 	rows, err := r.db.QueryContext(ctx, `SELECT o.player_index_revision = ? AND o.player_index_incomplete = 0,
-		COALESCE(a.path, ''), COALESCE(a.disk_path, ''), COALESCE(a.disk_length, 0), COALESCE(a.byte_length, 0), a.sha256
+		o.player_index_source, COALESCE(a.path, ''), COALESCE(a.disk_path, ''), COALESCE(a.disk_length, 0), COALESCE(a.byte_length, 0), a.sha256
 		FROM operations o LEFT JOIN player_index_artifacts a ON a.operation_id = o.id WHERE o.id = ?`, CurrentPlayerIndexRevision, id)
 	if err != nil {
-		return nil, false, err
+		return PlayerIndexBaseline{}, err
 	}
 	defer rows.Close()
-	var artifacts []storage.PlayerIndexArtifact
-	var ready bool
+	var baseline PlayerIndexBaseline
 	for rows.Next() {
 		var artifact storage.PlayerIndexArtifact
-		if err := rows.Scan(&ready, &artifact.Path, &artifact.DiskPath, &artifact.DiskLength, &artifact.ByteLength, &artifact.SHA256); err != nil {
-			return nil, false, err
+		if err := rows.Scan(&baseline.Ready, &baseline.Source, &artifact.Path, &artifact.DiskPath, &artifact.DiskLength, &artifact.ByteLength, &artifact.SHA256); err != nil {
+			return PlayerIndexBaseline{}, err
 		}
 		if artifact.Path != "" {
-			artifacts = append(artifacts, artifact)
+			baseline.Artifacts = append(baseline.Artifacts, artifact)
 		}
 	}
-	return artifacts, ready, rows.Err()
+	return baseline, rows.Err()
 }
 
 // PlayerKey is the identity a player is indexed and looked up under: the Steam
@@ -674,10 +679,10 @@ func (r *RepoOperation) SelectPlayerIndexBackfill(ctx context.Context) ([]Operat
 	return r.selectPlayerIndexOperations(ctx, `(player_index_revision < ? OR player_index_incomplete != 0)`, CurrentPlayerIndexRevision)
 }
 
-// SelectReadyNativePlayerIndexes finds native indexes to check for repairs.
-func (r *RepoOperation) SelectReadyNativePlayerIndexes(ctx context.Context) ([]Operation, error) {
-	return r.selectPlayerIndexOperations(ctx, `player_index_revision = ? AND player_index_incomplete = 0 AND player_index_source = ?`,
-		CurrentPlayerIndexRevision, PlayerIndexSourceNative)
+// SelectReadyProtobufPlayerIndexes finds indexes to check for artifact repairs.
+func (r *RepoOperation) SelectReadyProtobufPlayerIndexes(ctx context.Context) ([]Operation, error) {
+	return r.selectPlayerIndexOperations(ctx, `player_index_revision = ? AND player_index_incomplete = 0 AND player_index_source IN (?, ?)`,
+		CurrentPlayerIndexRevision, PlayerIndexSourceNative, PlayerIndexSourceConvertedProtobuf)
 }
 
 func (r *RepoOperation) selectPlayerIndexOperations(ctx context.Context, condition string, args ...any) ([]Operation, error) {

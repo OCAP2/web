@@ -7,7 +7,6 @@ import (
 
 // Manifest contains mission metadata loaded at playback start
 type Manifest struct {
-	indexArtifact    PlayerIndexArtifact
 	Version          uint32      `json:"version"`
 	WorldName        string      `json:"worldName"`
 	MissionName      string      `json:"missionName"`
@@ -22,6 +21,9 @@ type Manifest struct {
 	ChunkSHA256      [][]byte    `json:"-"`
 	ExtensionVersion string      `json:"extensionVersion,omitempty"`
 	AddonVersion     string      `json:"addonVersion,omitempty"`
+
+	indexManifestBytes []byte
+	manifestDiskLength int
 }
 
 // Event represents a game event

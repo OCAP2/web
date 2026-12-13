@@ -34,8 +34,8 @@ type OperationRepo interface {
 	ReplaceOperationPlayers(ctx context.Context, id int64, missionAuthor string, options server.PlayerIndexOptions, statistics server.IndexedMissionStatistics, players []server.OperationPlayer) error
 	MarkPlayerIndexIncomplete(ctx context.Context, id int64) error
 	SelectPlayerIndexBackfill(ctx context.Context) ([]server.Operation, error)
-	SelectReadyNativePlayerIndexes(ctx context.Context) ([]server.Operation, error)
-	PlayerIndexArtifacts(ctx context.Context, id int64) ([]storage.PlayerIndexArtifact, bool, error)
+	SelectReadyProtobufPlayerIndexes(ctx context.Context) ([]server.Operation, error)
+	PlayerIndexArtifacts(ctx context.Context, id int64) (server.PlayerIndexBaseline, error)
 }
 
 type recordingPublication interface {
@@ -769,13 +769,15 @@ var errStatsFromFallback = errors.New("operation stats not stored from a fallbac
 // This also works on unconverted recordings so deployments with conversion
 // switched off still get dashboard statistics and player profiles.
 func (w *Worker) ComputeStatsFor(ctx context.Context, op server.Operation) error {
-	return w.withCurrentRecording(ctx, op, func() error {
-		src, err := w.readManifest(ctx, op)
-		if err != nil {
-			return errors.Join(fmt.Errorf("read manifest for stats: %w", err), w.repo.MarkPlayerIndexIncomplete(ctx, op.ID))
-		}
-		return w.storeStats(ctx, op, src)
-	})
+	return w.withCurrentRecording(ctx, op, func() error { return w.computeCurrentStats(ctx, op) })
+}
+
+func (w *Worker) computeCurrentStats(ctx context.Context, op server.Operation) error {
+	src, err := w.readManifest(ctx, op)
+	if err != nil {
+		return errors.Join(fmt.Errorf("read manifest for stats: %w", err), w.repo.MarkPlayerIndexIncomplete(ctx, op.ID))
+	}
+	return w.storeStats(ctx, op, src)
 }
 
 // storeStats stores the dashboard stats and the player index derived from a
@@ -819,11 +821,13 @@ func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, src 
 	manifest, jsonPath := src.manifest, src.jsonPath
 	var previousArtifacts []storage.PlayerIndexArtifact
 	var trackers []*storage.PlayerIndexArtifacts
-	if src.source == server.PlayerIndexSourceNative {
-		var err error
-		previousArtifacts, _, err = w.repo.PlayerIndexArtifacts(ctx, op.ID)
+	if src.source == server.PlayerIndexSourceNative || src.source == server.PlayerIndexSourceConvertedProtobuf {
+		baseline, err := w.repo.PlayerIndexArtifacts(ctx, op.ID)
 		if err != nil {
 			return err
+		}
+		if baseline.Source == src.source {
+			previousArtifacts = baseline.Artifacts
 		}
 		tracker := storage.TrackPlayerIndexArtifacts(previousArtifacts)
 		tracker.RecordManifest(manifest)
@@ -974,13 +978,13 @@ func (w *Worker) backfillPlayerIndex(ctx context.Context) {
 	}
 }
 
-// refreshNativePlayerIndexes checks ready reports for repaired files. Routine
+// refreshProtobufPlayerIndexes checks ready reports for repaired files. Routine
 // sweeps only stat the observed files. Reindexing verifies the saved byte
 // prefixes before accepting a change to previously indexed measurements.
-func (w *Worker) refreshNativePlayerIndexes(ctx context.Context) {
-	ops, err := w.repo.SelectReadyNativePlayerIndexes(ctx)
+func (w *Worker) refreshProtobufPlayerIndexes(ctx context.Context) {
+	ops, err := w.repo.SelectReadyProtobufPlayerIndexes(ctx)
 	if err != nil {
-		slog.Error("failed to select native player indexes for repair checks", "error", err)
+		slog.Error("failed to select protobuf player indexes for repair checks", "error", err)
 		return
 	}
 	for _, op := range ops {
@@ -988,16 +992,16 @@ func (w *Worker) refreshNativePlayerIndexes(ctx context.Context) {
 			return
 		}
 		if err := w.withCurrentRecording(ctx, op, func() error {
-			artifacts, ready, err := w.repo.PlayerIndexArtifacts(ctx, op.ID)
-			if err != nil || !ready {
+			baseline, err := w.repo.PlayerIndexArtifacts(ctx, op.ID)
+			if err != nil || !baseline.Ready {
 				return err
 			}
-			if len(artifacts) == 0 || storage.PlayerIndexArtifactsChanged(filepath.Join(w.dataDir, op.Filename), artifacts) {
-				return w.indexCurrentPlayers(ctx, op)
+			if len(baseline.Artifacts) == 0 || storage.PlayerIndexArtifactsChanged(filepath.Join(w.dataDir, op.Filename), baseline.Artifacts) {
+				return w.computeCurrentStats(ctx, op)
 			}
 			return nil
 		}); err != nil {
-			slog.Debug("skipping native player index repair check", "operation_id", op.ID, "error", err)
+			slog.Debug("skipping protobuf player index repair check", "operation_id", op.ID, "error", err)
 		}
 	}
 }
@@ -1010,7 +1014,7 @@ func (w *Worker) refreshNativePlayerIndexes(ctx context.Context) {
 func (w *Worker) BackfillStats(ctx context.Context) {
 	w.backfillStats(ctx)
 	w.backfillPlayerIndex(ctx)
-	w.refreshNativePlayerIndexes(ctx)
+	w.refreshProtobufPlayerIndexes(ctx)
 }
 
 func (w *Worker) backfillStats(ctx context.Context) {

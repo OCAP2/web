@@ -289,6 +289,14 @@ func TestChatRedactorBackfill(t *testing.T) {
 	})
 }
 
+func TestChatRedactorDoesNotCertifyWhenRevisionLookupFails(t *testing.T) {
+	s := newRedactionServer(t)
+	_, err := s.repo.db.ExecContext(t.Context(), `ALTER TABLE operations RENAME TO operations_unavailable`)
+	require.NoError(t, err)
+	_, err = s.redactor.check(t.Context(), "missing")
+	assert.ErrorContains(t, err, "no such table: operations")
+}
+
 // leakyManifest is a native v2 manifest saved before ingestion masked chat,
 // big enough to carry precompressed sidecars.
 func leakyManifest() *pbv2.Manifest {
@@ -823,7 +831,7 @@ func TestReplacingUploadIsMaskedBeforeItIsPublished(t *testing.T) {
 		require.Equal(t, http.StatusInternalServerError, rec.Code)
 		revision, _, err := s.repo.ChatRedactionRevision(t.Context(), "replaced")
 		require.NoError(t, err)
-		require.Equal(t, CurrentChatRedactionRevision, revision, "the old row is still marked as checked")
+		require.Less(t, revision, CurrentChatRedactionRevision, "restoring the old artifacts makes them subject to a fresh check")
 
 		rec = s.get("/ocap/data/replaced.json.gz", "")
 		require.Equal(t, http.StatusOK, rec.Code)
@@ -1456,6 +1464,17 @@ func TestUploadRecoveryWaitsForArtifactsToBeRestorable(t *testing.T) {
 		return rename(from, to)
 	}
 	require.Equal(t, http.StatusInternalServerError, s.upload(t, filename, []byte(`{"events":[]}`)).Code)
+	// The failed rollback left the original manifest staged but released the
+	// in-process locks. A sweep must not call the absent manifest clean or mark
+	// the row while the journal still reserves its files.
+	s.redactor.Backfill(t.Context())
+	revision, found, err := s.repo.ChatRedactionRevision(t.Context(), filename)
+	require.NoError(t, err)
+	assert.True(t, found)
+	assert.Less(t, revision, CurrentChatRedactionRevision)
+	blocked := s.get("/ocap/data/"+filename+".json.gz", "")
+	assert.Equal(t, http.StatusServiceUnavailable, blocked.Code)
+	assert.False(t, leaks(t, blocked))
 	require.NoError(t, s.repo.WithCurrentRecording(t.Context(), id, filename, func() error {
 		t.Fatal("indexing started during an unresolved swap")
 		return nil
@@ -1479,7 +1498,12 @@ func TestUploadRecoveryWaitsForArtifactsToBeRestorable(t *testing.T) {
 	kept, err := s.repo.GetByFilename(t.Context(), filename)
 	require.NoError(t, err)
 	assert.Equal(t, id, kept.ID)
-	assert.Equal(t, http.StatusOK, s.get("/ocap/data/"+filename+"/manifest.pb", "").Code)
+	manifest := s.get("/ocap/data/"+filename+"/manifest.pb", "")
+	assert.Equal(t, http.StatusOK, manifest.Code)
+	assert.False(t, leaks(t, manifest), "recovery invalidates the old mark and viewer access masks the restored manifest")
+	legacy := s.get("/ocap/data/"+filename+".json.gz", "")
+	assert.Equal(t, http.StatusOK, legacy.Code)
+	assert.False(t, leaks(t, legacy))
 }
 
 func TestUploadRollbackReservesNeighborConversionOutput(t *testing.T) {

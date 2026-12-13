@@ -42,12 +42,14 @@ func publicationPaths(filename string) [3]string {
 	return [3]string{strings.TrimRight(name, ". "), name + ".json", name + ".json.gz"}
 }
 
-// The three parameters are the normalized publication paths. A journal entry
-// left by a failed rollback continues to reserve its paths until recovery.
-const overlappingUploadSwap = `EXISTS (SELECT 1 FROM upload_swaps
-	WHERE ocap_fold(rtrim(filename, '. ')) IN (?1, ?2, ?3)
-	   OR ocap_fold(filename || '.json') IN (?1, ?2, ?3)
-	   OR ocap_fold(filename || '.json.gz') IN (?1, ?2, ?3))`
+// The three parameters are the normalized publication paths. Keep one path
+// intersection predicate for both upload reservations and recovery invalidation.
+const overlappingRecordingPaths = `ocap_fold(rtrim(filename, '. ')) IN (?1, ?2, ?3)
+	OR ocap_fold(filename || '.json') IN (?1, ?2, ?3)
+	OR ocap_fold(filename || '.json.gz') IN (?1, ?2, ?3)`
+
+// A journal entry left by a failed rollback continues to reserve its paths.
+const overlappingUploadSwap = `EXISTS (SELECT 1 FROM upload_swaps WHERE ` + overlappingRecordingPaths + `)`
 
 // publishUpload moves the old artifacts out of the worker's lookup paths before
 // committing the replacement row. The recording lock also keeps a chat check
@@ -126,6 +128,34 @@ func clearUploadSwap(ctx context.Context, ex execer, filename, stage string) err
 	return err
 }
 
+func (r *RepoOperation) uploadSwapPending(ctx context.Context, filename string) (bool, error) {
+	paths := publicationPaths(filename)
+	var pending bool
+	err := r.db.QueryRowContext(ctx, `SELECT `+overlappingUploadSwap, paths[0], paths[1], paths[2]).Scan(&pending)
+	return pending, err
+}
+
+// finishUploadSwapRecovery invalidates redaction marks for every row whose
+// files overlap the restored paths, then releases the journal reservation in
+// the same transaction. The restored files will be checked before serving.
+func (r *RepoOperation) finishUploadSwapRecovery(ctx context.Context, filename, stage string) error {
+	paths := publicationPaths(filename)
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `UPDATE operations SET chat_redaction_revision = 0
+		WHERE `+overlappingRecordingPaths, paths[0], paths[1], paths[2])
+	if err != nil {
+		return err
+	}
+	if err := clearUploadSwap(ctx, tx, filename, stage); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // restoreUploadSwap is repeatable after an interruption during recovery. The
 // incoming gzip stays in the stage until publication installs it. Put it back
 // before restoring any old path, so each remaining backup can be moved home
@@ -166,7 +196,7 @@ func (r *RepoOperation) restoreUploadSwap(ctx context.Context, dataDir, filename
 	if restoreErr != nil {
 		return restoreErr
 	}
-	return clearUploadSwap(ctx, r.db, filename, stage)
+	return r.finishUploadSwapRecovery(ctx, filename, stage)
 }
 
 func (r *RepoOperation) recoverUploadSwaps(ctx context.Context) error {
