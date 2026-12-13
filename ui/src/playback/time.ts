@@ -48,7 +48,7 @@ const TZ_SUFFIX_RE = /(?:[zZ]|[+-]\d{2}:?\d{2})$/;
 function parseUtcMs(iso: string): number {
   const trimmed = iso.trim();
   if (!trimmed) return Number.NaN;
-  return new Date(TZ_SUFFIX_RE.test(trimmed) ? trimmed : trimmed + "Z").getTime();
+  return Date.parse(TZ_SUFFIX_RE.test(trimmed) ? trimmed : trimmed + "Z");
 }
 
 /**
@@ -158,8 +158,14 @@ function formatMissionTimeFromSamples(
 
   const anchor = dated[anchorIdx];
   const baseMs = parseUtcMs(anchor.date!);
-  const mult = dated[idx].timeMultiplier ?? anchor.timeMultiplier ?? fallbackMultiplier;
-  let elapsed = (frame - anchor.frameNum) * captureDelayMs * mult;
+  let elapsed = 0;
+  let activeMult = fallbackMultiplier;
+  for (let i = anchorIdx; i < idx; i++) {
+    activeMult = dated[i].timeMultiplier ?? activeMult;
+    elapsed += (dated[i + 1].frameNum - dated[i].frameNum) * captureDelayMs * activeMult;
+  }
+  activeMult = dated[idx].timeMultiplier ?? activeMult;
+  elapsed += (frame - dated[idx].frameNum) * captureDelayMs * activeMult;
 
   let nextIdx = idx + 1;
   while (nextIdx < dated.length && dated[nextIdx].date === anchor.date) {

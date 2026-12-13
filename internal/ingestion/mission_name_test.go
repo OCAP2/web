@@ -47,3 +47,16 @@ func TestSession_UsesResolvedDisplayMissionNameForV1(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "Operation Delta", manifest.MissionName)
 }
+
+func TestMakeFilename_BoundsLengthAndSanitizesLeadingDots(t *testing.T) {
+	longTitle := strings.Repeat("Operation_Dunes_", 16) // 256 bytes
+	fn := MakeFilename(longTitle)
+	assert.LessOrEqual(t, len(fn), maxFilenamePrefix+len("_20060102_150405"))
+	assert.True(t, strings.HasPrefix(fn, longTitle[:maxFilenamePrefix]+"_"))
+
+	dotted := MakeFilename("...hidden_op")
+	assert.True(t, strings.HasPrefix(dotted, "hidden_op_"), "got %q", dotted)
+
+	onlyDots := MakeFilename("...")
+	assert.True(t, strings.HasPrefix(onlyDots, "unknown_"), "got %q", onlyDots)
+}

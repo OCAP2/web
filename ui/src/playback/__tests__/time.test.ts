@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   formatElapsedTime,
   formatMissionTime,
@@ -70,8 +70,14 @@ describe("formatMissionTime", () => {
   });
 
   it("parses timezone-less mission dates as UTC instead of browser local time", () => {
-    expect(formatMissionTime(0, "2035-06-10T05:01:00", 1, 1000)).toBe("5:01:00");
-    expect(formatMissionTime(600, "2035-06-10T05:01:00", 0.1, 1000)).toBe("5:02:00");
+    const parseSpy = vi.spyOn(Date, "parse");
+    try {
+      expect(formatMissionTime(0, "2035-06-10T05:01:00", 1, 1000)).toBe("5:01:00");
+      expect(parseSpy).toHaveBeenCalledWith("2035-06-10T05:01:00Z");
+      expect(formatMissionTime(600, "2035-06-10T05:01:00", 0.1, 1000)).toBe("5:02:00");
+    } finally {
+      parseSpy.mockRestore();
+    }
   });
 
   it("returns 0:00:00 for empty or invalid mission dates", () => {
@@ -160,12 +166,18 @@ describe("formatSystemTime", () => {
   });
 
   it("handles systemTimeUtc strings that already end with Z", () => {
-    const times = [
-      { frameNum: 0, systemTimeUtc: "2024-01-15T12:00:00Z" },
-      { frameNum: 100, systemTimeUtc: "2024-01-15T12:01:40Z" },
-    ];
-    expect(formatSystemTime(0, times)).toBe("12:00:00");
-    expect(formatSystemTime(50, times)).toBe("12:00:50");
+    const parseSpy = vi.spyOn(Date, "parse");
+    try {
+      const times = [
+        { frameNum: 0, systemTimeUtc: "2024-01-15T12:00:00Z" },
+        { frameNum: 100, systemTimeUtc: "2024-01-15T12:01:40Z" },
+      ];
+      expect(formatSystemTime(0, times)).toBe("12:00:00");
+      expect(parseSpy).toHaveBeenCalledWith("2024-01-15T12:00:00Z");
+      expect(formatSystemTime(50, times)).toBe("12:00:50");
+    } finally {
+      parseSpy.mockRestore();
+    }
   });
 });
 
@@ -254,6 +266,45 @@ describe("formatTime", () => {
     // 70 frames at 1x would overshoot 05:02:00 by 10s, so clamp to 05:01:59
     expect(formatTime(70, "mission", lagged)).toBe("5:01:59");
     expect(formatTime(75, "mission", lagged)).toBe("5:02:00");
+  });
+
+  it("applies a same-minute timeMultiplier slowdown only from its sample onward", () => {
+    const slowed = {
+      captureDelayMs: 1000,
+      missionDate: "2035-06-10T05:01:00",
+      missionTimeMultiplier: 1,
+      times: [
+        { frameNum: 0, systemTimeUtc: "2025-01-01T16:00:00", date: "2035-06-10T05:01:00", timeMultiplier: 1 },
+        { frameNum: 40, systemTimeUtc: "2025-01-01T16:00:40", date: "2035-06-10T05:01:00", timeMultiplier: 0.1 },
+        { frameNum: 240, systemTimeUtc: "2025-01-01T16:04:00", date: "2035-06-10T05:02:00", timeMultiplier: 0.1 },
+      ],
+    };
+
+    expect(formatTime(39, "mission", slowed)).toBe("5:01:39");
+    expect(formatTime(40, "mission", slowed)).toBe("5:01:40");
+    expect(formatTime(50, "mission", slowed)).toBe("5:01:41");
+    expect(formatTime(230, "mission", slowed)).toBe("5:01:59");
+    expect(formatTime(240, "mission", slowed)).toBe("5:02:00");
+  });
+
+  it("accumulates multiple same-minute multiplier changes and carries forward omitted multipliers", () => {
+    const varied = {
+      captureDelayMs: 1000,
+      missionTimeMultiplier: 1,
+      times: [
+        { frameNum: 0, systemTimeUtc: "2025-01-01T16:00:00", date: "2035-06-10T05:01:00", timeMultiplier: 1 },
+        { frameNum: 20, systemTimeUtc: "2025-01-01T16:00:20", date: "2035-06-10T05:01:00", timeMultiplier: 0.5 },
+        { frameNum: 40, systemTimeUtc: "2025-01-01T16:00:40", date: "2035-06-10T05:01:00" },
+        { frameNum: 60, systemTimeUtc: "2025-01-01T16:01:00", date: "2035-06-10T05:01:00", timeMultiplier: 2 },
+      ],
+    };
+
+    // 20s @ 1x + 20s @ 0.5x = 30s
+    expect(formatTime(40, "mission", varied)).toBe("5:01:30");
+    // + 20s @ carried-forward 0.5x = 40s
+    expect(formatTime(60, "mission", varied)).toBe("5:01:40");
+    // + 5s @ 2x = 50s
+    expect(formatTime(65, "mission", varied)).toBe("5:01:50");
   });
 
   it("handles mid-mission skipTime jumps and frames before the first dated sample", () => {

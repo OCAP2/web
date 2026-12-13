@@ -11,9 +11,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/OCAP2/web/internal/storage"
 	pbv2 "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
+	"github.com/go-fuego/fuego"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -181,4 +183,107 @@ func TestStoreOperation_ResolvesMissionDisplayName(t *testing.T) {
 			assert.Equal(t, tc.want, ops[0].MissionName)
 		})
 	}
+}
+
+func TestStream_LongDisplayNameSavesV1CopyThroughPrefixedMux(t *testing.T) {
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	markersDir := filepath.Join(dir, "markers")
+	ammoDir := filepath.Join(dir, "ammo")
+	for _, sub := range []string{dataDir, markersDir, ammoDir} {
+		require.NoError(t, os.MkdirAll(sub, 0755))
+	}
+
+	repo, err := NewRepoOperation(filepath.Join(dir, "data.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = repo.db.Close() })
+	repoMarker, err := NewRepoMarker(markersDir)
+	require.NoError(t, err)
+	repoAmmo, err := NewRepoAmmo(ammoDir)
+	require.NoError(t, err)
+
+	const streamSecret = "synthetic-long-title-secret"
+	setting := Setting{
+		PrefixURL: "/ocap",
+		Secret:    streamSecret,
+		Data:      dataDir,
+		Auth:      Auth{SessionTTL: time.Hour},
+		Streaming: Streaming{Enabled: true, ProtobufOnly: false},
+	}
+	fuegoSrv := fuego.NewServer(fuego.WithoutStartupMessages(), fuego.WithoutAutoGroupTags(), fuego.WithSecurity(OpenAPISecuritySchemes))
+	NewHandler(fuegoSrv, repo, repoMarker, repoAmmo, setting)
+
+	srv := httptest.NewServer(fuegoSrv.Mux)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ocap/api/v1/stream?secret=" + streamSecret
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	// 228-byte description.ext onLoadName alongside a short PBO missionName.
+	longTitle := strings.Repeat("Operation Dunes ", 14) + "XXXX"
+	require.Len(t, longTitle, 228)
+
+	startPayload, err := json.Marshal(map[string]any{
+		"mission": map[string]any{
+			"MissionName":  "op_dunes",
+			"BriefingName": "op_dunes",
+			"OnLoadName":   longTitle,
+			"CaptureDelay": 1.0,
+			"Tag":          "COOP",
+		},
+		"world": map[string]any{"WorldName": "altis"},
+	})
+	require.NoError(t, err)
+	require.NoError(t, conn.WriteJSON(map[string]any{
+		"type":    "start_mission",
+		"payload": json.RawMessage(startPayload),
+	}))
+
+	var ack map[string]string
+	require.NoError(t, conn.ReadJSON(&ack))
+	require.Equal(t, "ack", ack["type"])
+	require.Equal(t, "start_mission", ack["for"])
+
+	solPayload, err := json.Marshal(map[string]any{
+		"ID": 1, "JoinFrame": 0, "OcapType": "unit",
+		"UnitName": "Scout", "Side": "WEST", "GroupID": "Alpha", "IsPlayer": true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, conn.WriteJSON(map[string]any{"type": "add_soldier", "payload": json.RawMessage(solPayload)}))
+
+	require.NoError(t, conn.WriteJSON(map[string]any{"type": "end_mission", "payload": json.RawMessage("{}")}))
+	require.NoError(t, conn.ReadJSON(&ack))
+	require.Equal(t, "ack", ack["type"])
+	require.Equal(t, "end_mission", ack["for"])
+
+	ops, err := repo.Select(context.Background(), Filter{})
+	require.NoError(t, err)
+	require.Len(t, ops, 1)
+	op := ops[0]
+	assert.Equal(t, ConversionStatusCompleted, op.ConversionStatus)
+	assert.Equal(t, longTitle, op.MissionName)
+	assert.LessOrEqual(t, len(op.Filename)+len(".json.gz"), 255)
+	assert.FileExists(t, filepath.Join(dataDir, op.Filename, "manifest.pb"))
+	assert.FileExists(t, filepath.Join(dataDir, op.Filename+".json.gz"))
+
+	legacy, err := storage.NewJSONEngine(dataDir).GetManifest(context.Background(), op.Filename)
+	require.NoError(t, err)
+	assert.Equal(t, longTitle, legacy.MissionName)
+
+	// Confirm the prefixed operations list endpoint serves the full display title.
+	viewerToken, err := NewJWTManager(setting.Secret, setting.Auth.SessionTTL).Create("synthetic-viewer", WithRole("viewer"))
+	require.NoError(t, err)
+	listReq, err := http.NewRequest(http.MethodGet, srv.URL+"/ocap/api/v1/operations", nil)
+	require.NoError(t, err)
+	listReq.Header.Set("Authorization", "Bearer "+viewerToken)
+	resp, err := http.DefaultClient.Do(listReq)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var listed []Operation
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&listed))
+	require.Len(t, listed, 1)
+	assert.Equal(t, longTitle, listed[0].MissionName)
 }

@@ -1187,11 +1187,21 @@ func DisplayMissionName(m *core.Mission) string {
 	return storage.ResolveMissionName(m.MissionName, m.BriefingName, m.OnLoadName)
 }
 
-// MakeFilename creates a sanitized timestamped filename from a mission name.
+// maxFilenamePrefix caps the sanitized mission prefix in generated storage keys
+// so the recording directory name plus all runtime suffixes (timestamp, temp
+// suffixes, ".json.gz", and chat-redaction temp files) always stays well below
+// the 255-byte filesystem component limit.
+const maxFilenamePrefix = 128
+
+// MakeFilename creates a sanitized, length-bounded timestamped filename from a
+// mission name.
 func MakeFilename(missionName string) string {
-	name := "unknown"
-	if missionName != "" {
-		name = sanitizeFilename(missionName)
+	name := strings.TrimLeft(sanitizeFilename(missionName), ".")
+	if len(name) > maxFilenamePrefix {
+		name = name[:maxFilenamePrefix]
+	}
+	if name == "" {
+		name = "unknown"
 	}
 	return name + "_" + time.Now().Format("20060102_150405")
 }
