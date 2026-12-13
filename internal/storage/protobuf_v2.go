@@ -41,7 +41,7 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 		m.WorldName = p.World.WorldName
 	}
 	if p.Mission != nil {
-		m.MissionName = p.Mission.MissionName
+		m.MissionName = ResolveMissionName(p.Mission.MissionName, p.Mission.BriefingName, v2MetadataOnLoadName(p.MetadataJson))
 		m.MissionAuthor = p.Mission.Author
 		m.ExtensionVersion = p.Mission.ExtensionVersion
 		m.AddonVersion = p.Mission.AddonVersion

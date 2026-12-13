@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   formatElapsedTime,
   formatMissionTime,
@@ -69,13 +69,21 @@ describe("formatMissionTime", () => {
     expect(formatMissionTime(7200, baseDate, 0.5, 1000)).toBe("6:30:00");
   });
 
-  it("handles non-UTC date strings (treated as UTC by the parser)", () => {
-    // No trailing Z — Date constructor parses as UTC for date-only or
-    // implementation-defined for datetime. We append nothing, rely on
-    // the caller providing a consistent format.
-    expect(formatMissionTime(0, "2035-06-10T12:00:00Z", 1, 1000)).toBe(
-      "12:00:00",
-    );
+  it("parses timezone-less mission dates as UTC instead of browser local time", () => {
+    const parseSpy = vi.spyOn(Date, "parse");
+    try {
+      expect(formatMissionTime(0, "2035-06-10T05:01:00", 1, 1000)).toBe("5:01:00");
+      expect(parseSpy).toHaveBeenCalledWith("2035-06-10T05:01:00Z");
+      expect(formatMissionTime(600, "2035-06-10T05:01:00", 0.1, 1000)).toBe("5:02:00");
+    } finally {
+      parseSpy.mockRestore();
+    }
+  });
+
+  it("returns 0:00:00 for empty or invalid mission dates", () => {
+    expect(formatMissionTime(0, "", 1, 1000)).toBe("0:00:00");
+    expect(formatMissionTime(0, "   ", 1, 1000)).toBe("0:00:00");
+    expect(formatMissionTime(0, "not-a-date", 1, 1000)).toBe("0:00:00");
   });
 });
 
@@ -156,6 +164,21 @@ describe("formatSystemTime", () => {
     // 12:01:40 + 50*2000ms = 12:01:40 + 100s = 12:03:20
     expect(formatSystemTime(150, times)).toBe("12:03:20");
   });
+
+  it("handles systemTimeUtc strings that already end with Z", () => {
+    const parseSpy = vi.spyOn(Date, "parse");
+    try {
+      const times = [
+        { frameNum: 0, systemTimeUtc: "2024-01-15T12:00:00Z" },
+        { frameNum: 100, systemTimeUtc: "2024-01-15T12:01:40Z" },
+      ];
+      expect(formatSystemTime(0, times)).toBe("12:00:00");
+      expect(parseSpy).toHaveBeenCalledWith("2024-01-15T12:00:00Z");
+      expect(formatSystemTime(50, times)).toBe("12:00:50");
+    } finally {
+      parseSpy.mockRestore();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -201,6 +224,169 @@ describe("formatTime", () => {
   it("defaults times to empty array when not provided", () => {
     const partial = { captureDelayMs: 1000 };
     expect(formatTime(0, "system", partial)).toBe("0:00:00");
+  });
+
+  it("tracks per-sample mission dates and mid-mission timeMultiplier changes", () => {
+    const sampleConfig = {
+      captureDelayMs: 1000,
+      missionDate: "2035-06-10T08:02:00",
+      missionTimeMultiplier: 0.1,
+      times: [
+        { frameNum: 0, systemTimeUtc: "2025-01-01T16:00:00", date: "2035-06-10T08:02:00", timeMultiplier: 0.1 },
+        { frameNum: 300, systemTimeUtc: "2025-01-01T16:05:00", date: "2035-06-10T08:02:00", timeMultiplier: 0.1 },
+        { frameNum: 600, systemTimeUtc: "2025-01-01T16:10:00", date: "2035-06-10T08:03:00", timeMultiplier: 0.1 },
+        { frameNum: 4000, systemTimeUtc: "2025-01-01T17:06:40", date: "2035-06-10T08:09:00", timeMultiplier: 1 },
+        { frameNum: 4030, systemTimeUtc: "2025-01-01T17:07:10", date: "2035-06-10T08:09:00", timeMultiplier: 1 },
+        { frameNum: 4060, systemTimeUtc: "2025-01-01T17:07:40", date: "2035-06-10T08:10:00", timeMultiplier: 1 },
+        { frameNum: 7060, systemTimeUtc: "2025-01-01T17:57:40", date: "2035-06-10T09:00:00", timeMultiplier: 1 },
+      ],
+    };
+
+    // Anchors to frame 0 across repeated 08:02:00 samples (no backward jump at frame 300)
+    expect(formatTime(100, "mission", sampleConfig)).toBe("8:02:10");
+    expect(formatTime(300, "mission", sampleConfig)).toBe("8:02:30");
+    // Advances into 08:03:00 at frame 600
+    expect(formatTime(600, "mission", sampleConfig)).toBe("8:03:00");
+    // Mid-mission multiplier switched to 1x at frame 4000 (08:09:00)
+    expect(formatTime(4030, "mission", sampleConfig)).toBe("8:09:30");
+    // Reaches 09:00:00 and extrapolates past the last sample
+    expect(formatTime(7060, "mission", sampleConfig)).toBe("9:00:00");
+    expect(formatTime(7090, "mission", sampleConfig)).toBe("9:00:30");
+  });
+
+  it("keeps running estimate for sparse start/stop samples whose minute matches", () => {
+    // Constant 1x recording with only start, early, and stop samples.
+    // Arma truncates seconds on the stop sample (05:02:59 -> 05:02:00), so the
+    // clock must keep advancing through 05:02 instead of freezing at 05:01:59.
+    const sparse = {
+      captureDelayMs: 1000,
+      missionDate: "2035-06-10T05:01:00",
+      missionTimeMultiplier: 1,
+      times: [
+        { frameNum: 0, systemTimeUtc: "2025-01-01T16:00:00", date: "2035-06-10T05:01:00", timeMultiplier: 1 },
+        { frameNum: 9, systemTimeUtc: "2025-01-01T16:00:09", date: "2035-06-10T05:01:00", timeMultiplier: 1 },
+        { frameNum: 119, systemTimeUtc: "2025-01-01T16:01:59", date: "2035-06-10T05:02:00", timeMultiplier: 1 },
+      ],
+    };
+
+    expect(formatTime(0, "mission", sparse)).toBe("5:01:00");
+    expect(formatTime(9, "mission", sparse)).toBe("5:01:09");
+    expect(formatTime(59, "mission", sparse)).toBe("5:01:59");
+    expect(formatTime(60, "mission", sparse)).toBe("5:02:00");
+    expect(formatTime(90, "mission", sparse)).toBe("5:02:30");
+    expect(formatTime(118, "mission", sparse)).toBe("5:02:58");
+    expect(formatTime(119, "mission", sparse)).toBe("5:02:59");
+  });
+
+  it("reconciles mission time smoothly across sparse slowdowns without freezing", () => {
+    // Default addon behavior (periodic tracking off): samples only at start,
+    // frame 10, and stop. Slowdown from 1x to 0.1x at frame 60 means the stop
+    // sample at frame 1200 reports 05:03:00 (05:03:54 truncated). The clock
+    // must advance across the gap rather than parking at 5:03:59 from frame 179.
+    const sparseSlowdown = {
+      captureDelayMs: 1000,
+      missionDate: "2035-06-10T05:01:00",
+      missionTimeMultiplier: 1,
+      times: [
+        { frameNum: 0, systemTimeUtc: "2025-01-01T16:00:00", date: "2035-06-10T05:01:00", timeMultiplier: 1 },
+        { frameNum: 10, systemTimeUtc: "2025-01-01T16:00:10", date: "2035-06-10T05:01:00", timeMultiplier: 1 },
+        { frameNum: 1200, systemTimeUtc: "2025-01-01T16:20:00", date: "2035-06-10T05:03:00", timeMultiplier: 0.1 },
+      ],
+    };
+
+    expect(formatTime(10, "mission", sparseSlowdown)).toBe("5:01:10");
+    expect(formatTime(180, "mission", sparseSlowdown)).toBe("5:01:34");
+    expect(formatTime(605, "mission", sparseSlowdown)).toBe("5:02:34");
+    expect(formatTime(1000, "mission", sparseSlowdown)).toBe("5:03:30");
+    expect(formatTime(1199, "mission", sparseSlowdown)).toBe("5:03:58");
+    expect(formatTime(1200, "mission", sparseSlowdown)).toBe("5:03:59");
+  });
+
+  it("reconciles mission time when samples prove server lag or drift", () => {
+    // Frame 70 still reports 05:01:00 (proving the game has not reached 05:02
+    // yet), and an invalid date entry in between is skipped.
+    const lagged = {
+      captureDelayMs: 1000,
+      times: [
+        { frameNum: 0, systemTimeUtc: "2025-01-01T16:00:00", date: "2035-06-10T05:01:00", timeMultiplier: 1 },
+        { frameNum: 35, systemTimeUtc: "2025-01-01T16:00:35", date: "not-a-date", timeMultiplier: 1 },
+        { frameNum: 70, systemTimeUtc: "2025-01-01T16:01:10", date: "2035-06-10T05:01:00", timeMultiplier: 1 },
+        { frameNum: 75, systemTimeUtc: "2025-01-01T16:01:15", date: "2035-06-10T05:02:00", timeMultiplier: 1 },
+      ],
+    };
+
+    expect(formatTime(59, "mission", lagged)).toBe("5:01:49");
+    expect(formatTime(65, "mission", lagged)).toBe("5:01:54");
+    expect(formatTime(70, "mission", lagged)).toBe("5:01:59");
+    expect(formatTime(74, "mission", lagged)).toBe("5:02:03");
+    expect(formatTime(75, "mission", lagged)).toBe("5:02:04");
+  });
+
+  it("handles backward setDate jumps without clamping earlier frames", () => {
+    const rewound = {
+      captureDelayMs: 1000,
+      times: [
+        { frameNum: 0, systemTimeUtc: "2025-01-01T16:00:00", date: "2035-06-10T09:00:00", timeMultiplier: 1 },
+        { frameNum: 60, systemTimeUtc: "2025-01-01T16:01:00", date: "2035-06-10T05:00:00", timeMultiplier: 1 },
+      ],
+    };
+
+    expect(formatTime(30, "mission", rewound)).toBe("9:00:30");
+    expect(formatTime(60, "mission", rewound)).toBe("5:00:00");
+    expect(formatTime(75, "mission", rewound)).toBe("5:00:15");
+  });
+
+  it("applies a same-minute timeMultiplier slowdown only from its sample onward", () => {
+    const slowed = {
+      captureDelayMs: 1000,
+      missionDate: "2035-06-10T05:01:00",
+      missionTimeMultiplier: 1,
+      times: [
+        { frameNum: 0, systemTimeUtc: "2025-01-01T16:00:00", date: "2035-06-10T05:01:00", timeMultiplier: 1 },
+        { frameNum: 40, systemTimeUtc: "2025-01-01T16:00:40", date: "2035-06-10T05:01:00", timeMultiplier: 0.1 },
+        { frameNum: 240, systemTimeUtc: "2025-01-01T16:04:00", date: "2035-06-10T05:02:00", timeMultiplier: 0.1 },
+      ],
+    };
+
+    expect(formatTime(39, "mission", slowed)).toBe("5:01:39");
+    expect(formatTime(40, "mission", slowed)).toBe("5:01:40");
+    expect(formatTime(50, "mission", slowed)).toBe("5:01:41");
+    expect(formatTime(230, "mission", slowed)).toBe("5:01:59");
+    expect(formatTime(240, "mission", slowed)).toBe("5:02:00");
+  });
+
+  it("accumulates multiple same-minute multiplier changes and carries forward omitted multipliers", () => {
+    const varied = {
+      captureDelayMs: 1000,
+      missionTimeMultiplier: 1,
+      times: [
+        { frameNum: 0, systemTimeUtc: "2025-01-01T16:00:00", date: "2035-06-10T05:01:00", timeMultiplier: 1 },
+        { frameNum: 20, systemTimeUtc: "2025-01-01T16:00:20", date: "2035-06-10T05:01:00", timeMultiplier: 0.5 },
+        { frameNum: 40, systemTimeUtc: "2025-01-01T16:00:40", date: "2035-06-10T05:01:00" },
+        { frameNum: 60, systemTimeUtc: "2025-01-01T16:01:00", date: "2035-06-10T05:01:00", timeMultiplier: 2 },
+      ],
+    };
+
+    // 20s @ 1x + 20s @ 0.5x = 30s
+    expect(formatTime(40, "mission", varied)).toBe("5:01:30");
+    // + 20s @ carried-forward 0.5x = 40s
+    expect(formatTime(60, "mission", varied)).toBe("5:01:40");
+    // + 5s @ 2x = 50s
+    expect(formatTime(65, "mission", varied)).toBe("5:01:50");
+  });
+
+  it("handles mid-mission skipTime jumps and frames before the first dated sample", () => {
+    const skipped = {
+      captureDelayMs: 1000,
+      missionTimeMultiplier: 1,
+      times: [
+        { frameNum: 100, systemTimeUtc: "2025-01-01T16:01:40", date: "2035-06-10T05:10:00" },
+        { frameNum: 200, systemTimeUtc: "2025-01-01T16:03:20", date: "2035-06-10T09:00:00" },
+      ],
+    };
+
+    expect(formatTime(40, "mission", skipped)).toBe("5:09:00");
+    expect(formatTime(200, "mission", skipped)).toBe("9:00:00");
   });
 
   it("exhaustive: TypeScript prevents unknown modes at compile time", () => {

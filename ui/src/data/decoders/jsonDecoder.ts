@@ -17,6 +17,7 @@ import {
   parseTfarSettingsPayload,
 } from "../radioPropagation";
 import { parseWeatherPayload } from "../weather";
+import { resolveMissionName } from "./missionName";
 
 // ───────── Legacy JSON shape ─────────
 
@@ -58,6 +59,8 @@ type RawJsonMarker = unknown[];
 interface RawJsonOperation {
   worldName: string;
   missionName: string;
+  briefingName?: string;
+  onLoadName?: string;
   missionAuthor?: string;
   endFrame: number;
   captureDelay: number;
@@ -502,7 +505,7 @@ export class JsonDecoder implements DecoderStrategy {
     return {
       version: 0,
       worldName: data.worldName ?? "",
-      missionName: data.missionName ?? "",
+      missionName: resolveMissionName(data.missionName, data.briefingName, data.onLoadName),
       missionAuthor: data.missionAuthor,
       endFrame: data.endFrame ?? 0,
       chunkSize: data.endFrame ?? 0,

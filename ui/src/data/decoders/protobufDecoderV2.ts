@@ -16,6 +16,7 @@ import type { DecoderStrategy } from "./decoder.interface";
 import { ProtobufDecoder, convertEvent as convertV1Event } from "./protobufDecoder";
 import { Event as V1Event } from "./generated/ocap.pb";
 import { extractRadioPropagation } from "../radioPropagation";
+import { extractV2OnLoadName, resolveMissionName } from "./missionName";
 import {
   Manifest as PbManifest,
   Chunk as PbChunk,
@@ -305,7 +306,11 @@ export class ProtobufDecoderV2 implements DecoderStrategy {
     const manifest: AppManifest = {
       version: pb.version,
       worldName: pb.world?.worldName ?? "",
-      missionName: pb.mission?.missionName ?? "",
+      missionName: resolveMissionName(
+        pb.mission?.missionName,
+        pb.mission?.briefingName,
+        extractV2OnLoadName(pb.metadataJson),
+      ),
       endFrame: Math.max(0,pb.frameCount-1),
       chunkSize: pb.chunkSize,
       captureDelayMs: pb.captureDelayMs,

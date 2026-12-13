@@ -24,7 +24,7 @@ func (p *ParserV1) Version() JSONInputVersion {
 func (p *ParserV1) Parse(data map[string]interface{}, chunkSize uint32) (*ParseResult, error) {
 	result := &ParseResult{
 		WorldName:        getString(data, "worldName"),
-		MissionName:      getString(data, "missionName"),
+		MissionName:      ResolveMissionName(getString(data, "missionName"), getString(data, "briefingName"), getString(data, "onLoadName")),
 		EndFrame:         getUint32(data, "endFrame"),
 		ChunkSize:        chunkSize,
 		CaptureDelayMs:   CaptureDelayMillis(getFloat64(data, "captureDelay")),
