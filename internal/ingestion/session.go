@@ -19,6 +19,7 @@ import (
 
 	"github.com/OCAP2/extension/v5/pkg/core"
 	"github.com/OCAP2/web/internal/redact"
+	"github.com/OCAP2/web/internal/storage"
 	pbv2 "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
 )
 
@@ -805,7 +806,7 @@ func (s *Session) ToV1JSON() map[string]any {
 		result["worldName"] = s.world.WorldName
 	}
 	if s.mission != nil {
-		result["missionName"] = s.mission.MissionName
+		result["missionName"] = DisplayMissionName(s.mission)
 		result["captureDelay"] = s.mission.CaptureDelay
 		if s.mission.ExtensionVersion != "" {
 			result["extensionVersion"] = s.mission.ExtensionVersion
@@ -1176,6 +1177,16 @@ func sanitizeFilename(name string) string {
 	return unsafeChars.ReplaceAllString(strings.TrimSpace(name), "_")
 }
 
+// DisplayMissionName returns the preferred display name for a mission,
+// using the mission maker's briefingName or description.ext onLoadName
+// and falling back to the PBO missionName.
+func DisplayMissionName(m *core.Mission) string {
+	if m == nil {
+		return ""
+	}
+	return storage.ResolveMissionName(m.MissionName, m.BriefingName, m.OnLoadName)
+}
+
 // MakeFilename creates a sanitized timestamped filename from a mission name.
 func MakeFilename(missionName string) string {
 	name := "unknown"
@@ -1189,8 +1200,8 @@ func MakeFilename(missionName string) string {
 // and writes it to dataDir/{filename}.json.gz. Returns the sanitized filename (without extension).
 func (s *Session) WriteJSONGz(dataDir string) (string, error) {
 	missionName := "unknown"
-	if s.mission != nil && s.mission.MissionName != "" {
-		missionName = s.mission.MissionName
+	if name := DisplayMissionName(s.mission); name != "" {
+		missionName = name
 	}
 
 	filename := MakeFilename(missionName)

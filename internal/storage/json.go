@@ -30,7 +30,7 @@ func (e *JSONEngine) GetManifest(ctx context.Context, filename string) (*Manifes
 	manifest := &Manifest{
 		Version:        1,
 		WorldName:      getString(data, "worldName"),
-		MissionName:    getString(data, "missionName"),
+		MissionName:    ResolveMissionName(getString(data, "missionName"), getString(data, "briefingName"), getString(data, "onLoadName")),
 		MissionAuthor:  getString(data, "missionAuthor"),
 		EndFrame:       getUint32(data, "endFrame"),
 		ChunkSize:      300,

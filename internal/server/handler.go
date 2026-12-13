@@ -26,6 +26,7 @@ import (
 
 	"github.com/OCAP2/web/internal/ingestion"
 	"github.com/OCAP2/web/internal/maptool"
+	"github.com/OCAP2/web/internal/storage"
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/go-fuego/fuego"
 	"github.com/yohcop/openid-go"
@@ -475,7 +476,7 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 
 	op := Operation{
 		WorldName:   r.FormValue("worldName"),
-		MissionName: r.FormValue("missionName"),
+		MissionName: storage.ResolveMissionName(r.FormValue("missionName"), r.FormValue("briefingName"), r.FormValue("onLoadName")),
 		Filename:    filename,
 		Date:        date,
 		// Support old extension version tag or type

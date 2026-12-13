@@ -12,6 +12,8 @@ import (
 type StreamingMetadata struct {
 	WorldName        string
 	MissionName      string
+	BriefingName     string
+	OnLoadName       string
 	MissionAuthor    string
 	EndFrame         uint32
 	CaptureDelayMs   uint32
@@ -139,6 +141,14 @@ func (sr *StreamingJSONReader) Process(callbacks StreamingCallbacks) (StreamingM
 				if s, ok := val.(string); ok {
 					meta.MissionName = s
 				}
+			case "briefingName":
+				if s, ok := val.(string); ok {
+					meta.BriefingName = s
+				}
+			case "onLoadName":
+				if s, ok := val.(string); ok {
+					meta.OnLoadName = s
+				}
 			case "missionAuthor":
 				if s, ok := val.(string); ok {
 					meta.MissionAuthor = s
@@ -175,6 +185,7 @@ func (sr *StreamingJSONReader) Process(callbacks StreamingCallbacks) (StreamingM
 		return meta, fmt.Errorf("unexpected trailing token: %v", tok)
 	}
 
+	meta.MissionName = ResolveMissionName(meta.MissionName, meta.BriefingName, meta.OnLoadName)
 	return meta, nil
 }
 

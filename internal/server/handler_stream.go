@@ -262,9 +262,10 @@ func (h *Handler) streamLoop(ws *websocket.Conn) {
 // nil and a close reason when the mission cannot be accepted.
 func (h *Handler) startStream(envelope streaming.Envelope, conn *streamConn) (*streamSession, string) {
 	var payload streaming.StartMissionPayload
-	if err := json.Unmarshal(envelope.Payload, &payload); err != nil || payload.Mission == nil || payload.World == nil || payload.Mission.MissionName == "" || payload.World.WorldName == "" || payload.Mission.CaptureDelay <= 0 {
+	if err := json.Unmarshal(envelope.Payload, &payload); err != nil || payload.Mission == nil || payload.World == nil || ingestion.DisplayMissionName(payload.Mission) == "" || payload.World.WorldName == "" || payload.Mission.CaptureDelay <= 0 {
 		return nil, "invalid mission metadata"
 	}
+	displayName := ingestion.DisplayMissionName(payload.Mission)
 	// Additional protocol metadata is optional for historical clients. Keep
 	// Mission and World in the shared extension types.
 	var framing struct {
@@ -320,7 +321,7 @@ func (h *Handler) startStream(envelope streaming.Envelope, conn *streamConn) (*s
 	// turned away keeps its data and retries.
 	if !reg.acquire(h.setting.Streaming.MaxSessions) {
 		settle(nil)
-		slog.Warn("stream: refusing mission, too many active", "limit", h.setting.Streaming.MaxSessions, "mission", payload.Mission.MissionName)
+		slog.Warn("stream: refusing mission, too many active", "limit", h.setting.Streaming.MaxSessions, "mission", displayName)
 		return nil, "too many active missions"
 	}
 	refuse := func(reason string) (*streamSession, string) {
@@ -335,7 +336,7 @@ func (h *Handler) startStream(envelope streaming.Envelope, conn *streamConn) (*s
 		return refuse("streaming storage unavailable")
 	}
 	// Allocate one unique key for the row, v2 directory and v1 JSON copy.
-	output, err := streamMkdirTemp(h.setting.Data, ingestion.MakeFilename(payload.Mission.MissionName)+"_*")
+	output, err := streamMkdirTemp(h.setting.Data, ingestion.MakeFilename(displayName)+"_*")
 	if err != nil {
 		return refuse("streaming storage unavailable")
 	}
@@ -343,7 +344,7 @@ func (h *Handler) startStream(envelope streaming.Envelope, conn *streamConn) (*s
 	if err != nil {
 		return refuse("streaming storage unavailable")
 	}
-	op := Operation{WorldName: payload.World.WorldName, MissionName: payload.Mission.MissionName, Filename: filepath.Base(output), Date: time.Now().Format("2006-01-02"), Tag: payload.Mission.Tag, StorageFormat: "protobuf", ConversionStatus: ConversionStatusStreaming, SchemaVersion: uint32(storage.SchemaVersionV2)}
+	op := Operation{WorldName: payload.World.WorldName, MissionName: displayName, Filename: filepath.Base(output), Date: time.Now().Format("2006-01-02"), Tag: payload.Mission.Tag, StorageFormat: "protobuf", ConversionStatus: ConversionStatusStreaming, SchemaVersion: uint32(storage.SchemaVersionV2)}
 	if err := h.repoOperation.Store(context.Background(), &op); err != nil {
 		return refuse("cannot register mission")
 	}
@@ -363,7 +364,7 @@ func (h *Handler) startStream(envelope streaming.Envelope, conn *streamConn) (*s
 		}
 		settle(ss)
 	}
-	slog.Info("stream: mission started", "mission", payload.Mission.MissionName, "missionId", ss.missionID, "producerId", ss.producer, "resumable", resumable)
+	slog.Info("stream: mission started", "mission", displayName, "missionId", ss.missionID, "producerId", ss.producer, "resumable", resumable)
 	return ss, ""
 }
 
@@ -642,7 +643,7 @@ func (h *Handler) dropEmptySession(ss *streamSession, finished bool) {
 // new session after resume_unknown, or without one from its spool's
 // recovery. Either removes it. Caller holds ss.mu and has set ss.done.
 func (h *Handler) dropSession(ss *streamSession) error {
-	slog.Info("stream: discarding mission", "missionId", ss.missionID, "mission", ss.session.Mission().MissionName, "counts", ss.counts)
+	slog.Info("stream: discarding mission", "missionId", ss.missionID, "mission", ingestion.DisplayMissionName(ss.session.Mission()), "counts", ss.counts)
 	ctx := context.Background()
 	// The session's own row goes last: after a failure it is still there to
 	// be marked failed.
@@ -937,12 +938,9 @@ func (h *Handler) finalizeSession(session *ingestion.Session, tag string, v2Outp
 	}
 
 	worldName := ""
-	missionName := ""
+	missionName := ingestion.DisplayMissionName(session.Mission())
 	if session.World() != nil {
 		worldName = session.World().WorldName
-	}
-	if session.Mission() != nil {
-		missionName = session.Mission().MissionName
 	}
 
 	// Compute duration from frame count and capture delay.
