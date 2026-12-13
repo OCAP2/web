@@ -1,7 +1,6 @@
 import { createSignal, createMemo, createEffect, For, Show } from "solid-js";
 import type { JSX, Accessor } from "solid-js";
 import { Portal } from "solid-js/web";
-import type { Side } from "../../../data/types";
 import { Unit } from "../../../playback/entities/unit";
 import { SIDE_COLORS_UI, SIDE_BG_COLORS, SIDES, SIDE_LABELS } from "../../../config/sideColors";
 import { useEngine, useFactionPopulation } from "../../../hooks/useEngine";
@@ -14,7 +13,7 @@ import { PlayerProfileCard } from "./PlayerProfileCard";
 
 interface GroupData {
   name: string;
-  units: Unit[];
+  slots: Unit[][];
 }
 
 export interface UnitsTabProps {
@@ -34,23 +33,49 @@ export function UnitsTab(props: UnitsTabProps): JSX.Element {
   const [search, setSearch] = createSignal("");
   const query = createMemo(() => search().trim().toLowerCase());
   const [selectedUnit, setSelectedUnit] = createSignal<number | null>(null);
-  const selectedProfileUnit = createMemo(() => {
-    const id = selectedUnit();
-    if (id === null) return undefined;
-    return engine.entityManager.getEntity(id) as Unit;
-  });
-
-  const unitsForSide = (side: Side): Unit[] => {
-    engine.recordingVersion();
-    const overrides = sideOverrides();
-    return engine.entityManager.getBySide(side, (unit) => overrides.get(unit.id) ?? unit.side);
-  };
-
   const populatedSides = createMemo(() => {
     engine.recordingVersion();
     const sides = new Set(engine.entityManager.getUnits().map((unit) => unit.side));
     for (const side of sideOverrides().values()) sides.add(side);
     return SIDES.filter((side) => sides.has(side));
+  });
+  const slotsBySide = createMemo(() => {
+    const overrides = sideOverrides();
+    return new Map(populatedSides().map((side) => [
+      side,
+      engine.entityManager.getUnitSlotsBySide(side, (unit) => overrides.get(unit.id) ?? unit.side)
+        .map((slot) => slot.sort((a, b) => a.startFrame - b.startFrame || a.id - b.id)),
+    ]));
+  });
+  const slotsForSide = () => slotsBySide().get(activeSide()) ?? [];
+
+  const unitAtPlayhead = (slot: Unit[]): Unit => {
+    if (slot.length === 1) return slot[0];
+    const frame = engine.currentFrame();
+    const snapshots = engine.entitySnapshots();
+    let latest: Unit | undefined;
+    for (let i = slot.length - 1; i >= 0; i--) {
+      const unit = slot[i];
+      if (unit.startFrame > frame) continue;
+      const snapshot = snapshots.get(unit.id);
+      if (snapshot && snapshot.alive !== 0) return unit;
+      latest ??= unit;
+    }
+    // Keep the last body through the respawn gap. Before the player's first
+    // spawn, its first body gives the profile the correct snapshot timeline.
+    return latest ?? slot[0];
+  };
+  const profileSlot = createMemo(() => {
+    const id = selectedUnit();
+    if (id === null) return;
+    for (const slots of slotsBySide().values()) {
+      const slot = slots.find((units) => units.some((unit) => unit.id === id));
+      if (slot) return slot;
+    }
+  });
+  const selectedProfileUnit = createMemo(() => {
+    const slot = profileSlot();
+    return slot && unitAtPlayhead(slot);
   });
 
   // Auto-select first populated side
@@ -65,8 +90,7 @@ export function UnitsTab(props: UnitsTabProps): JSX.Element {
   createEffect(() => {
     const sides = populatedSides();
     if (sides.length > 0) {
-      const units = unitsForSide(activeSide());
-      const groups = new Set(units.map((u) => u.groupName || t("ungrouped")));
+      const groups = new Set(slotsForSide().map(([unit]) => unit.groupName || t("ungrouped")));
       setExpandedGroups(groups);
     }
   });
@@ -99,24 +123,23 @@ export function UnitsTab(props: UnitsTabProps): JSX.Element {
     unitLabel(unit).toLowerCase().includes(q) || unit.role.toLowerCase().includes(q);
 
   const groups = createMemo((): GroupData[] => {
-    const units = unitsForSide(activeSide());
     const q = query();
-    const groupMap = new Map<string, Unit[]>();
-    for (const u of units) {
-      const gn = u.groupName || t("ungrouped");
+    const groupMap = new Map<string, Unit[][]>();
+    for (const slot of slotsForSide()) {
+      const gn = slot[0].groupName || t("ungrouped");
       // A hit on the group name keeps the whole group, so searching a callsign
       // still shows who is in it; otherwise only the matching members remain.
-      if (q && !gn.toLowerCase().includes(q) && !unitMatches(u, q)) continue;
+      if (q && !gn.toLowerCase().includes(q) && !slot.some((unit) => unitMatches(unit, q))) continue;
       const arr = groupMap.get(gn);
       if (arr) {
-        arr.push(u);
+        arr.push(slot);
       } else {
-        groupMap.set(gn, [u]);
+        groupMap.set(gn, [slot]);
       }
     }
     return Array.from(groupMap.entries())
       .sort(([a], [b]) => a.localeCompare(b))
-      .map(([name, units]) => ({ name, units }));
+      .map(([name, slots]) => ({ name, slots }));
   });
 
   /** While searching, every surviving group is open — hits must be visible. */
@@ -134,11 +157,11 @@ export function UnitsTab(props: UnitsTabProps): JSX.Element {
     setExpandedGroups(next);
   };
 
-  const aliveCount = (units: Unit[]): number => {
+  const aliveCount = (slots: Unit[][]): number => {
     const snapshots = engine.entitySnapshots();
     let count = 0;
-    for (const u of units) {
-      if (snapshots.get(u.id)?.alive) count++;
+    for (const slot of slots) {
+      if (snapshots.get(unitAtPlayhead(slot).id)?.alive) count++;
     }
     return count;
   };
@@ -200,7 +223,7 @@ export function UnitsTab(props: UnitsTabProps): JSX.Element {
         <For each={groups()}>
           {(group) => {
             const expanded = () => isExpanded(group.name);
-            const alive = () => aliveCount(group.units);
+            const alive = () => aliveCount(group.slots);
             return (
               <>
                 <button
@@ -219,21 +242,22 @@ export function UnitsTab(props: UnitsTabProps): JSX.Element {
                   <span class={styles.groupCount}>
                     <span class={styles.groupAlive}>{alive()}</span>
                     <span class={styles.groupAliveSlash}>/</span>
-                    {group.units.length}
+                    {group.slots.length}
                   </span>
                 </button>
                 <Show when={expanded()}>
-                  <For each={group.units}>
-                    {(unit) => {
-                      const status = () => getUnitStatus(unit.id);
-                      const selected = () => selectedUnit() === unit.id;
-                      const snap = () => engine.entitySnapshots().get(unit.id);
-                      const displayName = () => unitLabel(unit);
+                  <For each={group.slots}>
+                    {(slot) => {
+                      const unit = createMemo(() => unitAtPlayhead(slot));
+                      const status = () => getUnitStatus(unit().id);
+                      const selected = () => profileSlot() === slot;
+                      const snap = () => engine.entitySnapshots().get(unit().id);
+                      const displayName = () => unitLabel(unit());
                       const displayRole = () => {
-                        if (unit.type === "zeus" && snap()?.controllingUnitId != null) {
+                        if (unit().type === "zeus" && snap()?.controllingUnitId != null) {
                           return "";
                         }
-                        return unit.role;
+                        return unit().role;
                       };
                       return (
                         <>
@@ -249,7 +273,7 @@ export function UnitsTab(props: UnitsTabProps): JSX.Element {
                               name: displayName(),
                             })}
                             onClick={() =>
-                              setSelectedUnit(selected() ? null : unit.id)
+                              setSelectedUnit(selected() ? null : unit().id)
                             }
                           >
                             <span
@@ -270,7 +294,7 @@ export function UnitsTab(props: UnitsTabProps): JSX.Element {
                                 }}
                               >
                                 {displayName()}
-                                <Show when={!unit.isPlayer && unit.type !== "zeus"}>
+                                <Show when={!unit().isPlayer && unit().type !== "zeus"}>
                                   <span class={styles.unitAiBadge}>{t("ai_label")}</span>
                                 </Show>
                               </span>
@@ -278,10 +302,10 @@ export function UnitsTab(props: UnitsTabProps): JSX.Element {
                                 <span class={styles.unitRole}>{displayRole()}</span>
                               </Show>
                             </span>
-                            <Show when={showKillCount() && (killDeathCounts().kills.get(unit.id) ?? 0) > 0}>
+                            <Show when={showKillCount() && (killDeathCounts().kills.get(unit().id) ?? 0) > 0}>
                               <span class={styles.unitKills}>
                                 <CrosshairIcon size={10} />
-                                {killDeathCounts().kills.get(unit.id)}
+                                {killDeathCounts().kills.get(unit().id)}
                               </span>
                             </Show>
                           </button>

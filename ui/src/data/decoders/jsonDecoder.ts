@@ -32,6 +32,7 @@ interface RawJsonEntity {
   side: string; // "WEST" | "EAST" | "GUER" | "CIV"
   group?: string;
   isPlayer?: number; // 0 or 1
+  playerUid?: string;
   startFrameNum: number;
   role?: string;
   class?: string; // vehicle class
@@ -183,6 +184,7 @@ function convertEntity(raw: RawJsonEntity): EntityDef {
     endFrame: 0, // JSON format doesn't have explicit endFrame per entity
     role: raw.role,
   };
+  if (typeof raw.playerUid === "string" && raw.playerUid) def.playerUid = raw.playerUid;
 
   // Parse positions into EntityState array
   if (raw.positions && raw.positions.length > 0) {

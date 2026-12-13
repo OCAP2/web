@@ -10,6 +10,16 @@ function toBuffer(obj: unknown): ArrayBuffer {
 describe("JsonDecoder.decodeManifest", () => {
   const decoder = new JsonDecoder();
 
+  it("preserves a recorded player UID on the unit definition", () => {
+    const manifest = decoder.decodeManifest(toBuffer({
+      entities: ["synthetic-player-uid", "", 123].map((playerUid, id) => ({
+        id, type: "unit", name: "Synthetic player", side: "WEST", isPlayer: 1, playerUid,
+      })),
+    }));
+
+    expect(manifest.entities.map((unit) => unit.playerUid)).toEqual(["synthetic-player-uid", undefined, undefined]);
+  });
+
   it("decodes additive player snapshot events", () => {
     const manifest = decoder.decodeManifest(toBuffer({
       worldName: "Altis",

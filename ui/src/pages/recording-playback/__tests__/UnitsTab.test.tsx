@@ -1,6 +1,10 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { render, screen, cleanup, fireEvent, within } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
+import type { ApiClient } from "../../../data/apiClient";
+import { ChunkManager } from "../../../data/chunkManager";
+import { ProtobufDecoder } from "../../../data/decoders/protobufDecoder";
+import { Chunk, EntityType, Manifest, PlayerSnapshotSeries, Side } from "../../../data/decoders/generated/ocap.pb";
 import { UnitsTab } from "../components/UnitsTab";
 import {
   createTestEngine,
@@ -17,6 +21,96 @@ afterEach(() => {
 });
 
 describe("UnitsTab", () => {
+  it("opens the body at the playhead and switches snapshot sidecars when the player respawns", async () => {
+    const { engine, renderer } = createTestEngine();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({}));
+    const bytes = (data: Uint8Array) => new Uint8Array(data).buffer;
+    const bodies = [
+      { id: 1, startFrame: 0, endFrame: 3 },
+      { id: 2, startFrame: 3, endFrame: 9 },
+    ];
+    const getPlayerSnapshots = vi.fn(async (_filename: string, unitId: number) => {
+      const first = unitId === 1;
+      return bytes(PlayerSnapshotSeries.encode(PlayerSnapshotSeries.fromPartial({
+        unitId,
+        events: [
+          { frameNum: first ? 0 : 4, type: "inventorySnapshot", message: JSON.stringify({
+            unitId, weapons: [], magazines: [], assignedItems: [],
+            headgear: { class: first ? "FirstHelmet" : "RespawnHelmet" },
+          }) },
+          ...(first ? [{ frameNum: 1, type: "inventorySnapshot", message: JSON.stringify({
+            unitId, diffOf: 0, set: { headgear: { class: "UpdatedFirstHelmet" } },
+          }) }] : []),
+          { frameNum: first ? 1 : 4, type: "staminaSnapshot", message: JSON.stringify({
+            unitId, vanilla: { load: first ? 0.25 : 0.5 },
+          }) },
+        ],
+      })).finish());
+    });
+    const api = {
+      getManifest: async () => bytes(Manifest.encode(Manifest.fromPartial({
+        version: 1, endFrame: 9, chunkCount: 1, chunkSize: 10, captureDelayMs: 1000,
+        snapshotUnitIds: [1, 2],
+        entities: bodies.map(body => ({
+          ...body, name: "Synthetic player", groupName: "Alpha", isPlayer: true,
+          type: EntityType.ENTITY_TYPE_UNIT, side: Side.SIDE_WEST,
+        })),
+      })).finish()),
+      getChunk: async () => bytes(Chunk.encode(Chunk.fromPartial({
+        frameCount: 10,
+        frames: Array.from({ length: 10 }, (_, frameNum) => ({
+          frameNum,
+          entities: [
+            ...(frameNum <= 3 ? [{ entityId: 1, alive: frameNum >= 2 ? 0 : 1 }] : []),
+            ...(frameNum >= 3 ? [{ entityId: 2, alive: 1 }] : []),
+          ],
+        })),
+      })).finish()),
+      getPlayerSnapshots,
+    } as unknown as ApiClient;
+    const chunks = new ChunkManager(new ProtobufDecoder(), api);
+    const manifest = await chunks.loadManifest("synthetic-respawn");
+    await chunks.ensureLoaded(0);
+    engine.loadRecording(manifest, chunks);
+    engine.seekTo(1);
+    setActiveSide("WEST");
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <UnitsTab />
+      </TestProviders>
+    ));
+
+    const row = screen.getByRole("button", { name: /open.*synthetic player/i });
+    expect(row.className).not.toMatch(/unitRowInactive/);
+    fireEvent.click(row);
+    const profile = screen.getByRole("complementary", { name: /synthetic player/i });
+    await within(profile).findByText(/Updated First Helmet/);
+    expect(within(profile).getByText("25%")).toBeTruthy();
+    expect(getPlayerSnapshots).toHaveBeenCalledExactlyOnceWith("synthetic-respawn", 1);
+
+    engine.seekTo(2);
+    expect(row.className).toMatch(/unitRowDead/);
+    expect(within(profile).getByText(/Updated First Helmet/)).toBeTruthy();
+
+    engine.seekTo(3);
+    await within(profile).findByText(/First gear snapshot is at frame 4/);
+    expect(row.className).not.toMatch(/unitRowDead/);
+    expect(within(profile).queryByText(/Updated First Helmet/)).toBeNull();
+    expect(within(profile).queryByText("25%")).toBeNull();
+    engine.seekTo(4);
+    await within(profile).findByText(/Respawn Helmet/);
+    expect(within(profile).getByText("50%")).toBeTruthy();
+    fireEvent.click(within(profile).getByRole("button", { name: "Follow" }));
+    expect(engine.followTarget()).toBe(2);
+
+    engine.seekTo(1);
+    await within(profile).findByText(/Updated First Helmet/);
+    expect(within(profile).getByText("25%")).toBeTruthy();
+    expect(within(profile).queryByText(/Respawn Helmet/)).toBeNull();
+    expect(getPlayerSnapshots.mock.calls).toEqual([["synthetic-respawn", 1], ["synthetic-respawn", 2]]);
+    engine.dispose();
+  });
+
   it("renders side tabs only for populated sides", () => {
     const { engine, renderer } = createTestEngine();
     engine.loadRecording(

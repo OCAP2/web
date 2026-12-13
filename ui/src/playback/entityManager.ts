@@ -42,6 +42,7 @@ export class EntityManager {
         def.positions ?? null,
         def.type === "zeus" ? "zeus" : "man",
         def.framesFired ?? null,
+        def.playerUid,
       );
     } else {
       entity = new Vehicle(
@@ -86,32 +87,31 @@ export class EntityManager {
     return this.getAll().filter((e): e is Vehicle => e instanceof Vehicle);
   }
 
-  /**
-   * Return all Units belonging to a given side, deduplicated by name per group.
-   * Respawns and JIPs create multiple entities for the same player;
-   * only the longest-lived entity per name+group is returned.
-   */
+  /** One representative per roster slot for views that span the whole recording. */
   getBySide(side: Side, sideOf: (unit: Unit) => Side = (unit) => unit.side): Unit[] {
-    const units = this.getUnits().filter((u) => sideOf(u) === side);
-    // Deduplicate: key by "group\0name", keep the entity with the most frames.
-    // Skip dedup for units with empty names — they are distinct AI/unnamed entities.
-    const best = new Map<string, Unit>();
-    const unnamed: Unit[] = [];
-    for (const u of units) {
-      if (!u.name) {
-        unnamed.push(u);
+    return this.getUnitSlotsBySide(side, sideOf).map((units) => units.reduce((longest, unit) =>
+      unit.endFrame - unit.startFrame > longest.endFrame - longest.startFrame ? unit : longest,
+    ));
+  }
+
+  /** Keep each life of a player in the same roster slot. */
+  getUnitSlotsBySide(side: Side, sideOf: (unit: Unit) => Side): Unit[][] {
+    const named = new Map<string, Unit[]>();
+    const unnamed: Unit[][] = [];
+    for (const unit of this.getUnits()) {
+      if (sideOf(unit) !== side) continue;
+      if (!unit.name) {
+        unnamed.push([unit]);
         continue;
       }
-      const key = `${u.groupName}\0${u.name}`;
-      const existing = best.get(key);
-      if (
-        !existing ||
-        u.endFrame - u.startFrame > existing.endFrame - existing.startFrame
-      ) {
-        best.set(key, u);
-      }
+      // Converted v1 manifests have no UID, so use the named slot in their group.
+      const identity = unit.playerUid ? `uid:${unit.playerUid}` : `name:${unit.name}`;
+      const key = `${unit.groupName}\0${unit.type}\0${unit.isPlayer}\0${identity}`;
+      const slot = named.get(key);
+      if (slot) slot.push(unit);
+      else named.set(key, [unit]);
     }
-    return [...best.values(), ...unnamed];
+    return [...named.values(), ...unnamed];
   }
 
   /** Create and register a new Group. */

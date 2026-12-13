@@ -93,6 +93,7 @@ function convertSoldierDef(pb: PbSoldierDef): AppEntityDef {
     startFrame: pb.startFrame,
     endFrame: pb.endFrame,
   };
+  if (pb.playerUid) def.playerUid = pb.playerUid;
   if (pb.role) def.role = pb.role;
   if (pb.framesFired.length > 0) {
     def.framesFired = pb.framesFired.map((ff) => [

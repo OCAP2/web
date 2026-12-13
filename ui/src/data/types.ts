@@ -31,6 +31,7 @@ export interface EntityDef {
   side: Side;
   groupName: string;
   isPlayer: boolean;
+  playerUid?: string;
   startFrame: number;
   endFrame: number;
   role?: string;

@@ -65,7 +65,7 @@ describe("ProtobufDecoderV2.decodeManifest", () => {
         endFrame: 999,
         isPlayer: true,
         className: "B_Soldier_F",
-        playerUid: "76561198000000000",
+        playerUid: "synthetic-player-uid",
       }],
     });
 
@@ -80,6 +80,7 @@ describe("ProtobufDecoderV2.decodeManifest", () => {
     expect(entity.groupName).toBe("Alpha 1");
     expect(entity.role).toBe("Rifleman");
     expect(entity.isPlayer).toBe(true);
+    expect(entity.playerUid).toBe("synthetic-player-uid");
   });
 
   it("decodes vehicle definitions", () => {

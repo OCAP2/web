@@ -372,6 +372,8 @@ flowchart TD
 - **Whole-mission analysis visits each chunk while it is held.** Use `visitAllFrames()` for work such as FPS diagnostics and occupancy totals. Fetching every chunk first would evict early frames from the bounded cache before analysis could read them. The traversal restores the playhead chunk when it finishes or a later chunk fails. [Playback engine](../ui/src/playback/engine.ts)
 - **Player detail can arrive after playback starts.** Inline snapshots and per-player sidecars feed the same index. Each player and snapshot type has its own chain, and readers use the latest reconstructed payload at or before the requested frame. Active map transmissions request the radio data they need even if the viewer has never opened Comms or a profile. Requests share the playback engine's sidecar cache and discard results for a recording that has since been replaced. [Event manager](../ui/src/playback/eventManager.ts) · [Render bridge](../ui/src/pages/recording-playback/useRenderBridge.ts)
 
+- **Player profiles follow the playhead across respawns.** The Units roster groups recorded lives by player and group, using the name when older formats lack a UID. The row and profile use the unit at the playhead. Gear, medical, stamina, and radio snapshots stay with their recorded unit ID, so a new life waits for its own first sample. [Units roster](../ui/src/pages/recording-playback/components/UnitsTab.tsx) · [Respawn regression](../ui/src/pages/recording-playback/__tests__/UnitsTab.test.tsx)
+
 Run `go run ./cmd/ocap-testkit run playback-delivery` for the local checks, including equivalent full JSON snapshots and compact protobuf snapshot sidecars. [Testkit](testkit.md#cases)
 
 ## Conversion Flow
