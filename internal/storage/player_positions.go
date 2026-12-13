@@ -607,7 +607,11 @@ func wantedCombatSides(manifest *Manifest) (map[uint32]map[uint32]struct{}, map[
 		}
 		for _, id := range []uint32{event.SourceID, event.TargetID} {
 			unit, ok := units[id]
-			if !ok || event.FrameNum < unit.StartFrame || event.FrameNum > unit.EndFrame {
+			// Older recordings can retain a deletion as the unit's EndFrame
+			// even when later states resume the same entity after a reconnect.
+			// Let the telemetry reader check those event frames for a resumed
+			// state, while keeping events before the entity's start out.
+			if !ok || event.FrameNum < unit.StartFrame || event.FrameNum > manifest.EndFrame {
 				continue
 			}
 			if byEntity[id] == nil {

@@ -101,6 +101,9 @@ func (m *mockRepo) ReplaceOperationPlayers(ctx context.Context, id int64, missio
 	if !options.Fallback && m.duration[id] <= 0 {
 		m.duration[id] = options.MissionDuration
 	}
+	if totals := options.Totals; totals != nil && !options.Fallback && !options.Incomplete {
+		return m.UpdateOperationStats(ctx, id, totals.PlayerCount, totals.KillCount, totals.PlayerKillCount, totals.SideComposition)
+	}
 	return nil
 }
 
@@ -116,7 +119,7 @@ func (m *mockRepo) PlayerIndexArtifacts(ctx context.Context, id int64) (server.P
 	return server.PlayerIndexBaseline{}, nil
 }
 
-func (*mockRepo) SelectReadyProtobufPlayerIndexes(context.Context) ([]server.Operation, error) {
+func (*mockRepo) SelectReadyPlayerIndexesForRepair(context.Context) ([]server.Operation, error) {
 	return nil, nil
 }
 
@@ -555,7 +558,7 @@ func (m *errorMockRepo) PlayerIndexArtifacts(ctx context.Context, id int64) (ser
 	return server.PlayerIndexBaseline{}, nil
 }
 
-func (*errorMockRepo) SelectReadyProtobufPlayerIndexes(context.Context) ([]server.Operation, error) {
+func (*errorMockRepo) SelectReadyPlayerIndexesForRepair(context.Context) ([]server.Operation, error) {
 	return nil, nil
 }
 
@@ -1066,7 +1069,7 @@ func TestBackfillStats(t *testing.T) {
 	ctx := context.Background()
 	worker.BackfillStats(ctx)
 
-	// Verify UpdateOperationStats was called (stored in base mockRepo)
+	// Verify the player-index commit included the mission-list counters.
 	stats, ok := base.stats[10]
 	assert.True(t, ok, "stats should be set for operation 10")
 	assert.Equal(t, "2", stats[0], "playerCount should be 2")
@@ -1165,73 +1168,6 @@ func TestBackfillStats_SelectError(t *testing.T) {
 
 	// No stats should be set
 	assert.Empty(t, base.stats)
-}
-
-// backfillProtobufMockRepo returns operations from SelectStatsBackfill that have
-// protobuf data on disk (not JSON fallback).
-type backfillProtobufMockRepo struct {
-	*mockRepo
-	backfillOps     []server.Operation
-	updateStatsErr  error
-	updatedStatsIDs []int64
-}
-
-func (m *backfillProtobufMockRepo) SelectStatsBackfill(ctx context.Context) ([]server.Operation, error) {
-	return m.backfillOps, nil
-}
-
-func (m *backfillProtobufMockRepo) UpdateOperationStats(ctx context.Context, id int64, playerCount, killCount, playerKillCount int, sideComposition server.SideComposition) error {
-	if m.updateStatsErr != nil {
-		return m.updateStatsErr
-	}
-	m.updatedStatsIDs = append(m.updatedStatsIDs, id)
-	m.mockRepo.stats[id] = [3]string{fmt.Sprintf("%d", playerCount), fmt.Sprintf("%d", killCount), fmt.Sprintf("%v", sideComposition)}
-	return nil
-}
-
-func TestBackfillStats_UpdateStatsError(t *testing.T) {
-	dir := t.TempDir()
-
-	// Create a gzipped JSON file with entities
-	testData := `{
-		"worldName": "altis",
-		"missionName": "Error Test",
-		"captureDelay": 1,
-		"endFrame": 10,
-		"entities": [
-			{"id": 1, "type": "unit", "name": "Player1", "side": "WEST", "isPlayer": 1, "startFrameNum": 0, "positions": [], "framesFired": []}
-		],
-		"events": [],
-		"times": []
-	}`
-
-	jsonPath := filepath.Join(dir, "error_op.json.gz")
-	f, err := os.Create(jsonPath)
-	assert.NoError(t, err)
-	gw := gzip.NewWriter(f)
-	_, err = gw.Write([]byte(testData))
-	assert.NoError(t, err)
-	assert.NoError(t, gw.Close())
-	assert.NoError(t, f.Close())
-
-	base := newMockRepo()
-	repo := &backfillProtobufMockRepo{
-		mockRepo: base,
-		backfillOps: []server.Operation{
-			{ID: 50, Filename: "error_op"},
-		},
-		updateStatsErr: fmt.Errorf("update stats failed"),
-	}
-
-	worker := NewWorker(repo, Config{DataDir: dir})
-
-	ctx := context.Background()
-	// Should not panic, just log the error and continue
-	worker.BackfillStats(ctx)
-
-	// Stats should NOT be set (update failed)
-	_, ok := base.stats[50]
-	assert.False(t, ok)
 }
 
 func TestWorker_CleanupInterrupted_ResetFailedError(t *testing.T) {
@@ -1730,7 +1666,7 @@ func TestConvertOperation_RefusedOutputPathKeepsReadableJSON(t *testing.T) {
 
 	t.Run("stats error only warns", func(t *testing.T) {
 		repo := newErrorMockRepo()
-		repo.updateOperationStatsErr = fmt.Errorf("stats boom")
+		repo.replacePlayersErr = fmt.Errorf("stats and index commit failed")
 		require.NoError(t, NewWorker(repo, Config{DataDir: setup(t, uidRecording)}).convertOperation(t.Context(), op))
 		assert.Equal(t, server.ConversionStatusCompleted, repo.status[1])
 		assert.Equal(t, "json", repo.format[1])

@@ -94,9 +94,9 @@ func TestScanRejectsPartialResultsAfterIterationError(t *testing.T) {
 	}))
 	require.NoError(t, conn.Close())
 	rows, err := db.QueryContext(ctx, `
-		SELECT read_id(1), 'altis', 'first', 10, 'first-file', '2026-01-01', '', '', '', 0, 0, 0, 0, '', 0, NULL, NULL, ''
+		SELECT read_id(1), 'altis', 'first', 10, 'first-file', '2026-01-01', '', '', '', 0, 0, 0, 0, '', 0, NULL, NULL, '', 0
 		UNION ALL
-		SELECT read_id(2), 'altis', 'second', 10, 'second-file', '2026-01-01', '', '', '', 0, 0, 0, 0, '', 0, NULL, NULL, ''
+		SELECT read_id(2), 'altis', 'second', 10, 'second-file', '2026-01-01', '', '', '', 0, 0, 0, 0, '', 0, NULL, NULL, '', 0
 	`)
 	require.NoError(t, err)
 	defer rows.Close()

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -16,7 +17,7 @@ import (
 // CurrentPlayerIndexRevision is stored on each operation when its players were
 // last indexed. Bump it when the indexed fields change so every completed
 // recording is indexed again once.
-const CurrentPlayerIndexRevision = 11
+const CurrentPlayerIndexRevision = 12
 
 // OperationPlayer is one player's part in one recording. A player is
 // identified by Steam UID when the recording has one and by in-game name
@@ -215,6 +216,12 @@ const (
 	PlayerIndexSourceNative
 )
 
+// OperationTotals are the mission-list counters derived from a recording.
+type OperationTotals struct {
+	PlayerCount, KillCount, PlayerKillCount int
+	SideComposition                         SideComposition
+}
+
 type PlayerIndexOptions struct {
 	// Incomplete stores the index but leaves the recording to be indexed
 	// again, as when a declared sidecar is missing.
@@ -241,6 +248,8 @@ type PlayerIndexOptions struct {
 	// contained, plus additional observations from a restored file.
 	ArtifactSignatures []storage.PlayerIndexArtifact
 	ArtifactExtension  bool
+	// Totals update the mission list in the same commit as a complete index.
+	Totals *OperationTotals
 }
 
 // Values of player_index_incomplete. An index is read again unless it is
@@ -380,6 +389,11 @@ func (r *RepoOperation) ReplaceOperationPlayers(ctx context.Context, id int64, m
 		CurrentPlayerIndexRevision, incomplete, options.Source, NameKey(missionAuthor), missionAuthor, string(statsJSON), duration, duration, id,
 	); err != nil {
 		return err
+	}
+	if totals := options.Totals; totals != nil && incomplete == playerIndexComplete {
+		if err := updateOperationStats(ctx, tx, id, totals.PlayerCount, totals.KillCount, totals.PlayerKillCount, totals.SideComposition); err != nil {
+			return fmt.Errorf("store mission totals: %w", err)
+		}
 	}
 	if err := deletePlayerIndex(ctx, tx, `= ?`, id); err != nil {
 		return err
@@ -679,10 +693,10 @@ func (r *RepoOperation) SelectPlayerIndexBackfill(ctx context.Context) ([]Operat
 	return r.selectPlayerIndexOperations(ctx, `(player_index_revision < ? OR player_index_incomplete != 0)`, CurrentPlayerIndexRevision)
 }
 
-// SelectReadyProtobufPlayerIndexes finds indexes to check for artifact repairs.
-func (r *RepoOperation) SelectReadyProtobufPlayerIndexes(ctx context.Context) ([]Operation, error) {
-	return r.selectPlayerIndexOperations(ctx, `player_index_revision = ? AND player_index_incomplete = 0 AND player_index_source IN (?, ?)`,
-		CurrentPlayerIndexRevision, PlayerIndexSourceNative, PlayerIndexSourceConvertedProtobuf)
+// SelectReadyPlayerIndexesForRepair finds indexes whose artifacts or preferred source can return.
+func (r *RepoOperation) SelectReadyPlayerIndexesForRepair(ctx context.Context) ([]Operation, error) {
+	return r.selectPlayerIndexOperations(ctx, `player_index_revision = ? AND player_index_incomplete = 0 AND player_index_source IN (?, ?, ?)`,
+		CurrentPlayerIndexRevision, PlayerIndexSourceNative, PlayerIndexSourceConvertedProtobuf, PlayerIndexSourcePlainJSON)
 }
 
 func (r *RepoOperation) selectPlayerIndexOperations(ctx context.Context, condition string, args ...any) ([]Operation, error) {

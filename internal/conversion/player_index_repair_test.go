@@ -164,7 +164,7 @@ type repairCheckRepo struct {
 	ready        bool
 }
 
-func (r *repairCheckRepo) SelectReadyProtobufPlayerIndexes(context.Context) ([]server.Operation, error) {
+func (r *repairCheckRepo) SelectReadyPlayerIndexesForRepair(context.Context) ([]server.Operation, error) {
 	return []server.Operation{{ID: 1, Filename: "test-native"}}, r.selectionErr
 }
 
@@ -198,7 +198,7 @@ func TestNativePlayerIndexRepairCheckErrors(t *testing.T) {
 				cancel()
 			}
 			w := NewWorker(repo, Config{DataDir: t.TempDir()})
-			w.refreshProtobufPlayerIndexes(ctx)
+			w.refreshPlayerIndexes(ctx)
 			require.Empty(t, repo.players)
 		})
 	}

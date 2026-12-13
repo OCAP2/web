@@ -1881,6 +1881,75 @@ describe("DashboardLayout (sign-out)", () => {
     expect(screen.queryByText("Private Author")).toBeNull();
   });
 
+  it("clears a replaced mission report and its replay links after upload", async () => {
+    setAuthToken("valid-token");
+    let replaced = false;
+    let missionRequests = 0;
+    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname === "/api/v1/auth/me") {
+        return Promise.resolve(jsonResponse({ authenticated: true, role: "admin", steamId: "1", steamName: "Admin" }));
+      }
+      if (url.pathname === "/api/v1/operations/7/statistics") {
+        missionRequests += 1;
+        if (replaced) {
+          return Promise.resolve({
+            ok: false, status: 404, statusText: "Not Found", text: () => Promise.resolve(""),
+          } as unknown as Response);
+        }
+        return Promise.resolve(jsonResponse({
+          operationId: 7,
+          missionName: "Old recording",
+          worldName: "altis",
+          date: "2026-01-01",
+          filename: "old_recording",
+          missionDuration: 120,
+          author: "Mission Author",
+          tag: "TvT",
+          indexReady: true,
+          playbackReady: true,
+          weapons: [],
+          assets: [],
+          players: [],
+        }));
+      }
+      if (url.pathname === "/api/v1/operations/add" && init?.method === "POST") {
+        replaced = true;
+        return Promise.resolve(jsonResponse({ id: 8 }));
+      }
+      if (url.pathname === "/api/v1/operations/summary") return Promise.resolve(jsonResponse(summaryOf([])));
+      if (url.pathname === "/api/v1/worlds") return Promise.resolve(jsonResponse([]));
+      if (url.pathname === "/api/v1/maptool/tools") return Promise.resolve(jsonResponse([]));
+      if (url.pathname === "/api/version") return Promise.resolve(jsonResponse({}));
+      return Promise.resolve(jsonResponse([]));
+    });
+    window.history.replaceState(null, "", "/statistics?mission=7");
+
+    render(() => (
+      <Router root={(p) => <I18nProvider locale="en"><CustomizeProvider><AuthProvider>{p.children}</AuthProvider></CustomizeProvider></I18nProvider>}>
+        <Route path="/" component={DashboardLayout}>
+          <Route path="/statistics" component={StatisticsPage} />
+        </Route>
+      </Router>
+    ));
+
+    const report = await screen.findByTestId("mission-statistics");
+    expect(within(report).getByRole("heading", { name: "Old recording" })).toBeDefined();
+    expect(within(report).getByRole("link", { name: "Open replay" }).getAttribute("href")).toBe("/recording/7/old_recording");
+
+    fireEvent.click(await screen.findByTitle("Upload Recording"));
+    const fileInput = await screen.findByTestId("upload-file-input") as HTMLInputElement;
+    const file = new File(["replacement"], "old_recording.json.gz", { type: "application/gzip" });
+    Object.defineProperty(fileInput, "files", { value: [file], writable: false });
+    fireEvent.change(fileInput);
+    fireEvent.click(await screen.findByTestId("upload-submit"));
+
+    await screen.findByText("Mission report not found");
+    expect(screen.queryByTestId("mission-statistics")).toBeNull();
+    expect(screen.queryByRole("link", { name: "Open replay" })).toBeNull();
+    expect(missionRequests).toBe(2);
+  });
+
   it("reloads statistics after password sign-in while an anonymous request is pending", async () => {
     let signedIn = false;
     let statisticsRequests = 0;

@@ -34,7 +34,7 @@ type OperationRepo interface {
 	ReplaceOperationPlayers(ctx context.Context, id int64, missionAuthor string, options server.PlayerIndexOptions, statistics server.IndexedMissionStatistics, players []server.OperationPlayer) error
 	MarkPlayerIndexIncomplete(ctx context.Context, id int64) error
 	SelectPlayerIndexBackfill(ctx context.Context) ([]server.Operation, error)
-	SelectReadyProtobufPlayerIndexes(ctx context.Context) ([]server.Operation, error)
+	SelectReadyPlayerIndexesForRepair(ctx context.Context) ([]server.Operation, error)
 	PlayerIndexArtifacts(ctx context.Context, id int64) (server.PlayerIndexBaseline, error)
 }
 
@@ -727,9 +727,15 @@ func validManifest(op server.Operation, manifest *storage.Manifest) bool {
 	if op.ChunkCount > 0 && int(manifest.ChunkCount) != op.ChunkCount {
 		return false
 	}
-	if op.PlayerCount > 0 || op.KillCount > 0 || op.PlayerKillCount > 0 {
+	// Older streams could commit completion before replacing the live count.
+	// Only the derived-stats write makes that count a reliable lower bound.
+	playerBound := op.PlayerCount
+	if manifest.Version >= 2 && op.StatsRevision == 0 {
+		playerBound = 0
+	}
+	if playerBound > 0 || op.KillCount > 0 || op.PlayerKillCount > 0 {
 		players, kills, playerKills, _ := computeStats(manifest)
-		if (op.PlayerCount > 0 && players < op.PlayerCount) ||
+		if players < playerBound ||
 			(op.KillCount > 0 && kills < op.KillCount) ||
 			(op.PlayerKillCount > 0 && playerKills < op.PlayerKillCount) {
 			return false
@@ -748,9 +754,12 @@ func (w *Worker) jsonSource(op server.Operation, manifest *storage.Manifest, pat
 		return recordingCopy{manifest: manifest, jsonPath: path, source: server.PlayerIndexSourceGzipJSON, fallback: isNative(op)}
 	}
 	// The .json.gz is read first, so one that is there could not be read.
-	gzip, err := os.Stat(filepath.Join(w.dataDir, op.Filename+".json.gz"))
-	gzipFailed := err == nil && gzip.Mode().IsRegular()
-	return recordingCopy{manifest: manifest, jsonPath: path, source: server.PlayerIndexSourcePlainJSON, fallback: gzipFailed || isNative(op)}
+	return recordingCopy{manifest: manifest, jsonPath: path, source: server.PlayerIndexSourcePlainJSON, fallback: w.hasGzipJSON(op.Filename) || isNative(op)}
+}
+
+func (w *Worker) hasGzipJSON(filename string) bool {
+	info, err := os.Stat(filepath.Join(w.dataDir, filename+".json.gz"))
+	return err == nil && info.Mode().IsRegular()
 }
 
 // isNative reports whether op is stored as a native v2 recording, of which
@@ -785,16 +794,9 @@ func (w *Worker) computeCurrentStats(ctx context.Context, op server.Operation) e
 // replaced by a fallback's, which can be lower: the player index is kept, and
 // stats still to be computed wait for a sweep that can read the better copy.
 func (w *Worker) storeStats(ctx context.Context, op server.Operation, src recordingCopy) error {
-	playerCount, killCount, playerKillCount, sides := computeStats(src.manifest)
 	err := w.storePlayerIndex(ctx, op, src)
-	if errors.Is(err, server.ErrPlayerIndexKept) {
-		return err
-	}
-	if src.fallback {
+	if src.fallback && !errors.Is(err, server.ErrPlayerIndexKept) {
 		return errors.Join(errStatsFromFallback, err)
-	}
-	if statsErr := w.repo.UpdateOperationStats(ctx, op.ID, playerCount, killCount, playerKillCount, sides); statsErr != nil {
-		return errors.Join(fmt.Errorf("store stats: %w", statsErr), err)
 	}
 	return err
 }
@@ -930,6 +932,10 @@ func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, src 
 	if jsonPath != "" && manifest.CaptureDelayMs > 0 {
 		options.MissionDuration = recordingDuration(manifest)
 	}
+	if !incomplete && !src.fallback {
+		players, kills, playerKills, sides := computeStats(manifest)
+		options.Totals = &server.OperationTotals{PlayerCount: players, KillCount: kills, PlayerKillCount: playerKills, SideComposition: sides}
+	}
 	if err := w.repo.ReplaceOperationPlayers(ctx, op.ID, manifest.MissionAuthor, options, statistics, players); err != nil {
 		return fmt.Errorf("index players: %w", err)
 	}
@@ -969,7 +975,7 @@ func (w *Worker) backfillPlayerIndex(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := w.IndexPlayersFor(ctx, op); err != nil {
+		if err := w.ComputeStatsFor(ctx, op); err != nil {
 			slog.Debug("skipping player index backfill", "operation_id", op.ID, "error", err)
 			continue
 		}
@@ -980,13 +986,12 @@ func (w *Worker) backfillPlayerIndex(ctx context.Context) {
 	}
 }
 
-// refreshProtobufPlayerIndexes checks ready reports for repaired files. Routine
-// sweeps only stat the observed files. Reindexing verifies the saved byte
-// prefixes before accepting a change to previously indexed measurements.
-func (w *Worker) refreshProtobufPlayerIndexes(ctx context.Context) {
-	ops, err := w.repo.SelectReadyProtobufPlayerIndexes(ctx)
+// refreshPlayerIndexes checks ready reports for repaired files or a returning
+// higher-priority source. Routine sweeps only stat the relevant paths.
+func (w *Worker) refreshPlayerIndexes(ctx context.Context) {
+	ops, err := w.repo.SelectReadyPlayerIndexesForRepair(ctx)
 	if err != nil {
-		slog.Error("failed to select protobuf player indexes for repair checks", "error", err)
+		slog.Error("failed to select player indexes for repair checks", "error", err)
 		return
 	}
 	jsonEngine := storage.NewJSONEngine(w.dataDir)
@@ -999,13 +1004,19 @@ func (w *Worker) refreshProtobufPlayerIndexes(ctx context.Context) {
 			if err != nil || !baseline.Ready {
 				return err
 			}
+			if baseline.Source == server.PlayerIndexSourcePlainJSON {
+				if w.hasGzipJSON(op.Filename) {
+					return w.computeCurrentStats(ctx, op)
+				}
+				return nil
+			}
 			preferredJSON := baseline.Source == server.PlayerIndexSourceConvertedProtobuf && jsonEngine.HasJSONSource(op.Filename)
 			if preferredJSON || len(baseline.Artifacts) == 0 || storage.PlayerIndexArtifactsChanged(filepath.Join(w.dataDir, op.Filename), baseline.Artifacts) {
 				return w.computeCurrentStats(ctx, op)
 			}
 			return nil
 		}); err != nil {
-			slog.Debug("skipping protobuf player index repair check", "operation_id", op.ID, "error", err)
+			slog.Debug("skipping player index repair check", "operation_id", op.ID, "error", err)
 		}
 	}
 }
@@ -1018,7 +1029,7 @@ func (w *Worker) refreshProtobufPlayerIndexes(ctx context.Context) {
 func (w *Worker) BackfillStats(ctx context.Context) {
 	w.backfillStats(ctx)
 	w.backfillPlayerIndex(ctx)
-	w.refreshProtobufPlayerIndexes(ctx)
+	w.refreshPlayerIndexes(ctx)
 }
 
 func (w *Worker) backfillStats(ctx context.Context) {

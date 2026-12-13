@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -247,6 +249,64 @@ func TestStreamDiscard_AfterSessionEndedKeepsSavedRecording(t *testing.T) {
 	sendEnv(t, c2, streaming.TypeDiscardMission, 0, discardPayload("m-saved", "p-1"))
 	readUntil(t, c2, isAckFor(streaming.TypeDiscardMission))
 	require.Len(t, rh.ops(), 1, "a recording saved through end_mission is never discarded")
+}
+
+func TestStreamCleanupPreservesRecordingReplacedWhileWaitingForItsLock(t *testing.T) {
+	s := newRedactionServer(t)
+	const filename = "cleanup-replaced"
+	oldID := storePlayerOp(t, s.repo, filename, "Earlier segment", "altis", "2026-01-01")
+	require.NoError(t, s.repo.SetStreamMission(t.Context(), oldID, "cleanup-mission"))
+	oldReplay := gzipBytes(t, `{"missionName":"Earlier segment","events":[]}`)
+	require.NoError(t, os.WriteFile(filepath.Join(s.dataDir, filename+".json.gz"), oldReplay, 0o600))
+	h := &Handler{repoOperation: s.repo, chatRedactor: s.redactor, setting: Setting{Data: s.dataDir}}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	streamTestHooks.beforeRemove = func() error {
+		close(entered)
+		<-release
+		return nil
+	}
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(func() { unblock(); streamTestHooks.beforeRemove = nil })
+
+	removed := make(chan error, 1)
+	go func() { removed <- h.removeUnendedSegments(t.Context(), "cleanup-mission", 0) }()
+	<-entered // The stale segment was selected before cleanup reserves its paths.
+
+	replacement := `{"missionName":"Replacement","events":[]}`
+	require.Equal(t, http.StatusOK, s.upload(t, filename, []byte(replacement)).Code)
+	newOp, err := s.repo.GetByFilename(t.Context(), filename)
+	require.NoError(t, err)
+	require.NotEqual(t, oldID, newOp.ID)
+	playback := s.get("/ocap/data/"+filename+".json.gz", "")
+	require.Equal(t, http.StatusOK, playback.Code)
+	require.Equal(t, replacement, string(responseBody(t, playback)))
+
+	unblock()
+	streamTestHooks.beforeRemove = nil
+	require.NoError(t, <-removed)
+
+	playback = s.get("/ocap/data/"+filename+".json.gz", "")
+	require.Equal(t, http.StatusOK, playback.Code)
+	assert.Equal(t, replacement, string(responseBody(t, playback)))
+}
+
+func TestStreamCleanupKeepsArtifactsWhenOwnershipCannotBeRead(t *testing.T) {
+	s := newRedactionServer(t)
+	const filename = "cleanup-unreadable-owner"
+	id := storePlayerOp(t, s.repo, filename, "Earlier segment", "altis", "2026-01-01")
+	path := filepath.Join(s.dataDir, filename+".json.gz")
+	recording := gzipBytes(t, `{"missionName":"Earlier segment","events":[]}`)
+	require.NoError(t, os.WriteFile(path, recording, 0o600))
+	_, err := s.repo.db.ExecContext(t.Context(), `ALTER TABLE operations RENAME COLUMN mission_author TO inaccessible_owner`)
+	require.NoError(t, err)
+	h := &Handler{repoOperation: s.repo, chatRedactor: s.redactor, setting: Setting{Data: s.dataDir}}
+	require.ErrorContains(t, h.removeStreamOperation(t.Context(), id, filename), "no such column: mission_author")
+	saved, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, recording, saved)
 }
 
 func TestStreamDiscard_NotAcknowledgedBeforeRemoval(t *testing.T) {

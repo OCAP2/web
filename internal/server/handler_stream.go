@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -792,7 +793,17 @@ func (h *Handler) removeStreamOperation(ctx context.Context, id int64, filename 
 		}
 	}
 	if id > 0 {
-		if err := h.repoOperation.Delete(ctx, id); err != nil && !errors.Is(err, ErrNotFound) {
+		current, err := h.repoOperation.GetByFilename(ctx, filename)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && current.ID != id) {
+			// The segment list was read before acquiring the path reservation.
+			// An upload may have replaced that row while cleanup was waiting.
+			// Its files now belong to the replacement, so leave them untouched.
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := h.repoOperation.Delete(ctx, id); err != nil {
 			return err
 		}
 	}
@@ -1017,28 +1028,15 @@ func (h *Handler) finalizeSession(session *ingestion.Session, tag string, v2Outp
 	}
 	ctx := context.TODO()
 
-	if streamingOpID > 0 {
-		// Update the existing "streaming" row created at start_mission.
-		op.ID = streamingOpID
-		if err := h.repoOperation.Update(ctx, &op); err != nil {
-			return fmt.Errorf("update operation: %w", err)
-		}
-	} else {
-		if err := h.repoOperation.Store(ctx, &op); err != nil {
-			return fmt.Errorf("store operation: %w", err)
-		}
-	}
-
-	// Finalize owns stats: backfill skips rows where player_count != 0, and
-	// UpdateStreamingMeta has already set it from telemetry.
 	stats := session.Stats()
 	sideComp := make(SideComposition, len(stats.Sides))
 	for side, sc := range stats.Sides {
 		sideComp[side] = SideCounts{Players: sc.Players, Units: sc.Units, Dead: sc.Dead, Kills: sc.Kills}
 	}
-	if err := h.repoOperation.UpdateOperationStats(ctx, op.ID,
+	op.ID = streamingOpID
+	if err := h.repoOperation.SaveFinalizedStream(ctx, &op,
 		stats.PlayerCount, stats.KillCount, stats.PlayerKillCount, sideComp); err != nil {
-		slog.Warn("stream: failed to update operation stats", "error", err)
+		return fmt.Errorf("save finalized operation: %w", err)
 	}
 	// A v1 recording handed to conversion is indexed when it converts.
 	if hasV2 || h.conversionTrigger == nil {

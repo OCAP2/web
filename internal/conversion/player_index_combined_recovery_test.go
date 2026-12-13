@@ -167,3 +167,50 @@ func TestFirstBackfillRetriesConvertedV1WhenSourceReturns(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, completePbOnly.IndexReady)
 }
+
+func TestFirstBackfillRetriesPlainJSONWhenGzipReturns(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	const filename = "plain-source-restore"
+	const plainOnly = "plain-only"
+	const uid = "76561190000000304"
+	const plain = `{"worldName":"altis","missionName":"Restored gzip","captureDelay":1,"endFrame":1,
+		"entities":[{"id":1,"type":"unit","name":"Walker","side":"WEST","isPlayer":1,
+			"positions":[[[0,0],0,1,0,"Walker",1]]}],"events":[]}`
+	const gzipJSON = `{"worldName":"altis","missionName":"Restored gzip","missionAuthor":"MissionMaker","captureDelay":1,"endFrame":1,
+		"entities":[{"id":1,"type":"unit","name":"Walker","side":"WEST","isPlayer":1,"playerUid":"` + uid + `",
+			"positions":[[[0,0],0,1,0,"Walker",1]]}],"events":[]}`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, filename+".json"), []byte(plain), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, plainOnly+".json"), []byte(plain), 0o600))
+	// A directory at the gzip candidate path is another recording, not a source.
+	require.NoError(t, os.Mkdir(filepath.Join(dir, plainOnly+".json.gz"), 0o700))
+	repo := openRepairTestRepo(t, dir)
+	op := server.Operation{Filename: filename, StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted}
+	plainOnlyOp := server.Operation{Filename: plainOnly, StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted}
+	require.NoError(t, repo.Store(ctx, &op))
+	require.NoError(t, repo.Store(ctx, &plainOnlyOp))
+	NewWorker(repo, Config{DataDir: dir}).BackfillStats(ctx)
+	before, err := repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	require.True(t, before.IndexReady)
+	require.Empty(t, before.Author)
+	require.Len(t, before.Players, 1)
+	require.Empty(t, before.Players[0].UID)
+	require.NoError(t, repo.Close())
+
+	writeRecording(t, dir, filename, gzipJSON)
+	repo = openRepairTestRepo(t, dir)
+	worker := NewWorker(repo, Config{DataDir: dir})
+	worker.BackfillStats(ctx)
+	worker.BackfillStats(ctx)
+	after, err := repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	require.True(t, after.IndexReady)
+	require.Equal(t, "MissionMaker", after.Author)
+	require.Len(t, after.Players, 1)
+	require.Equal(t, uid, after.Players[0].UID)
+	unchanged, err := repo.MissionStatistics(ctx, plainOnlyOp.ID)
+	require.NoError(t, err)
+	require.True(t, unchanged.IndexReady)
+	require.Empty(t, unchanged.Author)
+}

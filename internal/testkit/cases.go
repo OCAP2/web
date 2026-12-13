@@ -1,7 +1,7 @@
 package testkit
 
 // Bump this when case inputs or expected behavior change.
-const fixtureVersion = "ocap-local-v17"
+const fixtureVersion = "ocap-local-v18"
 
 type testStep struct {
 	target string
@@ -39,16 +39,18 @@ var cases = []testCase{
 			"TestStreamResume_EndNotAcknowledgedBeforeSaveSucceeds",
 			"TestStreamDiscard_FailedRemovalIsRepeated",
 			"TestStreamDiscard_LostAckResolvedByResume",
+			"TestStreamCleanupPreservesRecordingReplacedWhileWaitingForItsLock",
+			"TestSaveFinalizedStreamPublishesCountersAtomically",
 			"TestStreamRegistryReserveWaitsForConcurrentStart",
 			"TestSendStreamPings_StopsOnWriteError",
 			"TestSendStreamPings_StopsWhenDoneCloses",
 			"TestHandleStream_V2FailurePreservesLegacyFallback",
 			"TestHandleStream_V2FailureWithoutFallbackLeavesNoLegacyRecording",
 		}},
-		{"./internal/conversion", []string{"TestNativeReconnectGapAgreesAcrossPlaybackV1AndStatistics"}},
+		{"./internal/conversion", []string{"TestNativeReconnectGapAgreesAcrossPlaybackV1AndStatistics", "TestNativeCombatUsesEventSideAfterHistoricalReconnect"}},
 	}},
 	{"conversion-recovery", "Clean interrupted conversions without resetting stream-owned recordings", []testStep{
-		{"./internal/conversion", []string{"TestWorker_CleanupInterrupted", "TestWorker_CleanupInterrupted_RetryFailed", "TestWorker_CleanupInterrupted_LeavesStreaming", "TestConvertOperation_UpdateStorageFormatError", "TestNativeV2SurvivesLegacyConversionAndStatsBackfill", "TestUploadWithConverterPreservesNeighboringPlainJSON", "TestConvertOperation_RefusedOutputPathKeepsReadableJSON", "TestBackfillPlayerIndexFallsBackToPlainJSONForSteamUIDs", "TestNativeFirstBackfillRejectsTruncatedSparseChunkThenRestores", "TestFirstBackfillRetriesArtifactsAfterRestart", "TestFirstBackfillRepairsRestoredManifestAfterRestart", "TestFirstBackfillRepairsCombinedNativeArtifactRestore", "TestFirstBackfillRetriesConvertedV1WhenSourceReturns"}},
+		{"./internal/conversion", []string{"TestWorker_CleanupInterrupted", "TestWorker_CleanupInterrupted_RetryFailed", "TestWorker_CleanupInterrupted_LeavesStreaming", "TestConvertOperation_UpdateStorageFormatError", "TestNativeV2SurvivesLegacyConversionAndStatsBackfill", "TestUploadWithConverterPreservesNeighboringPlainJSON", "TestConvertOperation_RefusedOutputPathKeepsReadableJSON", "TestBackfillPlayerIndexFallsBackToPlainJSONForSteamUIDs", "TestNativeFirstBackfillRejectsTruncatedSparseChunkThenRestores", "TestFirstBackfillRetriesArtifactsAfterRestart", "TestFirstBackfillRepairsRestoredManifestAfterRestart", "TestFirstBackfillRepairsCombinedNativeArtifactRestore", "TestFirstBackfillRetriesConvertedV1WhenSourceReturns", "TestFirstBackfillRetriesPlainJSONWhenGzipReturns", "TestBackfillRepairsNativeCompletionWithLivePlayerCount"}},
 		{"./internal/server", []string{"TestRetryConversion", "TestRetryConversion_NotFailed", "TestHandlerAdmin_RetryV2AndDeleteLocked", "TestStalePlayerIndexJobWritesNothing", "TestDeleteRemovesTheRecordingAndItsIndexTogether"}},
 	}},
 	{"playback-delivery", "Negotiated recording artifacts and UI compatibility with stored formats", []testStep{

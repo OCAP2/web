@@ -9,6 +9,7 @@ import { useCustomize, useCustomizeReady } from "../../hooks/useCustomize";
 import type { useI18n as useI18nHook } from "../../hooks/useLocale";
 import { ArrowLeftIcon } from "../../components/Icons";
 import { formatDuration as formatRecordedDuration } from "../recording-selector/helpers";
+import { useDashboardUploadRevision } from "../recording-selector/DashboardLayout";
 import styles from "./StatisticsPage.module.css";
 
 type LoadState = "loading" | "ready" | "missing" | "failed";
@@ -48,6 +49,7 @@ export function StatisticsPage(): JSX.Element {
   const { t, locale } = useI18n();
   const [params] = useSearchParams();
   const navigate = useNavigate();
+  const uploadRevision = useDashboardUploadRevision();
   const api = new ApiClient();
   const [archive, setArchive] = createSignal<ArchiveStatistics>();
   const [archiveState, setArchiveState] = createSignal<LoadState>("loading");
@@ -69,9 +71,10 @@ export function StatisticsPage(): JSX.Element {
   const formatDistance = (distance?: number) => distance == null ? "—" : `${formatNumber(distance)} m`;
   const worldName = (name: string) => worlds().get(name) ?? name;
 
-  createEffect(on(missionId, (id) => {
-    if (id || archive()) return;
+  createEffect(on([missionId, uploadRevision], ([id]) => {
+    if (id) return;
     let active = true;
+    setArchive(undefined);
     setArchiveState("loading");
     void api.getArchiveStatistics().then((data) => {
       if (!active) return;
@@ -91,7 +94,7 @@ export function StatisticsPage(): JSX.Element {
     onCleanup(() => { active = false; });
   });
 
-  createEffect(on(missionId, (id) => {
+  createEffect(on([missionId, uploadRevision], ([id]) => {
     if (!id) {
       setMission(undefined);
       setMissionState("ready");

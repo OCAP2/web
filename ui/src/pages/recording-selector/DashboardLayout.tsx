@@ -33,6 +33,10 @@ export function useDashboard() {
   return dashboard;
 }
 
+export function useDashboardUploadRevision(): Accessor<number> {
+  return useContext(DashboardContext)?.uploadRevision ?? (() => 0);
+}
+
 export function DashboardLayout(props: RouteSectionProps): JSX.Element {
   const { t, locale, setLocale } = useI18n();
   const customize = useCustomize();

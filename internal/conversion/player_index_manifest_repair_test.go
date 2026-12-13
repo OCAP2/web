@@ -2,8 +2,10 @@ package conversion
 
 import (
 	"bytes"
+	"database/sql"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/OCAP2/extension/v5/pkg/core"
@@ -38,6 +40,7 @@ func TestFirstBackfillRepairsRestoredManifestAfterRestart(t *testing.T) {
 			Trajectory: []core.TrajectoryPoint{{FrameNum: 1}, {FrameNum: 3, Position: core.Position3D{X: 9}}},
 			Hits:       []core.ProjectileHit{{CaptureFrame: 2, Position: core.Position3D{X: 9}, SoldierID: new(uint16(2))}},
 		})
+		session.HandleKillEvent(core.KillEvent{CaptureFrame: 3, KillerSoldierID: new(uint(1)), VictimSoldierID: new(uint(2)), WeaponName: "Rifle"})
 		require.NoError(t, session.Finalize(output))
 		manifestPath := filepath.Join(output, "manifest.pb")
 		complete, err := os.ReadFile(manifestPath)
@@ -61,16 +64,40 @@ func TestFirstBackfillRepairsRestoredManifestAfterRestart(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, before.IndexReady)
 		require.Empty(t, before.Weapons, "the incomplete valid prefix has no hit event")
+		require.Zero(t, getRepairTestOperation(t, repo, op.ID).KillCount)
 		require.NoError(t, repo.Close())
 
 		repo = openRepairTestRepo(t, dir)
+		worker = NewWorker(repo, Config{DataDir: dir})
+		require.NoError(t, os.Remove(manifestPath))
+		worker.BackfillStats(ctx)
+		pending, err := repo.MissionStatistics(ctx, op.ID)
+		require.NoError(t, err)
+		require.False(t, pending.IndexReady)
+
 		require.NoError(t, os.WriteFile(manifestPath, complete, 0o600))
-		NewWorker(repo, Config{DataDir: dir}).BackfillStats(ctx)
+		db, err := sql.Open("sqlite3", filepath.Join(dir, "operations.db"))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		_, err = db.ExecContext(ctx, `CREATE TRIGGER reject_totals BEFORE UPDATE OF kill_count ON operations
+			BEGIN SELECT RAISE(ABORT, 'rejected mission totals'); END`)
+		require.NoError(t, err)
+		worker.BackfillStats(ctx)
+		afterFailure, err := repo.MissionStatistics(ctx, op.ID)
+		require.NoError(t, err)
+		require.Equal(t, pending, afterFailure, "a totals write failure rolls back the report update")
+		require.Zero(t, getRepairTestOperation(t, repo, op.ID).KillCount)
+
+		_, err = db.ExecContext(ctx, `DROP TRIGGER reject_totals`)
+		require.NoError(t, err)
+		worker.BackfillStats(ctx)
 		after, err := repo.MissionStatistics(ctx, op.ID)
 		require.NoError(t, err)
 		require.True(t, after.IndexReady)
 		require.Len(t, after.Weapons, 1)
 		require.Equal(t, 1, after.Weapons[0].Hits)
+		require.Equal(t, 1, after.Players[0].Kills)
+		require.Equal(t, 1, getRepairTestOperation(t, repo, op.ID).KillCount)
 
 		require.NoError(t, os.WriteFile(manifestPath, partial, 0o600))
 		require.ErrorIs(t, NewWorker(repo, Config{DataDir: dir}).IndexPlayersFor(ctx, op), server.ErrPlayerIndexKept)
@@ -131,6 +158,52 @@ func TestFirstBackfillRepairsRestoredManifestAfterRestart(t *testing.T) {
 		require.Len(t, after.Weapons, 1)
 		require.Equal(t, 1, after.Weapons[0].Hits)
 	})
+}
+
+func getRepairTestOperation(t *testing.T, repo *server.RepoOperation, id int64) *server.Operation {
+	t.Helper()
+	op, err := repo.GetByID(t.Context(), strconv.FormatInt(id, 10))
+	require.NoError(t, err)
+	return op
+}
+
+func TestBackfillRepairsNativeCompletionWithLivePlayerCount(t *testing.T) {
+	dir := t.TempDir()
+	const filename = "completed-with-live-count"
+	output := filepath.Join(dir, filename)
+	flusher, err := ingestion.NewChunkFlusher(output, 300)
+	require.NoError(t, err)
+	session := ingestion.NewSession()
+	session.SetMission(&core.Mission{MissionName: "Recovered stream", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+	session.SetChunkFlusher(flusher)
+	session.HandleAddSoldier(core.Soldier{ID: 1, UnitName: "Pat", IsPlayer: true, PlayerUID: "76561190000000303"})
+	require.NoError(t, session.Finalize(output))
+
+	ctx := t.Context()
+	repo := openRepairTestRepo(t, dir)
+	op := server.Operation{Filename: filename, WorldName: "altis", MissionName: "Recovered stream", StorageFormat: "protobuf",
+		SchemaVersion: uint32(storage.SchemaVersionV2), ConversionStatus: server.ConversionStatusStreaming}
+	require.NoError(t, repo.Store(ctx, &op))
+	require.NoError(t, repo.UpdateStreamingMeta(ctx, op.ID, 1, 2))
+	// Older servers wrote this status before saving the final counts.
+	require.NoError(t, repo.UpdateConversionStatus(ctx, op.ID, server.ConversionStatusCompleted))
+	stale := getRepairTestOperation(t, repo, op.ID)
+	require.Equal(t, 2, stale.PlayerCount)
+	require.Zero(t, stale.StatsRevision)
+	require.NoError(t, repo.Close())
+
+	repo = openRepairTestRepo(t, dir)
+	worker := NewWorker(repo, Config{DataDir: dir})
+	worker.BackfillStats(ctx)
+	worker.BackfillStats(ctx)
+	report, err := repo.MissionStatistics(ctx, op.ID)
+	require.NoError(t, err)
+	require.True(t, report.IndexReady)
+	require.Len(t, report.Players, 1)
+	require.Equal(t, "Pat", report.Players[0].Name)
+	recovered := getRepairTestOperation(t, repo, op.ID)
+	require.Equal(t, 1, recovered.PlayerCount)
+	require.Equal(t, server.CurrentStatsRevision, recovered.StatsRevision)
 }
 
 func truncateManifestBeforeEvents(t *testing.T, data []byte, eventField protowire.Number) []byte {
