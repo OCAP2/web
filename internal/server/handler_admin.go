@@ -206,11 +206,22 @@ func (h *Handler) DeleteOperation(c ContextNoBody) (any, error) {
 		return nil, fuego.NotFoundError{Err: err, Detail: "recording not found"}
 	}
 
-	// Delete DB record first, then clean up files (best-effort, don't fail
-	// the request), under the recording's lock: a check rewriting one of its
-	// files finishes first, and cannot put its copy back after the removal.
+	// Serialize with uploads before taking the recording lock, matching the
+	// publication lock order. A failed upload rollback keeps a journal that
+	// startup needs in order to restore the prior recording.
+	defer h.repoOperation.holdPublication(op.Filename)()
 	release := h.holdRecording(op.Filename)
 	defer release()
+	pending, err := h.repoOperation.uploadSwapPending(ctx, op.Filename)
+	if err != nil {
+		return nil, err
+	}
+	if pending {
+		return nil, fuego.ConflictError{Err: errors.New("recording upload recovery is pending"), Detail: "recording upload recovery is pending"}
+	}
+	// Delete DB record first, then clean up files (best-effort, don't fail
+	// the request). The locks prevent publication or a check rewriting its
+	// files after the removal.
 	if err := h.repoOperation.Delete(ctx, id); err != nil {
 		return nil, err
 	}

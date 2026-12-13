@@ -1506,6 +1506,82 @@ func TestUploadRecoveryWaitsForArtifactsToBeRestorable(t *testing.T) {
 	assert.False(t, leaks(t, legacy))
 }
 
+func TestDeleteRejectsRecordingWithPendingUploadRecovery(t *testing.T) {
+	dir := t.TempDir()
+	s := newRedactionServerAt(t, dir)
+	const filename = "delete-pending"
+	const oldReplay = `{"missionName":"Earlier","events":[]}`
+	id := storePlayerOp(t, s.repo, filename, "Earlier", "altis", "2026-01-01")
+	gzipPath := filepath.Join(s.dataDir, filename+".json.gz")
+	require.NoError(t, os.WriteFile(gzipPath, gzipBytes(t, oldReplay), 0o600))
+	_, err := s.repo.db.Exec(`CREATE TRIGGER reject_upload BEFORE INSERT ON operations
+		WHEN NEW.mission_name = 'Synthetic upload' BEGIN SELECT RAISE(ABORT, 'rejected upload'); END`)
+	require.NoError(t, err)
+	originalRename := renameUploadArtifact
+	t.Cleanup(func() { renameUploadArtifact = originalRename })
+	withdrawFailed := false
+	renameUploadArtifact = func(from, to string) error {
+		if !withdrawFailed && filepath.Base(from) == filename+".json.gz" && filepath.Base(to) == uploadStagedGzip {
+			withdrawFailed = true
+			return os.ErrPermission
+		}
+		return originalRename(from, to)
+	}
+	require.Equal(t, http.StatusInternalServerError, s.upload(t, filename, []byte(`{"missionName":"Replacement","events":[]}`)).Code)
+	assert.True(t, withdrawFailed)
+	assert.FileExists(t, gzipPath, "the failed withdrawal leaves the incoming gzip in place")
+	h := &Handler{repoOperation: s.repo, chatRedactor: s.redactor, setting: Setting{Data: s.dataDir}}
+	require.ErrorContains(t, h.removeStreamOperation(t.Context(), id, filename), "upload recovery is pending")
+	assert.FileExists(t, gzipPath, "stream cleanup also preserves the journal's incoming artifact")
+
+	admin, err := NewJWTManager(redactionSecret, time.Hour).Create("synthetic-admin", WithRole("admin"))
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodDelete, "/ocap/api/v1/operations/"+strconv.FormatInt(id, 10), nil)
+	req.Header.Set("Authorization", "Bearer "+admin)
+	deleted := s.serve(req)
+	require.Equal(t, http.StatusConflict, deleted.Code)
+	kept, err := s.repo.GetByFilename(t.Context(), filename)
+	require.NoError(t, err)
+	assert.Equal(t, id, kept.ID)
+	var pending int
+	require.NoError(t, s.repo.db.QueryRow(`SELECT COUNT(*) FROM upload_swaps`).Scan(&pending))
+	assert.Equal(t, 1, pending)
+
+	// Recovery is now able to withdraw the replacement and restore the old
+	// files. The row remains addressable and serves its original replay.
+	renameUploadArtifact = originalRename
+	require.NoError(t, s.repo.Close())
+	reopened := newRedactionServerAt(t, dir)
+	kept, err = reopened.repo.GetByFilename(t.Context(), filename)
+	require.NoError(t, err)
+	assert.Equal(t, id, kept.ID)
+	replay := reopened.get("/ocap/data/"+filename+".json.gz", "")
+	require.Equal(t, http.StatusOK, replay.Code)
+	assert.Equal(t, oldReplay, string(responseBody(t, replay)))
+}
+
+func TestDeleteKeepsRecordingWhenUploadJournalCannotBeRead(t *testing.T) {
+	s := newRedactionServer(t)
+	const filename = "unreadable-journal"
+	id := storePlayerOp(t, s.repo, filename, "Earlier", "altis", "2026-01-01")
+	gzipPath := filepath.Join(s.dataDir, filename+".json.gz")
+	require.NoError(t, os.WriteFile(gzipPath, gzipBytes(t, `{"events":[]}`), 0o600))
+	_, err := s.repo.db.Exec(`DROP TABLE upload_swaps`)
+	require.NoError(t, err)
+
+	h := &Handler{repoOperation: s.repo, chatRedactor: s.redactor, setting: Setting{Data: s.dataDir}}
+	require.ErrorContains(t, h.removeStreamOperation(t.Context(), id, filename), "no such table: upload_swaps")
+	admin, err := NewJWTManager(redactionSecret, time.Hour).Create("synthetic-admin", WithRole("admin"))
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodDelete, "/ocap/api/v1/operations/"+strconv.FormatInt(id, 10), nil)
+	req.Header.Set("Authorization", "Bearer "+admin)
+	require.Equal(t, http.StatusInternalServerError, s.serve(req).Code)
+	kept, err := s.repo.GetByFilename(t.Context(), filename)
+	require.NoError(t, err)
+	assert.Equal(t, id, kept.ID)
+	assert.FileExists(t, gzipPath)
+}
+
 func TestUploadRollbackReservesNeighborConversionOutput(t *testing.T) {
 	for _, suffix := range []string{".json", ".json.gz"} {
 		t.Run(suffix, func(t *testing.T) {

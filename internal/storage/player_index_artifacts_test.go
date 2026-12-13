@@ -64,6 +64,30 @@ func TestManifestExtensionRequiresEveryPreviouslyIndexedArtifact(t *testing.T) {
 	}
 }
 
+func TestPlayerIndexArtifactTracksUnavailableSnapshot(t *testing.T) {
+	const sidecar = "snapshots/1.pb"
+	first := TrackPlayerIndexArtifacts(nil)
+	first.recordUnavailable(sidecar)
+	baseline, _, _ := first.Result()
+	require.Len(t, baseline, 1)
+	assert.Equal(t, int64(unavailableArtifactLength), baseline[0].ByteLength)
+	assert.Equal(t, sidecar, baseline[0].Path)
+
+	restored := TrackPlayerIndexArtifacts(baseline)
+	data := []byte("medical snapshots")
+	restored.record(indexArtifact(sidecar, sidecar, len(data), data), data)
+	complete, matches, extended := restored.Result()
+	assert.True(t, matches)
+	assert.True(t, extended)
+
+	missingAgain := TrackPlayerIndexArtifacts(complete)
+	missingAgain.recordUnavailable(sidecar)
+	kept, matches, extended := missingAgain.Result()
+	assert.True(t, matches)
+	assert.False(t, extended)
+	assert.Equal(t, complete, kept)
+}
+
 func TestPlayerIndexArtifactsUsePreferredChunkCopy(t *testing.T) {
 	root := t.TempDir()
 	relative := filepath.Join("chunks", "0000.pb")

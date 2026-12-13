@@ -778,7 +778,19 @@ func (h *Handler) removeStreamOperation(ctx context.Context, id int64, filename 
 			return err
 		}
 	}
+	if h.repoOperation != nil {
+		defer h.repoOperation.holdPublication(filename)()
+	}
 	defer h.holdRecording(filename)()
+	if h.repoOperation != nil {
+		pending, err := h.repoOperation.uploadSwapPending(ctx, filename)
+		if err != nil {
+			return err
+		}
+		if pending {
+			return errors.New("recording upload recovery is pending")
+		}
+	}
 	if id > 0 {
 		if err := h.repoOperation.Delete(ctx, id); err != nil && !errors.Is(err, ErrNotFound) {
 			return err

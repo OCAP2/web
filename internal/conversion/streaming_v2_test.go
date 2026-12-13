@@ -530,7 +530,15 @@ func TestNativeReconnectGapAgreesAcrossPlaybackV1AndStatistics(t *testing.T) {
 			want[frame] = true
 		}
 	}
-	for name, lateDelete := range map[string]bool{"delete before return": false, "delete after return": true} {
+	cases := map[string]struct {
+		lateDelete     bool
+		bufferedStints bool
+	}{
+		"delete before return":          {lateDelete: false},
+		"delete after return":           {lateDelete: true},
+		"re-add before buffered stints": {bufferedStints: true},
+	}
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			dir := t.TempDir()
@@ -556,18 +564,28 @@ func TestNativeReconnectGapAgreesAcrossPlaybackV1AndStatistics(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, session.HandleMessage(streaming.Envelope{Type: streaming.TypeDeleteSoldier, Payload: payload}))
 			}
-			state(0)
-			state(5)
-			if !lateDelete {
+			if !tc.bufferedStints {
+				state(0)
+				state(5)
+			}
+			if !tc.lateDelete {
 				disconnect()
-				// The add can arrive at delete+1 before the buffered reconnect
-				// state. It must not consume the break at that frame.
-				session.HandleAddSoldier(core.Soldier{ID: 1, JoinFrame: 6, UnitName: "Reconnector", Side: "WEST", IsPlayer: true, PlayerUID: uid})
+				// An add at delete+1 must preserve the break. An add for the
+				// second stint can also arrive before either batch of states.
+				join := core.Frame(6)
+				if tc.bufferedStints {
+					join = 20
+				}
+				session.HandleAddSoldier(core.Soldier{ID: 1, JoinFrame: join, UnitName: "Reconnector", Side: "WEST", IsPlayer: true, PlayerUID: uid})
+			}
+			if tc.bufferedStints {
+				state(0)
+				state(5)
 			}
 			state(20)
 			state(25)
 			state(30)
-			if lateDelete {
+			if tc.lateDelete {
 				disconnect()
 			}
 			require.NoError(t, session.WriteJSONGzNamed(dir, filename))

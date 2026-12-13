@@ -343,6 +343,12 @@ func (s *Session) HandleSoldierState(state core.SoldierState) {
 		rec = &soldierRecord{Soldier: core.Soldier{ID: state.SoldierID, JoinFrame: state.CaptureFrame}}
 		s.soldiers[state.SoldierID] = rec
 	}
+	// State batches can arrive after a repeated add and can include samples
+	// from before that add. Let the earliest observed state correct the join
+	// bound so playback and telemetry retain the first stint.
+	if state.CaptureFrame < rec.Soldier.JoinFrame {
+		rec.Soldier.JoinFrame = state.CaptureFrame
+	}
 	rec.States = append(rec.States, state)
 	s.reconcileDisconnectBreaks(rec, state.SoldierID, state.CaptureFrame)
 	if rec.deleted && state.CaptureFrame > rec.Soldier.DeleteFrame {

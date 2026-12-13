@@ -1,7 +1,7 @@
 package testkit
 
 // Bump this when case inputs or expected behavior change.
-const fixtureVersion = "ocap-local-v16"
+const fixtureVersion = "ocap-local-v17"
 
 type testStep struct {
 	target string
@@ -21,7 +21,7 @@ var cases = []testCase{
 		{"./internal/server", []string{"TestMigrationV16OperationsIndexes", "TestScanRejectsPartialResultsAfterIterationError"}},
 	}},
 	{"legacy-upload", "Recording replacement, failure without a row, and legacy playback", []testStep{
-		{"./internal/server", []string{"TestIntegration_UploadSameFilenameReplaces", "TestIntegration_FailedReuploadPreservesExisting", "TestIntegration_UploadWriteFailureLeavesNoRow", "TestIntegration_ServeLegacyRawJSONAsGz", "TestUploadIsPublishedAfterACheckRewritingTheRecordingItReplaces", "TestRecordingFilesChangeOnlyUnderTheCheckLock", "TestUploadCleanupPreservesNeighboringRecordings", "TestInterruptedUploadRecovery", "TestUploadRecoveryWaitsForArtifactsToBeRestorable", "TestUploadRollbackReservesNeighborConversionOutput"}},
+		{"./internal/server", []string{"TestIntegration_UploadSameFilenameReplaces", "TestIntegration_FailedReuploadPreservesExisting", "TestIntegration_UploadWriteFailureLeavesNoRow", "TestIntegration_ServeLegacyRawJSONAsGz", "TestUploadIsPublishedAfterACheckRewritingTheRecordingItReplaces", "TestRecordingFilesChangeOnlyUnderTheCheckLock", "TestUploadCleanupPreservesNeighboringRecordings", "TestInterruptedUploadRecovery", "TestUploadRecoveryWaitsForArtifactsToBeRestorable", "TestUploadRollbackReservesNeighborConversionOutput", "TestDeleteRejectsRecordingWithPendingUploadRecovery"}},
 	}},
 	{"route-access", "Registered recording routes grant viewer reads, deny admin writes, and expose paging to other origins", []testStep{
 		{"./internal/server", []string{"TestRecordingRouteAccess", "TestStoreOperation_WrongSecret", "TestHandleStream_WrongSecret", "TestRecordingListPagingHeadersAreExposedCrossOrigin"}},
@@ -45,9 +45,10 @@ var cases = []testCase{
 			"TestHandleStream_V2FailurePreservesLegacyFallback",
 			"TestHandleStream_V2FailureWithoutFallbackLeavesNoLegacyRecording",
 		}},
+		{"./internal/conversion", []string{"TestNativeReconnectGapAgreesAcrossPlaybackV1AndStatistics"}},
 	}},
 	{"conversion-recovery", "Clean interrupted conversions without resetting stream-owned recordings", []testStep{
-		{"./internal/conversion", []string{"TestWorker_CleanupInterrupted", "TestWorker_CleanupInterrupted_RetryFailed", "TestWorker_CleanupInterrupted_LeavesStreaming", "TestConvertOperation_UpdateStorageFormatError", "TestNativeV2SurvivesLegacyConversionAndStatsBackfill", "TestUploadWithConverterPreservesNeighboringPlainJSON", "TestConvertOperation_RefusedOutputPathKeepsReadableJSON", "TestBackfillPlayerIndexFallsBackToPlainJSONForSteamUIDs", "TestNativeFirstBackfillRejectsTruncatedSparseChunkThenRestores", "TestFirstBackfillRetriesArtifactsAfterRestart", "TestFirstBackfillRepairsRestoredManifestAfterRestart"}},
+		{"./internal/conversion", []string{"TestWorker_CleanupInterrupted", "TestWorker_CleanupInterrupted_RetryFailed", "TestWorker_CleanupInterrupted_LeavesStreaming", "TestConvertOperation_UpdateStorageFormatError", "TestNativeV2SurvivesLegacyConversionAndStatsBackfill", "TestUploadWithConverterPreservesNeighboringPlainJSON", "TestConvertOperation_RefusedOutputPathKeepsReadableJSON", "TestBackfillPlayerIndexFallsBackToPlainJSONForSteamUIDs", "TestNativeFirstBackfillRejectsTruncatedSparseChunkThenRestores", "TestFirstBackfillRetriesArtifactsAfterRestart", "TestFirstBackfillRepairsRestoredManifestAfterRestart", "TestFirstBackfillRepairsCombinedNativeArtifactRestore", "TestFirstBackfillRetriesConvertedV1WhenSourceReturns"}},
 		{"./internal/server", []string{"TestRetryConversion", "TestRetryConversion_NotFailed", "TestHandlerAdmin_RetryV2AndDeleteLocked", "TestStalePlayerIndexJobWritesNothing", "TestDeleteRemovesTheRecordingAndItsIndexTogether"}},
 	}},
 	{"playback-delivery", "Negotiated recording artifacts and UI compatibility with stored formats", []testStep{

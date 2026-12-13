@@ -128,8 +128,15 @@ func WritePlayerSnapshots(outputPath string, byUnit map[uint32][]*pbv1.Event) er
 
 // ReadPlayerMedicalSnapshots reads the medical events from one unit's sidecar.
 // Both Protobuf versions use the schema-v1 sidecar format.
-func (e *ProtobufEngine) ReadPlayerMedicalSnapshots(filename string, unitID uint32, artifacts ...*PlayerIndexArtifacts) ([]Event, error) {
+func (e *ProtobufEngine) ReadPlayerMedicalSnapshots(filename string, unitID uint32, artifacts ...*PlayerIndexArtifacts) (events []Event, err error) {
 	relative := filepath.Join(SnapshotsDirName, fmt.Sprintf("%d.pb", unitID))
+	if len(artifacts) != 0 {
+		defer func() {
+			if err != nil {
+				artifacts[0].recordUnavailable(relative)
+			}
+		}()
+	}
 	path := filepath.Join(e.dataDir, filename, relative)
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -148,7 +155,6 @@ func (e *ProtobufEngine) ReadPlayerMedicalSnapshots(filename string, unitID uint
 	if len(artifacts) != 0 {
 		artifacts[0].record(indexArtifact(relative, relative, len(data), data), data)
 	}
-	var events []Event
 	for _, event := range series.Events {
 		if event.GetType() == "medicalSnapshot" {
 			events = append(events, Event{FrameNum: event.FrameNum, Type: event.Type, Message: event.Message})

@@ -12,6 +12,9 @@ import (
 
 const manifestArtifact = "manifest.pb"
 
+// unavailableArtifactLength marks a declared input that produced no usable bytes.
+const unavailableArtifactLength = -1
+
 // PlayerIndexArtifact describes the bytes used for one indexed artifact and
 // the on-disk copy to check for changes. A compressed chunk is hashed decoded.
 type PlayerIndexArtifact struct {
@@ -51,6 +54,18 @@ func (t *PlayerIndexArtifacts) RecordManifest(manifest *Manifest) {
 	}
 }
 
+func (t *PlayerIndexArtifacts) recordUnavailable(path string) {
+	path = filepath.ToSlash(path)
+	if old, exists := t.previous[path]; exists {
+		// Keep any evidence from an earlier usable read. A temporary outage
+		// must not make it possible to replace those bytes with a different file.
+		t.record(old, nil)
+		return
+	}
+	t.record(PlayerIndexArtifact{Path: path, DiskPath: path, DiskLength: unavailableArtifactLength,
+		ByteLength: unavailableArtifactLength, SHA256: []byte{}}, nil)
+}
+
 func (t *PlayerIndexArtifacts) record(artifact PlayerIndexArtifact, data []byte) {
 	t.current = append(t.current, artifact)
 	old, exists := t.previous[artifact.Path]
@@ -60,6 +75,12 @@ func (t *PlayerIndexArtifacts) record(artifact PlayerIndexArtifact, data []byte)
 	if artifact.ByteLength == old.ByteLength && bytes.Equal(artifact.SHA256, old.SHA256) {
 		delete(t.previous, artifact.Path)
 		t.matches++
+		return
+	}
+	if old.ByteLength == unavailableArtifactLength {
+		delete(t.previous, artifact.Path)
+		t.matches++
+		t.grew = true
 		return
 	}
 	if old.ByteLength < 0 || old.ByteLength >= int64(len(data)) {
@@ -75,7 +96,8 @@ func (t *PlayerIndexArtifacts) record(artifact PlayerIndexArtifact, data []byte)
 }
 
 // Result checks that every previously indexed file matches or extends its
-// baseline. Only a proven manifest extension can introduce new index inputs.
+// baseline. A previously unavailable file can now contribute observations.
+// Only a proven manifest extension can introduce undeclared inputs.
 func (t *PlayerIndexArtifacts) Result() (artifacts []PlayerIndexArtifact, matches, extended bool) {
 	matches = len(t.previous) == 0 && (t.matches == len(t.current) || t.manifestExtended)
 	return t.current, matches, matches && t.grew

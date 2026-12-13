@@ -914,16 +914,18 @@ func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, src 
 		PreserveAttribution: src.source == server.PlayerIndexSourcePlainJSON || src.source == server.PlayerIndexSourceConvertedProtobuf,
 	}
 	if len(trackers) != 0 {
-		if incomplete {
-			options.ArtifactSignatures = previousArtifacts
-		} else {
-			artifacts, matches, extended := trackers[0].Result()
-			if len(previousArtifacts) != 0 && !matches {
-				return errors.Join(server.ErrPlayerIndexKept, w.repo.MarkPlayerIndexIncomplete(ctx, op.ID))
-			}
-			options.ArtifactSignatures = artifacts
-			options.ArtifactExtension = extended
+		artifacts, matches, extended := trackers[0].Result()
+		if len(previousArtifacts) != 0 && !matches {
+			return errors.Join(server.ErrPlayerIndexKept, w.repo.MarkPlayerIndexIncomplete(ctx, op.ID))
 		}
+		// Keep the evidence for the provisional figures as well. A complete
+		// read can prove it adds data to those inputs and correct attribution.
+		options.ArtifactSignatures = artifacts
+		if incomplete && len(previousArtifacts) != 0 {
+			// Preserved medical measurements still refer to the earlier files.
+			options.ArtifactSignatures = previousArtifacts
+		}
+		options.ArtifactExtension = extended && !incomplete
 	}
 	if jsonPath != "" && manifest.CaptureDelayMs > 0 {
 		options.MissionDuration = recordingDuration(manifest)
@@ -987,6 +989,7 @@ func (w *Worker) refreshProtobufPlayerIndexes(ctx context.Context) {
 		slog.Error("failed to select protobuf player indexes for repair checks", "error", err)
 		return
 	}
+	jsonEngine := storage.NewJSONEngine(w.dataDir)
 	for _, op := range ops {
 		if ctx.Err() != nil {
 			return
@@ -996,7 +999,8 @@ func (w *Worker) refreshProtobufPlayerIndexes(ctx context.Context) {
 			if err != nil || !baseline.Ready {
 				return err
 			}
-			if len(baseline.Artifacts) == 0 || storage.PlayerIndexArtifactsChanged(filepath.Join(w.dataDir, op.Filename), baseline.Artifacts) {
+			preferredJSON := baseline.Source == server.PlayerIndexSourceConvertedProtobuf && jsonEngine.HasJSONSource(op.Filename)
+			if preferredJSON || len(baseline.Artifacts) == 0 || storage.PlayerIndexArtifactsChanged(filepath.Join(w.dataDir, op.Filename), baseline.Artifacts) {
 				return w.computeCurrentStats(ctx, op)
 			}
 			return nil
