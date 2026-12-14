@@ -88,11 +88,35 @@ type eventHub struct {
 	subscribers map[int]chan struct{}
 	nextSub     int
 	webhooks    []*webhookSender
+	// streams counts the open event streams of each caller, by rate key;
+	// openStreams is their total.
+	streams     map[string]int
+	openStreams int
 }
 
 func newEventHub(now func() time.Time) *eventHub {
 	start := now().UnixMilli() * eventIDsPerMilli
-	return &eventHub{now: now, seq: start, dropped: start, subscribers: map[int]chan struct{}{}}
+	return &eventHub{now: now, seq: start, dropped: start, subscribers: map[int]chan struct{}{}, streams: map[string]int{}}
+}
+
+// admitStream reserves a stream for the caller named by key, within the
+// server's and the caller's budget, and returns its release.
+func (e *eventHub) admitStream(key string) (func(), bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.openStreams >= maxEventStreams || e.streams[key] >= maxEventStreamsPerCaller {
+		return nil, false
+	}
+	e.openStreams++
+	e.streams[key]++
+	return func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		e.openStreams--
+		if e.streams[key]--; e.streams[key] == 0 {
+			delete(e.streams, key)
+		}
+	}, true
 }
 
 // publish records an event and passes it on. A subscriber is only woken and
@@ -154,6 +178,20 @@ func (e *eventHub) lastID() int64 {
 	return e.seq
 }
 
+// markGap tells every cursor up to now that events may be missing after it.
+func (e *eventHub) markGap() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.seq++
+	e.dropped = e.seq
+	for _, wake := range e.subscribers {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
 func (e *eventHub) subscribe() (int, <-chan struct{}) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -182,6 +220,10 @@ type recordingWatcher struct {
 
 	seen   map[int64]watchedRecording
 	seeded bool
+	// seedLate is set when the look made before requests were accepted
+	// failed: the look that seeds later cannot tell what changed meanwhile,
+	// so it reports a gap.
+	seedLate bool
 }
 
 // poll compares the recording list with the last look and publishes what
@@ -198,6 +240,8 @@ func (w *recordingWatcher) poll(ctx context.Context) error {
 	}
 	if w.seeded {
 		w.publishChanges(current)
+	} else if w.seedLate {
+		w.hub.markGap()
 	}
 	w.seen, w.seeded = current, true
 	return nil
@@ -273,6 +317,13 @@ func (h *Handler) startEvents() {
 		interval = defaultEventInterval
 	}
 	watcher := &recordingWatcher{repo: h.repoOperation, hub: h.events, links: h.eventLinks}
+	// The first look is taken now, before the server accepts requests, so a
+	// recording saved by the first of them is an event, not part of the
+	// recordings already there.
+	if err := watcher.poll(h.backgroundCtx); err != nil {
+		slog.Warn("recording events: list recordings; a gap is reported once it works", "error", err)
+		watcher.seedLate = true
+	}
 	go watcher.run(h.backgroundCtx, interval)
 }
 
@@ -443,10 +494,21 @@ func (h *Handler) serveRecordingEvents(w http.ResponseWriter, r *http.Request) {
 		p := h.requestPrincipal(r)
 		return p, roleAllows(p.role, roleViewer) && p.allowsTool(tool.Name)
 	}
-	if p, ok := authorized(); !ok {
+	p, ok := authorized()
+	if !ok {
 		writeAgentFailure(w, "", h.accessError(p, tool))
 		return
 	}
+	// Anonymous viewers of a public server are admitted too, so streams are
+	// bounded in all and per caller: each one holds a connection.
+	release, admitted := h.events.admitStream(p.rateKey(r))
+	if !admitted {
+		writeAgentFailure(w, "", &agentError{Status: http.StatusTooManyRequests, Code: "too_many_streams",
+			Message: "too many event streams are open", RetryAfterSeconds: 30,
+			Hint: "close another stream of this caller, or poll recent_events instead"})
+		return
+	}
+	defer release()
 	sub, wake := h.events.subscribe()
 	defer h.events.unsubscribe(sub)
 	cursor, resumed := h.events.lastID(), false
@@ -457,8 +519,9 @@ func (h *Handler) serveRecordingEvents(w http.ResponseWriter, r *http.Request) {
 		cursor, _ = strconv.ParseInt(raw, 10, 64)
 		resumed = true
 	}
-	// The stream outlives the server's write timeout.
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+	// The stream outlives the server's write timeout; each write gets a
+	// deadline of its own instead, so a client that stops reading ends it.
+	out := &sseWriter{w: w, rc: http.NewResponseController(w)}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
@@ -466,7 +529,7 @@ func (h *Handler) serveRecordingEvents(w http.ResponseWriter, r *http.Request) {
 	if !resumed {
 		// An id of its own lets a client that reconnects before the first
 		// event resume from here.
-		fmt.Fprintf(w, "id: %d\n\n", cursor)
+		out.printf("id: %d\n\n", cursor)
 	}
 	send := func() bool {
 		if _, ok := authorized(); !ok {
@@ -475,15 +538,14 @@ func (h *Handler) serveRecordingEvents(w http.ResponseWriter, r *http.Request) {
 		missed := h.events.replay(cursor)
 		if missed.Gap {
 			cursor = missed.From
-			fmt.Fprintf(w, "id: %d\nevent: %s\ndata: {}\n\n", cursor, eventGap)
+			out.printf("id: %d\nevent: %s\ndata: {}\n\n", cursor, eventGap)
 		}
 		for _, evt := range missed.Events {
 			data, _ := json.Marshal(evt) // its fields always encode
-			fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", evt.ID, evt.Type, data)
+			out.printf("id: %d\nevent: %s\ndata: %s\n\n", evt.ID, evt.Type, data)
 			cursor = evt.ID
 		}
-		flush(w)
-		return true
+		return out.flush()
 	}
 	if !send() {
 		return
@@ -502,8 +564,10 @@ func (h *Handler) serveRecordingEvents(w http.ResponseWriter, r *http.Request) {
 			if _, ok := authorized(); !ok {
 				return
 			}
-			fmt.Fprint(w, ": keep-alive\n\n")
-			flush(w)
+			out.printf(": keep-alive\n\n")
+			if !out.flush() {
+				return
+			}
 		}
 	}
 }
@@ -516,6 +580,35 @@ const defaultEventInterval = 10 * time.Second
 // proxies; tests shorten it.
 var eventKeepAlive = 25 * time.Second
 
-func flush(w http.ResponseWriter) {
-	_ = http.NewResponseController(w).Flush()
+// Event stream budgets: open streams in all and per caller, and how long
+// one write to a stream may take. Tests change them.
+var (
+	maxEventStreams          = 256
+	maxEventStreamsPerCaller = 4
+	eventWriteTimeout        = 10 * time.Second
+)
+
+// sseWriter writes a stream with a deadline for each write and remembers
+// the first failure, after which it writes nothing more.
+type sseWriter struct {
+	w   http.ResponseWriter
+	rc  *http.ResponseController
+	err error
+}
+
+func (s *sseWriter) printf(format string, args ...any) {
+	if s.err != nil {
+		return
+	}
+	// A writer without deadlines still ends the stream when a write fails.
+	_ = s.rc.SetWriteDeadline(time.Now().Add(eventWriteTimeout))
+	_, s.err = fmt.Fprintf(s.w, format, args...)
+}
+
+// flush sends what was written and reports whether the stream still works.
+func (s *sseWriter) flush() bool {
+	if s.err == nil {
+		s.err = s.rc.Flush()
+	}
+	return s.err == nil
 }

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -327,14 +328,32 @@ func TestStartEvents(t *testing.T) {
 	}}}
 	h.startEvents()
 	require.Len(t, h.events.webhooks, 1)
-	// Recordings stored before the watcher's first look are not new to it;
-	// keep adding until one is.
-	n := 0
-	require.Eventually(t, func() bool {
-		n++
-		a.store(Operation{MissionName: "New", Filename: "new" + strconv.Itoa(n), Date: "2026-01-01", ConversionStatus: ConversionStatusCompleted})
-		return received.Load() > 0
-	}, 5*time.Second, 10*time.Millisecond, "events reach the webhook")
+	// The watcher's first look is taken before startEvents returns, so the
+	// first recording saved after it is new to it.
+	added := a.store(Operation{MissionName: "New", Filename: "new", Date: "2026-01-01", ConversionStatus: ConversionStatusCompleted})
+	require.Eventually(t, func() bool { return received.Load() > 0 }, 5*time.Second, time.Millisecond, "events reach the webhook")
+	events := h.events.since(0)
+	require.NotEmpty(t, events)
+	assert.Equal(t, eventRecordingAdded, events[0].Type)
+	assert.Equal(t, added.ID, events[0].Recording.ID)
+	assert.False(t, h.events.replay(events[0].ID-1).Gap)
+
+	// A first look that fails reports a gap once a later one works: what
+	// changed meanwhile cannot be told.
+	b := newAgentHarness(t, "public")
+	breakQueries(t, b.repo, `CREATE TEMP VIEW operations AS SELECT 1 AS x`)
+	late := &Handler{repoOperation: b.repo, backgroundCtx: ctx, setting: Setting{API: APIConfig{EventInterval: 5 * time.Millisecond}}}
+	late.startEvents()
+	cursor := late.events.lastID()
+	assert.False(t, late.events.replay(cursor).Gap)
+	_, wake := late.events.subscribe()
+	breakQueries(t, b.repo, `DROP VIEW temp.operations`)
+	select {
+	case <-wake:
+	case <-time.After(5 * time.Second):
+		t.Fatal("an open stream is not woken for the gap")
+	}
+	assert.True(t, late.events.replay(cursor).Gap)
 
 	idle := &Handler{setting: Setting{}}
 	idle.startEvents()
@@ -688,4 +707,148 @@ func TestRecordingEventStreamRefusesAKeyThatEndsAsItStarts(t *testing.T) {
 	}}, req)
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.NotContains(t, rec.Body.String(), "Private")
+}
+
+// Streams are admitted within a budget per caller and in all, anonymous
+// viewers of a public server included; a closed stream frees its place.
+func TestRecordingEventStreamAdmission(t *testing.T) {
+	perCaller, total := maxEventStreamsPerCaller, maxEventStreams
+	maxEventStreamsPerCaller, maxEventStreams = 1, 2
+	defer func() { maxEventStreamsPerCaller, maxEventStreams = perCaller, total }()
+
+	a := newAgentHarness(t, "public")
+	srv := httptest.NewServer(a.srv.Mux)
+	defer srv.Close()
+	open := func(key string) *http.Response {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/ocap"+agentBasePath+"/events", nil)
+		require.NoError(t, err)
+		if key != "" {
+			req.Header.Set(apiKeyHeader, key)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		return resp
+	}
+	refused := func(resp *http.Response) {
+		t.Helper()
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusTooManyRequests, resp.StatusCode)
+		assert.Equal(t, "30", resp.Header.Get("Retry-After"))
+		var env envelope
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&env))
+		assert.Equal(t, "too_many_streams", env.Error.Code)
+	}
+
+	anonymous := open("")
+	require.Equal(t, http.StatusOK, anonymous.StatusCode)
+	refused(open(""))
+	viewer := open(testViewerKey)
+	require.Equal(t, http.StatusOK, viewer.StatusCode, "another caller has a budget of its own")
+	refused(open(testAdminKey))
+
+	anonymous.Body.Close()
+	require.Eventually(t, func() bool {
+		a.h.events.mu.Lock()
+		defer a.h.events.mu.Unlock()
+		return a.h.events.openStreams == 1 && a.h.events.streams["ip:127.0.0.1"] == 0
+	}, 5*time.Second, time.Millisecond, "a closed stream frees its place")
+	again := open("")
+	assert.Equal(t, http.StatusOK, again.StatusCode)
+	again.Body.Close()
+	viewer.Body.Close()
+}
+
+// failingStream is a client connection that stopped taking writes or
+// flushes; it records the write deadlines it was given.
+type failingStream struct {
+	*httptest.ResponseRecorder
+	failWrite, failFlush bool
+	deadlines            []time.Time
+}
+
+func (f *failingStream) Write(p []byte) (int, error) {
+	if f.failWrite {
+		return 0, errors.New("synthetic write failure")
+	}
+	return f.ResponseRecorder.Write(p)
+}
+
+func (f *failingStream) FlushError() error {
+	if f.failFlush {
+		return errors.New("synthetic flush failure")
+	}
+	f.ResponseRecorder.Flush()
+	return nil
+}
+
+func (f *failingStream) SetWriteDeadline(t time.Time) error {
+	f.deadlines = append(f.deadlines, t)
+	return nil
+}
+
+// A stream whose writes or flushes fail ends at once rather than holding its
+// subscription, and every write is given a deadline.
+func TestRecordingEventStreamEndsWhenWritesFail(t *testing.T) {
+	keepAlive := eventKeepAlive
+	defer func() { eventKeepAlive = keepAlive }()
+	for name, stream := range map[string]*failingStream{
+		"write":            {failWrite: true},
+		"flush":            {failFlush: true},
+		"keep-alive flush": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			eventKeepAlive = time.Millisecond
+			a := newAgentHarness(t, "public")
+			stream.ResponseRecorder = httptest.NewRecorder()
+			// The first send works there; the keep-alive's flush fails.
+			req := httptest.NewRequest(http.MethodGet, "/ocap"+agentBasePath+"/events?since=0", nil)
+			done := make(chan struct{})
+			go func() {
+				if name == "keep-alive flush" {
+					a.h.serveRecordingEvents(&flushOnce{failingStream: stream}, req)
+				} else {
+					a.h.serveRecordingEvents(stream, req)
+				}
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the stream did not end")
+			}
+			assert.Empty(t, a.h.events.subscribers, "the subscription is released")
+			assert.Zero(t, a.h.events.openStreams, "the admission is released")
+			if name == "write" {
+				require.NotEmpty(t, stream.deadlines)
+				assert.WithinDuration(t, time.Now().Add(eventWriteTimeout), stream.deadlines[0], 5*time.Second)
+			}
+		})
+	}
+}
+
+// After a failed write the stream writes nothing more and does not flush.
+func TestSSEWriterStopsAfterAFailure(t *testing.T) {
+	stream := &failingStream{ResponseRecorder: httptest.NewRecorder(), failWrite: true}
+	w := &sseWriter{w: stream, rc: http.NewResponseController(stream)}
+	w.printf("data: %d\n\n", 1)
+	stream.failWrite = false
+	w.printf("data: %d\n\n", 2)
+	assert.False(t, w.flush())
+	assert.Len(t, stream.deadlines, 1, "the second write is not attempted")
+	assert.Empty(t, stream.Body.String())
+	assert.False(t, stream.Flushed)
+}
+
+// flushOnce lets the first flush through and fails the rest.
+type flushOnce struct {
+	*failingStream
+	flushed bool
+}
+
+func (f *flushOnce) FlushError() error {
+	if f.flushed {
+		return errors.New("synthetic flush failure")
+	}
+	f.flushed = true
+	return f.failingStream.FlushError()
 }

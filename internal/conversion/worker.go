@@ -809,8 +809,12 @@ var errStatsFromFallback = errors.New("operation stats not stored from a fallbac
 //
 // This also works on unconverted recordings so deployments with conversion
 // switched off still get dashboard statistics and player profiles.
+//
+// A row replaced since it was read, or one whose upload is being rolled
+// back, is not reindexed and returns server.ErrRecordingUnavailable: nothing
+// was rebuilt, which a nil would claim.
 func (w *Worker) ComputeStatsFor(ctx context.Context, op server.Operation) error {
-	return w.withCurrentRecording(ctx, op, func() error { return w.computeCurrentStats(ctx, op) })
+	return w.readCurrentRecording(ctx, op, func() error { return w.computeCurrentStats(ctx, op) })
 }
 
 func (w *Worker) computeCurrentStats(ctx context.Context, op server.Operation) error {

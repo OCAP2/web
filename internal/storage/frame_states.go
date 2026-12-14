@@ -86,7 +86,9 @@ func ignoreFound(err error) error {
 // ReadProtobufFrameStates reads the state of every entity at frame from the
 // chunks of a converted (v1) or native (v2) recording. A v1 chunk holds every
 // state of its frames; a v2 chunk holds the states that changed, so v2
-// states are carried forward from the first chunk.
+// states are carried forward from the first chunk to the one holding frame,
+// which recordings without seeded chunk boundaries need. No later chunk is
+// read: playback does not need one to draw frame either.
 func ReadProtobufFrameStates(ctx context.Context, dataDir, filename string, manifest *Manifest, frame uint32) ([]FrameState, error) {
 	if manifest.ChunkCount == 0 {
 		return nil, fmt.Errorf("the recording has no position chunks")
@@ -156,7 +158,11 @@ func readV2FrameStates(ctx context.Context, read func(uint32) ([]byte, error), m
 	}
 	soldiers := map[uint32]sample{}
 	vehicles := map[uint32]*pbv2.VehicleState{}
-	for index := uint32(0); index < manifest.ChunkCount; index++ {
+	last := manifest.ChunkCount - 1
+	if manifest.ChunkSize > 0 {
+		last = min(frame/manifest.ChunkSize, last)
+	}
+	for index := uint32(0); index <= last; index++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -187,9 +193,11 @@ func readV2FrameStates(ctx context.Context, read func(uint32) ([]byte, error), m
 			}
 		}
 	}
+	// A native manifest bounds every entity: one that stays to the end
+	// ends at the last frame, so an EndFrame of 0 is a deletion at frame 0.
 	gone := func(id uint32) bool {
 		end, known := ends[id]
-		return known && end > 0 && end < frame
+		return known && end < frame
 	}
 	var states []FrameState
 	for id, sampled := range soldiers {

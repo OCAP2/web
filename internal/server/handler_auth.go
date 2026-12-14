@@ -278,11 +278,12 @@ func (h *Handler) Logout(c ContextNoBody) (any, error) {
 // it requires a valid JWT with any role (viewer or admin) or an API key.
 func (h *Handler) requireViewer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if h.requestRole(r) == roleNone {
+		p := h.restPrincipal(r)
+		if p.role == roleNone {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, withAuthorizedPrincipal(r, p))
 	})
 }
 
@@ -290,11 +291,12 @@ func (h *Handler) requireViewer(next http.Handler) http.Handler {
 // admin role, or an admin API key.
 func (h *Handler) requireAdmin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if h.requestRole(r) != roleAdmin {
+		p := h.restPrincipal(r)
+		if p.role != roleAdmin {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, withAuthorizedPrincipal(r, p))
 	})
 }
 

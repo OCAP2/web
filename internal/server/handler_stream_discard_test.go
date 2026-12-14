@@ -314,13 +314,13 @@ func TestStreamCleanupPreservesRecordingReplacedWhileWaitingForItsLock(t *testin
 		require.NoError(t, err)
 		setting := Setting{
 			PrefixURL: "/ocap", Secret: redactionSecret, Data: dataDir,
-			Auth:      Auth{Mode: "password", SessionTTL: time.Hour},
+			Auth:      Auth{Mode: "password", SessionTTL: time.Hour, SessionSecret: testSessionSecret},
 			Streaming: Streaming{Enabled: true, ResumeGrace: time.Minute, AckInterval: 20 * time.Millisecond},
 		}
 		redactor := NewChatRedactor(repo, dataDir)
 		fuegoSrv := fuego.NewServer(fuego.WithoutStartupMessages(), fuego.WithoutAutoGroupTags(), fuego.WithSecurity(OpenAPISecuritySchemes))
 		NewHandler(fuegoSrv, repo, repoMarker, repoAmmo, setting, WithChatRedactor(redactor))
-		viewer, err := NewJWTManager(setting.Secret, setting.Auth.SessionTTL).Create("synthetic-viewer", WithRole("viewer"))
+		viewer, err := NewJWTManager(setting.Auth.SessionSecret, setting.Auth.SessionTTL).Create("synthetic-viewer", WithRole("viewer"))
 		require.NoError(t, err)
 		rs := &redactionServer{dataDir: dataDir, repo: repo, redactor: redactor, srv: fuegoSrv, viewer: viewer}
 

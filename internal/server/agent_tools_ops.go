@@ -240,6 +240,11 @@ func (h *Handler) toolFinalizeLiveSession(ctx context.Context, call *agentCall) 
 	if !done {
 		return nil, agentErrorf(http.StatusConflict, "conflict", "list_live_sessions shows the live sessions", "the session was finalized meanwhile")
 	}
+	if errors.Is(err, errEmptyNotRemoved) {
+		return nil, agentErrorf(http.StatusInternalServerError, "drop_failed",
+			"the recording is marked failed; the server log has the cause, and delete_recordings removes it",
+			"the session recorded nothing and was ended, but its recording could not be removed")
+	}
 	if err != nil {
 		return nil, agentErrorf(http.StatusInternalServerError, "save_failed",
 			"the recording is marked failed; the server log has the cause",
@@ -398,6 +403,7 @@ type orphanFile struct {
 type archiveReport struct {
 	Recordings        int           `json:"recordings"`
 	MissingFiles      []archiveItem `json:"missingFiles"`
+	PartialFiles      []archiveItem `json:"partialFiles"`
 	OrphanFiles       []orphanFile  `json:"orphanFiles"`
 	FailedConversions []archiveItem `json:"failedConversions"`
 	StaleIndexes      []archiveItem `json:"staleIndexes"`
@@ -415,7 +421,7 @@ func (h *Handler) checkArchive(ctx context.Context) (*archiveReport, error) {
 	if err != nil {
 		return nil, err
 	}
-	report := &archiveReport{Recordings: len(all), MissingFiles: []archiveItem{}, OrphanFiles: []orphanFile{},
+	report := &archiveReport{Recordings: len(all), MissingFiles: []archiveItem{}, PartialFiles: []archiveItem{}, OrphanFiles: []orphanFile{},
 		FailedConversions: []archiveItem{}, StaleIndexes: []archiveItem{}}
 	add := func(list *[]archiveItem, op Operation) {
 		if len(*list) < maxArchiveItems {
@@ -428,8 +434,13 @@ func (h *Handler) checkArchive(ctx context.Context) (*archiveReport, error) {
 	for _, op := range all {
 		// A stored key is exact: "debrief.json" is a key, not "debrief".
 		listed[op.Filename] = true
-		if op.ConversionStatus != ConversionStatusStreaming && h.recordingArtifactsMissing(op.Filename) {
-			add(&report.MissingFiles, op)
+		if op.ConversionStatus != ConversionStatusStreaming {
+			switch h.recordingArtifacts(op.Filename) {
+			case artifactsAbsent:
+				add(&report.MissingFiles, op)
+			case artifactsPartial:
+				add(&report.PartialFiles, op)
+			}
 		}
 		switch op.ConversionStatus {
 		case ConversionStatusFailed:
@@ -511,25 +522,45 @@ func (h *Handler) orphanFiles(listed map[string]bool) ([]orphanFile, error) {
 // orphanSuffix is what a kind of artifact adds to the key that stores it.
 var orphanSuffix = map[string]string{"protobuf": "", "json": ".json", "json.gz": ".json.gz"}
 
-// recordingArtifactsMissing reports whether none of filename's artifacts, nor
-// a file of exactly that name, is on disk. Only a definite absence counts: a
-// stat that fails for another reason leaves the row alone.
-func (h *Handler) recordingArtifactsMissing(filename string) bool {
+// artifactState is what the disk holds for a stored filename.
+type artifactState int
+
+const (
+	artifactsPresent artifactState = iota
+	// artifactsPartial is a protobuf directory without a manifest: a native
+	// stream flushes chunks before finalization writes the manifest, so what
+	// it holds may still be recovered. It is reported, never deleted.
+	artifactsPartial
+	artifactsAbsent
+)
+
+// recordingArtifacts reports what of filename's artifacts, or a file of
+// exactly that name, is on disk. Only a definite absence counts as absent: a
+// stat that fails for another reason counts as present.
+func (h *Handler) recordingArtifacts(filename string) artifactState {
 	if isInvalidStorageName(filename) {
-		return true
+		return artifactsAbsent
 	}
+	state := artifactsAbsent
 	for kind, suffix := range orphanSuffix {
 		path := filepath.Join(h.setting.Data, filename+suffix)
 		info, err := os.Stat(path)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 		case err != nil, info.Mode().IsRegular():
-			return false
+			return artifactsPresent
 		case kind == "protobuf" && info.IsDir() && hasManifest(path):
-			return false
+			return artifactsPresent
+		case info.IsDir():
+			state = artifactsPartial
 		}
 	}
-	return true
+	return state
+}
+
+// recordingArtifactsMissing reports whether nothing of filename is on disk.
+func (h *Handler) recordingArtifactsMissing(filename string) bool {
+	return h.recordingArtifacts(filename) == artifactsAbsent
 }
 
 // deleteMissingRow removes the row of it if it still has no files. The check

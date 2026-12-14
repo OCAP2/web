@@ -78,7 +78,7 @@ func TestBuildRecordingAnalysis(t *testing.T) {
 		},
 	}
 
-	a := buildRecordingAnalysis(m)
+	a := buildRecordingAnalysis(m, &server.EventResolution{})
 	assert.Equal(t, "Synthetic", a.MissionName)
 	assert.Equal(t, "Maker", a.MissionAuthor)
 	assert.Equal(t, 2.0, a.CaptureDelaySeconds)
@@ -150,14 +150,14 @@ func TestBuildRecordingAnalysis(t *testing.T) {
 }
 
 func TestBuildRecordingAnalysisOfAnEmptyManifest(t *testing.T) {
-	a := buildRecordingAnalysis(&storage.Manifest{Events: []storage.Event{fps(0, `{"fps":10}`), fps(1, `{"fps":20}`), fps(2, `{"fps":60}`)}})
+	a := buildRecordingAnalysis(&storage.Manifest{Events: []storage.Event{fps(0, `{"fps":10}`), fps(1, `{"fps":20}`), fps(2, `{"fps":60}`)}}, &server.EventResolution{})
 	assert.Equal(t, 20.0, a.ServerFPS.Median, "an odd sample count takes the middle sample")
 	assert.Nil(t, a.EndMission)
 	assert.Nil(t, a.Combat.FirstKillSeconds)
 	assert.Nil(t, a.Combat.LongestKill)
 	assert.Empty(t, a.Integrity.Issues)
 
-	a = buildRecordingAnalysis(&storage.Manifest{})
+	a = buildRecordingAnalysis(&storage.Manifest{}, &server.EventResolution{})
 	assert.Nil(t, a.ServerFPS)
 	assert.Equal(t, []string{"no server FPS samples were recorded"}, a.Integrity.Issues)
 	assert.NotNil(t, a.Roster.Players)
@@ -179,7 +179,7 @@ func TestBuildRecordingAnalysisBoundsItsLists(t *testing.T) {
 	for i := range analysisMaxNames + 1 {
 		m.Events = append(m.Events, connection(uint32(i*100), "disconnected", fmt.Sprintf("Leaver %03d", i), ""))
 	}
-	a := buildRecordingAnalysis(m)
+	a := buildRecordingAnalysis(m, &server.EventResolution{})
 	assert.Len(t, a.Roster.Players, analysisMaxPlayers)
 	assert.Len(t, a.Integrity.DuplicateEntityIDs, analysisMaxDuplicateID)
 	assert.Len(t, a.Combat.PlayerDeathTimeline, analysisMaxTimeline)
@@ -286,4 +286,57 @@ func TestWorkerFrameStatesFromNativeRecording(t *testing.T) {
 	require.Len(t, states, 1)
 	assert.Equal(t, uint32(1), states[0].EntityID)
 	assert.Equal(t, "Player", states[0].Name)
+}
+
+// Combat is credited as the statistics credit it: a kill while AI had the
+// player's unit is not the player's, and sides are those at the kill. Without
+// those samples the figures are estimates from the spawn definitions.
+func TestAnalysisCombatFollowsEventResolution(t *testing.T) {
+	m := &storage.Manifest{
+		EndFrame: 20, CaptureDelayMs: 1000,
+		Entities: []storage.EntityDef{
+			{ID: 1, Type: "unit", Name: "Takeover", Side: "WEST", IsPlayer: true},
+			{ID: 2, Type: "unit", Name: "Victim", Side: "EAST"},
+			{ID: 3, Type: "unit", Name: "Ally", Side: "WEST"},
+		},
+		Events: []storage.Event{
+			{Type: "killed", FrameNum: 3, SourceID: 1, TargetID: 2},
+			{Type: "killed", FrameNum: 10, SourceID: 1, TargetID: 3},
+		},
+	}
+	res := &server.EventResolution{
+		Control: storage.PlayerControl{1: {{Start: 0, End: 5}, {Start: 6, End: 20, Player: true}}},
+		Sides:   storage.EventSides{10: {1: "EAST", 3: "WEST"}},
+	}
+	resolved := buildRecordingAnalysis(m, res).Combat
+	assert.Equal(t, server.AttributionEventFrame, resolved.Attribution)
+	assert.Equal(t, 1, resolved.KillsByPlayers, "the kill while AI had the unit is not the player's")
+	assert.Zero(t, resolved.SameSideKills, "the killer was EAST at the kill")
+
+	estimate := buildRecordingAnalysis(m, nil)
+	assert.Equal(t, server.AttributionEstimate, estimate.Combat.Attribution)
+	assert.Equal(t, 2, estimate.Combat.KillsByPlayers)
+	assert.Equal(t, 1, estimate.Combat.SameSideKills)
+	assert.Contains(t, estimate.Integrity.Issues[len(estimate.Integrity.Issues)-1], "estimated from spawn definitions")
+}
+
+// FPS is what replay and the v1 export show: the recording's own serverFps
+// events, or when it has none its telemetry, never both counted.
+func TestAnalysisFPSFallsBackToTelemetry(t *testing.T) {
+	sample := func(frame uint32, fps string) storage.Event {
+		return storage.Event{FrameNum: frame, Type: "serverFps", Message: `{"fps":` + fps + `}`}
+	}
+	telemetryOnly := buildRecordingAnalysis(&storage.Manifest{TelemetryFPS: []storage.Event{sample(1, "40"), sample(2, "50")}}, &server.EventResolution{})
+	require.NotNil(t, telemetryOnly.ServerFPS)
+	assert.Equal(t, 2, telemetryOnly.ServerFPS.Samples)
+	assert.Equal(t, 45.0, telemetryOnly.ServerFPS.Average)
+	assert.NotContains(t, telemetryOnly.Integrity.Issues, "no server FPS samples were recorded")
+
+	mixed := buildRecordingAnalysis(&storage.Manifest{
+		Events:       []storage.Event{sample(1, "20")},
+		TelemetryFPS: []storage.Event{sample(1, "40"), sample(2, "50")},
+	}, &server.EventResolution{})
+	require.NotNil(t, mixed.ServerFPS)
+	assert.Equal(t, 1, mixed.ServerFPS.Samples, "the recording's own samples only")
+	assert.Equal(t, 20.0, mixed.ServerFPS.Average)
 }

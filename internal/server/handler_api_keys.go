@@ -93,7 +93,7 @@ func (h *Handler) CreateAPIKey(c ContextNoBody) (*CreatedAPIKey, error) {
 		}
 		expires = &t
 	}
-	record, secret, err := h.createAPIKey(c.Context(), h.requestPrincipal(c.Request()), newAPIKeyRequest{
+	record, secret, err := h.createAPIKey(c.Context(), h.authorizedPrincipal(c.Request()), newAPIKeyRequest{
 		Name: req.Name, Role: req.Role, Tools: req.Tools, ExpiresAt: expires,
 	})
 	if err != nil {

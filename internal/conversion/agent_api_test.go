@@ -20,6 +20,7 @@ import (
 	"github.com/OCAP2/extension/v5/pkg/core"
 	"github.com/OCAP2/web/internal/ingestion"
 	"github.com/OCAP2/web/internal/server"
+	"github.com/OCAP2/web/internal/storage"
 	pbv2 "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
 	"github.com/go-fuego/fuego"
 	"github.com/stretchr/testify/assert"
@@ -165,6 +166,11 @@ func TestAgentToolsDuringUploadRecovery(t *testing.T) {
 		"positions_at":      {"id": op.ID, "frame": 0},
 	}
 
+	// Warm the caches first: a cached read is not served during recovery.
+	for tool, args := range calls {
+		status, answer := a.call(tool, args)
+		require.Equal(t, http.StatusOK, status, "%s: %s", tool, answer.Summary)
+	}
 	a.exec(`INSERT INTO upload_swaps (filename, stage) VALUES (?, ?)`, "mission", "upload-synthetic")
 	for tool, args := range calls {
 		for range 2 {
@@ -189,6 +195,45 @@ func TestAgentToolsDuringUploadRecovery(t *testing.T) {
 	require.ErrorIs(t, err, server.ErrRecordingUnavailable)
 	_, err = a.worker.FrameStates(t.Context(), replaced, 0)
 	require.ErrorIs(t, err, server.ErrRecordingUnavailable)
+}
+
+// A read that fell back to the v1 JSON copy, while the native manifest was
+// away, is not served from the cache once the manifest is back: analysis and
+// positions_at read the preferred copy again.
+func TestAgentCachesFollowTheRestoredCopy(t *testing.T) {
+	a := newAgentServer(t)
+	op := a.store(server.Operation{WorldName: "altis", MissionName: "Native", Filename: "native", Date: "2026-01-01",
+		StorageFormat: "protobuf", SchemaVersion: 2, ConversionStatus: server.ConversionStatusCompleted})
+	dir := filepath.Join(a.data, "native")
+	flusher, err := ingestion.NewChunkFlusher(dir, 10)
+	require.NoError(t, err)
+	session := ingestion.NewSession()
+	session.SetMission(&core.Mission{MissionName: "Native", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+	session.SetChunkFlusher(flusher)
+	session.HandleAddSoldier(core.Soldier{ID: 1, UnitName: "Alice", IsPlayer: true})
+	session.HandleSoldierState(core.SoldierState{SoldierID: 1, UnitName: "Alice", IsPlayer: true, CaptureFrame: 0})
+	session.HandleSoldierState(core.SoldierState{SoldierID: 1, UnitName: "Alice", IsPlayer: true, CaptureFrame: 3})
+	session.SetManifestJSON(false)
+	require.NoError(t, session.Finalize(dir))
+	a.writeJSON("native") // the v1 copy, with other units
+
+	source := func() string {
+		status, answer := a.call("analyze_recording", map[string]any{"id": op.ID, "sections": []string{"summary"}})
+		require.Equal(t, http.StatusOK, status, answer.Summary)
+		var got struct {
+			Summary struct {
+				Source string `json:"source"`
+			} `json:"summary"`
+		}
+		require.NoError(t, json.Unmarshal(answer.Data, &got))
+		return got.Summary.Source
+	}
+	manifest := filepath.Join(dir, "manifest.pb")
+	require.NoError(t, os.Rename(manifest, manifest+".away"))
+	assert.Equal(t, "json", source(), "the fallback is read while the manifest is away")
+	assert.Equal(t, "json", source())
+	require.NoError(t, os.Rename(manifest+".away", manifest))
+	assert.Equal(t, "native", source(), "the restored manifest is read, not the cached fallback")
 }
 
 // positions_at places what playback draws: a unit at (0, 0) is there, one
@@ -414,4 +459,169 @@ func TestConversionClaimFailureConvertsNothing(t *testing.T) {
 	converted, err := w.ConvertPending(t.Context(), 1, "pending")
 	assert.ErrorContains(t, err, "claim conversion: synthetic claim failure")
 	assert.False(t, converted)
+}
+
+// A reindex the worker cannot run, because the recording's upload is being
+// rolled back, ends as not done, with the index left stale: neither the
+// single reindex nor the archive cleanup's counts it as rebuilt.
+func TestAgentReindexOfAnUnavailableRecordingIsNotASuccess(t *testing.T) {
+	a := newAgentServer(t)
+	op := a.store(server.Operation{WorldName: "altis", MissionName: "Synthetic", Filename: "mission", Date: "2026-01-01",
+		StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted})
+	a.writeJSON("mission")
+	stale := func() bool {
+		ops, err := a.repo.SelectStatsBackfill(t.Context())
+		require.NoError(t, err)
+		return len(ops) == 1 && ops[0].ID == op.ID
+	}
+	require.True(t, stale(), "a new recording's stats are still to be computed")
+	type jobView struct {
+		Status string         `json:"status"`
+		Error  string         `json:"error"`
+		Result map[string]any `json:"result"`
+	}
+	finish := func(answer agentAnswer) jobView {
+		var started struct {
+			Job struct {
+				ID string `json:"id"`
+			} `json:"job"`
+		}
+		require.NoError(t, json.Unmarshal(answer.Data, &started))
+		var job jobView
+		require.Eventually(t, func() bool {
+			_, answer := a.call("list_jobs", map[string]any{"id": started.Job.ID})
+			require.NoError(t, json.Unmarshal(answer.Data, &job))
+			return job.Status != "running"
+		}, 10*time.Second, 10*time.Millisecond)
+		return job
+	}
+
+	a.exec(`INSERT INTO upload_swaps (filename, stage) VALUES (?, ?)`, "mission", "upload-synthetic")
+	status, answer := a.call("reindex_recording", map[string]any{"id": op.ID})
+	require.Equal(t, http.StatusOK, status, answer.Summary)
+	job := finish(answer)
+	assert.Equal(t, "failed", job.Status)
+	assert.Equal(t, server.ErrRecordingUnavailable.Error(), job.Error)
+	assert.True(t, stale(), "nothing was rebuilt")
+
+	status, answer = a.call("cleanup_archive", map[string]any{"actions": []string{"reindexStale"}, "dryRun": false})
+	require.Equal(t, http.StatusOK, status, answer.Summary)
+	var cleanup struct {
+		Outcomes []struct {
+			Job string `json:"job"`
+		} `json:"outcomes"`
+	}
+	require.NoError(t, json.Unmarshal(answer.Data, &cleanup))
+	job = finish(agentAnswer{Data: json.RawMessage(`{"job":{"id":"` + cleanup.Outcomes[0].Job + `"}}`)})
+	assert.Equal(t, "failed", job.Status)
+	assert.EqualValues(t, 0, job.Result["reindexed"])
+	assert.Equal(t, []any{strconv.FormatInt(op.ID, 10) + ": " + server.ErrRecordingUnavailable.Error()}, job.Result["failed"])
+	assert.True(t, stale())
+
+	a.exec(`DELETE FROM upload_swaps`)
+	status, answer = a.call("reindex_recording", map[string]any{"id": op.ID})
+	require.Equal(t, http.StatusOK, status, answer.Summary)
+	assert.Equal(t, "succeeded", finish(answer).Status)
+	assert.False(t, stale(), "the index is rebuilt once the recording can be read")
+}
+
+// A player who took over an AI unit, then fought on another side than the
+// one the unit spawned with: analyze_recording and player_timeline credit
+// the kills as the statistics do.
+func TestAgentCombatAgreesWithStatisticsAfterTakeoverAndSideChange(t *testing.T) {
+	a := newAgentServer(t)
+	op := a.store(server.Operation{WorldName: "altis", MissionName: "Takeover", Filename: "takeover", Date: "2026-01-01",
+		StorageFormat: "protobuf", SchemaVersion: 2, ConversionStatus: server.ConversionStatusCompleted})
+	dir := filepath.Join(a.data, "takeover")
+	flusher, err := ingestion.NewChunkFlusher(dir, 10)
+	require.NoError(t, err)
+	session := ingestion.NewSession()
+	session.SetMission(&core.Mission{MissionName: "Takeover", CaptureDelay: 1}, &core.World{WorldName: "altis"})
+	session.SetChunkFlusher(flusher)
+	const uid = "76561190000000555"
+	session.HandleAddSoldier(core.Soldier{ID: 1, UnitName: "Takeover", Side: "WEST", IsPlayer: true, PlayerUID: uid})
+	session.HandleAddSoldier(core.Soldier{ID: 2, UnitName: "Victim", Side: "EAST"})
+	session.HandleAddSoldier(core.Soldier{ID: 3, UnitName: "Ally", Side: "WEST"})
+	for f := core.Frame(0); f <= 12; f++ {
+		// AI has the unit until frame 5; the player, now on EAST, after.
+		player, side := f > 5, "WEST"
+		if player {
+			side = "EAST"
+		}
+		session.HandleSoldierState(core.SoldierState{CaptureFrame: f, SoldierID: 1, UnitName: "Takeover", Side: side, IsPlayer: player, Lifestate: 1})
+		session.HandleSoldierState(core.SoldierState{CaptureFrame: f, SoldierID: 2, UnitName: "Victim", Side: "EAST", Lifestate: 1})
+		session.HandleSoldierState(core.SoldierState{CaptureFrame: f, SoldierID: 3, UnitName: "Ally", Side: "WEST", Lifestate: 1})
+	}
+	killer, victim, ally := uint(1), uint(2), uint(3)
+	session.HandleKillEvent(core.KillEvent{CaptureFrame: 3, KillerSoldierID: &killer, VictimSoldierID: &victim, WeaponName: "Rifle", Distance: 50})
+	session.HandleKillEvent(core.KillEvent{CaptureFrame: 10, KillerSoldierID: &killer, VictimSoldierID: &ally, WeaponName: "Rifle", Distance: 30})
+	session.SetManifestJSON(false)
+	require.NoError(t, session.Finalize(dir))
+
+	require.NoError(t, a.worker.IndexPlayersFor(t.Context(), op))
+	report, err := a.repo.MissionStatistics(t.Context(), op.ID)
+	require.NoError(t, err)
+	require.Len(t, report.Players, 1)
+	assert.Equal(t, 1, report.Players[0].Kills, "the statistics credit the kill under player control")
+	assert.Zero(t, report.Players[0].TeamKills)
+
+	status, answer := a.call("analyze_recording", map[string]any{"id": op.ID, "sections": []string{"combat"}})
+	require.Equal(t, http.StatusOK, status, answer.Summary)
+	var analysis struct {
+		Combat server.AnalysisCombat `json:"combat"`
+	}
+	require.NoError(t, json.Unmarshal(answer.Data, &analysis))
+	assert.Equal(t, server.AttributionEventFrame, analysis.Combat.Attribution)
+	assert.Equal(t, 2, analysis.Combat.Kills)
+	assert.Equal(t, report.Players[0].Kills, analysis.Combat.KillsByPlayers)
+	assert.Zero(t, analysis.Combat.SameSideKills)
+
+	status, answer = a.call("player_timeline", map[string]any{"id": op.ID, "uid": uid})
+	require.Equal(t, http.StatusOK, status, answer.Summary)
+	var timeline struct {
+		Attribution string         `json:"attribution"`
+		Totals      map[string]int `json:"totals"`
+	}
+	require.NoError(t, json.Unmarshal(answer.Data, &timeline))
+	assert.Equal(t, server.AttributionEventFrame, timeline.Attribution)
+	assert.Equal(t, report.Players[0].Kills, timeline.Totals["kills"])
+	assert.Equal(t, report.Players[0].TeamKills, timeline.Totals["teamKills"])
+}
+
+// Without the control and side samples the analysis still answers, marked as
+// an estimate; a cancelled read and a recording without files are errors.
+func TestAnalysisWithoutEventResolution(t *testing.T) {
+	a := newAgentServer(t)
+	op := a.store(server.Operation{WorldName: "altis", MissionName: "Synthetic", Filename: "mission", Date: "2026-01-01",
+		StorageFormat: "json", ConversionStatus: server.ConversionStatusPending})
+	a.writeJSON("mission")
+
+	res, err := a.worker.EventResolution(t.Context(), op)
+	require.NoError(t, err)
+	require.NotNil(t, res)
+
+	original := readPlayerTelemetry
+	t.Cleanup(func() { readPlayerTelemetry = original })
+	readPlayerTelemetry = func(context.Context, string, server.Operation, recordingCopy, map[uint32]string) (storage.PlayerTelemetry, error) {
+		return storage.PlayerTelemetry{}, errors.New("synthetic telemetry failure")
+	}
+	_, err = a.worker.EventResolution(t.Context(), op)
+	require.ErrorContains(t, err, "read control and sides: synthetic telemetry failure")
+	analysis, err := a.worker.AnalyzeRecording(t.Context(), op)
+	require.NoError(t, err)
+	assert.Equal(t, server.AttributionEstimate, analysis.Combat.Attribution)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	readPlayerTelemetry = func(ctx context.Context, _ string, _ server.Operation, _ recordingCopy, _ map[uint32]string) (storage.PlayerTelemetry, error) {
+		cancel()
+		return storage.PlayerTelemetry{}, ctx.Err()
+	}
+	_, err = a.worker.AnalyzeRecording(ctx, op)
+	require.ErrorIs(t, err, context.Canceled)
+
+	readPlayerTelemetry = original
+	missing := a.store(server.Operation{WorldName: "altis", MissionName: "Missing", Filename: "missing", Date: "2026-01-02",
+		StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted})
+	_, err = a.worker.EventResolution(t.Context(), missing)
+	require.ErrorContains(t, err, "read manifest")
 }

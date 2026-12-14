@@ -528,7 +528,9 @@ func (h *Handler) endStream(ss *streamSession, conn *streamConn, envelope stream
 		// recording is not kept, as on grace expiry.
 		slog.Info("stream: dropping interrupted mission that recorded nothing", "missionId", ss.missionID)
 		ss.done = true
-		h.dropEmptySession(ss, true)
+		// A row that cannot be removed is marked failed: no longer live,
+		// and the mission is still over for the producer.
+		_ = h.dropEmptySession(ss, true)
 		if envelope.Seq > ss.lastSeq.Load() {
 			ss.lastSeq.Store(envelope.Seq)
 		}
@@ -619,22 +621,30 @@ func (h *Handler) discardStream(ss *streamSession, conn *streamConn, envelope st
 	return endSaved
 }
 
+// errEmptyNotRemoved reports that a session that recorded nothing was
+// ended, but its row could not be removed and is marked failed instead.
+var errEmptyNotRemoved = errors.New("the empty recording could not be removed")
+
 // dropEmptySession removes a session that received nothing after its start
 // instead of saving an empty recording, and releases it; finished remembers
-// the mission id as finished for resume. Caller holds ss.mu and has set
-// ss.done.
-func (h *Handler) dropEmptySession(ss *streamSession, finished bool) {
+// the mission id as finished for resume. A row it cannot remove is marked
+// failed and the error, wrapping errEmptyNotRemoved, returned. Caller holds
+// ss.mu and has set ss.done.
+func (h *Handler) dropEmptySession(ss *streamSession, finished bool) error {
 	ctx := context.Background()
-	if err := h.removeStreamOperation(ctx, ss.opID, filepath.Base(ss.outputDir)); err != nil {
+	err := h.removeStreamOperation(ctx, ss.opID, filepath.Base(ss.outputDir))
+	if err != nil {
 		slog.Error("stream: cannot remove empty mission", "missionId", ss.missionID, "id", ss.opID, "error", err)
 		if ss.opID > 0 {
 			h.repoOperation.UpdateConversionStatus(ctx, ss.opID, ConversionStatusFailed)
 		}
+		err = errors.Join(errEmptyNotRemoved, err)
 	}
 	h.streamRegistry().release()
 	if ss.resumable() {
 		h.streamRegistry().remove(ss, finished)
 	}
+	return err
 }
 
 // dropSession removes a discarded session's recording and earlier unended
@@ -877,8 +887,8 @@ func (h *Handler) expireStream(ss *streamSession, gen uint64) {
 
 // abandonStream ends a session its producer will not finish: what it
 // recorded is saved as partial, and a session that recorded nothing is
-// dropped. It reports whether it was saved, and why a save failed: the row is
-// then marked failed. Caller must hold ss.mu and have checked that it is not
+// dropped. It reports whether it was saved, and why a save or the drop
+// failed: the row is then marked failed. Caller must hold ss.mu and have checked that it is not
 // done.
 func (h *Handler) abandonStream(ss *streamSession, reason string) (saved bool, err error) {
 	if ss.owner != nil {
@@ -894,8 +904,7 @@ func (h *Handler) abandonStream(ss *streamSession, reason string) (saved bool, e
 		// Nothing was received after the start, for example a start the
 		// producer gave up waiting for.
 		slog.Info("stream: dropping abandoned mission that recorded nothing", "missionId", ss.missionID, "reason", reason)
-		h.dropEmptySession(ss, false)
-		return false, nil
+		return false, h.dropEmptySession(ss, false)
 	}
 	slog.Warn("stream: saving abandoned mission as partial", "missionId", ss.missionID, "reason", reason)
 	err = h.saveStream(ss, "partial")

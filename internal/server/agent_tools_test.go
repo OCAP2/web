@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/OCAP2/web/internal/storage"
 	"github.com/stretchr/testify/assert"
@@ -331,7 +332,7 @@ func TestAnalysisCacheAndSlots(t *testing.T) {
 	assert.Equal(t, "replaced", get("5").MissionName)
 	assert.Equal(t, strconv.Itoa(analysisCacheSize+1), get(strconv.Itoa(analysisCacheSize+1)).MissionName)
 
-	h := &Handler{analyses: newAnalysisCache(), recordingWorker: &fakeRecordingWorker{analysis: &RecordingAnalysis{}}}
+	h := &Handler{analyses: newAnalysisCache(), recordingWorker: &fakeRecordingWorker{analysis: &RecordingAnalysis{}}, repoOperation: newTestRepo(t)}
 	for range cap(analysisSlots) {
 		analysisSlots <- struct{}{}
 	}
@@ -342,6 +343,53 @@ func TestAnalysisCacheAndSlots(t *testing.T) {
 		<-analysisSlots
 	}
 	assert.ErrorIs(t, err, context.Canceled)
+}
+
+// A cached read is not served while the recording's upload waits to be
+// rolled back, nor once the files it chose between have changed.
+func TestCachedReadChecksRecoveryAndArtifacts(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	a.worker.analysis = &RecordingAnalysis{Source: "json"}
+	op := Operation{ID: 1, Filename: "mission"}
+	a.write("mission.json.gz", "synthetic")
+	first, err := a.h.analyzeRecording(t.Context(), op)
+	require.NoError(t, err)
+	assert.Equal(t, "json", first.Source)
+	_, err = a.h.analyzeRecording(t.Context(), op)
+	require.NoError(t, err)
+	assert.Equal(t, 1, a.worker.analyzed, "the second read is cached")
+
+	// A preferred copy that comes back is read, not the cached fallback.
+	a.worker.analysis = &RecordingAnalysis{Source: "native"}
+	a.write("mission/manifest.pb", "synthetic")
+	again, err := a.h.analyzeRecording(t.Context(), op)
+	require.NoError(t, err)
+	assert.Equal(t, "native", again.Source)
+
+	// A read that is not cached waits for an analysis slot until its caller
+	// gives up.
+	for range cap(analysisSlots) {
+		analysisSlots <- struct{}{}
+	}
+	waiting, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	_, err = a.h.analyzeRecording(waiting, Operation{ID: 2, Filename: "other"})
+	cancel()
+	for range cap(analysisSlots) {
+		<-analysisSlots
+	}
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	_, err = a.repo.db.ExecContext(t.Context(), `INSERT INTO upload_swaps (filename, stage) VALUES (?, ?)`, "mission", "upload-synthetic")
+	require.NoError(t, err)
+	_, err = a.h.analyzeRecording(t.Context(), op)
+	require.ErrorIs(t, err, ErrRecordingUnavailable, "the warm cache is not served")
+	_, err = a.h.recordingManifest(t.Context(), op)
+	require.ErrorIs(t, err, ErrRecordingUnavailable)
+
+	breakQueries(t, a.repo, `CREATE TEMP VIEW upload_swaps AS SELECT 1 AS x`)
+	_, err = a.h.analyzeRecording(t.Context(), op)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrRecordingUnavailable)
 }
 
 func TestAgentRecordingStatistics(t *testing.T) {

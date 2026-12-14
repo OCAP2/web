@@ -214,8 +214,7 @@ func (h *Handler) startRestyleAll() (maptool.JobInfo, error) {
 		return maptool.JobInfo{}, fuego.BadRequestError{Detail: "no maps found"}
 	}
 
-	id := fmt.Sprintf("restyle-%d", time.Now().UnixMilli())
-	snap, _ := h.maptoolMgr.SubmitFunc(id, "restyle-all", func(ctx context.Context, job *maptool.Job) error {
+	snap, _ := h.maptoolMgr.SubmitFunc(h.maptoolMgr.NewID("restyle"), "restyle-all", func(ctx context.Context, job *maptool.Job) error {
 		var errs []error
 		for i, m := range maps {
 			if err := ctx.Err(); err != nil {

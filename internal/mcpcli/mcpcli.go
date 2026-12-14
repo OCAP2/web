@@ -109,7 +109,21 @@ func newAPIClient(base, key string, client *http.Client) (*apiClient, error) {
 	if base == "" || err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, errors.New("--url must be the server's http or https address, such as https://ocap.example.com")
 	}
-	return &apiClient{base: strings.TrimRight(u.String(), "/"), key: key, http: client}, nil
+	// The key goes only to the configured origin: a redirect to another
+	// scheme, host or port, which Go's default policy follows with the
+	// Authorization header for some of them, ends the request instead.
+	origin := u.Scheme + "://" + u.Host
+	guarded := *client
+	guarded.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if target := req.URL.Scheme + "://" + req.URL.Host; !strings.EqualFold(target, origin) {
+			return fmt.Errorf("refusing redirect from %s to %s: the API key is only sent to %s", origin, target, origin)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &apiClient{base: strings.TrimRight(u.String(), "/"), key: key, http: &guarded}, nil
 }
 
 // do sends a request to the agent API and returns the answer's status and

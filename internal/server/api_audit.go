@@ -135,13 +135,16 @@ func (h *Handler) auditAdminWrites(next http.Handler) http.Handler {
 			return
 		}
 		started := h.clock()
+		// Who was authorized, taken before the handler runs: a key that
+		// revokes itself no longer names anyone afterwards.
+		actor := h.authorizedPrincipal(r)
 		rec := &statusRecorder{ResponseWriter: w}
 		next.ServeHTTP(rec, r)
 		if rec.status == 0 {
 			rec.status = http.StatusOK
 		}
 		path := strings.TrimPrefix(r.URL.Path, strings.TrimRight(h.setting.PrefixURL, "/"))
-		h.recordAudit(r, h.requestPrincipal(r), r.Method+" "+path, map[string]any{}, rec.status, "", started)
+		h.recordAudit(r, actor, r.Method+" "+path, map[string]any{}, rec.status, "", started)
 	})
 }
 

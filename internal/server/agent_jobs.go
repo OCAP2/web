@@ -118,16 +118,35 @@ func (j *agentJobs) admit(kind string) (release func(), err error) {
 
 // launch records and starts a job of an admitted kind.
 func (j *agentJobs) launch(kind string, args map[string]any, startedBy string, work agentJobRun) (agentJob, error) {
-	j.mu.Lock()
-	defer j.mu.Unlock()
+	return j.launchPrepared(kind, args, startedBy, nil, work)
+}
+
+// launchPrepared records a job of an admitted kind, then makes prepare, the
+// change of the archive its work starts from, and only then starts the work.
+// Nothing is changed for a job that could not be recorded; a prepare that
+// fails finishes its recorded job as failed and returns the error.
+func (j *agentJobs) launchPrepared(kind string, args map[string]any, startedBy string, prepare func() error, work agentJobRun) (agentJob, error) {
 	job := &agentJob{Kind: kind, Status: jobRunning, Arguments: args, StartedBy: startedBy, StartedAt: j.now().UTC()}
 	// Recorded even while the server stops: the job then fails at once,
 	// and its row says so.
-	id, err := j.repo.InsertAgentJob(context.WithoutCancel(j.ctx), *job)
+	record := context.WithoutCancel(j.ctx)
+	id, err := j.repo.InsertAgentJob(record, *job)
 	if err != nil {
 		return agentJob{}, fmt.Errorf("record job: %w", err)
 	}
 	job.ID = "job-" + strconv.FormatInt(id, 10)
+	if prepare != nil {
+		if err := prepare(); err != nil {
+			finished := j.now().UTC()
+			job.Status, job.Error, job.FinishedAt = jobFailed, err.Error(), &finished
+			if ferr := j.repo.FinishAgentJob(record, id, *job); ferr != nil {
+				slog.Error("record agent job outcome", "job", job.ID, "error", ferr)
+			}
+			return agentJob{}, err
+		}
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	j.running[job.ID] = job
 	snapshot := *job
 	j.wg.Add(1)

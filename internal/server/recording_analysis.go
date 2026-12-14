@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/OCAP2/web/internal/storage"
@@ -28,7 +31,44 @@ type RecordingWorker interface {
 	RecordingManifest(ctx context.Context, op Operation) (*storage.Manifest, error)
 	// FrameStates reads every entity's state at one frame.
 	FrameStates(ctx context.Context, op Operation, frame uint32) ([]storage.FrameState, error)
+	// EventResolution reads who controlled each player unit, and the side of
+	// each unit in a hit or kill, at the frames of the recording's events.
+	EventResolution(ctx context.Context, op Operation) (*EventResolution, error)
 }
+
+// EventResolution is what the statistics credit kills and team kills by: a
+// player unit's control and a unit's side at the frame of each event, which
+// an AI takeover or a reconnect on another side changes from what the unit
+// spawned with.
+type EventResolution struct {
+	Control storage.PlayerControl
+	Sides   storage.EventSides
+}
+
+// ControlledByAI reports whether the recording shows no player controlled
+// the unit at frame. A frame without a recorded control flag is not AI.
+func (r *EventResolution) ControlledByAI(entityID, frame uint32) bool {
+	controlled, known := r.Control.At(entityID, frame)
+	return known && !controlled
+}
+
+// SideAt is the side recorded for the unit at frame, or fallback when none
+// was.
+func (r *EventResolution) SideAt(entityID, frame uint32, fallback string) string {
+	switch side := strings.ToUpper(strings.TrimSpace(r.Sides[frame][entityID])); side {
+	case "WEST", "EAST", "GUER", "CIV":
+		return side
+	}
+	return fallback
+}
+
+// Attribution values: how kills were credited and sides read.
+const (
+	AttributionEventFrame = "event-frame"
+	// AttributionEstimate credits by the units' spawn definitions, when the
+	// recording's control and side samples could not be read.
+	AttributionEstimate = "estimate"
+)
 
 // PrecompressFunc writes missing .zst and .gz sidecars under root, as
 // `precompress` does, and returns its tally.
@@ -138,6 +178,10 @@ type AnalysisKill struct {
 // player who bleeds out may have no killed event: the player index's
 // incapacitations and deaths, in recording_statistics, complete the picture.
 type AnalysisCombat struct {
+	// Attribution is how kills by players and same-side kills were told:
+	// event-frame, as the statistics do, or estimate, from spawn
+	// definitions.
+	Attribution            string          `json:"attribution"`
 	Kills                  int             `json:"kills"`
 	KillsByPlayers         int             `json:"killsByPlayers"`
 	PlayerDeaths           int             `json:"playerDeaths"`
@@ -261,23 +305,62 @@ func (c *recentCache[T]) put(key string, value T) {
 // analyzeRecording returns the analysis of op, from the cache when the same
 // copy was analyzed recently.
 func (h *Handler) analyzeRecording(ctx context.Context, op Operation) (*RecordingAnalysis, error) {
-	return cachedRead(ctx, h.analyses, op, h.recordingWorker.AnalyzeRecording)
+	return cachedRead(ctx, h, h.analyses, op, h.recordingWorker.AnalyzeRecording)
+}
+
+// eventResolution returns op's event resolution, from the cache when the
+// same copy was read recently.
+func (h *Handler) eventResolution(ctx context.Context, op Operation) (*EventResolution, error) {
+	return cachedRead(ctx, h, h.resolutions, op, h.recordingWorker.EventResolution)
 }
 
 // recordingManifest returns op's manifest, from the cache when the same copy
 // was read recently.
 func (h *Handler) recordingManifest(ctx context.Context, op Operation) (*storage.Manifest, error) {
-	return cachedRead(ctx, h.manifests, op, h.recordingWorker.RecordingManifest)
+	return cachedRead(ctx, h, h.manifests, op, h.recordingWorker.RecordingManifest)
+}
+
+// artifactFiles are the files a read of filename chooses its copy from: the
+// native or converted manifest before the v1 JSON.
+func artifactFiles(dataDir, filename string) []string {
+	dir := filepath.Join(dataDir, filename)
+	return []string{
+		filepath.Join(dir, "manifest.pb"), filepath.Join(dir, "manifest.pb.zst"), filepath.Join(dir, "manifest.pb.gz"),
+		filepath.Join(dataDir, filename+".json.gz"), filepath.Join(dataDir, filename+".json"),
+	}
+}
+
+// artifactGeneration fingerprints the files op's read chooses between. The
+// row's counters stay the same when a preferred copy comes back, as a native
+// manifest restored after a read fell back to the JSON; this does not.
+func artifactGeneration(dataDir string, op Operation) string {
+	var b strings.Builder
+	for _, path := range artifactFiles(dataDir, op.Filename) {
+		if info, err := os.Stat(path); err == nil {
+			fmt.Fprintf(&b, "|%d:%d", info.Size(), info.ModTime().UnixNano())
+		} else {
+			b.WriteString("|-")
+		}
+	}
+	return b.String()
 }
 
 // cachedRead returns the cached value of op's copy or reads it, holding one
-// of the analysis slots while it reads.
-func cachedRead[T any](ctx context.Context, cache *recentCache[T], op Operation, read func(context.Context, Operation) (T, error)) (T, error) {
-	key := analysisKey(op)
+// of the analysis slots while it reads. A recording whose upload is waiting
+// to be rolled back is unavailable, cached or not, as a read of it is.
+func cachedRead[T any](ctx context.Context, h *Handler, cache *recentCache[T], op Operation, read func(context.Context, Operation) (T, error)) (T, error) {
+	var zero T
+	pending, err := h.repoOperation.uploadSwapPending(ctx, op.Filename)
+	if err != nil {
+		return zero, err
+	}
+	if pending {
+		return zero, ErrRecordingUnavailable
+	}
+	key := analysisKey(op) + artifactGeneration(h.setting.Data, op)
 	if cached, ok := cache.get(key); ok {
 		return cached, nil
 	}
-	var zero T
 	release, err := takeAnalysisSlot(ctx)
 	if err != nil {
 		return zero, err

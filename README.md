@@ -146,6 +146,7 @@ Admin access uses Steam OpenID — no passwords. Admins authenticate via their S
 | Setting | Env Var | Description | Default |
 |---------|---------|-------------|---------|
 | `auth.sessionTTL` | `OCAP_AUTH_SESSIONTTL` | How long admin sessions last | `24h` |
+| `auth.sessionSecret` | `OCAP_AUTH_SESSIONSECRET` | Signs login tokens; must differ from `secret`. Empty: the server generates a key and keeps it in its database | `""` |
 | `auth.adminSteamIds` | `OCAP_AUTH_ADMINSTEAMIDS` | Steam64 IDs authorized for admin access (comma-separated, no brackets, in env var) | `[]` |
 | `auth.steamApiKey` | `OCAP_AUTH_STEAMAPIKEY` | Steam Web API key for fetching display names and avatars ([get one here](https://steamcommunity.com/dev/apikey)) | `""` |
 

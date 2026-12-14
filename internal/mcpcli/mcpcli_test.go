@@ -243,6 +243,52 @@ func TestAdapterServerGone(t *testing.T) {
 	require.Error(t, err)
 }
 
+// A proxy that redirects to another origin, here another port of the same
+// host, never receives the key: discovery and tool calls stop at the
+// redirect. A redirect within the configured origin is followed.
+func TestAdapterKeepsTheKeyOnItsOrigin(t *testing.T) {
+	var mu sync.Mutex
+	var leaked []string
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		leaked = append(leaked, r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer other.Close()
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/agent/loop":
+			http.Redirect(w, r, "/api/v1/agent/loop", http.StatusFound)
+		case "/api/v1/agent/same":
+			http.Redirect(w, r, "/api/v1/agent/here", http.StatusTemporaryRedirect)
+		case "/api/v1/agent/here":
+			_, _ = io.WriteString(w, r.Header.Get("Authorization"))
+		default:
+			http.Redirect(w, r, other.URL+r.URL.RequestURI(), http.StatusTemporaryRedirect)
+		}
+	}))
+	defer origin.Close()
+
+	client, err := newAPIClient(origin.URL, adminKey, http.DefaultClient)
+	require.NoError(t, err)
+	_, err = newServer(t.Context(), client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	require.ErrorContains(t, err, "refusing redirect", "discovery stops at the redirect")
+	result, err := client.toolHandler("whoami")(t.Context(), &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "whoami", Arguments: json.RawMessage("{}")}})
+	require.NoError(t, err)
+	assert.True(t, result.IsError, "the tool call stops at the redirect")
+	mu.Lock()
+	assert.Empty(t, leaked, "the other origin received no request")
+	mu.Unlock()
+
+	status, body, err := client.do(t.Context(), http.MethodGet, "/same", nil)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, "Bearer "+adminKey, string(body), "a same-origin redirect keeps working")
+	_, _, err = client.do(t.Context(), http.MethodGet, "/loop", nil)
+	require.ErrorContains(t, err, "stopped after 10 redirects")
+}
+
 func TestNewServerFailures(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	build := func(base string) error {

@@ -75,6 +75,57 @@ func timelineOf(t *testing.T, env envelope) (map[string]int, []timelineEntry, bo
 	return d.Totals, d.Timeline, d.Truncated
 }
 
+// Without the control and side samples the timeline is an estimate from the
+// spawn definitions and says so; a recording being recovered is unavailable.
+func TestAgentPlayerTimelineResolution(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	f := a.seedArchive()
+	a.worker.manifest = sampleManifest()
+	a.worker.resolutionErr = errors.New("synthetic telemetry failure")
+	status, env := a.call("player_timeline", "", map[string]any{"id": f.alpha.ID, "uid": aliceUID})
+	require.Equal(t, http.StatusOK, status, env.Error)
+	assert.Equal(t, AttributionEstimate, data[map[string]any](t, env)["attribution"])
+	totals, _, _ := timelineOf(t, env)
+	assert.Equal(t, 3, totals["kills"])
+
+	b := newAgentHarness(t, "public")
+	g := b.seedArchive()
+	b.worker.manifest = sampleManifest()
+	b.worker.resolutionErr = ErrRecordingUnavailable
+	status, env = b.call("player_timeline", "", map[string]any{"id": g.alpha.ID, "uid": aliceUID})
+	assert.Equal(t, http.StatusConflict, status)
+	assert.Equal(t, "recording_unavailable", env.Error.Code)
+}
+
+// A kill or hit while AI had the player's unit is not the player's, and a
+// team kill is judged by the sides at the kill.
+func TestAgentPlayerTimelineFollowsControlAndSides(t *testing.T) {
+	m := &storage.Manifest{CaptureDelayMs: 1000, EndFrame: 30, Entities: []storage.EntityDef{
+		{ID: 1, Type: "unit", Name: "Takeover", Side: "WEST", IsPlayer: true, PlayerUID: "synthetic-uid"},
+		{ID: 2, Type: "unit", Name: "Victim", Side: "EAST"},
+		{ID: 3, Type: "unit", Name: "Ally", Side: "WEST"},
+	}, Events: []storage.Event{
+		{Type: "hit", FrameNum: 2, SourceID: 1, TargetID: 2},
+		{Type: "killed", FrameNum: 3, SourceID: 1, TargetID: 2},
+		{Type: "killed", FrameNum: 10, SourceID: 1, TargetID: 3},
+	}}
+	a := newAgentHarness(t, "public")
+	op := a.store(Operation{MissionName: "Takeover", Filename: "takeover", Date: "2026-01-01", ConversionStatus: ConversionStatusCompleted})
+	a.worker.manifest = m
+	a.worker.resolution = &EventResolution{
+		Control: storage.PlayerControl{1: {{Start: 0, End: 5}, {Start: 6, End: 30, Player: true}}},
+		Sides:   storage.EventSides{10: {1: "EAST", 3: "west"}},
+	}
+	status, env := a.call("player_timeline", "", map[string]any{"id": op.ID, "uid": "synthetic-uid"})
+	require.Equal(t, http.StatusOK, status, env.Error)
+	totals, timeline, _ := timelineOf(t, env)
+	assert.Equal(t, 1, totals["kills"])
+	assert.Zero(t, totals["hitsGiven"])
+	assert.Zero(t, totals["teamKills"], "the player was EAST at the kill")
+	require.Len(t, timeline, 1)
+	assert.Equal(t, "WEST", timeline[0].OtherSide)
+}
+
 func TestAgentPlayerTimeline(t *testing.T) {
 	a := newAgentHarness(t, "public")
 	f := a.seedArchive()
@@ -99,6 +150,7 @@ func TestAgentPlayerTimeline(t *testing.T) {
 	assert.Zero(t, timeline[6].Distance, "an infinite distance is left out")
 	assert.Empty(t, timeline[7].Other, "a death by the player's own unit has no opponent")
 	whole := data[map[string]any](t, env)
+	assert.Equal(t, AttributionEventFrame, whole["attribution"])
 	assert.Equal(t, "0:00", whole["firstSeen"])
 	assert.Equal(t, "2:00", whole["lastSeen"])
 	assert.Len(t, whole["units"], 2)
@@ -387,7 +439,7 @@ func TestAgentMissionHistory(t *testing.T) {
 
 func TestRunAnalysisAndSummary(t *testing.T) {
 	worker := &fakeRecordingWorker{analysis: &RecordingAnalysis{DurationSeconds: 60, Combat: AnalysisCombat{SameSideKills: 1}}}
-	h := &Handler{analyses: newAnalysisCache(), recordingWorker: worker}
+	h := &Handler{analyses: newAnalysisCache(), recordingWorker: worker, repoOperation: newTestRepo(t)}
 	var run historyRun
 	h.addRunAnalysis(t.Context(), Operation{ID: 1}, &run)
 	assert.Equal(t, "no recorded ending", run.Outcome)

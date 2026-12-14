@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"slices"
 	"strings"
@@ -53,7 +54,17 @@ func (w *Worker) AnalyzeRecording(ctx context.Context, op server.Operation) (*se
 		if err != nil {
 			return fmt.Errorf("read manifest for analysis: %w", err)
 		}
-		analysis = buildRecordingAnalysis(src.manifest.WithChat())
+		// Without the control and side samples the combat figures are
+		// estimates from the spawn definitions, and say so.
+		res, err := w.readEventResolution(ctx, op, src)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			slog.Debug("analysis without event resolution", "operation_id", op.ID, "error", err)
+			res = nil
+		}
+		analysis = buildRecordingAnalysis(src.manifest.WithChat(), res)
 		analysis.Source = analysisSource(src.source)
 		return nil
 	})
@@ -80,7 +91,10 @@ type analysisEntity struct {
 
 // buildRecordingAnalysis summarizes a manifest. It reads entities and events
 // only; positions live in the chunks.
-func buildRecordingAnalysis(m *storage.Manifest) *server.RecordingAnalysis {
+//
+// res is the event resolution the statistics credit kills by; nil leaves
+// the combat figures as estimates from the spawn definitions.
+func buildRecordingAnalysis(m *storage.Manifest, res *server.EventResolution) *server.RecordingAnalysis {
 	delay := float64(m.CaptureDelayMs) / 1000
 	seconds := func(frame uint32) float64 { return math.Round(float64(frame)*delay*10) / 10 }
 	a := &server.RecordingAnalysis{
@@ -96,9 +110,9 @@ func buildRecordingAnalysis(m *storage.Manifest) *server.RecordingAnalysis {
 
 	entities := make(map[uint32]analysisEntity, len(m.Entities))
 	a.Roster, a.Integrity = analyzeEntities(m, entities)
-	a.Combat = analyzeCombat(m, entities, seconds)
+	a.Combat = analyzeCombat(m, entities, seconds, res)
 	a.Connections = analyzeConnections(m.Events, seconds)
-	a.ServerFPS = analyzeFPS(m.Events)
+	a.ServerFPS = analyzeFPS(fpsEvents(m))
 	a.Zeus = analyzeZeus(m.Events)
 
 	eventCounts := map[string]int{}
@@ -125,6 +139,10 @@ func buildRecordingAnalysis(m *storage.Manifest) *server.RecordingAnalysis {
 	}
 	if a.ServerFPS == nil {
 		a.Integrity.Issues = append(a.Integrity.Issues, "no server FPS samples were recorded")
+	}
+	if a.Combat.Attribution == server.AttributionEstimate {
+		a.Integrity.Issues = append(a.Integrity.Issues,
+			"kills by players and same-side kills are estimated from spawn definitions: the control and side samples could not be read")
 	}
 	a.Integrity.Issues = a.Integrity.Issues[:min(len(a.Integrity.Issues), analysisMaxIssues)]
 	return a
@@ -198,10 +216,13 @@ func analyzeEntities(m *storage.Manifest, entities map[uint32]analysisEntity) (s
 	return roster, integrity
 }
 
-func analyzeCombat(m *storage.Manifest, entities map[uint32]analysisEntity, seconds func(uint32) float64) server.AnalysisCombat {
-	combat := server.AnalysisCombat{
+func analyzeCombat(m *storage.Manifest, entities map[uint32]analysisEntity, seconds func(uint32) float64, res *server.EventResolution) server.AnalysisCombat {
+	combat := server.AnalysisCombat{Attribution: server.AttributionEventFrame,
 		TopKillers: []server.AnalysisCount{}, TopVictims: []server.AnalysisCount{}, TopWeapons: []server.AnalysisCount{},
 		SameSideKillList: []server.AnalysisKill{}, PlayerDeathTimeline: []server.AnalysisKill{},
+	}
+	if res == nil {
+		combat.Attribution, res = server.AttributionEstimate, &server.EventResolution{}
 	}
 	for _, ent := range m.Entities {
 		combat.Shots += len(ent.FramesFired)
@@ -232,12 +253,17 @@ func analyzeCombat(m *storage.Manifest, entities map[uint32]analysisEntity, seco
 			kill.Distance = math.Round(float64(e.Distance)*10) / 10
 		}
 		kill.Victim, kill.VictimSide, kill.VictimIsPlayer = label(e.TargetID)
+		kill.VictimSide = res.SideAt(e.TargetID, e.FrameNum, kill.VictimSide)
 		// A killer that is the victim, or no entity at all, is a suicide,
 		// a fall, a crash or the mission itself.
 		_, killerKnown := entities[e.SourceID]
 		selfOrEnvironment := !killerKnown || e.SourceID == e.TargetID
 		if !selfOrEnvironment {
 			kill.Killer, kill.KillerSide, kill.KillerIsPlayer = label(e.SourceID)
+			// The side at the kill, and no player's kill while AI had the
+			// unit: as the statistics credit it.
+			kill.KillerSide = res.SideAt(e.SourceID, e.FrameNum, kill.KillerSide)
+			kill.KillerIsPlayer = kill.KillerIsPlayer && !res.ControlledByAI(e.SourceID, e.ActorFrame())
 		}
 		if e.Weapon != "" {
 			weapons[e.Weapon]++
@@ -337,6 +363,16 @@ func analyzeConnections(events []storage.Event, seconds func(uint32) float64) se
 	return conn
 }
 
+// fpsEvents are the serverFps samples replay and the v1 export show: the
+// recording's own serverFps events, or when it has none the telemetry FPS
+// of a native recording, never both.
+func fpsEvents(m *storage.Manifest) []storage.Event {
+	if slices.ContainsFunc(m.Events, func(e storage.Event) bool { return e.Type == "serverFps" }) {
+		return m.Events
+	}
+	return m.TelemetryFPS
+}
+
 func analyzeFPS(events []storage.Event) *server.AnalysisFPS {
 	var samples []float64
 	for _, e := range events {
@@ -426,6 +462,37 @@ func rankCounts(counts map[string]int, limit int) []server.AnalysisCount {
 	return ranked
 }
 
+// EventResolution reads who controlled each player unit, and the side of each
+// unit in a hit or kill, at the frames of op's events: what the statistics
+// credit kills and team kills by.
+func (w *Worker) EventResolution(ctx context.Context, op server.Operation) (*server.EventResolution, error) {
+	var res *server.EventResolution
+	err := w.readCurrentRecording(ctx, op, func() error {
+		src, err := w.readManifest(ctx, op)
+		if err != nil {
+			return fmt.Errorf("read manifest: %w", err)
+		}
+		res, err = w.readEventResolution(ctx, op, src)
+		return err
+	})
+	return res, err
+}
+
+// readEventResolution reads the resolution from the copy src came from, as
+// the player index does.
+func (w *Worker) readEventResolution(ctx context.Context, op server.Operation, src recordingCopy) (*server.EventResolution, error) {
+	roster := buildPlayerRoster(src.manifest)
+	owners := make(map[uint32]string, len(roster.owners))
+	for id, player := range roster.owners {
+		owners[id] = server.PlayerKey(player.UID, player.Name)
+	}
+	telemetry, err := readPlayerTelemetry(ctx, w.dataDir, op, src, owners)
+	if err != nil {
+		return nil, fmt.Errorf("read control and sides: %w", err)
+	}
+	return &server.EventResolution{Control: telemetry.Control, Sides: telemetry.EventSides}, nil
+}
+
 // RecordingManifest reads op's manifest, from the same copy the player index
 // is built from: its entities and events, for the agent API's timeline and
 // event tools.
@@ -460,4 +527,13 @@ func (w *Worker) FrameStates(ctx context.Context, op server.Operation, frame uin
 		return err
 	})
 	return states, err
+}
+
+// readPlayerTelemetry reads the control and side samples from the copy src
+// came from. Tests replace it to fail the read on its own.
+var readPlayerTelemetry = func(ctx context.Context, dataDir string, op server.Operation, src recordingCopy, owners map[uint32]string) (storage.PlayerTelemetry, error) {
+	if src.jsonPath != "" {
+		return storage.ReadJSONPlayerTelemetry(ctx, src.jsonPath, src.manifest, owners)
+	}
+	return storage.NewProtobufEngine(dataDir).ReadPlayerTelemetry(ctx, op.Filename, src.manifest, owners)
 }

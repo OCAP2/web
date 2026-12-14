@@ -70,6 +70,10 @@ type Auth struct {
 	AdminSteamIDs []string      `json:"adminSteamIds" yaml:"adminSteamIds"`
 	SteamAPIKey   string        `json:"steamApiKey" yaml:"steamApiKey"`
 	Password      string        `json:"password" yaml:"password"`
+	// SessionSecret signs login tokens. Empty: the server generates a key
+	// and keeps it in its database. It must differ from secret, which
+	// recording producers hold, so a producer cannot sign an admin session.
+	SessionSecret string `json:"sessionSecret" yaml:"sessionSecret"`
 }
 
 type Streaming struct {
@@ -211,6 +215,7 @@ func NewSetting() (setting Setting, err error) {
 	viper.SetDefault("auth.steamApiKey", "")
 	viper.SetDefault("auth.mode", "public")
 	viper.SetDefault("auth.password", "")
+	viper.SetDefault("auth.sessionSecret", "")
 
 	viper.SetDefault("api.enabled", true)
 	viper.SetDefault("api.adminKeys", []string{})
@@ -299,6 +304,10 @@ func NewSetting() (setting Setting, err error) {
 
 	if setting.Secret == "" || setting.Secret == "same-secret" {
 		return setting, fmt.Errorf("change the `secret` value to your own")
+	}
+
+	if setting.Auth.SessionSecret != "" && setting.Auth.SessionSecret == setting.Secret {
+		return setting, fmt.Errorf("auth.sessionSecret must differ from secret, which recording producers hold")
 	}
 
 	err = validateAPIConfig(setting.API, setting.Secret)

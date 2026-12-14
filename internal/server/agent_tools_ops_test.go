@@ -265,6 +265,54 @@ func TestAgentCancelQueuedMapJobNeverRuns(t *testing.T) {
 	}, 5*time.Second, time.Millisecond, "both extractions are removed")
 }
 
+// Two imports of the same export, submitted at once, are two jobs: cancelling
+// the first by the id it returned leaves the second to run with its staging,
+// and the cancelled one never runs.
+func TestAgentCancelOneOfTwoImportsOfTheSameWorld(t *testing.T) {
+	var mu sync.Mutex
+	var ran []string
+	var manager *maptool.JobManager
+	a := newAgentHarness(t, "public", func(h *Handler) {
+		manager = maptool.NewJobManager(h.setting.Maps, func() *maptool.Pipeline {
+			return maptool.NewPipeline([]maptool.Stage{{Name: "publish", Run: func(_ context.Context, job *maptool.Job) error {
+				if _, err := os.Stat(job.TempDir); err != nil {
+					return err // the staging of this job was removed
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				ran = append(ran, job.ID)
+				return nil
+			}}})
+		})
+		WithMapTool(manager, nil, h.setting.Maps)(h)
+	})
+	export := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(export, "tanoa", "sat"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(export, "tanoa", "meta.json"), []byte(`{"worldName":"tanoa","worldSize":10240}`), 0o644))
+	var ids []string
+	for range 2 {
+		status, env := a.call("import_map", testAdminKey, map[string]any{"path": export})
+		require.Equal(t, http.StatusOK, status, env.Error)
+		ids = append(ids, data[maptool.JobInfo](t, env).ID)
+	}
+	require.NotEqual(t, ids[0], ids[1], "each import has an id of its own")
+	first, second := manager.GetJob(ids[0]), manager.GetJob(ids[1])
+	require.NotNil(t, first)
+	require.NotNil(t, second)
+	assert.NotEqual(t, first.ID, second.ID)
+
+	status, env := a.call("cancel_map_job", testAdminKey, map[string]any{"id": ids[0]})
+	require.Equal(t, http.StatusOK, status, env.Error)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go manager.Start(ctx)
+	require.Eventually(t, func() bool { return manager.GetJob(ids[1]).Status == maptool.StatusDone }, 5*time.Second, time.Millisecond)
+	assert.Equal(t, maptool.StatusCancelled, manager.GetJob(ids[0]).Status)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{ids[1]}, ran, "only the second import ran")
+}
+
 // archiveHarness is the seeded archive with unlisted files around it.
 func archiveHarness(t *testing.T, opts ...HandlerOption) (*agentHarness, archiveFixture) {
 	t.Helper()
@@ -571,7 +619,8 @@ func TestRecordingArtifactsMissing(t *testing.T) {
 	assert.True(t, a.h.recordingArtifactsMissing(".."), "no name a recording can use")
 	assert.True(t, a.h.recordingArtifactsMissing("absent"))
 	a.write("chunksonly/chunks/0000.pb", "synthetic")
-	assert.True(t, a.h.recordingArtifactsMissing("chunksonly"))
+	assert.False(t, a.h.recordingArtifactsMissing("chunksonly"), "chunks without a manifest may still be recovered")
+	assert.Equal(t, artifactsPartial, a.h.recordingArtifacts("chunksonly"))
 	a.write("packedmanifest/manifest.pb.zst", "synthetic")
 	assert.False(t, a.h.recordingArtifactsMissing("packedmanifest"))
 	// A name the disk refuses to look up is not proof of absence.
@@ -579,6 +628,34 @@ func TestRecordingArtifactsMissing(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(a.data, long)); !errors.Is(err, fs.ErrNotExist) {
 		assert.False(t, a.h.recordingArtifactsMissing(long))
 	}
+}
+
+// A native stream flushes chunks before finalization writes its manifest, and
+// startup marks such an interrupted row failed. Its row and chunks are a
+// partial recording, reported apart and never deleted as missing.
+func TestAgentCleanupKeepsPartialRecordings(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	a.h.now = func() time.Time { return time.Now().Add(time.Hour) }
+	interrupted := a.store(Operation{MissionName: "Interrupted", Filename: "interrupted", Date: "2026-01-01",
+		StorageFormat: "protobuf", ConversionStatus: ConversionStatusFailed})
+	a.write("interrupted/chunks/0000.pb", "synthetic chunk")
+
+	status, env := a.call("check_archive", testAdminKey, nil)
+	require.Equal(t, http.StatusOK, status, env.Error)
+	report := data[archiveReport](t, env)
+	assert.Empty(t, report.MissingFiles)
+	assert.Equal(t, []archiveItem{item(interrupted)}, report.PartialFiles)
+	assert.Empty(t, report.OrphanFiles, "a listed directory is not an orphan either")
+
+	status, env = a.call("cleanup_archive", testAdminKey, map[string]any{"actions": cleanupActions[:2], "dryRun": false})
+	require.Equal(t, http.StatusOK, status, env.Error)
+	assert.Equal(t, "Changed: deleteMissingRows 0, removeOrphanFiles 0.", env.Summary)
+	got, err := a.repo.GetByID(t.Context(), idOf(interrupted))
+	require.NoError(t, err, "the row survives")
+	assert.Equal(t, "Interrupted", got.MissionName)
+	chunk, err := os.ReadFile(filepath.Join(a.data, "interrupted", "chunks", "0000.pb"))
+	require.NoError(t, err, "the chunk survives")
+	assert.Equal(t, "synthetic chunk", string(chunk))
 }
 
 func TestAgentCleanupRecheckFailures(t *testing.T) {
@@ -596,6 +673,51 @@ func TestAgentCleanupRecheckFailures(t *testing.T) {
 	require.Error(t, a.h.deleteMissingRow(ctx, ghost, false))
 	require.Error(t, a.h.removeOrphan(ctx, stray, a.h.clock(), false))
 	assert.FileExists(t, stray.path)
+}
+
+// finalizeTool is the finalize_live_session tool of h.
+func finalizeTool(t *testing.T, h *Handler) *agentTool {
+	t.Helper()
+	for _, tool := range h.opsAgentTools() {
+		if tool.Name == "finalize_live_session" {
+			return tool
+		}
+	}
+	t.Fatal("no finalize_live_session tool")
+	return nil
+}
+
+// An empty session whose recording cannot be removed is not reported as
+// dropped: the caller and the audit log learn it failed, and the row is
+// marked failed rather than left live.
+func TestAgentFinalizeReportsAFailedDrop(t *testing.T) {
+	rh := newResumeHarness(t, time.Minute)
+	rh.h.setting.API.AdminKeys = []string{testAdminKey}
+	streamTestHooks.beforeRemove = func() error { return errors.New("database is locked") }
+	t.Cleanup(func() { streamTestHooks.beforeRemove = nil })
+	c := rh.dial()
+	startResumable(t, c, "Empty", "m-empty", "p-1")
+	ss := rh.h.streamRegistry().get("m-empty")
+	require.NotNil(t, ss)
+
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	req.Header.Set(apiKeyHeader, testAdminKey)
+	rec := httptest.NewRecorder()
+	rh.h.runAgentTool(rec, req, finalizeTool(t, rh.h), map[string]any{"missionId": "m-empty"})
+
+	require.Equal(t, http.StatusInternalServerError, rec.Code)
+	env := decodeEnvelope(t, rec)
+	require.NotNil(t, env.Error)
+	assert.Equal(t, "drop_failed", env.Error.Code)
+	ops := rh.ops()
+	require.Len(t, ops, 1)
+	assert.Equal(t, ConversionStatusFailed, ops[0].ConversionStatus, "no longer shown as live")
+	assert.Nil(t, rh.h.streamRegistry().get("m-empty"))
+	entries, total, err := rh.h.repoOperation.ListAudit(t.Context(), auditFilter{Limit: 10})
+	require.NoError(t, err)
+	require.Equal(t, 1, total)
+	assert.False(t, entries[0].OK)
+	assert.Equal(t, "drop_failed", entries[0].ErrorCode)
 }
 
 // A save that fails is reported as such, to the caller and in the audit log:

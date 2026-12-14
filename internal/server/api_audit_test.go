@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -112,6 +113,42 @@ func TestAuditRecordsAdminRESTWrites(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, a.serve(http.MethodGet, "/ocap/api/v1/admin/audit", testAdminKey, "").Code)
 	status, _ := a.call("audit_log", testAdminKey, nil)
 	assert.Equal(t, http.StatusInternalServerError, status)
+}
+
+// The audit log names the principal the guard authorized, taken before the
+// handler ran: a managed admin key that revokes itself is still named, and a
+// scoped key sent beside a login token, which the REST guard ignores, is not.
+func TestAuditNamesTheAuthorizedPrincipal(t *testing.T) {
+	a := newAgentHarness(t, "password")
+	rec := a.serve(http.MethodPost, "/ocap/api/v1/admin/api-keys", testAdminKey, `{"name":"selfie","role":"admin"}`)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	var self createdKey
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &self))
+	rec = a.serve(http.MethodDelete, "/ocap/api/v1/admin/api-keys/"+strconv.FormatInt(self.Key.ID, 10), self.Secret, "")
+	require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+
+	rec = a.serve(http.MethodPost, "/ocap/api/v1/admin/api-keys", testAdminKey, `{"name":"scoped","role":"admin","tools":["server_status"]}`)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	var scoped createdKey
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &scoped))
+	login, err := NewJWTManager(testSessionSecret, time.Hour).Create("synthetic-admin", WithRole(roleAdmin))
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, "/ocap/api/v1/admin/api-keys", strings.NewReader(`{"name":"issued","role":"viewer"}`))
+	req.Header.Set(apiKeyHeader, scoped.Secret)
+	req.Header.Set("Authorization", "Bearer "+login)
+	mixed := httptest.NewRecorder()
+	a.srv.Mux.ServeHTTP(mixed, req)
+	require.Equal(t, http.StatusCreated, mixed.Code, mixed.Body.String())
+	var issued createdKey
+	require.NoError(t, json.Unmarshal(mixed.Body.Bytes(), &issued))
+	assert.Equal(t, "login:synthetic-admin", issued.Key.CreatedBy, "the issuer is the login the guard authorized")
+
+	_, entries := a.auditPage(nil)
+	require.Len(t, entries, 4)
+	assert.Equal(t, "DELETE /api/v1/admin/api-keys/"+strconv.FormatInt(self.Key.ID, 10), entries[2].Action)
+	assert.Equal(t, "key:selfie", entries[2].Subject, "a key that revoked itself is named")
+	assert.Equal(t, roleAdmin, entries[2].Role)
+	assert.Equal(t, "login:synthetic-admin", entries[0].Subject)
 }
 
 func TestAuditMiddlewareDefaultsToOK(t *testing.T) {

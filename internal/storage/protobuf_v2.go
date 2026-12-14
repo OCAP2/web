@@ -135,6 +135,14 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 				evt.Type = "connected"
 			}
 			evt.Message = c.UnitName
+		case e.GetTelemetry() != nil:
+			// Kept aside: the player index and its repair evidence read events,
+			// and telemetry is a metric, not a gameplay event.
+			// A NaN or infinite average does not encode and is skipped as an
+			// unreadable sample.
+			fps, _ := json.Marshal(map[string]float32{"fps": e.GetTelemetry().FpsAverage})
+			m.TelemetryFPS = append(m.TelemetryFPS, Event{FrameNum: e.FrameNum, Type: "serverFps", Message: string(fps)})
+			continue
 		case e.GetEndMission() != nil:
 			k := e.GetEndMission()
 			evt.Type = "endMission"

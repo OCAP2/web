@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -678,8 +679,36 @@ func (r *RepoOperation) migration() (err error) {
 			return err
 		}
 	}
+	if version < 28 {
+		// Keys the server generates for itself, such as the one signing login
+		// tokens, which must not be the producer secret.
+		if err = r.runMigration(28, `CREATE TABLE IF NOT EXISTS server_secrets (
+			name TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL
+		)`); err != nil {
+			return err
+		}
+	}
 
 	return nil
+}
+
+// sessionKeyName names the generated login-token signing key.
+const sessionKeyName = "session_signing_key"
+
+// SessionKey returns the key that signs login tokens when auth.sessionSecret
+// is not configured: generated once, then kept, so sessions survive a
+// restart. It is never the producer secret, so a producer cannot sign itself
+// an admin session.
+func (r *RepoOperation) SessionKey(ctx context.Context) ([]byte, error) {
+	// crypto/rand.Read never fails; the conflict clause keeps the stored key
+	// and still returns it.
+	generated := make([]byte, 32)
+	_, _ = rand.Read(generated)
+	var key []byte
+	err := r.db.QueryRowContext(ctx, `INSERT INTO server_secrets (name, value) VALUES (?, ?)
+		ON CONFLICT (name) DO UPDATE SET value = server_secrets.value
+		RETURNING value`, sessionKeyName, generated).Scan(&key)
+	return key, err
 }
 
 // SetStreamMission records the producer mission a streamed operation belongs to.

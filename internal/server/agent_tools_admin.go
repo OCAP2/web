@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -245,13 +246,19 @@ func (h *Handler) toolConvertRecording(ctx context.Context, call *agentCall) (*a
 		return nil, err
 	}
 	defer release()
-	if op.ConversionStatus == ConversionStatusFailed {
-		if _, err := h.resetFailedConversion(ctx, op.ID); err != nil {
-			return nil, agentFromFuego(err)
+	// The job is recorded before a failed row is reset and its partial
+	// output removed, so a reset is never left without the job that runs it.
+	reset := func() error {
+		if op.ConversionStatus != ConversionStatusFailed {
+			return nil
 		}
+		if _, err := h.resetFailedConversion(ctx, op.ID); err != nil {
+			return agentFromFuego(err)
+		}
+		return nil
 	}
 	id, filename := op.ID, op.Filename
-	job, err := h.agentJobs.launch("convert", map[string]any{"id": id}, call.p.subject, func(ctx context.Context, progress func(string)) (any, error) {
+	job, err := h.agentJobs.launchPrepared("convert", map[string]any{"id": id}, call.p.subject, reset, func(ctx context.Context, progress func(string)) (any, error) {
 		progress("converting " + filename)
 		result, _, err := h.convertForJob(ctx, id, filename)
 		return result, err
@@ -291,29 +298,39 @@ func (h *Handler) toolConvertPending(ctx context.Context, call *agentCall) (*age
 		return nil, err
 	}
 	defer release()
-	retried := 0
+	var failed []Operation
 	if call.boolean("includeFailed") {
-		failed, err := h.repoOperation.SelectByStatus(ctx, ConversionStatusFailed)
-		if err != nil {
+		if failed, err = h.repoOperation.SelectByStatus(ctx, ConversionStatusFailed); err != nil {
 			return nil, err
 		}
-		for _, op := range failed[:min(len(failed), limit)] {
-			// A native v2 recording or a pending upload swap is skipped,
-			// as the retry route refuses it.
-			if _, err := h.resetFailedConversion(ctx, op.ID); err == nil {
-				retried++
-			}
-		}
+		failed = failed[:min(len(failed), limit)]
 	}
 	pending, err := h.repoOperation.SelectPending(ctx, limit)
 	if err != nil {
 		return nil, err
 	}
-	if len(pending) == 0 {
-		return &agentResult{Summary: "No recordings are waiting for conversion.", Data: map[string]any{"queued": 0, "retried": retried}}, nil
+	if len(pending) == 0 && len(failed) == 0 {
+		return &agentResult{Summary: "No recordings are waiting for conversion.", Data: map[string]any{"queued": 0, "retried": 0}}, nil
 	}
-	job, err := h.agentJobs.launch("convert", map[string]any{"limit": limit, "includeFailed": call.boolean("includeFailed")}, call.p.subject,
-		func(ctx context.Context, progress func(string)) (any, error) {
+	// The job is recorded before failed rows are reset and their partial
+	// output removed, so a reset is never left without the job that runs it.
+	retried := 0
+	reset := func() error {
+		for _, op := range failed {
+			// A native v2 recording or a pending upload swap is skipped,
+			// as the retry route refuses it.
+			if _, err := h.resetFailedConversion(ctx, op.ID); err == nil {
+				retried++
+				pending = append(pending, op)
+			}
+		}
+		// Oldest first, as the list of pending rows is.
+		slices.SortFunc(pending, func(a, b Operation) int { return cmp.Compare(a.ID, b.ID) })
+		pending = pending[:min(len(pending), limit)]
+		return nil
+	}
+	job, err := h.agentJobs.launchPrepared("convert", map[string]any{"limit": limit, "includeFailed": call.boolean("includeFailed")}, call.p.subject,
+		reset, func(ctx context.Context, progress func(string)) (any, error) {
 			converted, skipped, failures := 0, 0, []map[string]any{}
 			for i, op := range pending {
 				if ctx.Err() != nil {
@@ -476,16 +493,17 @@ func (h *Handler) toolDeleteRecordings(ctx context.Context, call *agentCall) (*a
 	}
 	data := map[string]any{"dryRun": dryRun, "recordings": outcomes, "notFound": notFound}
 	if dryRun {
-		args := map[string]any{"dryRun": false}
-		if len(ids) > 0 {
-			args["ids"] = ids
-		}
-		if len(names) > 0 {
-			args["filenames"] = names
-		}
+		// The confirmation names the rows previewed, not the selectors: a
+		// filename can name another row by then, after an upload replaced it.
+		// Row ids are never reused, so a replaced row is not found instead.
 		var next []agentNext
 		if len(order) > 0 {
-			next = []agentNext{{Tool: "delete_recordings", Arguments: args, Reason: "delete them; this cannot be undone"}}
+			previewed := make([]string, len(order))
+			for i, id := range order {
+				previewed[i] = strconv.FormatInt(id, 10)
+			}
+			next = []agentNext{{Tool: "delete_recordings", Arguments: map[string]any{"ids": previewed, "dryRun": false},
+				Reason: "delete them; this cannot be undone"}}
 		}
 		return &agentResult{
 			Summary: fmt.Sprintf("Dry run: %d recordings would be deleted, %d not found.", len(order), len(notFound)),

@@ -4,7 +4,9 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"math"
 	"net/http"
@@ -174,6 +176,18 @@ func (h *Handler) toolPlayerTimeline(ctx context.Context, call *agentCall) (*age
 		return nil, agentErrorf(http.StatusNotFound, "not_found", "analyze_recording with sections=[\"roster\"] lists the players",
 			"no player unit matches in %q", op.MissionName)
 	}
+	// Kills and team kills are told as the statistics tell them: by the
+	// unit's control and the sides at the event. Without those samples the
+	// spawn definitions are used, and the answer says it is an estimate.
+	attribution := AttributionEventFrame
+	res, err := h.eventResolution(ctx, *op)
+	if errors.Is(err, ErrRecordingUnavailable) || ctx.Err() != nil {
+		return nil, readFailure(op, errors.Join(err, ctx.Err()))
+	}
+	if err != nil {
+		slog.Warn("agent player timeline: control and sides unavailable", "operation_id", op.ID, "error", err)
+		attribution, res = AttributionEstimate, &EventResolution{}
+	}
 	byID := entityLabels(m)
 	seconds := manifestSeconds(m)
 	playerName := units[0].Name
@@ -190,7 +204,7 @@ func (h *Handler) toolPlayerTimeline(ctx context.Context, call *agentCall) (*age
 		t := timelineEntry{Frame: e.FrameNum, TimeSeconds: seconds(e.FrameNum), Type: kind, Weapon: e.Weapon}
 		t.Time = formatClock(t.TimeSeconds)
 		if def, known := byID[other]; known && other != noOther {
-			t.Other, t.OtherSide = entityName(byID, other), normSide(def.Side)
+			t.Other, t.OtherSide = entityName(byID, other), res.SideAt(other, e.FrameNum, normSide(def.Side))
 		}
 		if e.Distance > 0 && !math.IsInf(float64(e.Distance), 0) {
 			t.Distance = math.Round(float64(e.Distance)*10) / 10
@@ -200,6 +214,8 @@ func (h *Handler) toolPlayerTimeline(ctx context.Context, call *agentCall) (*age
 	for _, e := range m.Events {
 		source, isSource := mine[e.SourceID]
 		_, isTarget := mine[e.TargetID]
+		// What the unit did while AI controlled it is not the player's.
+		acted := isSource && !res.ControlledByAI(e.SourceID, e.ActorFrame())
 		switch e.Type {
 		case "killed":
 			if isTarget {
@@ -209,9 +225,9 @@ func (h *Handler) toolPlayerTimeline(ctx context.Context, call *agentCall) (*age
 					killer = noOther // the player's own unit: a suicide or an accident
 				}
 				timeline = append(timeline, entry(e, "death", killer))
-			} else if isSource {
+			} else if acted {
 				t := entry(e, "kill", e.TargetID)
-				t.TeamKill = t.OtherSide != "" && t.OtherSide == normSide(source.Side) && t.OtherSide != "CIV"
+				t.TeamKill = t.OtherSide != "" && t.OtherSide == res.SideAt(e.SourceID, e.FrameNum, normSide(source.Side)) && t.OtherSide != "CIV"
 				totals["kills"]++
 				if t.TeamKill {
 					totals["teamKills"]++
@@ -222,7 +238,7 @@ func (h *Handler) toolPlayerTimeline(ctx context.Context, call *agentCall) (*age
 			if isTarget && !isSource {
 				totals["hitsTaken"]++
 				timeline = append(timeline, entry(e, "hit_taken", e.SourceID))
-			} else if isSource && !isTarget {
+			} else if acted && !isTarget {
 				totals["hitsGiven"]++
 				timeline = append(timeline, entry(e, "hit_given", e.TargetID))
 			}
@@ -248,7 +264,7 @@ func (h *Handler) toolPlayerTimeline(ctx context.Context, call *agentCall) (*age
 			totals["kills"], totals["deaths"], totals["hitsGiven"], totals["hitsTaken"]),
 		Data: map[string]any{
 			"recording": h.recordingView(call.r, *op), "player": map[string]any{"name": playerName, "uid": units[0].PlayerUID},
-			"totals": totals, "units": unitViews, "firstSeen": formatClock(seconds(first)), "lastSeen": formatClock(seconds(last)),
+			"totals": totals, "attribution": attribution, "units": unitViews, "firstSeen": formatClock(seconds(first)), "lastSeen": formatClock(seconds(last)),
 			"timeline": nonNil(timeline), "truncated": truncated,
 		},
 		Next: []agentNext{{Tool: "positions_at", Arguments: map[string]any{"id": strconv.FormatInt(op.ID, 10), "player": playerName, "frame": firstFrame(timeline, first)},

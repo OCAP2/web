@@ -344,6 +344,32 @@ func TestAgentEditRecording(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, status)
 }
 
+// A same-name upload between the preview and its confirmation replaces the
+// previewed row with a new one; confirming deletes neither it nor its bytes.
+func TestAgentDeleteConfirmationKeepsReplacement(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	a.store(Operation{MissionName: "Original", Filename: "same", Date: "2026-01-01", ConversionStatus: ConversionStatusCompleted})
+	a.write("same.json.gz", "original")
+
+	status, env := a.call("delete_recordings", testAdminKey, map[string]any{"filenames": []string{"same"}})
+	require.Equal(t, http.StatusOK, status, env.Error)
+	require.Len(t, env.Next, 1)
+
+	replacement := Operation{MissionName: "Replacement", Filename: "same", Date: "2026-01-02", ConversionStatus: ConversionStatusCompleted}
+	require.NoError(t, a.repo.StoreReplacingByFilename(t.Context(), &replacement))
+	a.write("same.json.gz", "replacement")
+
+	status, env = a.call(env.Next[0].Tool, testAdminKey, env.Next[0].Arguments)
+	require.Equal(t, http.StatusOK, status, env.Error)
+	assert.Equal(t, "0 of 0 recordings deleted, 1 not found.", env.Summary)
+	got, err := a.repo.GetByID(t.Context(), idOf(replacement))
+	require.NoError(t, err, "the replacement row survives")
+	assert.Equal(t, "Replacement", got.MissionName)
+	content, err := os.ReadFile(filepath.Join(a.data, "same.json.gz"))
+	require.NoError(t, err)
+	assert.Equal(t, "replacement", string(content), "the replacement bytes survive")
+}
+
 func TestAgentDeleteRecordings(t *testing.T) {
 	a := newAgentHarness(t, "public")
 	f := a.seedArchive()
@@ -374,6 +400,9 @@ func TestAgentDeleteRecordings(t *testing.T) {
 	assert.False(t, preview.Recordings[0].Deleted)
 	require.Len(t, env.Next, 1)
 	assert.Equal(t, false, env.Next[0].Arguments["dryRun"])
+	assert.Equal(t, []any{idOf(f.alpha), idOf(f.legacy)}, roundTrip(t, env.Next[0].Arguments).(map[string]any)["ids"],
+		"the confirmation names the previewed rows")
+	assert.NotContains(t, env.Next[0].Arguments, "filenames")
 	assert.FileExists(t, filepath.Join(a.data, "alpha.json.gz"))
 
 	status, env = a.call("delete_recordings", testAdminKey, map[string]any{"filenames": []string{"missing"}})
@@ -780,4 +809,46 @@ func TestAgentJobAdmission(t *testing.T) {
 	status, env := a.call("convert_recording", testAdminKey, map[string]any{"id": failed.ID})
 	require.Equal(t, http.StatusOK, status, env.Error)
 	a.finishedJob(startedJob(t, env).ID)
+}
+
+// A job that cannot be recorded changes nothing: the failed row is not
+// reset, its partial output stays, and the background worker finds nothing
+// newly pending.
+func TestAgentConversionJobRecordedBeforeReset(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	failed := a.store(Operation{MissionName: "Failed", Filename: "failed", Date: "2026-01-01", ConversionStatus: ConversionStatusFailed})
+	a.write("failed/partial.pb", "partial")
+	breakQueries(t, a.repo, `CREATE TRIGGER refuse_jobs BEFORE INSERT ON agent_jobs BEGIN SELECT RAISE(ABORT, 'refused'); END`)
+	for tool, args := range map[string]map[string]any{
+		"convert_pending":   {"includeFailed": true},
+		"convert_recording": {"id": failed.ID},
+	} {
+		status, env := a.call(tool, testAdminKey, args)
+		require.Equal(t, http.StatusInternalServerError, status, tool)
+		assert.Nil(t, env.Data, tool)
+		assert.Equal(t, ConversionStatusFailed, a.status(failed), tool)
+		assert.FileExists(t, filepath.Join(a.data, "failed", "partial.pb"), tool)
+	}
+	pending, err := a.repo.SelectPending(t.Context(), 10)
+	require.NoError(t, err)
+	assert.Empty(t, pending)
+	assert.Empty(t, a.worker.converted)
+
+	// A reset the retry refuses fails the job it was recorded for.
+	b := newAgentHarness(t, "public")
+	native := b.store(Operation{MissionName: "Native", Filename: "native_failed", Date: "2026-01-01", ConversionStatus: ConversionStatusFailed})
+	b.writeNativeRecording("native_failed")
+	status, env := b.call("convert_recording", testAdminKey, map[string]any{"id": native.ID})
+	require.Equal(t, http.StatusConflict, status)
+	jobs, err := b.h.agentJobs.list(t.Context(), 10)
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+	assert.Equal(t, jobFailed, jobs[0].Status)
+	assert.Contains(t, jobs[0].Error, "native v2")
+	assert.Equal(t, env.Error.Message, jobs[0].Error)
+
+	// The refusal is answered even when the job's outcome cannot be stored.
+	breakQueries(t, b.repo, `CREATE TRIGGER keep_jobs BEFORE UPDATE ON agent_jobs BEGIN SELECT RAISE(ABORT, 'kept'); END`)
+	status, _ = b.call("convert_recording", testAdminKey, map[string]any{"id": native.ID})
+	assert.Equal(t, http.StatusConflict, status)
 }

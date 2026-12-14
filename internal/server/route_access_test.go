@@ -47,13 +47,13 @@ func TestRecordingRouteAccess(t *testing.T) {
 
 	setting := Setting{
 		PrefixURL: "/ocap", Secret: "synthetic-test-secret", Data: dataDir,
-		Auth: Auth{Mode: "password", SessionTTL: time.Hour},
+		Auth: Auth{Mode: "password", SessionTTL: time.Hour, SessionSecret: testSessionSecret},
 		API:  APIConfig{ViewerKeys: []string{testViewerKey}},
 	}
 	server := fuego.NewServer(fuego.WithoutStartupMessages(), fuego.WithoutAutoGroupTags(), fuego.WithSecurity(OpenAPISecuritySchemes))
 	NewHandler(server, repo, repoMarker, repoAmmo, setting)
 
-	jwt := NewJWTManager(setting.Secret, setting.Auth.SessionTTL)
+	jwt := NewJWTManager(setting.Auth.SessionSecret, setting.Auth.SessionTTL)
 	viewerToken, err := jwt.Create("synthetic-viewer", WithRole("viewer"))
 	require.NoError(t, err)
 	dataRoute := "/ocap/data/synthetic.json.gz"

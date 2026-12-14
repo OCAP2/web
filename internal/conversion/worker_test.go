@@ -1474,12 +1474,12 @@ func TestUploadWithConverterPreservesNeighboringPlainJSON(t *testing.T) {
 		PrefixURL: "/ocap",
 		Secret:    secret,
 		Data:      dataDir,
-		Auth:      server.Auth{Mode: "password", SessionTTL: time.Hour},
+		Auth:      server.Auth{Mode: "password", SessionTTL: time.Hour, SessionSecret: "synthetic-session-secret"},
 	}
 	srv := fuego.NewServer(fuego.WithoutStartupMessages(), fuego.WithoutAutoGroupTags(), fuego.WithSecurity(server.OpenAPISecuritySchemes))
 	server.NewHandler(srv, repo, repoMarker, repoAmmo, setting, server.WithConversionTrigger(worker))
 
-	viewer, err := server.NewJWTManager(secret, time.Hour).Create("synthetic-viewer", server.WithRole("viewer"))
+	viewer, err := server.NewJWTManager(setting.Auth.SessionSecret, time.Hour).Create("synthetic-viewer", server.WithRole("viewer"))
 	require.NoError(t, err)
 	getData := func(p string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, p, nil)

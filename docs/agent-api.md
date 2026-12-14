@@ -52,8 +52,9 @@ A failure sets `ok` to `false` and carries an `error` with a stable `code`, a `m
 | 409 | `conflict`, `recording_in_progress`, `recording_unavailable`, `job_running` | The recording or job is in a state that does not allow the call. `recording_unavailable` is a recording being replaced or waiting for upload recovery; the same call succeeds once that is done |
 | 413 | `body_too_large` | Arguments over 1 MiB |
 | 429 | `rate_limited` | The caller used up its calls for the minute. `Retry-After` and `error.retryAfterSeconds` say when to try again |
+| 429 | `too_many_streams` | The caller, or the server, has as many event streams open as it allows |
 | 422 | `unreadable_recording` | The recording's stored data cannot be read |
-| 500 | `internal_error`, `save_failed` | The cause is logged on the server, not returned. `save_failed` is a live recording that could not be saved |
+| 500 | `internal_error`, `save_failed`, `drop_failed` | The cause is logged on the server, not returned. `save_failed` is a live recording that could not be saved; `drop_failed` is one that recorded nothing and could not be removed. Either is marked failed |
 | 503 | `unavailable` | The feature the tool needs is not running |
 
 ## Arguments
@@ -82,7 +83,7 @@ Outside `public` mode, recording files are served with `Cache-Control: private, 
 | `api.adminKeys` | `OCAP_API_ADMINKEYS` | Keys that act as admin (comma-separated in the env var) | `[]` |
 | `api.viewerKeys` | `OCAP_API_VIEWERKEYS` | Keys that act as viewer (comma-separated in the env var) | `[]` |
 
-Startup fails when a key is shorter than 16 characters, contains whitespace, equals `secret`, or is listed twice. Generate keys randomly, for example with `openssl rand -hex 32`. The `secret` remains the recording producers' credential for `POST /api/v1/operations/add` and the streaming endpoint, and no agent tool accepts it.
+Startup fails when a key is shorter than 16 characters, contains whitespace, equals `secret`, or is listed twice. Generate keys randomly, for example with `openssl rand -hex 32`. The `secret` remains the recording producers' credential for `POST /api/v1/operations/add` and the streaming endpoint, and no agent tool accepts it. Login tokens are signed with `auth.sessionSecret`, or, when that is empty, with a key the server generates and keeps in its database, so the producer secret cannot sign an admin session.
 
 ### Managed keys
 
@@ -135,11 +136,11 @@ Admin tools:
 | `set_storage_format` | `convert --set-format` | Record a recording's storage format |
 | `reindex_recording` | | Rebuild one recording's stats and player index |
 | `edit_recording` | | Change mission name, tag or date |
-| `delete_recordings` | | Delete recordings and their files. `dryRun` defaults to `true` |
+| `delete_recordings` | | Delete recordings and their files. `dryRun` defaults to `true`; the dry run's suggested confirmation names the previewed recordings by id, so a recording uploaded under the same name meanwhile is not deleted |
 | `precompress` | `precompress` | Write missing compressed sidecars |
 | `maptool_status` | `maptool tools` | Map toolchain, installed maps and import jobs |
 | `list_jobs` | | Background jobs started by admin tools |
-| `check_archive` | | Listed recordings without files, files no recording lists, failed conversions, and stale stats or player indexes |
+| `check_archive` | | Listed recordings without files, recordings with only partial files (chunks without a manifest, which cleanup never deletes), files no recording lists, failed conversions, and stale stats or player indexes |
 | `cleanup_archive` | | Fix what `check_archive` finds, by action. `dryRun` defaults to `true` |
 | `list_live_sessions` | | Recordings being streamed now, and recordings marked streaming that no session feeds |
 | `finalize_live_session` | | Save a stuck live recording as partial now |
@@ -156,7 +157,7 @@ Admin tools:
 
 `positions_at` leaves out a unit or vehicle that has no recorded position at that moment.
 
-`analyze_recording`, `player_timeline`, `recording_events`, `positions_at` and `mission_history` read the same copy of a recording the player index is built from. They run at most two whole-recording reads at once and cache recent results until the recording changes. For a protobuf recording, `positions_at` reads only the chunk that holds the requested moment.
+`analyze_recording`, `player_timeline`, `recording_events`, `positions_at` and `mission_history` read the same copy of a recording the player index is built from. They run at most two whole-recording reads at once and cache recent results until the recording changes. A cached result is not served while a failed upload of the recording waits to be rolled back, and is read again once the files it chose between change. For a protobuf recording, `positions_at` reads only the chunk that holds the requested moment, and for a native one the chunks before it. `analyze_recording` and `player_timeline` credit kills and judge friendly fire as the statistics do: by who controlled the unit and the sides at the event. When those samples cannot be read, `attribution` is `estimate` and the figures come from the units' spawn definitions. Server FPS comes from the recording's `serverFps` events, or when it has none, from a native recording's telemetry, as replay shows it.
 
 `cleanup_archive` takes `actions` from `deleteMissingRows`, `removeOrphanFiles`, `retryFailed` and `reindexStale`. `deleteMissingRows` skips recordings that are being streamed, and `removeOrphanFiles` skips hidden files and the upload staging directory. Both check each recording or file again, while it is reserved against uploads, before removing it, and leave one that is waiting for upload recovery.
 
@@ -197,7 +198,7 @@ The server checks the recording list every `api.eventInterval` and reports chang
 
 Each event has an `id` that increases, also across restarts, its `type`, its time `at`, and the recording as it was then: `id`, `filename`, `missionName`, `worldName`, `tag`, `date`, `status` and `links`. The links are absolute when `api.publicURL` is set.
 
-`GET /api/v1/agent/events` streams events as server-sent events with the viewer role. A client that reconnects with `Last-Event-ID`, or `?since=<id>`, first receives the events it missed, from the last 200 kept in memory. When some can no longer be replayed, because they were dropped or the server restarted, the stream sends an `event: gap` first: read the recording list again, for example with `search_recordings`. A stream that falls behind is told the same way. The stream closes once its credential is revoked or expires.
+`GET /api/v1/agent/events` streams events as server-sent events with the viewer role. A client that reconnects with `Last-Event-ID`, or `?since=<id>`, first receives the events it missed, from the last 200 kept in memory. When some can no longer be replayed, because they were dropped or the server restarted, the stream sends an `event: gap` first: read the recording list again, for example with `search_recordings`. A stream that falls behind is told the same way. The stream closes once its credential is revoked or expires, or when a write to it fails or takes longer than 10 seconds. A caller may hold 4 streams at once and the server 256; past that the request is refused with `too_many_streams`.
 
 `recent_events` returns the same events to a client that polls. Pass the answer's `lastId` as the next `sinceId`. `gap: true` means events were missed.
 
@@ -231,7 +232,7 @@ OCAP_API_KEY=ocap_... ocap-webserver mcp --url https://ocap.example.com/aar
 | `--key` | `$OCAP_API_KEY` | API key. Prefer the variable, which other users on the computer cannot see |
 | `--timeout` | `5m` | Timeout of one request to the server |
 
-The adapter is built on the official Go SDK and negotiates MCP versions from `2024-11-05` to `2026-07-28`. At start it reads `/api/v1/agent` and `/api/v1/agent/tools?format=mcp`, so the client sees only the tools the key may call, and it fails when there are none. It serves tools only. A tool result has the envelope as `structuredContent`, the summary or error with its hint as the first text block, and the envelope as JSON in a second text block for clients that ignore structured content. A failed call sets `isError`. It writes MCP messages only to stdout and logs to stderr.
+The adapter is built on the official Go SDK and negotiates MCP versions from `2024-11-05` to `2026-07-28`. At start it reads `/api/v1/agent` and `/api/v1/agent/tools?format=mcp`, so the client sees only the tools the key may call, and it fails when there are none. It serves tools only. A tool result has the envelope as `structuredContent`, the summary or error with its hint as the first text block, and the envelope as JSON in a second text block for clients that ignore structured content. A failed call sets `isError`. It writes MCP messages only to stdout and logs to stderr. It sends the key only to the scheme, host and port of `--url`: a redirect anywhere else ends the request.
 
 A client configuration, such as an assistant's `mcpServers` entry:
 

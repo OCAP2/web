@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -112,6 +113,7 @@ type Handler struct {
 	agentJobs       *agentJobs                      // background jobs the admin tools started
 	analyses        *analysisCache                  // recent recording analyses
 	manifests       *recentCache[*storage.Manifest] // recent recording manifests
+	resolutions     *recentCache[*EventResolution]  // recent event resolutions
 	apiKeys         *apiKeyStore                    // managed API keys, nil without a database
 	auditWrites     atomic.Int64                    // audit rows written, to prune every so often
 	rejectedAudits  *rate.Limiter                   // audit rows refused calls may still write
@@ -206,6 +208,26 @@ func NewHandler(
 	newHandler(s, repoOperation, repoMarker, repoAmmo, setting, opts...)
 }
 
+// sessionSigningKey is the key login tokens are signed with: the configured
+// session secret, else the key the database keeps. It is never the producer
+// secret. Without a database, or when it cannot be read, a key for this
+// process alone is used: sessions then end at a restart.
+func sessionSigningKey(repo *RepoOperation, configured string) []byte {
+	if configured != "" {
+		return []byte(configured)
+	}
+	if repo != nil {
+		key, err := repo.SessionKey(context.Background())
+		if err == nil {
+			return key
+		}
+		slog.Warn("login tokens are signed with a key for this process only", "error", err)
+	}
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	return key
+}
+
 // newHandler registers the routes and returns the handler serving them.
 func newHandler(
 	s *fuego.Server,
@@ -234,7 +256,7 @@ func newHandler(
 	}
 
 	hdlr.rejectedAudits = newRejectedAuditBudget()
-	hdlr.jwt = NewJWTManager(setting.Secret, setting.Auth.SessionTTL)
+	hdlr.jwt = NewJWTManagerKey(sessionSigningKey(repoOperation, setting.Auth.SessionSecret), setting.Auth.SessionTTL)
 	hdlr.openIDCache = openid.NewSimpleDiscoveryCache()
 	hdlr.openIDNonceStore = openid.NewSimpleNonceStore()
 	hdlr.openIDVerifier = defaultOpenIDVerifier{}
@@ -685,7 +707,8 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 		// dash for the player count. Async so a large recording does not hold the
 		// upload response open; the row is already usable without it.
 		go func(op Operation) {
-			if err := h.statsComputer.ComputeStatsFor(context.Background(), op); err != nil {
+			// A recording replaced meanwhile is indexed by its replacement.
+			if err := h.statsComputer.ComputeStatsFor(context.Background(), op); err != nil && !errors.Is(err, ErrRecordingUnavailable) {
 				slog.Warn("failed to compute stats after upload", "operation_id", op.ID, "error", err)
 			}
 		}(op)

@@ -45,6 +45,9 @@ export function ApiKeysPanel(props: AdminPanelProps): JSX.Element {
   const [days, setDays] = createSignal(0);
   const [tools, setTools] = createSignal<string[]>([]);
   const [toolsOpen, setToolsOpen] = createSignal(false);
+  // A role change removed every tool picked: an empty list allows the whole
+  // role, so Create waits until the admin picks tools or allows that.
+  const [scopeEmptied, setScopeEmptied] = createSignal(false);
   const [showInactive, setShowInactive] = createSignal(false);
   const [revoking, setRevoking] = createSignal<ApiKeyRecord | null>(null);
   const [copyFailed, setCopyFailed] = createSignal(false);
@@ -67,15 +70,23 @@ export function ApiKeysPanel(props: AdminPanelProps): JSX.Element {
   function chooseRole(next: string): void {
     setRole(next);
     const allowed = new Set(offeredTools().map((tool) => tool.name));
-    setTools((prev) => prev.filter((tool) => allowed.has(tool)));
+    const prev = tools();
+    const kept = prev.filter((tool) => allowed.has(tool));
+    setTools(kept);
+    if (prev.length > 0 && kept.length === 0) {
+      setScopeEmptied(true);
+      setToolsOpen(true);
+    }
   }
 
   function toggleTool(tool: string): void {
+    setScopeEmptied(false);
     setTools((prev) => (prev.includes(tool) ? prev.filter((n) => n !== tool) : [...prev, tool]));
   }
 
   // One secret is held at a time: another key would replace it unread.
-  const canCreate = (): boolean => name().trim() !== "" && !creatingKey() && newKeySecret() === null;
+  const canCreate = (): boolean =>
+    name().trim() !== "" && !creatingKey() && newKeySecret() === null && !scopeEmptied();
 
   async function create(): Promise<void> {
     if (!canCreate()) return;
@@ -90,6 +101,7 @@ export function ApiKeysPanel(props: AdminPanelProps): JSX.Element {
       );
       setName("");
       setTools([]);
+      setScopeEmptied(false);
       props.notify("success", t("admin_keys_toast_created", { name: created.key.name }));
     } catch (err) {
       props.notify("error", props.describeError(err));
@@ -209,6 +221,15 @@ export function ApiKeysPanel(props: AdminPanelProps): JSX.Element {
               </div>
             </div>
           </Show>
+        </Show>
+
+        <Show when={scopeEmptied()}>
+          <div class={panel.note} role="alert">
+            <span>{t("admin_keys_scope_emptied")}</span>{" "}
+            <button class={styles.bulkCancel} onClick={() => setScopeEmptied(false)} type="button">
+              {t("admin_keys_allow_all")}
+            </button>
+          </div>
         </Show>
 
         <Show when={newKeySecret()}>

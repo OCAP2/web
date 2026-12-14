@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/subtle"
 	"fmt"
 	"net/http"
@@ -56,15 +57,39 @@ func (h *Handler) requestPrincipal(r *http.Request) principal {
 	return h.loginPrincipal(r)
 }
 
-// requestRole returns the role a request acts with on the REST routes.
+// restPrincipal returns who a request acts as on the REST routes.
 // requireViewer and requireAdmin decide with it, so the agent API grants
 // exactly what those routes grant to the same credential. A key scoped to
 // some tools counts as no key there.
-func (h *Handler) requestRole(r *http.Request) string {
+func (h *Handler) restPrincipal(r *http.Request) principal {
 	if p, ok := h.apiKeyPrincipal(r); ok && !p.scoped() {
-		return p.role
+		return p
 	}
-	return h.loginPrincipal(r).role
+	return h.loginPrincipal(r)
+}
+
+// requestRole returns the role a request acts with on the REST routes.
+func (h *Handler) requestRole(r *http.Request) string {
+	return h.restPrincipal(r).role
+}
+
+// authorizedPrincipalKey holds, in a request's context, the principal its
+// route guard authorized.
+type authorizedPrincipalKey struct{}
+
+// withAuthorizedPrincipal records the principal a guard authorized r as.
+func withAuthorizedPrincipal(r *http.Request, p principal) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), authorizedPrincipalKey{}, p))
+}
+
+// authorizedPrincipal is the principal the route guard authorized r as. The
+// audit log and key issuance name it, not a fresh lookup: by the time a
+// handler has run, the key may be revoked, as a key revoking itself is.
+func (h *Handler) authorizedPrincipal(r *http.Request) principal {
+	if p, ok := r.Context().Value(authorizedPrincipalKey{}).(principal); ok {
+		return p
+	}
+	return h.restPrincipal(r)
 }
 
 // loginPrincipal is the principal of a request's login token, or the

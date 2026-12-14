@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -74,6 +75,9 @@ type JobManager struct {
 	cancel      context.CancelFunc
 	onProgress  func(Progress)
 	hub         *eventHub
+	// ids numbers the jobs, so two submitted in one millisecond, as two
+	// imports of the same world can be, have ids and staging of their own.
+	ids atomic.Uint64
 }
 
 // NewJobManager creates a job manager.
@@ -131,9 +135,15 @@ func (jm *JobManager) Stop() {
 	}
 }
 
+// NewID returns a job id that no other job of this manager has: prefix, the
+// time and a sequence number.
+func (jm *JobManager) NewID(prefix string) string {
+	return fmt.Sprintf("%s-%d-%d", prefix, time.Now().UnixMilli(), jm.ids.Add(1))
+}
+
 // Submit adds a new import job to the queue. Returns a snapshot of the job.
 func (jm *JobManager) Submit(inputPath, worldName string) (JobInfo, error) {
-	id := fmt.Sprintf("%s-%d", worldName, time.Now().UnixMilli())
+	id := jm.NewID(worldName)
 	outputDir := filepath.Join(jm.mapsDir, worldName)
 	tempDir := filepath.Join(os.TempDir(), "ocap-maptool", id)
 
@@ -158,7 +168,7 @@ func (jm *JobManager) Submit(inputPath, worldName string) (JobInfo, error) {
 
 // SubmitWithCleanup is like Submit but sets CleanupDir for safe post-job cleanup.
 func (jm *JobManager) SubmitWithCleanup(inputPath, worldName, cleanupDir string) (JobInfo, error) {
-	id := fmt.Sprintf("%s-%d", worldName, time.Now().UnixMilli())
+	id := jm.NewID(worldName)
 	outputDir := filepath.Join(jm.mapsDir, worldName)
 	tempDir := filepath.Join(os.TempDir(), "ocap-maptool", id)
 

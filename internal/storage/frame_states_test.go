@@ -105,7 +105,7 @@ func TestReadProtobufFrameStatesV2(t *testing.T) {
 				{Id: 5, Position: pos(500), Lifestate: 1, Side: "WEST"},
 				{Id: 6, Lifestate: 1, Side: "CIV"},
 			},
-			Vehicles: []*pbv2.VehicleState{{Id: 9, Position: pos(900), Alive: true, Side: "WEST", CrewIds: []uint32{1}}, {Id: 10, Alive: true}, {Id: 11, Alive: true}},
+			Vehicles: []*pbv2.VehicleState{{Id: 9, Position: pos(900), Alive: true, Side: "WEST", CrewIds: []uint32{1}}, {Id: 10, Alive: true}, {Id: 11, Alive: true}, {Id: 12, Alive: true}},
 		},
 		{FrameNum: 5, Soldiers: []*pbv2.SoldierState{{Id: 1, Position: pos(150), Lifestate: 2, Name: "Alice", IsPlayer: true, Side: "WEST"}}},
 	}})
@@ -116,6 +116,7 @@ func TestReadProtobufFrameStatesV2(t *testing.T) {
 	writeChunk(t, dir, 2, &pbv2.Chunk{StartFrame: 20})
 	m := &Manifest{Version: 2, ChunkSize: 10, ChunkCount: 3, Entities: []EntityDef{
 		{ID: 1, EndFrame: 30}, {ID: 2, EndFrame: 30}, {ID: 5, EndFrame: 8}, {ID: 6, EndFrame: 30}, {ID: 9, EndFrame: 30}, {ID: 11, EndFrame: 8},
+		{ID: 12, Type: "vehicle", EndFrame: 0}, // deleted at frame 0
 	}}
 
 	states, err := ReadProtobufFrameStates(t.Context(), data, "native", m, 11)
@@ -132,8 +133,27 @@ func TestReadProtobufFrameStatesV2(t *testing.T) {
 
 	states, err = ReadProtobufFrameStates(t.Context(), data, "native", m, 3)
 	require.NoError(t, err)
-	assert.Len(t, states, 7, "the second chunk is not read")
+	assert.Len(t, states, 7, "the second chunk is not read, and vehicle 12 ended at frame 0")
 	assert.Equal(t, "Medic", states[0].Role)
+	states, err = ReadProtobufFrameStates(t.Context(), data, "native", m, 0)
+	require.NoError(t, err)
+	assert.Equal(t, uint32(12), states[len(states)-1].EntityID, "at frame 0 vehicle 12 is still there")
+
+	// A later chunk that cannot be read does not keep an earlier frame from
+	// being read, as playback draws it without that chunk too.
+	later := filepath.Join(dir, "chunks", "0002.pb")
+	require.NoError(t, os.Rename(later, later+".gone"))
+	states, err = ReadProtobufFrameStates(t.Context(), data, "native", m, 11)
+	require.NoError(t, err)
+	assert.Len(t, states, 4)
+	require.NoError(t, os.Rename(later+".gone", later))
+
+	// Without a chunk size, chunks are read until one starts after frame.
+	m.ChunkSize = 0
+	states, err = ReadProtobufFrameStates(t.Context(), data, "native", m, 3)
+	require.NoError(t, err)
+	assert.Len(t, states, 7)
+	m.ChunkSize = 10
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()

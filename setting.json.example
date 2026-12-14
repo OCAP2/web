@@ -46,6 +46,7 @@
 	"auth": {
 		"mode": "public",
 		"sessionTTL": "24h",
+		"sessionSecret": "",
 		"adminSteamIds": [],
 		"steamApiKey": "",
 		"password": ""

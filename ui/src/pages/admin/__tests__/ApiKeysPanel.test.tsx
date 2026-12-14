@@ -185,6 +185,45 @@ describe("ApiKeysPanel", () => {
     expect(screen.queryByText("ocap_synthetic_secret")).toBeNull();
   });
 
+  it("asks before a role change turns a scoped key into an unrestricted one", async () => {
+    mockGetApiKeys.mockResolvedValue(listFixture());
+    mockCreateApiKey.mockResolvedValue({ key: key({ name: "admin-bot" }), secret: "ocap_scoped_secret" });
+    const { screen } = renderPanel();
+    await screen.findByText("stats-bot");
+
+    fireEvent.input(nameInput(screen), { target: { value: "admin-bot" } });
+    const [roleSelect] = screen.getAllByRole("combobox") as HTMLSelectElement[];
+    fireEvent.change(roleSelect, { target: { value: "admin" } });
+    fireEvent.click(screen.getByText("Limit to tools"));
+    fireEvent.click(screen.getByLabelText("delete_recordings"));
+
+    // Viewer drops the only tool picked: the empty list would allow the
+    // whole viewer role, so Create waits for an explicit choice.
+    fireEvent.change(roleSelect, { target: { value: "viewer" } });
+    expect(screen.getByText(/removed every tool you picked/)).toBeTruthy();
+    const create = screen.getByText("CREATE KEY").closest("button")!;
+    expect(create.disabled).toBe(true);
+    fireEvent.keyDown(nameInput(screen), { key: "Enter" });
+    expect(mockCreateApiKey).not.toHaveBeenCalled();
+
+    // Picking a tool answers it.
+    fireEvent.click(screen.getByLabelText("search_recordings"));
+    expect(screen.queryByText(/removed every tool you picked/)).toBeNull();
+    expect(create.disabled).toBe(false);
+
+    // So does allowing the whole role, which sends no tools.
+    fireEvent.change(roleSelect, { target: { value: "admin" } });
+    fireEvent.click(screen.getByLabelText("search_recordings"));
+    fireEvent.click(screen.getByLabelText("delete_recordings"));
+    fireEvent.change(roleSelect, { target: { value: "viewer" } });
+    expect(create.disabled).toBe(true);
+    fireEvent.click(screen.getByText("ALLOW EVERY TOOL OF THE ROLE"));
+    expect(create.disabled).toBe(false);
+    fireEvent.click(create);
+    await screen.findByText("ocap_scoped_secret");
+    expect(mockCreateApiKey.mock.calls[0][0]).toEqual({ name: "admin-bot", role: "viewer", tools: [], expiresAt: "" });
+  });
+
   it.each([
     ["there is no clipboard API", undefined],
     ["the clipboard refuses", { writeText: vi.fn().mockRejectedValue(new Error("denied")) }],

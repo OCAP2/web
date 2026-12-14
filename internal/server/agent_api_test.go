@@ -24,6 +24,9 @@ const (
 	testAdminKey  = "synthetic-admin-key-0001"
 	testViewerKey = "synthetic-viewer-key-001"
 	testSecret    = "synthetic-test-secret"
+	// testSessionSecret signs the harness's login tokens; testSecret is the
+	// producer secret and signs none.
+	testSessionSecret = "synthetic-session-secret"
 )
 
 // wait blocks until every job started so far has finished.
@@ -51,6 +54,9 @@ type fakeRecordingWorker struct {
 	frames      map[uint32][]storage.FrameState
 	framesErr   error
 	frameCalls  []uint32
+
+	resolution    *EventResolution
+	resolutionErr error
 }
 
 func (f *fakeRecordingWorker) RecordingManifest(ctx context.Context, op Operation) (*storage.Manifest, error) {
@@ -65,6 +71,15 @@ func (f *fakeRecordingWorker) FrameStates(ctx context.Context, op Operation, fra
 	defer f.mu.Unlock()
 	f.frameCalls = append(f.frameCalls, frame)
 	return f.frames[frame], f.framesErr
+}
+
+func (f *fakeRecordingWorker) EventResolution(ctx context.Context, op Operation) (*EventResolution, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.resolution == nil {
+		return &EventResolution{}, f.resolutionErr
+	}
+	return f.resolution, f.resolutionErr
 }
 
 func (f *fakeRecordingWorker) AnalyzeRecording(ctx context.Context, op Operation) (*RecordingAnalysis, error) {
@@ -138,7 +153,7 @@ func newAgentHarness(t *testing.T, mode string, opts ...HandlerOption) *agentHar
 
 	setting := Setting{
 		PrefixURL: "/ocap", Secret: testSecret, Data: data, Maps: maps,
-		Auth: Auth{Mode: mode, SessionTTL: time.Hour, Password: "synthetic-password"},
+		Auth: Auth{Mode: mode, SessionTTL: time.Hour, Password: "synthetic-password", SessionSecret: testSessionSecret},
 		API:  APIConfig{Enabled: true, AdminKeys: []string{testAdminKey}, ViewerKeys: []string{testViewerKey}},
 	}
 	worker := &fakeRecordingWorker{}
@@ -399,9 +414,43 @@ func TestAgentRoutingErrors(t *testing.T) {
 	assert.Equal(t, "whoami takes no parameters", env.Error.Hint)
 }
 
+// The producer secret uploads and streams recordings and nothing else: a
+// login token it signs, or the secret itself as a key, authorizes no admin
+// route, so it can neither issue a managed key nor call an admin tool.
+func TestProducerSecretAuthorizesNoAdminOperation(t *testing.T) {
+	a := newAgentHarness(t, "password")
+	forged, err := NewJWTManager(testSecret, time.Hour).Create("producer", WithRole(roleAdmin))
+	require.NoError(t, err)
+	for _, credential := range []string{forged, testSecret} {
+		rec := a.serve(http.MethodPost, "/ocap/api/v1/admin/api-keys", credential, `{"name":"durable","role":"admin"}`)
+		assert.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
+		status, env := a.call("server_status", credential, nil)
+		assert.Equal(t, http.StatusUnauthorized, status, env.Error)
+	}
+	keys, err := a.h.apiKeys.list(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, keys, "no key was issued")
+
+	// Without a configured session secret the server signs with a key it
+	// generates and keeps: sessions survive a restart, and it is not the
+	// producer secret.
+	key, err := a.repo.SessionKey(t.Context())
+	require.NoError(t, err)
+	assert.Len(t, key, 32)
+	again, err := a.repo.SessionKey(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, key, again)
+	assert.Equal(t, key, sessionSigningKey(a.repo, ""))
+	assert.Equal(t, []byte("configured"), sessionSigningKey(a.repo, "configured"))
+	assert.Len(t, sessionSigningKey(nil, ""), 32, "without a database, a key for this process")
+	broken := newTestRepo(t)
+	breakQueries(t, broken, `DROP TABLE server_secrets`)
+	assert.Len(t, sessionSigningKey(broken, ""), 32, "an unreadable key falls back to one for this process")
+}
+
 func TestAgentToolsCheckTheRole(t *testing.T) {
 	a := newAgentHarness(t, "password")
-	jwt := NewJWTManager(testSecret, time.Hour)
+	jwt := NewJWTManager(testSessionSecret, time.Hour)
 	viewerToken, err := jwt.Create("synthetic-viewer", WithRole(roleViewer))
 	require.NoError(t, err)
 	adminToken, err := jwt.Create("synthetic-admin", WithRole(roleAdmin))

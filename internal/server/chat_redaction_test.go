@@ -368,12 +368,12 @@ func newRedactionServerAt(t *testing.T, dir string) *redactionServer {
 	require.NoError(t, err)
 	setting := Setting{
 		PrefixURL: "/ocap", Secret: redactionSecret, Data: dataDir,
-		Auth: Auth{Mode: "password", SessionTTL: time.Hour},
+		Auth: Auth{Mode: "password", SessionTTL: time.Hour, SessionSecret: testSessionSecret},
 	}
 	redactor := NewChatRedactor(repo, dataDir)
 	srv := fuego.NewServer(fuego.WithoutStartupMessages(), fuego.WithoutAutoGroupTags(), fuego.WithSecurity(OpenAPISecuritySchemes))
 	NewHandler(srv, repo, repoMarker, repoAmmo, setting, WithChatRedactor(redactor))
-	viewer, err := NewJWTManager(setting.Secret, setting.Auth.SessionTTL).Create("synthetic-viewer", WithRole("viewer"))
+	viewer, err := NewJWTManager(setting.Auth.SessionSecret, setting.Auth.SessionTTL).Create("synthetic-viewer", WithRole("viewer"))
 	require.NoError(t, err)
 	return &redactionServer{dataDir: dataDir, repo: repo, redactor: redactor, srv: srv, viewer: viewer}
 }
@@ -1227,7 +1227,7 @@ func TestRecordingFilesChangeOnlyUnderTheCheckLock(t *testing.T) {
 	t.Run("deleting a recording", func(t *testing.T) {
 		op, err := s.repo.GetByFilename(t.Context(), "pinned")
 		require.NoError(t, err)
-		admin, err := NewJWTManager(redactionSecret, time.Hour).Create("synthetic-admin", WithRole("admin"))
+		admin, err := NewJWTManager(testSessionSecret, time.Hour).Create("synthetic-admin", WithRole("admin"))
 		require.NoError(t, err)
 		locked := removal(t, "pinned")
 		req := httptest.NewRequest(http.MethodDelete, "/ocap/api/v1/operations/"+strconv.FormatInt(op.ID, 10), nil)
@@ -1537,7 +1537,7 @@ func TestDeleteRejectsRecordingWithPendingUploadRecovery(t *testing.T) {
 	sess.SetMission(&core.Mission{MissionName: "Earlier", CaptureDelay: 1}, &core.World{WorldName: "altis"})
 	require.ErrorContains(t, h.finalizeSession(sess, "", filepath.Join(s.dataDir, filename), id), "upload recovery is pending")
 
-	admin, err := NewJWTManager(redactionSecret, time.Hour).Create("synthetic-admin", WithRole("admin"))
+	admin, err := NewJWTManager(testSessionSecret, time.Hour).Create("synthetic-admin", WithRole("admin"))
 	require.NoError(t, err)
 	req := httptest.NewRequest(http.MethodDelete, "/ocap/api/v1/operations/"+strconv.FormatInt(id, 10), nil)
 	req.Header.Set("Authorization", "Bearer "+admin)
@@ -1577,7 +1577,7 @@ func TestDeleteKeepsRecordingWhenUploadJournalCannotBeRead(t *testing.T) {
 	sess := ingestion.NewSession()
 	sess.SetMission(&core.Mission{MissionName: "Earlier", CaptureDelay: 1}, &core.World{WorldName: "altis"})
 	require.ErrorContains(t, h.finalizeSession(sess, "", filepath.Join(s.dataDir, filename), id), "no such table: upload_swaps")
-	admin, err := NewJWTManager(redactionSecret, time.Hour).Create("synthetic-admin", WithRole("admin"))
+	admin, err := NewJWTManager(testSessionSecret, time.Hour).Create("synthetic-admin", WithRole("admin"))
 	require.NoError(t, err)
 	retryReq := httptest.NewRequest(http.MethodPost, "/ocap/api/v1/operations/"+strconv.FormatInt(id, 10)+"/retry", nil)
 	retryReq.Header.Set("Authorization", "Bearer "+admin)
@@ -1592,7 +1592,7 @@ func TestDeleteKeepsRecordingWhenUploadJournalCannotBeRead(t *testing.T) {
 }
 
 func TestRetryConversionRespectsUploadRollbackForNativeOnlyRecording(t *testing.T) {
-	admin, err := NewJWTManager(redactionSecret, time.Hour).Create("synthetic-admin", WithRole("admin"))
+	admin, err := NewJWTManager(testSessionSecret, time.Hour).Create("synthetic-admin", WithRole("admin"))
 	require.NoError(t, err)
 
 	postRetry := func(s *redactionServer, id int64) *httptest.ResponseRecorder {
