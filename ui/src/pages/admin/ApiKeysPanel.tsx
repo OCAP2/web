@@ -1,6 +1,7 @@
 import type { JSX } from "solid-js";
 import { createMemo, createResource, createSignal, For, Show } from "solid-js";
 import { ApiClient, type ApiKeyRecord, type ApiKeyTool } from "../../data/apiClient";
+import { createdKeys, creatingKey, dismissKeySecret, issueKey, newKeySecret } from "../../data/newKeySecret";
 import { useI18n } from "../../hooks/useLocale";
 import { CopyIcon, LockIcon, PlusIcon, TrashIcon } from "../../components/Icons";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -45,11 +46,10 @@ export function ApiKeysPanel(props: AdminPanelProps): JSX.Element {
   const [tools, setTools] = createSignal<string[]>([]);
   const [toolsOpen, setToolsOpen] = createSignal(false);
   const [showInactive, setShowInactive] = createSignal(false);
-  const [secret, setSecret] = createSignal<string | null>(null);
   const [revoking, setRevoking] = createSignal<ApiKeyRecord | null>(null);
-  const [busy, setBusy] = createSignal(false);
+  const [copyFailed, setCopyFailed] = createSignal(false);
 
-  const [list, { refetch }] = createResource(async () => {
+  const [list, { refetch }] = createResource(createdKeys, async () => {
     try {
       return await api.getApiKeys();
     } catch (err) {
@@ -74,26 +74,25 @@ export function ApiKeysPanel(props: AdminPanelProps): JSX.Element {
     setTools((prev) => (prev.includes(tool) ? prev.filter((n) => n !== tool) : [...prev, tool]));
   }
 
+  // One secret is held at a time: another key would replace it unread.
+  const canCreate = (): boolean => name().trim() !== "" && !creatingKey() && newKeySecret() === null;
+
   async function create(): Promise<void> {
-    const keyName = name().trim();
-    if (!keyName || busy()) return;
-    setBusy(true);
+    if (!canCreate()) return;
     try {
-      const created = await api.createApiKey({
-        name: keyName,
-        role: role(),
-        tools: tools(),
-        expiresAt: expiresAt(days(), Date.now()),
-      });
-      setSecret(created.secret);
+      const created = await issueKey(() =>
+        api.createApiKey({
+          name: name().trim(),
+          role: role(),
+          tools: tools(),
+          expiresAt: expiresAt(days(), Date.now()),
+        }),
+      );
       setName("");
       setTools([]);
       props.notify("success", t("admin_keys_toast_created", { name: created.key.name }));
-      await refetch();
     } catch (err) {
       props.notify("error", props.describeError(err));
-    } finally {
-      setBusy(false);
     }
   }
 
@@ -108,9 +107,21 @@ export function ApiKeysPanel(props: AdminPanelProps): JSX.Element {
     }
   }
 
-  function copySecret(value: string): void {
-    navigator.clipboard?.writeText(value);
-    props.notify("success", t("admin_toast_copied"));
+  async function copySecret(value: string): Promise<void> {
+    try {
+      // Without a clipboard API, as over plain HTTP, this throws too.
+      await navigator.clipboard.writeText(value);
+      setCopyFailed(false);
+      props.notify("success", t("admin_toast_copied"));
+    } catch {
+      setCopyFailed(true);
+      props.notify("warn", t("admin_keys_copy_failed"));
+    }
+  }
+
+  function dismissSecret(): void {
+    setCopyFailed(false);
+    dismissKeySecret();
   }
 
   return (
@@ -162,7 +173,7 @@ export function ApiKeysPanel(props: AdminPanelProps): JSX.Element {
               </For>
             </select>
           </label>
-          <button class={styles.addBtn} onClick={() => void create()} disabled={!name().trim() || busy()} type="button">
+          <button class={styles.addBtn} onClick={() => void create()} disabled={!canCreate()} type="button">
             <PlusIcon size={14} />
             <span>{t("admin_keys_create")}</span>
           </button>
@@ -200,19 +211,29 @@ export function ApiKeysPanel(props: AdminPanelProps): JSX.Element {
           </Show>
         </Show>
 
-        <Show when={secret()}>
+        <Show when={newKeySecret()}>
           {(value) => (
             <div class={panel.secret} role="alert">
               <div class={panel.secretText}>
                 <div class={panel.secretTitle}>{t("admin_keys_secret_title")}</div>
                 <div class={panel.note}>{t("admin_keys_secret_body")}</div>
-                <code class={panel.secretValue}>{value()}</code>
+                <Show when={copyFailed()} fallback={<code class={panel.secretValue}>{value()}</code>}>
+                  <div class={panel.note}>{t("admin_keys_copy_failed")}</div>
+                  <input
+                    class={`${panel.input} ${panel.secretInput}`}
+                    value={value()}
+                    readOnly
+                    aria-label={t("admin_keys_secret_title")}
+                    ref={(el) => queueMicrotask(() => el.select())}
+                    onFocus={(e) => e.currentTarget.select()}
+                  />
+                </Show>
               </div>
               <div class={panel.secretActions}>
-                <button class={styles.bulkSubmit} onClick={() => copySecret(value())} type="button">
+                <button class={styles.bulkSubmit} onClick={() => void copySecret(value())} type="button">
                   <CopyIcon size={12} /> {t("admin_keys_copy")}
                 </button>
-                <button class={styles.bulkCancel} onClick={() => setSecret(null)} type="button">
+                <button class={styles.bulkCancel} onClick={dismissSecret} type="button">
                   {t("admin_keys_done")}
                 </button>
               </div>

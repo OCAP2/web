@@ -4,10 +4,14 @@ import (
 	"archive/zip"
 	"context"
 	"errors"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -210,6 +214,57 @@ func TestAgentMapTools(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, status)
 }
 
+// A cancelled queued import never runs: no map is published and its
+// extraction is removed.
+func TestAgentCancelQueuedMapJobNeverRuns(t *testing.T) {
+	extractRoot := t.TempDir()
+	mkdirTemp := mtMkdirTemp
+	mtMkdirTemp = func(_, pattern string) (string, error) { return os.MkdirTemp(extractRoot, pattern) }
+	defer func() { mtMkdirTemp = mkdirTemp }()
+
+	var mu sync.Mutex
+	var ran []string
+	var manager *maptool.JobManager
+	a := newAgentHarness(t, "public", func(h *Handler) {
+		manager = maptool.NewJobManager(h.setting.Maps, func() *maptool.Pipeline {
+			return maptool.NewPipeline([]maptool.Stage{{Name: "publish", Run: func(_ context.Context, job *maptool.Job) error {
+				mu.Lock()
+				defer mu.Unlock()
+				ran = append(ran, job.WorldName)
+				return nil
+			}}})
+		})
+		WithMapTool(manager, nil, h.setting.Maps)(h)
+	})
+	exports := t.TempDir()
+	imported := map[string]string{}
+	for _, world := range []string{"tanoa", "stratis"} {
+		path := filepath.Join(exports, world+".zip")
+		writeGradMehZip(t, path, world)
+		status, env := a.call("import_map", testAdminKey, map[string]any{"path": path})
+		require.Equal(t, http.StatusOK, status, env.Error)
+		imported[world] = data[maptool.JobInfo](t, env).ID
+	}
+	status, env := a.call("cancel_map_job", testAdminKey, map[string]any{"id": imported["tanoa"]})
+	require.Equal(t, http.StatusOK, status, env.Error)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go manager.Start(ctx)
+	require.Eventually(t, func() bool {
+		return manager.GetJob(imported["stratis"]).Status == maptool.StatusDone
+	}, 5*time.Second, time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{"stratis"}, ran)
+	assert.NoDirExists(t, filepath.Join(a.maps, "tanoa"))
+	assert.Equal(t, maptool.StatusCancelled, manager.GetJob(imported["tanoa"]).Status)
+	require.Eventually(t, func() bool {
+		entries, err := os.ReadDir(extractRoot)
+		return err == nil && len(entries) == 0
+	}, 5*time.Second, time.Millisecond, "both extractions are removed")
+}
+
 // archiveHarness is the seeded archive with unlisted files around it.
 func archiveHarness(t *testing.T, opts ...HandlerOption) (*agentHarness, archiveFixture) {
 	t.Helper()
@@ -399,4 +454,192 @@ func TestReindexJobFailures(t *testing.T) {
 	done = b.finishedJob(job.ID)
 	assert.Equal(t, jobFailed, done.Status)
 	assert.Equal(t, context.Canceled.Error(), done.Error)
+}
+
+// A stored key may itself end in .json or .gz. Its artifacts are named after
+// the whole key, so cleanup must not look for them under a shorter one.
+func TestAgentCleanupKeepsRecordingsWithSuffixedKeys(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	a.h.now = func() time.Time { return time.Now().Add(time.Hour) }
+	debrief := a.store(Operation{MissionName: "Debrief", Filename: "debrief.json", Date: "2026-01-01", ConversionStatus: ConversionStatusCompleted})
+	a.write("debrief.json.json.gz", "playable bytes")
+	a.writeNativeRecording("debrief.json")
+	packed := a.store(Operation{MissionName: "Packed", Filename: "packed.gz", Date: "2026-01-01", ConversionStatus: ConversionStatusCompleted})
+	a.write("packed.gz.json", "playable json")
+
+	// An older row may name its file exactly. Neither of them is removed.
+	named := a.store(Operation{MissionName: "Named", Filename: "named.json.gz", Date: "2026-01-01", ConversionStatus: ConversionStatusCompleted})
+	a.write("named.json.gz", "kept")
+	owned, err := a.h.artifactOwned(t.Context(), orphanFile{Name: "named.json.gz", Kind: "json.gz", key: "named", path: filepath.Join(a.data, "named.json.gz")})
+	require.NoError(t, err)
+	assert.True(t, owned)
+
+	report, err := a.h.checkArchive(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, report.MissingFiles)
+	assert.Empty(t, report.OrphanFiles)
+
+	status, env := a.call("cleanup_archive", testAdminKey, map[string]any{"actions": []string{"deleteMissingRows", "removeOrphanFiles"}, "dryRun": false})
+	require.Equal(t, http.StatusOK, status, env.Error)
+	assert.Equal(t, "Changed: deleteMissingRows 0, removeOrphanFiles 0.", env.Summary)
+	for _, op := range []Operation{debrief, packed, named} {
+		_, err := a.repo.GetByID(t.Context(), idOf(op))
+		require.NoError(t, err)
+	}
+	for name, content := range map[string]string{"debrief.json.json.gz": "playable bytes", "packed.gz.json": "playable json"} {
+		got, err := os.ReadFile(filepath.Join(a.data, name))
+		require.NoError(t, err)
+		assert.Equal(t, content, string(got))
+	}
+	assert.FileExists(t, filepath.Join(a.data, "debrief.json", "manifest.pb"))
+}
+
+// What the scan found is only a candidate: a recording published, or an upload
+// left to roll back, before the removal keeps its row and its bytes.
+func TestAgentCleanupRechecksUnderThePublicationReservation(t *testing.T) {
+	a, f := archiveHarness(t)
+	ctx := t.Context()
+	report, err := a.h.checkArchive(ctx)
+	require.NoError(t, err)
+	orphans := map[string]orphanFile{}
+	for _, o := range report.OrphanFiles {
+		orphans[o.Name] = o
+	}
+	cutoff := a.h.clock()
+
+	// An upload publishes the orphan's name while the removal waits.
+	release := a.repo.holdPublication("orphan")
+	removed := make(chan error, 1)
+	go func() { removed <- a.h.removeOrphan(ctx, orphans["orphan.json.gz"], cutoff, false) }()
+	published := a.store(Operation{MissionName: "Published", Filename: "orphan", Date: "2026-01-01", ConversionStatus: ConversionStatusCompleted})
+	a.write("orphan.json.gz", "published bytes")
+	release()
+	require.EqualError(t, <-removed, "belongs to a listed recording")
+	got, err := os.ReadFile(filepath.Join(a.data, "orphan.json.gz"))
+	require.NoError(t, err)
+	assert.Equal(t, "published bytes", string(got))
+	_, err = a.repo.GetByID(ctx, idOf(published))
+	require.NoError(t, err)
+
+	// The row without files gets them before it is deleted.
+	ghost := report.MissingFiles[0]
+	a.write(f.ghost.Filename+".json.gz", "late bytes")
+	require.EqualError(t, a.h.deleteMissingRow(ctx, ghost, false), "changed since the check")
+	assert.FileExists(t, filepath.Join(a.data, f.ghost.Filename+".json.gz"))
+
+	// A failed rollback's journal reserves both.
+	require.NoError(t, os.Remove(filepath.Join(a.data, f.ghost.Filename+".json.gz")))
+	for _, name := range []string{f.ghost.Filename, "stray"} {
+		_, err = a.repo.db.ExecContext(ctx, `INSERT INTO upload_swaps (filename, stage) VALUES (?, ?)`, name, "upload-"+name)
+		require.NoError(t, err)
+	}
+	require.EqualError(t, a.h.deleteMissingRow(ctx, ghost, false), "recording upload recovery is pending")
+	require.EqualError(t, a.h.removeOrphan(ctx, orphans["stray.json"], cutoff, false), "recording upload recovery is pending")
+	assert.FileExists(t, filepath.Join(a.data, "stray.json"))
+	_, err = a.repo.db.ExecContext(ctx, `DELETE FROM upload_swaps`)
+	require.NoError(t, err)
+
+	// An orphan that turned into something else, or is being written.
+	require.NoError(t, os.Remove(filepath.Join(a.data, "stray.json")))
+	require.ErrorIs(t, a.h.removeOrphan(ctx, orphans["stray.json"], cutoff, false), fs.ErrNotExist)
+	a.write("stray.json/kept", "a directory now")
+	require.EqualError(t, a.h.removeOrphan(ctx, orphans["stray.json"], cutoff, false), "changed since the check")
+	require.EqualError(t, a.h.removeOrphan(ctx, orphans["lost"], time.Now().Add(-time.Minute), false), "changed in the last 10 minutes")
+	require.NoError(t, a.h.removeOrphan(ctx, orphans["lost"], cutoff, true))
+	assert.DirExists(t, filepath.Join(a.data, "lost"))
+
+	// A row deleted since the scan is left alone, as are files written under
+	// its name afterwards.
+	require.NoError(t, a.repo.Delete(ctx, ghost.ID))
+	require.EqualError(t, a.h.deleteMissingRow(ctx, ghost, false), "already removed")
+}
+
+// On a disk that ignores case, another spelling of a stored name is its file.
+func TestArtifactOwnedFollowsTheDisk(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	a.store(Operation{MissionName: "Cased", Filename: "Cased", Date: "2026-01-01", ConversionStatus: ConversionStatusCompleted})
+	a.write("cased.json.gz", "synthetic")
+	orphan := orphanFile{Name: "cased.json.gz", Kind: "json.gz", key: "cased", path: filepath.Join(a.data, "cased.json.gz")}
+	owned, err := a.h.artifactOwned(t.Context(), orphan)
+	require.NoError(t, err)
+	_, statErr := os.Stat(filepath.Join(a.data, "Cased.json.gz"))
+	assert.Equal(t, statErr == nil, owned, "owned exactly when the disk reads it as the stored name")
+}
+
+func TestRecordingArtifactsMissing(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	assert.True(t, a.h.recordingArtifactsMissing(".."), "no name a recording can use")
+	assert.True(t, a.h.recordingArtifactsMissing("absent"))
+	a.write("chunksonly/chunks/0000.pb", "synthetic")
+	assert.True(t, a.h.recordingArtifactsMissing("chunksonly"))
+	a.write("packedmanifest/manifest.pb.zst", "synthetic")
+	assert.False(t, a.h.recordingArtifactsMissing("packedmanifest"))
+	// A name the disk refuses to look up is not proof of absence.
+	long := strings.Repeat("n", 300)
+	if _, err := os.Stat(filepath.Join(a.data, long)); !errors.Is(err, fs.ErrNotExist) {
+		assert.False(t, a.h.recordingArtifactsMissing(long))
+	}
+}
+
+func TestAgentCleanupRecheckFailures(t *testing.T) {
+	a, f := archiveHarness(t)
+	ctx := t.Context()
+	ghost := item(f.ghost)
+	stray := orphanFile{Name: "stray.json", Kind: "json", key: "stray", path: filepath.Join(a.data, "stray.json")}
+
+	b, bf := archiveHarness(t)
+	breakQueries(t, b.repo, `CREATE TEMP VIEW operations AS SELECT 1 AS x`)
+	require.Error(t, b.h.deleteMissingRow(ctx, item(bf.ghost), false), "the row cannot be read")
+	require.Error(t, b.h.removeOrphan(ctx, orphanFile{Kind: "json", key: "stray", path: filepath.Join(b.data, "stray.json")}, time.Now(), false), "ownership cannot be read")
+
+	breakQueries(t, a.repo, `CREATE TEMP VIEW upload_swaps AS SELECT 1 AS x`)
+	require.Error(t, a.h.deleteMissingRow(ctx, ghost, false))
+	require.Error(t, a.h.removeOrphan(ctx, stray, a.h.clock(), false))
+	assert.FileExists(t, stray.path)
+}
+
+// A save that fails is reported as such, to the caller and in the audit log:
+// the producer is gone and the recording is marked failed.
+func TestAgentFinalizeReportsAFailedSave(t *testing.T) {
+	rh := newResumeHarness(t, time.Minute)
+	rh.h.setting.API.AdminKeys = []string{testAdminKey}
+	c := rh.dial()
+	startResumable(t, c, "Broken", "m-broken", "p-1")
+	rh.waitSeq("m-broken", sendStates(t, c, 2, 1, 3))
+	ss := rh.h.streamRegistry().get("m-broken")
+	require.NotNil(t, ss)
+	op, err := rh.h.repoOperation.GetByID(t.Context(), strconv.FormatInt(ss.opID, 10))
+	require.NoError(t, err)
+	// A journalled upload of the same name keeps the save from publishing.
+	_, err = rh.h.repoOperation.db.ExecContext(t.Context(),
+		`INSERT INTO upload_swaps (filename, stage) VALUES (?, ?)`, op.Filename, "upload-synthetic")
+	require.NoError(t, err)
+
+	var finalize *agentTool
+	for _, tool := range rh.h.opsAgentTools() {
+		if tool.Name == "finalize_live_session" {
+			finalize = tool
+		}
+	}
+	require.NotNil(t, finalize)
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	req.Header.Set(apiKeyHeader, testAdminKey)
+	rec := httptest.NewRecorder()
+	rh.h.runAgentTool(rec, req, finalize, map[string]any{"missionId": "m-broken"})
+
+	require.Equal(t, http.StatusInternalServerError, rec.Code)
+	env := decodeEnvelope(t, rec)
+	assert.False(t, env.OK)
+	require.NotNil(t, env.Error)
+	assert.Equal(t, "save_failed", env.Error.Code)
+	failed, err := rh.h.repoOperation.GetByID(t.Context(), strconv.FormatInt(op.ID, 10))
+	require.NoError(t, err)
+	assert.Equal(t, ConversionStatusFailed, failed.ConversionStatus)
+	assert.Nil(t, rh.h.streamRegistry().get("m-broken"))
+	entries, total, err := rh.h.repoOperation.ListAudit(t.Context(), auditFilter{Limit: 10})
+	require.NoError(t, err)
+	require.Equal(t, 1, total)
+	assert.False(t, entries[0].OK)
+	assert.Equal(t, "save_failed", entries[0].ErrorCode)
+	assert.Equal(t, "finalize_live_session", entries[0].Action)
 }

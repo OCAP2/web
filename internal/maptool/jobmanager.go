@@ -224,7 +224,8 @@ func (jm *JobManager) ListJobs() []JobInfo {
 	return result
 }
 
-// CancelJob cancels a running job by ID.
+// CancelJob cancels a queued or running job. A queued job never runs, and
+// the staging directories of its upload are removed.
 func (jm *JobManager) CancelJob(id string) error {
 	jm.mu.RLock()
 	job := jm.jobs[id]
@@ -233,13 +234,24 @@ func (jm *JobManager) CancelJob(id string) error {
 		return fmt.Errorf("job %q not found", id)
 	}
 
-	job.mu.RLock()
+	// Deciding and marking under one lock: the job is either marked before
+	// processJob takes it, or already has its cancel function.
+	job.mu.Lock()
 	cancelFn := job.cancelFunc
 	status := job.Status
-	job.mu.RUnlock()
+	queued := status == StatusPending && cancelFn == nil
+	if queued {
+		job.Status = StatusCancelled
+	}
+	job.mu.Unlock()
 
 	if status != StatusRunning && status != StatusPending {
 		return fmt.Errorf("job %q is not running (status: %s)", id, status)
+	}
+	if queued {
+		job.removeStaging()
+		jm.broadcastStatus(job)
+		return nil
 	}
 	if cancelFn != nil {
 		cancelFn()
@@ -247,18 +259,39 @@ func (jm *JobManager) CancelJob(id string) error {
 	return nil
 }
 
+// removeStaging removes a job's temporary and upload extraction directories.
+func (j *Job) removeStaging() {
+	for _, dir := range []string{j.TempDir, j.CleanupDir} {
+		if dir == "" {
+			continue
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			log.Printf("WARNING: failed to remove job directory %s: %v", dir, err)
+		}
+	}
+}
+
 func (jm *JobManager) processJob(ctx context.Context, job *Job) {
 	// Create per-job context for cancellation
 	jobCtx, jobCancel := context.WithCancel(ctx)
+	defer jobCancel()
 	job.mu.Lock()
+	if job.Status == StatusCancelled { // cancelled while queued
+		job.mu.Unlock()
+		return
+	}
 	job.cancelFunc = jobCancel
 	job.mu.Unlock()
-	defer jobCancel()
 
 	if job.customRun != nil {
 		job.Start()
 		jm.broadcastStatus(job)
-		if err := job.customRun(jobCtx, job); err != nil {
+		// A cancel that arrived while the job was being taken still holds.
+		err := jobCtx.Err()
+		if err == nil {
+			err = job.customRun(jobCtx, job)
+		}
+		if err != nil {
 			if jobCtx.Err() != nil {
 				job.setStatus(StatusCancelled, "")
 				jm.broadcastStatus(job)

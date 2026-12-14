@@ -93,9 +93,8 @@ func (h *Handler) CreateAPIKey(c ContextNoBody) (*CreatedAPIKey, error) {
 		}
 		expires = &t
 	}
-	record, secret, err := h.createAPIKey(c.Context(), newAPIKeyRequest{
+	record, secret, err := h.createAPIKey(c.Context(), h.requestPrincipal(c.Request()), newAPIKeyRequest{
 		Name: req.Name, Role: req.Role, Tools: req.Tools, ExpiresAt: expires,
-		CreatedBy: h.requestPrincipal(c.Request()).subject,
 	})
 	if err != nil {
 		return nil, err
@@ -142,7 +141,18 @@ func (h *Handler) ListAuditLog(c ContextNoBody) (*AuditPage, error) {
 
 // createAPIKey validates and makes a key, for the admin page and the agent
 // API alike. Its errors are fuego errors with the status to answer with.
-func (h *Handler) createAPIKey(ctx context.Context, req newAPIKeyRequest) (apiKeyRecord, string, error) {
+//
+// A key never grants more than the credential that makes it: a key limited to
+// tools makes none, since a new key would reach tools and routes it cannot,
+// and a key that expires makes keys that expire no later.
+func (h *Handler) createAPIKey(ctx context.Context, issuer principal, req newAPIKeyRequest) (apiKeyRecord, string, error) {
+	if issuer.scoped() {
+		return apiKeyRecord{}, "", fuego.ForbiddenError{Detail: "a key limited to tools cannot create keys"}
+	}
+	if issuer.expiresAt != nil && (req.ExpiresAt == nil || req.ExpiresAt.After(*issuer.expiresAt)) {
+		req.ExpiresAt = issuer.expiresAt
+	}
+	req.CreatedBy = issuer.subject
 	if req.Role != roleViewer && req.Role != roleAdmin {
 		return apiKeyRecord{}, "", fuego.BadRequestError{Detail: fmt.Sprintf("role must be %s or %s", roleViewer, roleAdmin)}
 	}

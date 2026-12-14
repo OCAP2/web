@@ -2,11 +2,16 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
 	"github.com/OCAP2/web/internal/storage"
 )
+
+// ErrRecordingUnavailable reports a recording that cannot be read right now:
+// it is being replaced, or a failed upload of it is waiting to be rolled back.
+var ErrRecordingUnavailable = errors.New("the recording is being replaced or recovered")
 
 // RecordingWorker reads and maintains recordings for the agent API. The
 // conversion worker implements it; the handler cannot import that package.
@@ -14,8 +19,9 @@ type RecordingWorker interface {
 	// AnalyzeRecording reads a recording's manifest into a report of its
 	// roster, combat, connections, server FPS and Zeus activity.
 	AnalyzeRecording(ctx context.Context, op Operation) (*RecordingAnalysis, error)
-	// ConvertOne converts one recording, as `convert --input` does.
-	ConvertOne(ctx context.Context, id int64, filename string) error
+	// ConvertPending converts one recording that is waiting for conversion,
+	// and reports false when it no longer was.
+	ConvertPending(ctx context.Context, id int64, filename string) (bool, error)
 	// ComputeStatsFor rebuilds a recording's dashboard stats and player index.
 	ComputeStatsFor(ctx context.Context, op Operation) error
 	// RecordingManifest reads a recording's entities and events.
@@ -26,7 +32,25 @@ type RecordingWorker interface {
 
 // PrecompressFunc writes missing .zst and .gz sidecars under root, as
 // `precompress` does, and returns its tally.
-type PrecompressFunc func(ctx context.Context, root string, dryRun, force bool) (any, error)
+type PrecompressFunc func(ctx context.Context, root string, dryRun, force bool) (PrecompressResult, error)
+
+// PrecompressStats is the tally of a precompression run.
+type PrecompressStats struct {
+	Scanned   int   `json:"scanned"`
+	Written   int   `json:"written"`
+	Skipped   int   `json:"skipped"`
+	Failed    int   `json:"failed"`
+	RawBytes  int64 `json:"rawBytes"`
+	BestBytes int64 `json:"bestBytes"`
+}
+
+// PrecompressResult is the outcome of a precompression run.
+type PrecompressResult struct {
+	Root   string           `json:"root"`
+	DryRun bool             `json:"dryRun"`
+	Stats  PrecompressStats `json:"stats"`
+	Errors []string         `json:"errors,omitempty"`
+}
 
 // RecordingAnalysis summarizes one recording from its manifest: what the
 // playback shows across a whole mission, without its unit positions.

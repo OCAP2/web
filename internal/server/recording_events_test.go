@@ -18,32 +18,98 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// since is what the buffer holds after id.
+func (e *eventHub) since(id int64) []recordingEvent { return e.replay(id).Events }
+
 func TestEventHubKeepsRecentEvents(t *testing.T) {
 	fixed := time.Date(2026, 12, 1, 12, 0, 0, 0, time.FixedZone("CET", 3600))
 	hub := newEventHub(func() time.Time { return fixed })
-	assert.Equal(t, int64(0), hub.lastID())
+	start := fixed.UnixMilli() * eventIDsPerMilli
+	assert.Equal(t, start, hub.lastID())
 	assert.Equal(t, []recordingEvent{}, hub.since(0))
 
-	id, ch := hub.subscribe()
+	id, wake := hub.subscribe()
 	first := hub.publish(eventRecordingAdded, recordingEventTarget{ID: 1})
-	assert.Equal(t, int64(1), first.ID)
+	assert.Equal(t, start+1, first.ID)
 	assert.Equal(t, fixed.UTC(), first.At)
-	assert.Equal(t, first, <-ch)
+	<-wake
+	assert.Equal(t, []recordingEvent{first}, hub.since(start))
 
-	// A subscriber that does not read misses events instead of blocking.
+	// A subscriber that does not read is woken once and blocks nothing.
 	for range 40 {
 		hub.publish(eventRecordingSaved, recordingEventTarget{ID: 1})
 	}
+	assert.Len(t, wake, 1)
+	missed := hub.replay(first.ID)
+	assert.False(t, missed.Gap, "the buffer still holds everything after the cursor")
+	assert.Len(t, missed.Events, 40)
 	hub.unsubscribe(id)
-	assert.Len(t, ch, 32)
 
+	// Past the replay buffer the loss is reported.
 	for range eventReplaySize {
 		hub.publish(eventRecordingSaved, recordingEventTarget{ID: 2})
 	}
 	assert.Len(t, hub.since(0), eventReplaySize, "the replay buffer is bounded")
-	assert.Equal(t, int64(241), hub.lastID())
-	assert.Equal(t, []recordingEvent{}, hub.since(241))
-	assert.Len(t, hub.since(239), 2)
+	assert.False(t, hub.replay(0).Gap, "asking for what is kept is no gap")
+	assert.Equal(t, start+241, hub.lastID())
+	missed = hub.replay(first.ID)
+	assert.True(t, missed.Gap)
+	assert.Equal(t, start+41, missed.From)
+	assert.Len(t, missed.Events, eventReplaySize)
+	assert.False(t, hub.replay(start+41).Gap, "nothing after the newest dropped one is lost")
+	assert.Equal(t, []recordingEvent{}, hub.since(start+241))
+	assert.Len(t, hub.since(start+239), 2)
+	assert.True(t, hub.replay(start+1000).Gap, "an id this run never gave")
+}
+
+// Events do not survive a restart, but a cursor from before it is told so
+// and is not taken for one that is ahead.
+func TestEventCursorsAcrossARestart(t *testing.T) {
+	started := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	old := newEventHub(func() time.Time { return started })
+	cursor := old.publish(eventRecordingAdded, recordingEventTarget{ID: 1}).ID
+
+	hub := newEventHub(func() time.Time { return started.Add(time.Second) })
+	missed := hub.replay(cursor)
+	assert.True(t, missed.Gap)
+	assert.Empty(t, missed.Events)
+	next := hub.publish(eventRecordingAdded, recordingEventTarget{ID: 2})
+	assert.Greater(t, next.ID, cursor)
+	missed = hub.replay(cursor)
+	assert.True(t, missed.Gap)
+	assert.Equal(t, []recordingEvent{next}, missed.Events)
+}
+
+// Every event is seen exactly once by a client that polls while events are
+// published: the cursor never passes one it did not return.
+func TestEventCursorsWhilePublishing(t *testing.T) {
+	hub := newEventHub(time.Now)
+	cursor := hub.lastID()
+	const total = eventReplaySize
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range total {
+			hub.publish(eventRecordingAdded, recordingEventTarget{ID: 1})
+		}
+	}()
+	seen := 0
+	for finished := false; !finished; {
+		select {
+		case <-done:
+			finished = true
+		default:
+		}
+		replay := hub.replay(cursor)
+		require.False(t, replay.Gap)
+		for _, evt := range replay.Events {
+			require.Equal(t, cursor+1, evt.ID)
+			cursor = evt.ID
+			seen++
+		}
+		require.Equal(t, replay.Last, cursor)
+	}
+	assert.Equal(t, total, seen)
 }
 
 func TestRecordingWatcherPublishesChanges(t *testing.T) {
@@ -125,7 +191,7 @@ func TestRecordingWatcherRunsUntilCancelled(t *testing.T) {
 		close(done)
 	}()
 	a.store(Operation{MissionName: "New", Filename: "new", Date: "2026-01-01", ConversionStatus: ConversionStatusCompleted})
-	require.Eventually(t, func() bool { return hub.lastID() >= 3 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return len(hub.since(0)) >= 3 }, 5*time.Second, time.Millisecond)
 	cancel()
 	<-done
 
@@ -292,7 +358,9 @@ func TestRecentEventsTool(t *testing.T) {
 	require.Equal(t, http.StatusOK, status)
 	assert.Equal(t, "0 recording events.", env.Summary)
 	empty := data[map[string]any](t, env)
-	assert.Equal(t, float64(0), empty["lastId"])
+	start := a.h.events.lastID()
+	assert.Equal(t, float64(start), empty["lastId"])
+	assert.Equal(t, false, empty["gap"])
 	assert.Equal(t, "http://example.com/ocap"+agentBasePath+"/events", empty["stream"])
 
 	a.h.events.publish(eventRecordingAdded, recordingEventTarget{ID: 1})
@@ -306,17 +374,22 @@ func TestRecentEventsTool(t *testing.T) {
 		LastID int64            `json:"lastId"`
 	}](t, env)
 	require.Len(t, page.Events, 1)
-	assert.Equal(t, int64(1), page.LastID)
-	assert.Equal(t, map[string]any{"sinceId": float64(1)}, env.Next[0].Arguments)
+	assert.Equal(t, start+1, page.LastID, "the limit cut the list short")
+	assert.Equal(t, map[string]any{"sinceId": float64(start + 1)}, env.Next[0].Arguments)
 
-	status, env = a.call("recent_events", "", map[string]any{"sinceId": 1, "types": []string{eventRecordingDeleted}})
+	status, env = a.call("recent_events", "", map[string]any{"sinceId": start + 1, "types": []string{eventRecordingDeleted}})
 	require.Equal(t, http.StatusOK, status)
 	page = data[struct {
 		Events []recordingEvent `json:"events"`
 		LastID int64            `json:"lastId"`
 	}](t, env)
 	assert.Empty(t, page.Events)
-	assert.Equal(t, int64(3), page.LastID, "with nothing new the newest id is returned")
+	assert.Equal(t, start+3, page.LastID, "with nothing new the newest id is returned")
+
+	status, env = a.call("recent_events", "", map[string]any{"sinceId": 7})
+	require.Equal(t, http.StatusOK, status)
+	assert.Equal(t, true, data[map[string]any](t, env)["gap"], "a cursor from before this run")
+	assert.Contains(t, env.Summary, "may be missing")
 }
 
 // sseEvent is one event read from the stream.
@@ -356,6 +429,8 @@ func TestRecordingEventStream(t *testing.T) {
 	a := newAgentHarness(t, "password")
 	srv := httptest.NewServer(a.srv.Mux)
 	defer srv.Close()
+	start := a.h.events.lastID()
+	id := func(n int64) string { return strconv.FormatInt(start+n, 10) }
 	a.h.events.publish(eventRecordingAdded, recordingEventTarget{ID: 1})
 	a.h.events.publish(eventRecordingSaved, recordingEventTarget{ID: 1})
 
@@ -377,22 +452,22 @@ func TestRecordingEventStream(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
 	resp.Body.Close()
 
-	resp = open(testViewerKey, "", "1")
+	resp = open(testViewerKey, "", id(1))
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Equal(t, "text/event-stream", resp.Header.Get("Content-Type"))
 	r := bufio.NewReader(resp.Body)
 	replayed := readSSE(t, r)
-	assert.Equal(t, sseEvent{id: "2", event: eventRecordingSaved, data: replayed.data}, replayed, "the missed event is replayed")
+	assert.Equal(t, sseEvent{id: id(2), event: eventRecordingSaved, data: replayed.data}, replayed, "the missed event is replayed")
 	a.h.events.publish(eventRecordingDeleted, recordingEventTarget{ID: 1})
 	live := readSSE(t, r)
-	assert.Equal(t, "3", live.id)
+	assert.Equal(t, id(3), live.id)
 	assert.Equal(t, eventRecordingDeleted, live.event)
 	assert.Equal(t, sseEvent{event: "comment", data: "keep-alive"}, readSSE(t, r))
 	resp.Body.Close()
 
 	resp = open(testViewerKey, "?since=0", "")
 	r = bufio.NewReader(resp.Body)
-	assert.Equal(t, "1", readSSE(t, r).id)
+	assert.Equal(t, id(1), readSSE(t, r).id)
 	resp.Body.Close()
 
 	// Without a resume point the stream starts with what happens next.
@@ -403,8 +478,79 @@ func TestRecordingEventStream(t *testing.T) {
 	for next.event == "comment" {
 		next = readSSE(t, r)
 	}
-	assert.Equal(t, "4", next.id)
+	assert.Equal(t, id(4), next.id)
 	resp.Body.Close()
+
+	// A cursor from before the server started is told there is a gap.
+	resp = open(testViewerKey, "", "7")
+	r = bufio.NewReader(resp.Body)
+	assert.Equal(t, sseEvent{id: id(0), event: eventGap, data: "{}"}, readSSE(t, r))
+	assert.Equal(t, id(1), readSSE(t, r).id)
+	resp.Body.Close()
+}
+
+// An open stream ends once its key stops authorizing it, whether an event or
+// the keep-alive finds that out, and sends nothing more.
+func TestRecordingEventStreamEndsWithItsKey(t *testing.T) {
+	keepAlive := eventKeepAlive
+	defer func() { eventKeepAlive = keepAlive }()
+
+	for name, test := range map[string]struct {
+		keepAlive time.Duration
+		publish   bool
+		end       func(a *agentHarness, key createdKey, clock *atomic.Int64)
+	}{
+		"revoked, found by an event": {time.Hour, true, func(a *agentHarness, key createdKey, _ *atomic.Int64) {
+			status, env := a.call("revoke_api_key", testAdminKey, map[string]any{"id": key.Key.ID})
+			require.Equal(a.t, http.StatusOK, status, env.Error)
+		}},
+		"revoked, found while idle": {10 * time.Millisecond, false, func(a *agentHarness, key createdKey, _ *atomic.Int64) {
+			status, env := a.call("revoke_api_key", testAdminKey, map[string]any{"id": key.Key.ID})
+			require.Equal(a.t, http.StatusOK, status, env.Error)
+		}},
+		"expired, found by an event": {time.Hour, true, func(_ *agentHarness, _ createdKey, clock *atomic.Int64) {
+			clock.Store(int64(48 * time.Hour))
+		}},
+		"expired, found while idle": {10 * time.Millisecond, false, func(_ *agentHarness, _ createdKey, clock *atomic.Int64) {
+			clock.Store(int64(48 * time.Hour))
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			eventKeepAlive = test.keepAlive
+			a := newAgentHarness(t, "password")
+			var clock atomic.Int64
+			a.h.apiKeys.now = func() time.Time { return time.Now().Add(time.Duration(clock.Load())) }
+			status, env := a.call("create_api_key", testAdminKey, map[string]any{"name": "watcher", "role": "viewer", "expiresInDays": 1})
+			require.Equal(t, http.StatusOK, status, env.Error)
+			key := data[createdKey](t, env)
+			srv := httptest.NewServer(a.srv.Mux)
+			defer srv.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/ocap"+agentBasePath+"/events", nil)
+			require.NoError(t, err)
+			req.Header.Set(apiKeyHeader, key.Secret)
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			r := bufio.NewReader(resp.Body)
+			first := a.h.events.publish(eventRecordingAdded, recordingEventTarget{ID: 1})
+			got := readSSE(t, r)
+			for got.event == "comment" {
+				got = readSSE(t, r)
+			}
+			require.Equal(t, strconv.FormatInt(first.ID, 10), got.id)
+
+			test.end(a, key, &clock)
+			if test.publish {
+				a.h.events.publish(eventRecordingSaved, recordingEventTarget{ID: 2, MissionName: "Private"})
+			}
+			rest, err := io.ReadAll(r)
+			require.NoError(t, err, "the server ends the stream")
+			assert.NotContains(t, string(rest), "Private")
+		})
+	}
 }
 
 func TestRecordingEventStreamSkipsEventsAlreadySent(t *testing.T) {
@@ -412,13 +558,13 @@ func TestRecordingEventStreamSkipsEventsAlreadySent(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/ocap"+agentBasePath+"/events?since=0", nil)
 	rec := httptest.NewRecorder()
-	a.h.events.publish(eventRecordingAdded, recordingEventTarget{ID: 1})
+	sent := a.h.events.publish(eventRecordingAdded, recordingEventTarget{ID: 1})
 	done := make(chan struct{})
 	go func() {
 		a.h.serveRecordingEvents(rec, req)
 		close(done)
 	}()
-	// The replayed event may reach the subscription too; it is sent once.
+	// A wake with nothing new does not send the replayed event again.
 	require.Eventually(t, func() bool {
 		a.h.events.mu.Lock()
 		defer a.h.events.mu.Unlock()
@@ -426,13 +572,16 @@ func TestRecordingEventStreamSkipsEventsAlreadySent(t *testing.T) {
 	}, time.Second, time.Millisecond)
 	a.h.events.mu.Lock()
 	for _, ch := range a.h.events.subscribers {
-		ch <- recordingEvent{ID: 1, Type: eventRecordingAdded}
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
 	}
 	a.h.events.mu.Unlock()
 	time.Sleep(10 * time.Millisecond)
 	cancel()
 	<-done
-	assert.Equal(t, 1, strings.Count(rec.Body.String(), "id: 1\n"))
+	assert.Equal(t, 1, strings.Count(rec.Body.String(), "id: "+strconv.FormatInt(sent.ID, 10)+"\n"))
 }
 
 func TestToolFormats(t *testing.T) {
@@ -509,4 +658,34 @@ func TestToolFormats(t *testing.T) {
 
 	_, ok := a.h.formattedTools(principal{role: roleAdmin}, "none")
 	assert.False(t, ok)
+}
+
+// onHeader calls then once, as the response's status is written.
+type onHeader struct {
+	*httptest.ResponseRecorder
+	then func()
+}
+
+func (w onHeader) WriteHeader(status int) {
+	w.then()
+	w.ResponseRecorder.WriteHeader(status)
+}
+
+// A key that stops authorizing while its stream is being set up gets nothing.
+func TestRecordingEventStreamRefusesAKeyThatEndsAsItStarts(t *testing.T) {
+	a := newAgentHarness(t, "password")
+	status, env := a.call("create_api_key", testAdminKey, map[string]any{"name": "watcher", "role": "viewer"})
+	require.Equal(t, http.StatusOK, status, env.Error)
+	key := data[createdKey](t, env)
+	a.h.events.publish(eventRecordingAdded, recordingEventTarget{ID: 1, MissionName: "Private"})
+
+	req := httptest.NewRequest(http.MethodGet, "/ocap"+agentBasePath+"/events?since=0", nil)
+	req.Header.Set(apiKeyHeader, key.Secret)
+	rec := httptest.NewRecorder()
+	a.srv.Mux.ServeHTTP(onHeader{rec, func() {
+		status, env := a.call("revoke_api_key", testAdminKey, map[string]any{"id": key.Key.ID})
+		require.Equal(t, http.StatusOK, status, env.Error)
+	}}, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.NotContains(t, rec.Body.String(), "Private")
 }

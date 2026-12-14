@@ -3,6 +3,7 @@ import { render, cleanup, fireEvent, waitFor } from "@solidjs/testing-library";
 import { I18nProvider } from "../../../hooks/useLocale";
 import { ApiKeysPanel, expiresAt, formatWhen, toolAllowed } from "../ApiKeysPanel";
 import type { ApiKeyList, ApiKeyRecord } from "../../../data/apiClient";
+import { forgetNewKey } from "../../../data/newKeySecret";
 
 const { mockGetApiKeys, mockCreateApiKey, mockRevokeApiKey } = vi.hoisted(() => ({
   mockGetApiKeys: vi.fn(),
@@ -90,6 +91,7 @@ describe("ApiKeysPanel", () => {
     mockGetApiKeys.mockReset();
     mockCreateApiKey.mockReset();
     mockRevokeApiKey.mockReset();
+    forgetNewKey();
   });
   afterEach(() => cleanup());
 
@@ -169,7 +171,13 @@ describe("ApiKeysPanel", () => {
 
     fireEvent.click(screen.getByText(/COPY/));
     expect(writeText).toHaveBeenCalledWith("ocap_synthetic_secret");
-    expect(notify).toHaveBeenCalledWith("success", "Copied to clipboard.");
+    await waitFor(() => expect(notify).toHaveBeenCalledWith("success", "Copied to clipboard."));
+
+    // Another key would replace the secret before it is dismissed.
+    fireEvent.input(nameInput(screen), { target: { value: "second-bot" } });
+    fireEvent.keyDown(nameInput(screen), { key: "Enter" });
+    expect(screen.getByText("CREATE KEY").closest("button")!.disabled).toBe(true);
+    expect(mockCreateApiKey).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByText("Limit to tools"));
     expect(screen.queryByLabelText("search_recordings")).toBeNull();
@@ -177,10 +185,13 @@ describe("ApiKeysPanel", () => {
     expect(screen.queryByText("ocap_synthetic_secret")).toBeNull();
   });
 
-  it("copies without a clipboard API and creates a key that never expires", async () => {
+  it.each([
+    ["there is no clipboard API", undefined],
+    ["the clipboard refuses", { writeText: vi.fn().mockRejectedValue(new Error("denied")) }],
+  ])("offers a manual copy, without claiming success, when %s", async (_, clipboard) => {
     mockGetApiKeys.mockResolvedValue(listFixture({ keys: [], tools: [] }));
     mockCreateApiKey.mockResolvedValue({ key: key(), secret: "ocap_other_secret" });
-    Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+    Object.defineProperty(navigator, "clipboard", { value: clipboard, configurable: true });
     const { screen, notify } = renderPanel();
     await screen.findByText("No API keys yet.");
     expect(screen.queryByText(/Limit to tools/)).toBeNull();
@@ -189,8 +200,62 @@ describe("ApiKeysPanel", () => {
     fireEvent.keyDown(nameInput(screen), { key: "Enter" });
     await screen.findByText("ocap_other_secret");
     expect(mockCreateApiKey.mock.calls[0][0]).toEqual({ name: "stats-bot", role: "viewer", tools: [], expiresAt: "" });
+
     fireEvent.click(screen.getByText(/COPY/));
-    expect(notify).toHaveBeenCalledWith("success", "Copied to clipboard.");
+    const field = (await screen.findByDisplayValue("ocap_other_secret")) as HTMLInputElement;
+    expect(notify).toHaveBeenCalledWith("warn", "Copying failed. Select the key and copy it yourself.");
+    expect(notify).not.toHaveBeenCalledWith("success", "Copied to clipboard.");
+    expect(field.readOnly).toBe(true);
+    await waitFor(() => expect(field.selectionEnd).toBe("ocap_other_secret".length));
+    fireEvent.focus(field);
+
+    fireEvent.click(screen.getByText("DONE"));
+    expect(screen.queryByDisplayValue("ocap_other_secret")).toBeNull();
+  });
+
+  it("keeps a secret created while the panel was away", async () => {
+    mockGetApiKeys.mockResolvedValue(listFixture({ keys: [] }));
+    let finish: (value: unknown) => void = () => undefined;
+    mockCreateApiKey.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+    const first = renderPanel();
+    await first.screen.findByText("No API keys yet.");
+    fireEvent.input(nameInput(first.screen), { target: { value: "bot" } });
+    fireEvent.keyDown(nameInput(first.screen), { key: "Enter" });
+    cleanup(); // another admin section
+
+    const second = renderPanel();
+    await second.screen.findByText("No API keys yet.");
+    fireEvent.input(nameInput(second.screen), { target: { value: "other" } });
+    fireEvent.keyDown(nameInput(second.screen), { key: "Enter" });
+    expect(mockCreateApiKey).toHaveBeenCalledTimes(1);
+
+    mockGetApiKeys.mockResolvedValue(listFixture({ keys: [key({ name: "bot" })] }));
+    finish({ key: key({ name: "bot" }), secret: "ocap_pending_secret" });
+    await second.screen.findByText("ocap_pending_secret");
+    await second.screen.findByText("bot"); // the list includes the new key
+    expect(first.notify).toHaveBeenCalledWith("success", "Created key bot.");
+    cleanup();
+
+    const third = renderPanel();
+    await third.screen.findByText("ocap_pending_secret");
+    fireEvent.click(third.screen.getByText("DONE"));
+    expect(third.screen.queryByText("ocap_pending_secret")).toBeNull();
+  });
+
+  it.each([true, false])("drops a secret when the session ends (still pending: %s)", async (pending) => {
+    mockGetApiKeys.mockResolvedValue(listFixture({ keys: [] }));
+    let finish: (value: unknown) => void = () => undefined;
+    mockCreateApiKey.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+    const { screen, notify } = renderPanel();
+    await screen.findByText("No API keys yet.");
+    fireEvent.input(nameInput(screen), { target: { value: "bot" } });
+    fireEvent.keyDown(nameInput(screen), { key: "Enter" });
+
+    if (pending) forgetNewKey();
+    finish({ key: key({ name: "bot" }), secret: "ocap_session_secret" });
+    await waitFor(() => expect(notify).toHaveBeenCalledWith("success", "Created key bot."));
+    if (!pending) forgetNewKey();
+    expect(screen.queryByText("ocap_session_secret")).toBeNull();
   });
 
   it("ignores a second create while one is running and reports a failure", async () => {

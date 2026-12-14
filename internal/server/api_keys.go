@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"time"
 )
 
 // Roles a request can act with. roleNone is an anonymous request in a
@@ -29,6 +30,9 @@ type principal struct {
 	// tools restricts a managed key to these agent tools; empty allows every
 	// tool of its role.
 	tools []string
+	// expiresAt is when a managed key stops working, nil for any other
+	// credential and for a key that never does.
+	expiresAt *time.Time
 }
 
 // scoped reports whether the principal is restricted to some agent tools. A
@@ -103,7 +107,7 @@ func (h *Handler) apiKeyPrincipal(r *http.Request) (principal, bool) {
 	if !ok {
 		return principal{}, false
 	}
-	return principal{role: record.Role, subject: "key:" + record.Name, keyID: record.ID, tools: record.Tools}, true
+	return principal{role: record.Role, subject: "key:" + record.Name, keyID: record.ID, tools: record.Tools, expiresAt: record.ExpiresAt}, true
 }
 
 // keyIndex compares key with every listed key in constant time, so the

@@ -1,10 +1,14 @@
 package server
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,6 +18,7 @@ import (
 	"github.com/OCAP2/extension/v5/pkg/core"
 	"github.com/OCAP2/web/internal/ingestion"
 	"github.com/OCAP2/web/internal/maptool"
+	"github.com/OCAP2/web/internal/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -59,7 +64,9 @@ func (a *agentHarness) writeNativeRecording(filename string) {
 }
 
 func TestAgentServerStatusAndConversionStatus(t *testing.T) {
-	a := newAgentHarness(t, "public", WithPrecompress(func(context.Context, string, bool, bool) (any, error) { return nil, nil }))
+	a := newAgentHarness(t, "public", WithPrecompress(func(context.Context, string, bool, bool) (PrecompressResult, error) {
+		return PrecompressResult{}, nil
+	}))
 	a.seedArchive()
 
 	status, env := a.call("server_status", testAdminKey, nil)
@@ -184,8 +191,21 @@ func TestAgentConvertPending(t *testing.T) {
 	assert.Contains(t, env.Summary, "Converting 2 recordings (0 failed ones reset).")
 	finished := a.finishedJob(startedJob(t, env).ID)
 	assert.Equal(t, jobSucceeded, finished.Status)
-	assert.Equal(t, map[string]any{"converted": 2.0, "failed": 0.0, "failures": []any{}}, roundTrip(t, finished.Result))
+	assert.Equal(t, map[string]any{"converted": 2.0, "skipped": 0.0, "failed": 0.0, "failures": []any{}}, roundTrip(t, finished.Result))
 	assert.Equal(t, []int64{first.ID, second.ID}, a.worker.converted)
+
+	// A row another converter took since the list was read is skipped.
+	a.worker.notPending = true
+	status, env = a.call("convert_pending", testAdminKey, nil)
+	require.Equal(t, http.StatusOK, status)
+	finished = a.finishedJob(startedJob(t, env).ID)
+	assert.Equal(t, jobSucceeded, finished.Status)
+	assert.EqualValues(t, 2, roundTrip(t, finished.Result).(map[string]any)["skipped"])
+	status, env = a.call("convert_recording", testAdminKey, map[string]any{"id": first.ID})
+	require.Equal(t, http.StatusOK, status)
+	finished = a.finishedJob(startedJob(t, env).ID)
+	assert.Equal(t, "it was no longer waiting for conversion", roundTrip(t, finished.Result).(map[string]any)["skipped"])
+	a.worker.notPending = false
 
 	failed := a.store(Operation{MissionName: "Failed", Filename: "failed", Date: "2026-01-03", ConversionStatus: ConversionStatusFailed})
 	nativeFailed := a.store(Operation{MissionName: "Native failed", Filename: "native_failed", Date: "2026-01-04", ConversionStatus: ConversionStatusFailed})
@@ -395,13 +415,28 @@ func TestAgentPrecompress(t *testing.T) {
 	assert.Equal(t, "unavailable", env.Error.Code)
 
 	release := make(chan struct{})
-	var gotRoot string
+	var roots []string
 	var gotDryRun, gotForce bool
-	b := newAgentHarness(t, "public", WithPrecompress(func(ctx context.Context, root string, dryRun, force bool) (any, error) {
+	b := newAgentHarness(t, "public", WithPrecompress(func(ctx context.Context, root string, dryRun, force bool) (PrecompressResult, error) {
 		<-release
-		gotRoot, gotDryRun, gotForce = root, dryRun, force
-		return map[string]int{"written": 3}, nil
+		roots = append(roots, root)
+		gotDryRun, gotForce = dryRun, force
+		return PrecompressResult{Stats: PrecompressStats{Scanned: 2, Written: 1, Skipped: 1, RawBytes: 100, BestBytes: 10}}, nil
 	}))
+	// Only a completed recording's own directory is stable enough to read.
+	for name, state := range map[string]string{
+		"alpha": ConversionStatusCompleted, "bravo": ConversionStatusCompleted,
+		"live": ConversionStatusStreaming, "busy": ConversionStatusConverting,
+		"waiting": ConversionStatusPending, "broken": ConversionStatusFailed,
+	} {
+		b.store(Operation{Filename: name, ConversionStatus: state})
+		b.write(name+"/chunks/0000.pb", "synthetic")
+	}
+	b.store(Operation{Filename: "json-only", ConversionStatus: ConversionStatusCompleted})
+	b.store(Operation{Filename: "not-a-directory", ConversionStatus: ConversionStatusCompleted})
+	b.write("not-a-directory", "a neighbor's file")
+	b.write("unowned/chunks/0000.pb", "synthetic")
+
 	status, env = b.call("precompress", testAdminKey, map[string]any{"dryRun": true, "force": true})
 	require.Equal(t, http.StatusOK, status)
 	job := startedJob(t, env)
@@ -411,10 +446,130 @@ func TestAgentPrecompress(t *testing.T) {
 	close(release)
 	finished := b.finishedJob(job.ID)
 	assert.Equal(t, jobSucceeded, finished.Status)
-	assert.Equal(t, map[string]any{"written": 3.0}, roundTrip(t, finished.Result))
-	assert.Equal(t, b.data, gotRoot)
+	assert.ElementsMatch(t, []string{filepath.Join(b.data, "alpha"), filepath.Join(b.data, "bravo")}, roots)
 	assert.True(t, gotDryRun)
 	assert.True(t, gotForce)
+	assert.Equal(t, map[string]any{"root": b.data, "dryRun": true, "stats": map[string]any{
+		"scanned": 4.0, "written": 2.0, "skipped": 2.0, "failed": 0.0, "rawBytes": 200.0, "bestBytes": 20.0,
+	}}, roundTrip(t, finished.Result))
+}
+
+func TestAgentPrecompressStaysCurrentThroughAReplacement(t *testing.T) {
+	old := bytes.Repeat([]byte("the chunk the backfill reads "), 200)
+	replacement := bytes.Repeat([]byte("the chunk that replaces it "), 200)
+	read, resume := make(chan struct{}), make(chan struct{})
+	a := newAgentHarness(t, "public", WithPrecompress(func(_ context.Context, root string, _, _ bool) (PrecompressResult, error) {
+		chunk := filepath.Join(root, "chunks", "0000.pb")
+		data, err := os.ReadFile(chunk)
+		if err != nil {
+			return PrecompressResult{}, err
+		}
+		close(read)
+		<-resume
+		return PrecompressResult{}, storage.WriteSidecars(chunk, data)
+	}))
+	op := a.store(Operation{Filename: "alpha", ConversionStatus: ConversionStatusCompleted})
+	a.write("alpha/chunks/0000.pb", string(old))
+	chunk := filepath.Join(a.data, "alpha", "chunks", "0000.pb")
+
+	status, env := a.call("precompress", testAdminKey, nil)
+	require.Equal(t, http.StatusOK, status)
+	job := startedJob(t, env)
+	<-read
+	replaced := make(chan error, 1)
+	go func() {
+		replaced <- a.repo.WithCurrentRecording(context.Background(), op.ID, "alpha", func() error {
+			return storage.ReplaceArtifact(chunk, replacement)
+		})
+	}()
+	select {
+	case <-replaced:
+		t.Error("the recording was replaced while its sidecars were being written")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(resume)
+	require.NoError(t, <-replaced)
+	assert.Equal(t, jobSucceeded, a.finishedJob(job.ID).Status)
+
+	req := httptest.NewRequest(http.MethodGet, "/ocap/data/alpha/chunks/0000.pb", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	a.srv.Mux.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "gzip", rec.Header().Get("Content-Encoding"))
+	decoded, err := gzip.NewReader(rec.Body)
+	require.NoError(t, err)
+	served, err := io.ReadAll(decoded)
+	require.NoError(t, err)
+	assert.Equal(t, replacement, served)
+}
+
+func TestAgentPrecompressFailures(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	calls := 0
+	var outcome func() (PrecompressResult, error)
+	a := newAgentHarness(t, "public", WithPrecompress(func(context.Context, string, bool, bool) (PrecompressResult, error) {
+		calls++
+		return outcome()
+	}))
+	var ops []Operation
+	for _, name := range []string{"alpha", "bravo"} {
+		ops = append(ops, a.store(Operation{Filename: name, ConversionStatus: ConversionStatusCompleted}))
+		a.write(name+"/chunks/0000.pb", "synthetic")
+	}
+	progress := func(string) {}
+
+	// Failed artifacts fail the job, with a bounded list of what went wrong.
+	outcome = func() (PrecompressResult, error) {
+		problems := make([]string, maxPrecompressErrors-1)
+		for i := range problems {
+			problems[i] = "synthetic failure"
+		}
+		return PrecompressResult{Stats: PrecompressStats{Failed: 2}, Errors: problems}, errors.New("2 artifacts failed")
+	}
+	result, err := a.h.precompressRecordings(ctx, false, false, progress)
+	assert.EqualError(t, err, "4 artifacts failed")
+	assert.Len(t, result.Errors, maxPrecompressErrors)
+
+	// A recording that fails as a whole is counted and named.
+	outcome = func() (PrecompressResult, error) { return PrecompressResult{}, errors.New("synthetic") }
+	result, err = a.h.precompressRecordings(ctx, false, false, progress)
+	assert.EqualError(t, err, "2 artifacts failed")
+	assert.Equal(t, []string{"alpha: synthetic", "bravo: synthetic"}, result.Errors)
+
+	outcome = func() (PrecompressResult, error) { cancel(); return PrecompressResult{}, nil }
+	calls = 0
+	_, err = a.h.precompressRecordings(ctx, false, false, progress)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, 1, calls, "no recording is started after cancellation")
+
+	// What changed since the list was read is left alone.
+	outcome = func() (PrecompressResult, error) { return PrecompressResult{}, nil }
+	calls = 0
+	stale := ops[0]
+	require.NoError(t, a.repo.UpdateConversionStatus(t.Context(), stale.ID, ConversionStatusConverting))
+	_, err = a.h.precompressRecording(t.Context(), stale, false, false)
+	require.NoError(t, err)
+	replaced := ops[1]
+	replaced.ID += 100
+	_, err = a.h.precompressRecording(t.Context(), replaced, false, false)
+	require.NoError(t, err)
+	_, err = a.h.precompressRecording(t.Context(), Operation{Filename: ".."}, false, false)
+	require.NoError(t, err)
+	assert.Zero(t, calls)
+
+	data := a.h.setting.Data
+	a.h.setting.Data = "invalid\x00path"
+	_, err = a.h.precompressRecording(t.Context(), ops[1], false, false)
+	assert.Error(t, err, "a directory that cannot be read is reported")
+	a.h.setting.Data = data
+
+	breakQueries(t, a.repo, `CREATE TEMP VIEW operations AS SELECT id, filename FROM main.operations`)
+	_, err = a.h.precompressRecording(t.Context(), ops[1], false, false)
+	assert.Error(t, err)
+	_, err = a.h.precompressRecordings(t.Context(), false, false, progress)
+	assert.Error(t, err)
 }
 
 func TestAgentMaptoolStatus(t *testing.T) {
@@ -600,4 +755,29 @@ func TestAgentJobsKeepNewestFinished(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, list, maxAgentJobs+1, "the finished jobs over the cap are deleted; the running one stays")
 	assert.Equal(t, "job-"+strconv.FormatInt(running, 10), list[len(list)-1].ID)
+}
+
+// While a conversion job is being prepared no other is admitted, so the
+// second caller changes nothing either.
+func TestAgentJobAdmission(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	failed := a.store(Operation{MissionName: "Failed", Filename: "failed", Date: "2026-01-01", ConversionStatus: ConversionStatusFailed})
+	a.write("failed/partial.pb", "partial")
+	release, err := a.h.agentJobs.admit("convert")
+	require.NoError(t, err)
+	for tool, args := range map[string]map[string]any{
+		"convert_pending":   {"includeFailed": true},
+		"convert_recording": {"id": failed.ID},
+	} {
+		status, env := a.call(tool, testAdminKey, args)
+		require.Equal(t, http.StatusConflict, status, tool)
+		assert.Equal(t, "job_running", env.Error.Code, tool)
+	}
+	assert.Equal(t, ConversionStatusFailed, a.status(failed))
+	assert.FileExists(t, filepath.Join(a.data, "failed", "partial.pb"))
+
+	release()
+	status, env := a.call("convert_recording", testAdminKey, map[string]any{"id": failed.ID})
+	require.Equal(t, http.StatusOK, status, env.Error)
+	a.finishedJob(startedJob(t, env).ID)
 }

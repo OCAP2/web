@@ -205,13 +205,45 @@ func (w *Worker) processOnce(ctx context.Context) {
 		default:
 		}
 
-		if err := w.convertOperation(ctx, op); err != nil {
+		if _, err := w.convertPending(ctx, op); err != nil {
 			slog.Error("conversion failed", "operation_id", op.ID, "filename", op.Filename, "error", err)
 			if err := w.repo.UpdateConversionStatus(ctx, op.ID, server.ConversionStatusFailed); err != nil {
 				slog.Error("failed to update status", "operation_id", op.ID, "error", err)
 			}
 		}
 	}
+}
+
+// conversionClaimer takes a pending recording for one converter.
+type conversionClaimer interface {
+	ClaimConversion(ctx context.Context, id int64) (bool, error)
+}
+
+// convertPending converts op if it is still waiting for conversion, and
+// reports whether it did: the background loop, an upload and the agent API
+// can all reach the same row. The claim and the conversion share the
+// publication reservation.
+func (w *Worker) convertPending(ctx context.Context, op server.Operation) (converted bool, err error) {
+	err = w.withCurrentRecording(ctx, op, func() error {
+		if repo, ok := w.repo.(conversionClaimer); ok {
+			claimed, err := repo.ClaimConversion(ctx, op.ID)
+			if err != nil {
+				return fmt.Errorf("claim conversion: %w", err)
+			}
+			if !claimed {
+				return nil
+			}
+		}
+		converted = true
+		return w.convertCurrentOperation(ctx, op)
+	})
+	return converted, err
+}
+
+// ConvertPending converts one recording for the agent API, unless it stopped
+// waiting for conversion since the call was accepted.
+func (w *Worker) ConvertPending(ctx context.Context, id int64, filename string) (bool, error) {
+	return w.convertPending(ctx, server.Operation{ID: id, Filename: filename})
 }
 
 // convertOperation converts a single operation from JSON to protobuf format
@@ -1069,7 +1101,7 @@ func (w *Worker) backfillStats(ctx context.Context) {
 func (w *Worker) TriggerConversion(id int64, filename string) {
 	go func() {
 		ctx := context.Background()
-		if err := w.convertOperation(ctx, server.Operation{ID: id, Filename: filename}); err != nil {
+		if _, err := w.convertPending(ctx, server.Operation{ID: id, Filename: filename}); err != nil {
 			slog.Error("async conversion failed", "operation_id", id, "filename", filename, "error", err)
 			if err := w.repo.UpdateConversionStatus(ctx, id, server.ConversionStatusFailed); err != nil {
 				slog.Error("failed to update status", "operation_id", id, "error", err)

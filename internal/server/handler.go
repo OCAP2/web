@@ -31,6 +31,7 @@ import (
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/go-fuego/fuego"
 	"github.com/yohcop/openid-go"
+	"golang.org/x/time/rate"
 )
 
 // ContextNoBody is the Fuego context type used by typed handlers that take no request body.
@@ -113,6 +114,7 @@ type Handler struct {
 	manifests       *recentCache[*storage.Manifest] // recent recording manifests
 	apiKeys         *apiKeyStore                    // managed API keys, nil without a database
 	auditWrites     atomic.Int64                    // audit rows written, to prune every so often
+	rejectedAudits  *rate.Limiter                   // audit rows refused calls may still write
 	rateLimiter     *rateLimiter                    // per-caller agent API limits, nil when off
 	events          *eventHub                       // recording changes for the event stream and webhooks
 	now             func() time.Time                // clock override for tests; nil uses time.Now
@@ -231,6 +233,7 @@ func newHandler(
 		hdlr.apiKeys = newAPIKeyStore(repoOperation)
 	}
 
+	hdlr.rejectedAudits = newRejectedAuditBudget()
 	hdlr.jwt = NewJWTManager(setting.Secret, setting.Auth.SessionTTL)
 	hdlr.openIDCache = openid.NewSimpleDiscoveryCache()
 	hdlr.openIDNonceStore = openid.NewSimpleNonceStore()
@@ -275,7 +278,7 @@ func newHandler(
 
 	// Assets (static file serving)
 	cacheMiddleware := hdlr.cacheControl(CacheDuration)
-	fuego.GetStd(viewer, "/data/{path...}", hdlr.GetData, fuego.OptionTags("Assets"), fuego.OptionMiddleware(cacheMiddleware))
+	fuego.GetStd(viewer, "/data/{path...}", hdlr.GetData, fuego.OptionTags("Assets"), fuego.OptionMiddleware(hdlr.recordingCacheControl(CacheDuration)))
 	fuego.GetStd(g, "/images/markers/{name}/{color}", hdlr.GetMarker, fuego.OptionTags("Assets"), fuego.OptionMiddleware(cacheMiddleware))
 	fuego.GetStd(g, "/images/markers/magicons/{name}", hdlr.GetAmmo, fuego.OptionTags("Assets"), fuego.OptionMiddleware(cacheMiddleware))
 	fuego.GetStd(g, "/images/maps/fonts/{fontstack}/{range}", hdlr.GetFont, fuego.OptionTags("Assets"), fuego.OptionMiddleware(cacheMiddleware))
@@ -393,6 +396,22 @@ func (*Handler) cacheControl(duration time.Duration) func(http.Handler) http.Han
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", header)
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// recordingCacheControl caches recording files as cacheControl does when
+// anyone may read them. When access is restricted it forbids storing them: a
+// shared cache would hand a private replay to the next caller without asking
+// the origin, and unlike Authorization the X-API-Key header does not stop it.
+func (h *Handler) recordingCacheControl(duration time.Duration) func(http.Handler) http.Handler {
+	if h.setting.Auth.Mode == "public" {
+		return h.cacheControl(duration)
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "private, no-store")
 			next.ServeHTTP(w, r)
 		})
 	}

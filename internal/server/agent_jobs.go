@@ -57,10 +57,12 @@ type agentJobs struct {
 
 	mu      sync.Mutex
 	running map[string]*agentJob
+	// admitted are the kinds whose job is being prepared.
+	admitted map[string]bool
 }
 
 func newAgentJobs(ctx context.Context, repo *RepoOperation) *agentJobs {
-	return &agentJobs{repo: repo, ctx: ctx, now: time.Now, running: map[string]*agentJob{}}
+	return &agentJobs{repo: repo, ctx: ctx, now: time.Now, running: map[string]*agentJob{}, admitted: map[string]bool{}}
 }
 
 // interruptStale marks the jobs a previous process left running.
@@ -81,15 +83,43 @@ func (j *agentJobs) interruptStale() {
 // start runs work as a new job of kind, unless one of that kind is running:
 // two backfills or conversions of the same library would race each other.
 func (j *agentJobs) start(kind string, args map[string]any, startedBy string, work agentJobRun) (agentJob, error) {
+	release, err := j.admit(kind)
+	if err != nil {
+		return agentJob{}, err
+	}
+	defer release()
+	return j.launch(kind, args, startedBy, work)
+}
+
+// admit holds the one job of kind for the caller, so that a tool changes
+// nothing before it knows its job can run. The caller launches the job and
+// then releases the hold.
+func (j *agentJobs) admit(kind string) (release func(), err error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	for _, job := range j.running {
 		if job.Kind == kind {
-			return agentJob{}, agentErrorf(http.StatusConflict, "job_running",
+			return nil, agentErrorf(http.StatusConflict, "job_running",
 				fmt.Sprintf("call list_jobs with id %q to follow it", job.ID),
 				"a %s job is already running", kind)
 		}
 	}
+	if j.admitted[kind] {
+		return nil, agentErrorf(http.StatusConflict, "job_running", "call list_jobs to follow it",
+			"a %s job is already starting", kind)
+	}
+	j.admitted[kind] = true
+	return func() {
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		delete(j.admitted, kind)
+	}, nil
+}
+
+// launch records and starts a job of an admitted kind.
+func (j *agentJobs) launch(kind string, args map[string]any, startedBy string, work agentJobRun) (agentJob, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	job := &agentJob{Kind: kind, Status: jobRunning, Arguments: args, StartedBy: startedBy, StartedAt: j.now().UTC()}
 	// Recorded even while the server stops: the job then fails at once,
 	// and its row says so.

@@ -452,6 +452,10 @@ func readFailure(op *Operation, err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
+	if errors.Is(err, ErrRecordingUnavailable) {
+		return agentErrorf(http.StatusConflict, "recording_unavailable", "call again in a moment",
+			"%q is being replaced or recovered", op.MissionName)
+	}
 	// The cause names paths on the server, which viewers do not see.
 	slog.Warn("agent recording read failed", "operation_id", op.ID, "error", err)
 	return agentErrorf(http.StatusUnprocessableEntity, "unreadable_recording",
@@ -840,7 +844,7 @@ func agentFromFuego(err error) error {
 	if !errors.As(err, &status) {
 		return err
 	}
-	code := map[int]string{http.StatusBadRequest: "invalid_argument", http.StatusNotFound: "not_found", http.StatusConflict: "conflict"}[status.StatusCode()]
+	code := map[int]string{http.StatusBadRequest: "invalid_argument", http.StatusForbidden: "forbidden", http.StatusNotFound: "not_found", http.StatusConflict: "conflict"}[status.StatusCode()]
 	if code == "" {
 		return err
 	}

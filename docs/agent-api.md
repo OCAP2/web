@@ -49,11 +49,11 @@ A failure sets `ok` to `false` and carries an `error` with a stable `code`, a `m
 | 403 | `forbidden` | The credential's role cannot call the tool |
 | 404 | `unknown_tool`, `not_found` | No such tool, or no such recording or player |
 | 405 | `method_not_allowed` | GET of a tool that changes state |
-| 409 | `conflict`, `recording_in_progress`, `job_running` | The recording or job is in a state that does not allow the call |
+| 409 | `conflict`, `recording_in_progress`, `recording_unavailable`, `job_running` | The recording or job is in a state that does not allow the call. `recording_unavailable` is a recording being replaced or waiting for upload recovery; the same call succeeds once that is done |
 | 413 | `body_too_large` | Arguments over 1 MiB |
 | 429 | `rate_limited` | The caller used up its calls for the minute. `Retry-After` and `error.retryAfterSeconds` say when to try again |
 | 422 | `unreadable_recording` | The recording's stored data cannot be read |
-| 500 | `internal_error` | The cause is logged on the server, not returned |
+| 500 | `internal_error`, `save_failed` | The cause is logged on the server, not returned. `save_failed` is a live recording that could not be saved |
 | 503 | `unavailable` | The feature the tool needs is not running |
 
 ## Arguments
@@ -74,6 +74,8 @@ A credential is one of the following:
 
 API keys also authorize the REST routes of the web UI with the same roles, so a script can use `/api/v1/operations` or the admin routes with a key instead of a session.
 
+Outside `public` mode, recording files are served with `Cache-Control: private, no-store`, so a shared cache cannot answer for the server's authorization.
+
 | Setting | Env Var | Description | Default |
 |---------|---------|-------------|---------|
 | `api.enabled` | `OCAP_API_ENABLED` | Serve the agent API | `true` |
@@ -90,6 +92,8 @@ Admins create managed keys on the admin page under **API keys**, or with the `cr
 - A role, viewer or admin.
 - An optional expiry. An expired key is refused like an unknown one.
 - An optional list of agent tools. A key limited to tools can call only those tools, and no REST route. It reads the events stream only when `recent_events` is in its list. A viewer key cannot be limited to admin tools.
+
+A key cannot give the keys it creates more than it has: an admin key limited to tools cannot create keys, even with `create_api_key` in its list, and a key made by an expiring key expires no later than its issuer.
 
 `revoke_api_key` or the admin page revokes a key at once. A revoked key stays listed. Keys from `setting.json` are counted on the admin page but not listed, and they cannot be revoked there.
 
@@ -150,9 +154,17 @@ Admin tools:
 
 `convert_recording`, `convert_pending`, `reindex_recording`, `precompress` and `cleanup_archive` with `dryRun: false` start a background job and return its id. `list_jobs` reports its progress and result. Only one job of each kind runs at a time. Jobs are stored in the database, so their results survive a restart. A job that was running when the server stopped is marked `interrupted`. The server keeps the newest 500 jobs.
 
+`positions_at` leaves out a unit or vehicle that has no recorded position at that moment.
+
 `analyze_recording`, `player_timeline`, `recording_events`, `positions_at` and `mission_history` read the same copy of a recording the player index is built from. They run at most two whole-recording reads at once and cache recent results until the recording changes. For a protobuf recording, `positions_at` reads only the chunk that holds the requested moment.
 
-`cleanup_archive` takes `actions` from `deleteMissingRows`, `removeOrphanFiles`, `retryFailed` and `reindexStale`. `deleteMissingRows` skips recordings that are being streamed, and `removeOrphanFiles` skips hidden files and the upload staging directory.
+`cleanup_archive` takes `actions` from `deleteMissingRows`, `removeOrphanFiles`, `retryFailed` and `reindexStale`. `deleteMissingRows` skips recordings that are being streamed, and `removeOrphanFiles` skips hidden files and the upload staging directory. Both check each recording or file again, while it is reserved against uploads, before removing it, and leave one that is waiting for upload recovery.
+
+`convert_recording` and `convert_pending` change no recording when their job is refused with `job_running`. A job result counts a recording that was converted by something else in the meantime as skipped.
+
+The `precompress` tool covers the recordings whose conversion is complete, one at a time, and leaves those still streaming or converting and files no recording lists. The CLI command walks the whole data directory.
+
+`cancel_map_job` keeps a queued job from running.
 
 ## Tool formats
 
@@ -183,9 +195,11 @@ The server checks the recording list every `api.eventInterval` and reports chang
 | `recording.failed` | A recording's conversion failed |
 | `recording.deleted` | A recording was deleted |
 
-Each event has an `id` that increases, its `type`, its time `at`, and the recording as it was then: `id`, `filename`, `missionName`, `worldName`, `tag`, `date`, `status` and `links`. The links are absolute when `api.publicURL` is set.
+Each event has an `id` that increases, also across restarts, its `type`, its time `at`, and the recording as it was then: `id`, `filename`, `missionName`, `worldName`, `tag`, `date`, `status` and `links`. The links are absolute when `api.publicURL` is set.
 
-`GET /api/v1/agent/events` streams events as server-sent events with the viewer role. A client that reconnects with `Last-Event-ID`, or `?since=<id>`, first receives the events it missed, from the last 200. `recent_events` returns the same events to a client that polls.
+`GET /api/v1/agent/events` streams events as server-sent events with the viewer role. A client that reconnects with `Last-Event-ID`, or `?since=<id>`, first receives the events it missed, from the last 200 kept in memory. When some can no longer be replayed, because they were dropped or the server restarted, the stream sends an `event: gap` first: read the recording list again, for example with `search_recordings`. A stream that falls behind is told the same way. The stream closes once its credential is revoked or expires.
+
+`recent_events` returns the same events to a client that polls. Pass the answer's `lastId` as the next `sinceId`. `gap: true` means events were missed.
 
 Each entry of `api.webhooks` receives events as JSON POSTs:
 
@@ -201,7 +215,7 @@ A delivery carries `X-OCAP-Event` with the type, `X-OCAP-Delivery` with the even
 
 ## Audit log
 
-Every call to an admin tool or a tool that changes state, and every state-changing request to an admin REST route, is recorded with its time, caller, role, client address, arguments, HTTP status, error code and duration. Arguments whose names contain `password`, `secret` or `token` are recorded as `[redacted]`. The admin page shows the log under **Audit log**, `GET /api/v1/admin/audit` serves it, and `audit_log` searches it. Entries older than `api.auditRetention` are deleted. `0` keeps them all.
+Every call to an admin tool or a tool that changes state, and every state-changing request to an admin REST route, is recorded with its time, caller, role, client address, arguments, HTTP status, error code and duration. A tool call records only the declared arguments it sent that passed validation. Arguments whose names contain `password`, `secret` or `token` are recorded as `[redacted]`. A call refused before its arguments are read, for its credential or the rate limit, is recorded without them, and at most 30 of those a minute are kept. The admin page shows the log under **Audit log**, `GET /api/v1/admin/audit` serves it, and `audit_log` searches it. Entries older than `api.auditRetention` are deleted. `0` keeps them all.
 
 ## MCP adapter
 

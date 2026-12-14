@@ -40,9 +40,9 @@ func (h *Handler) opsAgentTools() []*agentTool {
 	return []*agentTool{
 		{
 			Name: "recent_events", Title: "Recent recording events", Access: roleViewer,
-			Description: "Recording events of the last moments: added, saved, completed, failed and deleted recordings, oldest first. Pass the lastId of a previous answer as sinceId to get only what is new. The events URL streams them live as server-sent events.",
+			Description: "Recording events of the last moments: added, saved, completed, failed and deleted recordings, oldest first. Pass the lastId of a previous answer as sinceId to get only what is new. gap is true when events after sinceId may be lost, because it is too old or the server restarted. The events URL streams them live as server-sent events.",
 			Params: []agentParam{
-				{Name: "sinceId", Type: paramInteger, Minimum: intPtr(0), Default: 0, Description: "Only events after this id"},
+				{Name: "sinceId", Type: paramInteger, Minimum: intPtr(0), Maximum: intPtr(maxEventCursor), Default: 0, Description: "Only events after this id"},
 				{Name: "types", Type: paramArray, Enum: recordingEventTypes, Description: "Event types; omitted selects all"},
 				{Name: "limit", Type: paramInteger, Minimum: intPtr(1), Maximum: intPtr(maxEventList), Default: defaultEventList, Description: "Events to return"},
 			},
@@ -92,7 +92,7 @@ func (h *Handler) opsAgentTools() []*agentTool {
 		},
 		{
 			Name: "create_api_key", Title: "Create an API key", Access: roleAdmin, Mutates: true,
-			Description: "Create an API key. The answer holds the key, which is shown this once. A key limited to tools can call only those agent tools and no REST route.",
+			Description: "Create an API key. The answer holds the key, which is shown this once. A key limited to tools can call only those agent tools and no REST route, and cannot create keys. A key created by an expiring key expires no later than it.",
 			Params: []agentParam{
 				{Name: "name", Type: paramString, Required: true, Description: "A unique name, such as the bot or script that uses it"},
 				{Name: "role", Type: paramString, Required: true, Enum: []string{roleViewer, roleAdmin}, Description: "The key's role"},
@@ -141,21 +141,27 @@ func (h *Handler) opsAgentTools() []*agentTool {
 func (h *Handler) toolRecentEvents(ctx context.Context, call *agentCall) (*agentResult, error) {
 	types := call.strs("types")
 	var events []recordingEvent
-	for _, evt := range h.events.since(int64(call.integer("sinceId"))) {
+	replay := h.events.replay(int64(call.integer("sinceId")))
+	for _, evt := range replay.Events {
 		if len(types) == 0 || slices.Contains(types, evt.Type) {
 			events = append(events, evt)
 		}
 	}
-	events = events[:min(len(events), call.integer("limit"))]
-	last := int64(call.integer("sinceId"))
-	if len(events) > 0 {
-		last = events[len(events)-1].ID
-	} else {
-		last = larger(last, h.events.lastID())
+	// The cursor covers what this answer looked at, and nothing published
+	// since: the last event returned when the limit cut the list short, else
+	// the newest there was when the buffer was read.
+	last := replay.Last
+	if limit := call.integer("limit"); len(events) > limit {
+		events = events[:limit]
+		last = events[limit-1].ID
+	}
+	summary := fmt.Sprintf("%d recording events.", len(events))
+	if replay.Gap {
+		summary += " Events after sinceId may be missing: search_recordings shows what the archive holds now."
 	}
 	return &agentResult{
-		Summary: fmt.Sprintf("%d recording events.", len(events)),
-		Data: map[string]any{"events": nonNil(events), "lastId": last,
+		Summary: summary,
+		Data: map[string]any{"events": nonNil(events), "lastId": last, "gap": replay.Gap,
 			"stream": h.absoluteURL(call.r, agentBasePath+"/events"), "types": recordingEventTypes},
 		Next: []agentNext{{Tool: "recent_events", Arguments: map[string]any{"sinceId": last}, Reason: "what happens next"}},
 	}, nil
@@ -230,9 +236,14 @@ func (h *Handler) toolFinalizeLiveSession(ctx context.Context, call *agentCall) 
 		return nil, agentErrorf(http.StatusNotFound, "not_found", "list_live_sessions shows the live sessions",
 			"no live session matches")
 	}
-	done, saved := h.finishStreamNow(target)
+	done, saved, err := h.finishStreamNow(target)
 	if !done {
 		return nil, agentErrorf(http.StatusConflict, "conflict", "list_live_sessions shows the live sessions", "the session was finalized meanwhile")
+	}
+	if err != nil {
+		return nil, agentErrorf(http.StatusInternalServerError, "save_failed",
+			"the recording is marked failed; the server log has the cause",
+			"the session was ended but its recording could not be saved")
 	}
 	summary := "The session recorded nothing and was dropped."
 	if saved {
@@ -333,8 +344,8 @@ func (h *Handler) toolCreateAPIKey(ctx context.Context, call *agentCall) (*agent
 		t := h.clock().UTC().Add(time.Duration(days) * 24 * time.Hour)
 		expires = &t
 	}
-	record, secret, err := h.createAPIKey(ctx, newAPIKeyRequest{
-		Name: call.str("name"), Role: call.str("role"), Tools: call.strs("tools"), ExpiresAt: expires, CreatedBy: call.p.subject,
+	record, secret, err := h.createAPIKey(ctx, call.p, newAPIKeyRequest{
+		Name: call.str("name"), Role: call.str("role"), Tools: call.strs("tools"), ExpiresAt: expires,
 	})
 	if err != nil {
 		return nil, agentFromFuego(err)
@@ -380,6 +391,7 @@ type orphanFile struct {
 	Bytes    int64     `json:"bytes"`
 	Modified time.Time `json:"modified"`
 	path     string
+	key      string // the stored filename that would list it
 }
 
 // archiveReport is what check_archive finds.
@@ -414,10 +426,9 @@ func (h *Handler) checkArchive(ctx context.Context) (*archiveReport, error) {
 	}
 	listed := map[string]bool{}
 	for _, op := range all {
-		base, _ := recordingBase(op.Filename)
-		listed[base] = true
-		files := h.recordingFiles(base)
-		if op.ConversionStatus != ConversionStatusStreaming && !files.JSONGzip && !files.JSON && !files.Protobuf {
+		// A stored key is exact: "debrief.json" is a key, not "debrief".
+		listed[op.Filename] = true
+		if op.ConversionStatus != ConversionStatusStreaming && h.recordingArtifactsMissing(op.Filename) {
 			add(&report.MissingFiles, op)
 		}
 		switch op.ConversionStatus {
@@ -468,21 +479,23 @@ func (h *Handler) orphanFiles(listed map[string]bool) ([]orphanFile, error) {
 			continue
 		}
 		path := filepath.Join(h.setting.Data, name)
-		var base, kind string
+		var key, kind string
 		switch {
 		case entry.IsDir() && hasManifest(path):
-			base, kind = name, "protobuf"
-		case strings.HasSuffix(name, ".json.gz"):
-			base, kind = strings.TrimSuffix(name, ".json.gz"), "json.gz"
-		case strings.HasSuffix(name, ".json"):
-			base, kind = strings.TrimSuffix(name, ".json"), "json"
+			key, kind = name, "protobuf"
+		case !entry.IsDir() && strings.HasSuffix(name, ".json.gz"):
+			key, kind = strings.TrimSuffix(name, ".json.gz"), "json.gz"
+		case !entry.IsDir() && strings.HasSuffix(name, ".json"):
+			key, kind = strings.TrimSuffix(name, ".json"), "json"
 		default:
 			continue
 		}
-		if listed[base] {
+		// A file named exactly like a listed key is kept as well: an older row
+		// may name its file that way, and a doubtful file is not removed.
+		if listed[key] || listed[name] {
 			continue
 		}
-		orphan := orphanFile{Name: name, Kind: kind, path: path}
+		orphan := orphanFile{Name: name, Kind: kind, path: path, key: key}
 		// A file removed since the listing is reported without size or time.
 		if info, err := entry.Info(); err == nil {
 			orphan.Bytes, orphan.Modified = info.Size(), info.ModTime().UTC()
@@ -493,6 +506,140 @@ func (h *Handler) orphanFiles(listed map[string]bool) ([]orphanFile, error) {
 		orphans = append(orphans, orphan)
 	}
 	return orphans, nil
+}
+
+// orphanSuffix is what a kind of artifact adds to the key that stores it.
+var orphanSuffix = map[string]string{"protobuf": "", "json": ".json", "json.gz": ".json.gz"}
+
+// recordingArtifactsMissing reports whether none of filename's artifacts, nor
+// a file of exactly that name, is on disk. Only a definite absence counts: a
+// stat that fails for another reason leaves the row alone.
+func (h *Handler) recordingArtifactsMissing(filename string) bool {
+	if isInvalidStorageName(filename) {
+		return true
+	}
+	for kind, suffix := range orphanSuffix {
+		path := filepath.Join(h.setting.Data, filename+suffix)
+		info, err := os.Stat(path)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil, info.Mode().IsRegular():
+			return false
+		case kind == "protobuf" && info.IsDir() && hasManifest(path):
+			return false
+		}
+	}
+	return true
+}
+
+// deleteMissingRow removes the row of it if it still has no files. The check
+// and the removal share the publication reservation, so a recording published
+// since the scan keeps its row and its files.
+func (h *Handler) deleteMissingRow(ctx context.Context, it archiveItem, dryRun bool) error {
+	defer h.repoOperation.holdPublication(it.Filename)()
+	defer h.holdRecording(it.Filename)()
+	pending, err := h.repoOperation.uploadSwapPending(ctx, it.Filename)
+	if err != nil {
+		return err
+	}
+	if pending {
+		return errors.New("recording upload recovery is pending")
+	}
+	op, err := h.repoOperation.GetByID(ctx, strconv.FormatInt(it.ID, 10))
+	if errors.Is(err, sql.ErrNoRows) {
+		return errors.New("already removed")
+	}
+	if err != nil {
+		return err
+	}
+	if op.Filename != it.Filename || op.ConversionStatus == ConversionStatusStreaming || !h.recordingArtifactsMissing(op.Filename) {
+		return errors.New("changed since the check")
+	}
+	if dryRun {
+		return nil
+	}
+	if err := h.repoOperation.Delete(ctx, op.ID); err != nil {
+		return err
+	}
+	removeRecordingArtifacts(h.setting.Data, op.Filename)
+	return nil
+}
+
+// removeOrphan removes an unlisted artifact. The scan is only a candidate
+// list: everything it decided is checked again under the publication
+// reservation, which uploads, streams and conversions take before writing.
+func (h *Handler) removeOrphan(ctx context.Context, orphan orphanFile, cutoff time.Time, dryRun bool) error {
+	defer h.repoOperation.holdPublication(orphan.key)()
+	defer h.holdRecording(orphan.key)()
+	pending, err := h.repoOperation.uploadSwapPending(ctx, orphan.key)
+	if err != nil {
+		return err
+	}
+	if pending {
+		return errors.New("recording upload recovery is pending")
+	}
+	info, err := os.Lstat(orphan.path)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() != (orphan.Kind == "protobuf") || (info.IsDir() && !hasManifest(orphan.path)) {
+		return errors.New("changed since the check")
+	}
+	owned, err := h.artifactOwned(ctx, orphan)
+	if err != nil {
+		return err
+	}
+	if owned {
+		return errors.New("belongs to a listed recording")
+	}
+	if newestModTime(orphan.path).After(cutoff) {
+		return errors.New("changed in the last 10 minutes")
+	}
+	if dryRun {
+		return nil
+	}
+	return archiveRemoveAll(orphan.path)
+}
+
+// artifactOwned reports whether a listed recording stores orphan as the same
+// kind of artifact, by its own name or by a spelling the disk treats as the
+// same file.
+func (h *Handler) artifactOwned(ctx context.Context, orphan orphanFile) (bool, error) {
+	paths := publicationPaths(orphan.key)
+	rows, err := h.repoOperation.db.QueryContext(ctx,
+		`SELECT filename FROM operations WHERE `+overlappingRecordingPaths, paths[0], paths[1], paths[2])
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	info, statErr := os.Stat(orphan.path)
+	owned := false
+	var scanErr error
+	for rows.Next() {
+		var filename string
+		scanErr = errors.Join(scanErr, rows.Scan(&filename))
+		if filename == orphan.key || filename == orphan.Name {
+			owned = true
+			continue
+		}
+		other, err := os.Stat(filepath.Join(h.setting.Data, filename+orphanSuffix[orphan.Kind]))
+		owned = owned || (err == nil && statErr == nil && os.SameFile(info, other))
+	}
+	return owned, errors.Join(scanErr, rows.Err())
+}
+
+// newestModTime is when path, or anything under it, last changed.
+func newestModTime(path string) time.Time {
+	var newest time.Time
+	_ = filepath.WalkDir(path, func(_ string, d fs.DirEntry, err error) error {
+		if err == nil {
+			if info, err := d.Info(); err == nil && info.ModTime().After(newest) {
+				newest = info.ModTime()
+			}
+		}
+		return nil
+	})
+	return newest
 }
 
 // hasManifest reports whether dir holds a protobuf recording.
@@ -565,26 +712,18 @@ func (h *Handler) toolCleanupArchive(ctx context.Context, call *agentCall) (*age
 		switch action {
 		case "deleteMissingRows":
 			for _, it := range report.MissingFiles {
-				if !dryRun {
-					if err := h.deleteRecording(ctx, it.ID, it.Filename); err != nil {
-						outcome.Skipped = append(outcome.Skipped, fmt.Sprintf("%s: %v", it.Filename, agentFromFuego(err)))
-						continue
-					}
+				if err := h.deleteMissingRow(ctx, it, dryRun); err != nil {
+					outcome.Skipped = append(outcome.Skipped, fmt.Sprintf("%s: %v", it.Filename, err))
+					continue
 				}
 				outcome.Changed = append(outcome.Changed, it.Filename)
 			}
 		case "removeOrphanFiles":
 			cutoff := h.clock().Add(-orphanMinAge)
 			for _, orphan := range report.OrphanFiles {
-				if orphan.Modified.After(cutoff) {
-					outcome.Skipped = append(outcome.Skipped, orphan.Name+": changed in the last 10 minutes")
+				if err := h.removeOrphan(ctx, orphan, cutoff, dryRun); err != nil {
+					outcome.Skipped = append(outcome.Skipped, fmt.Sprintf("%s: %v", orphan.Name, err))
 					continue
-				}
-				if !dryRun {
-					if err := archiveRemoveAll(orphan.path); err != nil {
-						outcome.Skipped = append(outcome.Skipped, fmt.Sprintf("%s: %v", orphan.Name, err))
-						continue
-					}
 				}
 				outcome.Changed = append(outcome.Changed, orphan.Name)
 			}

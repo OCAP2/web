@@ -14,9 +14,11 @@ import (
 	"github.com/OCAP2/extension/v5/pkg/core"
 	"github.com/OCAP2/web/internal/ingestion"
 	"github.com/OCAP2/web/internal/storage"
+	pbv1 "github.com/OCAP2/web/pkg/schemas/protobuf/v1"
 	"github.com/go-fuego/fuego"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestRecordingRouteAccess(t *testing.T) {
@@ -46,6 +48,7 @@ func TestRecordingRouteAccess(t *testing.T) {
 	setting := Setting{
 		PrefixURL: "/ocap", Secret: "synthetic-test-secret", Data: dataDir,
 		Auth: Auth{Mode: "password", SessionTTL: time.Hour},
+		API:  APIConfig{ViewerKeys: []string{testViewerKey}},
 	}
 	server := fuego.NewServer(fuego.WithoutStartupMessages(), fuego.WithoutAutoGroupTags(), fuego.WithSecurity(OpenAPISecuritySchemes))
 	NewHandler(server, repo, repoMarker, repoAmmo, setting)
@@ -72,11 +75,33 @@ func TestRecordingRouteAccess(t *testing.T) {
 			server.Mux.ServeHTTP(response, request)
 			assert.Equal(t, tc.status, response.Code)
 			if tc.status == http.StatusOK {
+				assert.Equal(t, "private, no-store", response.Header().Get("Cache-Control"))
 				recording, err := os.ReadFile(recordingPath)
 				require.NoError(t, err)
 				assert.Equal(t, recording, response.Body.Bytes())
 			}
 		})
+	}
+
+	// A shared cache must not keep a private replay, whichever header carried
+	// the credential: the JSON, protobuf manifest, chunk and sidecar paths.
+	writeProtectedProtobuf(t, filepath.Join(dataDir, "synthetic"))
+	for _, path := range []string{dataRoute, "/ocap/data/synthetic/manifest.pb", "/ocap/data/synthetic/chunks/0000.pb"} {
+		for _, header := range [][2]string{
+			{"X-API-Key", testViewerKey},
+			{"Authorization", "Bearer " + testViewerKey},
+			{"Authorization", "Bearer " + viewerToken},
+		} {
+			for _, encoding := range []string{"", "gzip"} {
+				request := httptest.NewRequest(http.MethodGet, path, nil)
+				request.Header.Set(header[0], header[1])
+				request.Header.Set("Accept-Encoding", encoding)
+				response := httptest.NewRecorder()
+				server.Mux.ServeHTTP(response, request)
+				require.Equal(t, http.StatusOK, response.Code, "%s %s", path, header[0])
+				assert.Equal(t, "private, no-store", response.Header().Get("Cache-Control"), "%s %s", path, header[0])
+			}
+		}
 	}
 
 	_, err = repo.GetByID(t.Context(), operationID)
@@ -125,6 +150,7 @@ func TestRecordingRouteAccess(t *testing.T) {
 		require.NoError(t, err)
 		defer response.Body.Close()
 		require.Equal(t, http.StatusOK, response.StatusCode)
+		require.Equal(t, "private, no-store", response.Header.Get("Cache-Control"), "the converted download is private too")
 		require.Equal(t, "gzip", response.Header.Get("Content-Encoding"))
 		gz, err := gzip.NewReader(response.Body)
 		require.NoError(t, err)
@@ -152,4 +178,15 @@ func TestRecordingRouteAccess(t *testing.T) {
 		require.NoError(t, repo.UpdateConversionStatus(t.Context(), native.ID, ConversionStatusStreaming))
 		require.Equal(t, http.StatusNotFound, request(http.MethodGet, viewerToken).Code)
 	})
+}
+
+// writeProtectedProtobuf stores a synthetic converted recording beside the
+// JSON one, so the protobuf paths are served too.
+func writeProtectedProtobuf(t *testing.T, dir string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "chunks"), 0o755))
+	manifest, err := proto.Marshal(&pbv1.Manifest{Version: 1, WorldName: "altis", ChunkCount: 1})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "manifest.pb"), manifest, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "chunks", "0000.pb"), []byte("synthetic chunk"), 0o644))
 }

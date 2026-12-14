@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
@@ -421,4 +422,26 @@ func TestDecodesTo(t *testing.T) {
 func TestManifestVersion(t *testing.T) {
 	assert.Equal(t, uint64(2), ManifestVersion([]byte{0x08, 0x02}))
 	assert.Equal(t, uint64(0), ManifestVersion(nil))
+}
+
+func TestWriteSidecarsAsOfCarriesTheTimeOfItsSource(t *testing.T) {
+	data := bytes.Repeat([]byte("a chunk that compresses "), 200)
+	path := filepath.Join(t.TempDir(), "0000.pb")
+	asOf := time.Now().Add(-time.Hour).Truncate(time.Second)
+
+	require.NoError(t, WriteSidecarsAsOf(path, data, asOf))
+	for _, encoding := range PrecompressEncodings {
+		info, err := os.Stat(path + PrecompressSuffix[encoding])
+		require.NoError(t, err)
+		assert.True(t, info.ModTime().Equal(asOf), encoding)
+	}
+
+	previous := storageChtimes
+	t.Cleanup(func() { storageChtimes = previous })
+	storageChtimes = func(string, time.Time, time.Time) error { return errors.New("chtimes fail") }
+	other := filepath.Join(t.TempDir(), "0000.pb")
+	assert.ErrorContains(t, WriteSidecarsAsOf(other, data, asOf), "chtimes fail")
+	entries, err := os.ReadDir(filepath.Dir(other))
+	require.NoError(t, err)
+	assert.Empty(t, entries, "neither a sidecar nor its temporary file is left")
 }

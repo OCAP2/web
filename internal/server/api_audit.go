@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"golang.org/x/time/rate"
 )
 
 // The audit log records who called what with which arguments and how it
@@ -17,6 +19,11 @@ import (
 
 // auditPruneEvery spaces the deletion of entries past api.auditRetention.
 const auditPruneEvery = 100
+
+// rejectedAuditsPerMinute bounds the entries refused calls may write, over all
+// callers together: anyone can cause one, so a budget per caller would not
+// bound how fast the database grows.
+const rejectedAuditsPerMinute = 30
 
 // auditEntry is one recorded call.
 type auditEntry struct {
@@ -42,7 +49,13 @@ type auditFilter struct {
 	Offset  int
 }
 
-// redactedArguments are argument names whose values the audit log hides.
+func newRejectedAuditBudget() *rate.Limiter {
+	return rate.NewLimiter(rate.Every(time.Minute/rejectedAuditsPerMinute), rejectedAuditsPerMinute)
+}
+
+// redactedArguments are argument names whose values the audit log hides. Only
+// validated arguments are recorded, which are flat: strings, numbers, booleans
+// and lists of strings.
 var redactedArguments = []string{"password", "secret", "token"}
 
 // redactArguments copies args with sensitive values replaced.

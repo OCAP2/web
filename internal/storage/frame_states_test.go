@@ -115,7 +115,7 @@ func TestReadProtobufFrameStatesV2(t *testing.T) {
 	}})
 	writeChunk(t, dir, 2, &pbv2.Chunk{StartFrame: 20})
 	m := &Manifest{Version: 2, ChunkSize: 10, ChunkCount: 3, Entities: []EntityDef{
-		{ID: 1, EndFrame: 30}, {ID: 2, EndFrame: 30}, {ID: 5, EndFrame: 8}, {ID: 6}, {ID: 9, EndFrame: 30}, {ID: 11, EndFrame: 8},
+		{ID: 1, EndFrame: 30}, {ID: 2, EndFrame: 30}, {ID: 5, EndFrame: 8}, {ID: 6, EndFrame: 30}, {ID: 9, EndFrame: 30}, {ID: 11, EndFrame: 8},
 	}}
 
 	states, err := ReadProtobufFrameStates(t.Context(), data, "native", m, 11)
@@ -145,4 +145,77 @@ func TestReadProtobufFrameStatesV2(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "chunks", "0001.pb"), []byte{0xff, 0xff}, 0o644))
 	_, err = ReadProtobufFrameStates(t.Context(), data, "native", m, 11)
 	require.ErrorContains(t, err, "decode chunk 1")
+}
+
+// A unit that left and came back has two stints. A manifest bound left over
+// from the first one ends what was carried into the gap, not the second.
+func TestReadProtobufFrameStatesRejoinedUnit(t *testing.T) {
+	data := t.TempDir()
+	dir := filepath.Join(data, "native")
+	sample := func(frame uint32, x float32) *pbv2.Frame {
+		return &pbv2.Frame{FrameNum: frame, Soldiers: []*pbv2.SoldierState{
+			{Id: 1, Position: &pbv2.Position3D{X: x}, Lifestate: 1, Name: "Alice", IsPlayer: true}}}
+	}
+	writeChunk(t, dir, 0, &pbv2.Chunk{Frames: []*pbv2.Frame{sample(0, 10), sample(4, 40)}})
+	writeChunk(t, dir, 1, &pbv2.Chunk{StartFrame: 10, Frames: []*pbv2.Frame{sample(12, 120)}})
+	m := &Manifest{Version: 2, ChunkSize: 10, ChunkCount: 2, Entities: []EntityDef{{ID: 1, EndFrame: 6}}}
+	for frame, x := range map[uint32]float64{2: 10, 6: 40, 12: 120, 19: 120} {
+		states, err := ReadProtobufFrameStates(t.Context(), data, "native", m, frame)
+		require.NoError(t, err)
+		require.Len(t, states, 1, "frame %d", frame)
+		assert.Equal(t, x, states[0].X, "frame %d", frame)
+	}
+	for _, frame := range []uint32{7, 9, 11} {
+		states, err := ReadProtobufFrameStates(t.Context(), data, "native", m, frame)
+		require.NoError(t, err)
+		assert.Empty(t, states, "frame %d is in the gap", frame)
+	}
+}
+
+// A row without coordinates is not at the map's corner; a row at (0, 0) is.
+func TestFrameStatesKeepCoordinatePresence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mission.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"missionName": "Synthetic", "worldName": "altis", "endFrame": 0, "captureDelay": 1,
+		"entities": [
+			{"id": 1, "type": "unit", "startFrameNum": 0, "positions": [[[0, 0, 0], 0, 1, 0, "Corner", 1]]},
+			{"id": 2, "type": "unit", "startFrameNum": 0, "positions": [[[], 0, 1, 0, "Nowhere", 1]]},
+			{"id": 3, "type": "unit", "startFrameNum": 0, "positions": [[[null, null], 0, 1, 0, "Null", 1]]},
+			{"id": 4, "type": "vehicle", "startFrameNum": 0, "positions": [[null, 0, 1, []]]}
+		]}`), 0o644))
+	states, err := ReadJSONFrameStates(t.Context(), path, 0)
+	require.NoError(t, err)
+	require.Len(t, states, 1)
+	assert.Equal(t, "Corner", states[0].Name)
+
+	data := t.TempDir()
+	writeChunk(t, filepath.Join(data, "op"), 0, &pbv1.Chunk{Frames: []*pbv1.Frame{{FrameNum: 0, Entities: []*pbv1.EntityState{
+		{EntityId: 1, Name: "Corner"}, {EntityId: 2, Name: "Nowhere", PositionMissing: true},
+	}}}})
+	states, err = ReadProtobufFrameStates(t.Context(), data, "op", &Manifest{Version: 1, ChunkSize: 10, ChunkCount: 1}, 0)
+	require.NoError(t, err)
+	require.Len(t, states, 1)
+	assert.Equal(t, "Corner", states[0].Name)
+}
+
+// Native chat stays out of Events, which the player index reads, and joins
+// them only in the view for readers of the whole log.
+func TestV2ManifestWithChat(t *testing.T) {
+	data, err := proto.Marshal(&pbv2.Manifest{Version: 2, FrameCount: 30, Events: []*pbv2.Event{
+		{FrameNum: 5, Event: &pbv2.Event_Chat{Chat: &pbv2.ChatEvent{Channel: "Global", FromName: "Alice", Message: "#login hunter2"}}},
+		{FrameNum: 3, Event: &pbv2.Event_General{General: &pbv2.GeneralEvent{Name: "generalEvent", Message: "start"}}},
+		{FrameNum: 9, Event: &pbv2.Event_General{General: &pbv2.GeneralEvent{Name: "generalEvent", Message: "end"}}},
+	}})
+	require.NoError(t, err)
+	m, err := readV2Manifest(data)
+	require.NoError(t, err)
+	require.Len(t, m.Events, 2)
+	view := m.WithChat()
+	require.Len(t, view.Events, 3)
+	assert.Equal(t, []string{"generalEvent", "chat", "generalEvent"}, []string{view.Events[0].Type, view.Events[1].Type, view.Events[2].Type})
+	assert.NotContains(t, view.Events[1].Message, "hunter2")
+	assert.Contains(t, view.Events[1].Message, "Alice")
+	assert.Contains(t, view.Events[1].Message, "#login ")
+	assert.Len(t, m.Events, 2, "the manifest is unchanged")
+	plain := &Manifest{}
+	assert.Same(t, plain, plain.WithChat(), "without chat there is nothing to add")
 }

@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -99,7 +101,7 @@ func (h *Handler) adminAgentTools() []*agentTool {
 		},
 		{
 			Name: "precompress", Title: "Precompress recordings", Access: roleAdmin, Mutates: true,
-			Description: "Like `ocap-webserver precompress`: write missing .zst and .gz sidecars next to every protobuf artifact, so they are served compressed. Runs as a background job.",
+			Description: "Like `ocap-webserver precompress`, for the completed recordings: write missing .zst and .gz sidecars next to their protobuf artifacts, so they are served compressed. Recordings still streaming or converting are left. Runs as a background job.",
 			Params: []agentParam{
 				{Name: "dryRun", Type: paramBoolean, Default: false, Description: "Count what would be written without writing"},
 				{Name: "force", Type: paramBoolean, Default: false, Description: "Rewrite sidecars that are already current"},
@@ -238,15 +240,21 @@ func (h *Handler) toolConvertRecording(ctx context.Context, call *agentCall) (*a
 	if err := convertible(op); err != nil {
 		return nil, err
 	}
+	release, err := h.agentJobs.admit("convert")
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	if op.ConversionStatus == ConversionStatusFailed {
 		if _, err := h.resetFailedConversion(ctx, op.ID); err != nil {
 			return nil, agentFromFuego(err)
 		}
 	}
 	id, filename := op.ID, op.Filename
-	job, err := h.agentJobs.start("convert", map[string]any{"id": id}, call.p.subject, func(ctx context.Context, progress func(string)) (any, error) {
+	job, err := h.agentJobs.launch("convert", map[string]any{"id": id}, call.p.subject, func(ctx context.Context, progress func(string)) (any, error) {
 		progress("converting " + filename)
-		return h.convertForJob(ctx, id, filename)
+		result, _, err := h.convertForJob(ctx, id, filename)
+		return result, err
 	})
 	if err != nil {
 		return nil, err
@@ -255,16 +263,22 @@ func (h *Handler) toolConvertRecording(ctx context.Context, call *agentCall) (*a
 }
 
 // convertForJob converts one recording, marking it failed when conversion
-// fails as the background worker does, and returns its new state.
-func (h *Handler) convertForJob(ctx context.Context, id int64, filename string) (any, error) {
-	if err := h.recordingWorker.ConvertOne(ctx, id, filename); err != nil {
-		return nil, errors.Join(err, h.repoOperation.UpdateConversionStatus(ctx, id, ConversionStatusFailed))
+// fails as the background worker does, and returns its new state and whether
+// this call converted it.
+func (h *Handler) convertForJob(ctx context.Context, id int64, filename string) (any, bool, error) {
+	converted, err := h.recordingWorker.ConvertPending(ctx, id, filename)
+	if err != nil {
+		return nil, false, errors.Join(err, h.repoOperation.UpdateConversionStatus(ctx, id, ConversionStatusFailed))
 	}
 	op, err := h.repoOperation.GetByID(ctx, strconv.FormatInt(id, 10))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return map[string]any{"id": op.ID, "status": op.ConversionStatus, "storageFormat": op.StorageFormat}, nil
+	result := map[string]any{"id": op.ID, "status": op.ConversionStatus, "storageFormat": op.StorageFormat}
+	if !converted {
+		result["skipped"] = "it was no longer waiting for conversion"
+	}
+	return result, converted, nil
 }
 
 func (h *Handler) toolConvertPending(ctx context.Context, call *agentCall) (*agentResult, error) {
@@ -272,6 +286,11 @@ func (h *Handler) toolConvertPending(ctx context.Context, call *agentCall) (*age
 		return nil, err
 	}
 	limit := call.integer("limit")
+	release, err := h.agentJobs.admit("convert")
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	retried := 0
 	if call.boolean("includeFailed") {
 		failed, err := h.repoOperation.SelectByStatus(ctx, ConversionStatusFailed)
@@ -293,21 +312,25 @@ func (h *Handler) toolConvertPending(ctx context.Context, call *agentCall) (*age
 	if len(pending) == 0 {
 		return &agentResult{Summary: "No recordings are waiting for conversion.", Data: map[string]any{"queued": 0, "retried": retried}}, nil
 	}
-	job, err := h.agentJobs.start("convert", map[string]any{"limit": limit, "includeFailed": call.boolean("includeFailed")}, call.p.subject,
+	job, err := h.agentJobs.launch("convert", map[string]any{"limit": limit, "includeFailed": call.boolean("includeFailed")}, call.p.subject,
 		func(ctx context.Context, progress func(string)) (any, error) {
-			converted, failures := 0, []map[string]any{}
+			converted, skipped, failures := 0, 0, []map[string]any{}
 			for i, op := range pending {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
 				progress(fmt.Sprintf("%d/%d converting %s", i+1, len(pending), op.Filename))
-				if _, err := h.convertForJob(ctx, op.ID, op.Filename); err != nil {
+				_, did, err := h.convertForJob(ctx, op.ID, op.Filename)
+				switch {
+				case err != nil:
 					failures = append(failures, map[string]any{"id": op.ID, "filename": op.Filename, "error": err.Error()})
-					continue
+				case did:
+					converted++
+				default:
+					skipped++
 				}
-				converted++
 			}
-			result := map[string]any{"converted": converted, "failed": len(failures), "failures": failures}
+			result := map[string]any{"converted": converted, "skipped": skipped, "failed": len(failures), "failures": failures}
 			if len(failures) > 0 {
 				return result, fmt.Errorf("%d of %d conversions failed", len(failures), len(pending))
 			}
@@ -483,13 +506,80 @@ func (h *Handler) toolPrecompress(ctx context.Context, call *agentCall) (*agentR
 	dryRun, force := call.boolean("dryRun"), call.boolean("force")
 	job, err := h.agentJobs.start("precompress", map[string]any{"dryRun": dryRun, "force": force}, call.p.subject,
 		func(ctx context.Context, progress func(string)) (any, error) {
-			progress("scanning " + h.setting.Data)
-			return h.precompress(ctx, h.setting.Data, dryRun, force)
+			return h.precompressRecordings(ctx, dryRun, force, progress)
 		})
 	if err != nil {
 		return nil, err
 	}
 	return jobStarted(job, "Precompressing recordings."), nil
+}
+
+// maxPrecompressErrors bounds the error lines a precompress job returns.
+const maxPrecompressErrors = 20
+
+// precompressRecordings runs the backfill over one completed recording at a
+// time. Unlike the CLI's walk of the whole data directory, it leaves alone
+// what a stream or a conversion is still writing, and files no recording owns.
+func (h *Handler) precompressRecordings(ctx context.Context, dryRun, force bool, progress func(string)) (PrecompressResult, error) {
+	total := PrecompressResult{Root: h.setting.Data, DryRun: dryRun}
+	ops, err := h.repoOperation.SelectByStatus(ctx, ConversionStatusCompleted)
+	if err != nil {
+		return total, err
+	}
+	for i, op := range ops {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		progress(fmt.Sprintf("recording %d of %d: %s", i+1, len(ops), op.Filename))
+		result, err := h.precompressRecording(ctx, op, dryRun, force)
+		total.Stats.Scanned += result.Stats.Scanned
+		total.Stats.Written += result.Stats.Written
+		total.Stats.Skipped += result.Stats.Skipped
+		total.Stats.Failed += result.Stats.Failed
+		total.Stats.RawBytes += result.Stats.RawBytes
+		total.Stats.BestBytes += result.Stats.BestBytes
+		problems := result.Errors
+		if err != nil && result.Stats.Failed == 0 {
+			total.Stats.Failed++
+			problems = append(problems, op.Filename+": "+err.Error())
+		}
+		total.Errors = append(total.Errors, problems[:min(len(problems), maxPrecompressErrors-len(total.Errors))]...)
+	}
+	if total.Stats.Failed > 0 {
+		return total, fmt.Errorf("%d artifacts failed", total.Stats.Failed)
+	}
+	return total, nil
+}
+
+// precompressRecording writes one recording's sidecars under the reservation
+// its publication, deletion and chat check take, so the bytes read are still
+// the recording's when the sidecars made from them appear. A recording that
+// was replaced, stopped being complete or has no protobuf directory is left.
+func (h *Handler) precompressRecording(ctx context.Context, op Operation, dryRun, force bool) (result PrecompressResult, err error) {
+	if isInvalidStorageName(op.Filename) || inUploadStaging(h.setting.Data, op.Filename) {
+		return result, nil
+	}
+	reserved := h.repoOperation.WithCurrentRecording(ctx, op.ID, op.Filename, func() error {
+		defer h.holdRecording(op.Filename)()
+		current, err := h.repoOperation.GetByFilename(ctx, op.Filename)
+		if err != nil {
+			return err
+		}
+		if current.ConversionStatus != ConversionStatusCompleted {
+			return nil
+		}
+		dir := filepath.Join(h.setting.Data, op.Filename)
+		info, err := os.Lstat(dir)
+		if errors.Is(err, fs.ErrNotExist) || (err == nil && !info.IsDir()) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		result, err = h.precompress(ctx, dir, dryRun, force)
+		return err
+	})
+	return result, reserved
 }
 
 func (h *Handler) toolMaptoolStatus(ctx context.Context, call *agentCall) (*agentResult, error) {

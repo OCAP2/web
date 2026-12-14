@@ -30,7 +30,7 @@ const (
 func (j *agentJobs) wait() { j.wg.Wait() }
 
 // fakeRecordingWorker stands in for the conversion worker. block, when set,
-// holds ConvertOne and ComputeStatsFor until it is closed.
+// holds ConvertPending and ComputeStatsFor until it is closed.
 type fakeRecordingWorker struct {
 	mu         sync.Mutex
 	analysis   *RecordingAnalysis
@@ -39,6 +39,8 @@ type fakeRecordingWorker struct {
 	convertErr error
 	converted  []int64
 	onConvert  func(id int64)
+	// notPending makes ConvertPending report that another converter took the row.
+	notPending bool
 	statsErr   error
 	reindexed  []int64
 	block      chan struct{}
@@ -72,17 +74,20 @@ func (f *fakeRecordingWorker) AnalyzeRecording(ctx context.Context, op Operation
 	return f.analysis, f.analyzeErr
 }
 
-func (f *fakeRecordingWorker) ConvertOne(ctx context.Context, id int64, filename string) error {
+func (f *fakeRecordingWorker) ConvertPending(ctx context.Context, id int64, filename string) (bool, error) {
 	if f.block != nil {
 		<-f.block
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.notPending {
+		return false, nil
+	}
 	f.converted = append(f.converted, id)
 	if f.onConvert != nil {
 		f.onConvert(id)
 	}
-	return f.convertErr
+	return true, f.convertErr
 }
 
 func (f *fakeRecordingWorker) ComputeStatsFor(ctx context.Context, op Operation) error {

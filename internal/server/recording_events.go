@@ -38,6 +38,11 @@ const (
 	// eventReplaySize is how many recent events a reconnecting client or
 	// recent_events can catch up on.
 	eventReplaySize = 200
+	// eventIDsPerMilli is the room each millisecond of start time leaves for
+	// ids, which stay below the 2^53 a JSON number holds exactly.
+	eventIDsPerMilli = 1000
+	// maxEventCursor is the largest id a client can pass back.
+	maxEventCursor = 1<<53 - 1
 	// webhookQueueSize bounds the deliveries waiting per webhook; the oldest
 	// is dropped when a slow endpoint lets it fill.
 	webhookQueueSize = 100
@@ -67,38 +72,46 @@ type recordingEventTarget struct {
 	Links       map[string]string `json:"links"`
 }
 
-// eventHub numbers events, keeps the recent ones, and hands each to the
-// stream subscribers and the webhooks.
+// eventHub numbers events, keeps the recent ones, wakes the stream
+// subscribers and feeds the webhooks. Events live in memory only, so ids are
+// numbered from the start time: they keep increasing across restarts, and an
+// id from an earlier run is recognized as one this run cannot replay from.
 type eventHub struct {
 	now func() time.Time
 
-	mu          sync.Mutex
-	seq         int64
+	mu  sync.Mutex
+	seq int64
+	// dropped is the newest id that cannot be replayed: at first the one
+	// before this run's first, later the newest to leave recent.
+	dropped     int64
 	recent      []recordingEvent
-	subscribers map[int]chan recordingEvent
+	subscribers map[int]chan struct{}
 	nextSub     int
 	webhooks    []*webhookSender
 }
 
 func newEventHub(now func() time.Time) *eventHub {
-	return &eventHub{now: now, subscribers: map[int]chan recordingEvent{}}
+	start := now().UnixMilli() * eventIDsPerMilli
+	return &eventHub{now: now, seq: start, dropped: start, subscribers: map[int]chan struct{}{}}
 }
 
-// publish records an event and passes it on. A subscriber too slow to take
-// it misses it; it can catch up from the replay buffer.
+// publish records an event and passes it on. A subscriber is only woken and
+// reads the replay buffer from its own cursor, so a slow one loses nothing
+// the buffer still holds.
 func (e *eventHub) publish(eventType string, target recordingEventTarget) recordingEvent {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.seq++
 	evt := recordingEvent{ID: e.seq, Type: eventType, At: e.now().UTC(), Recording: target}
 	e.recent = append(e.recent, evt)
-	if len(e.recent) > eventReplaySize {
-		e.recent = e.recent[len(e.recent)-eventReplaySize:]
+	if excess := len(e.recent) - eventReplaySize; excess > 0 {
+		e.dropped = e.recent[excess-1].ID
+		e.recent = e.recent[excess:]
 	}
-	for _, ch := range e.subscribers {
+	for _, wake := range e.subscribers {
 		select {
-		case ch <- evt:
-		default:
+		case wake <- struct{}{}:
+		default: // already woken
 		}
 	}
 	for _, hook := range e.webhooks {
@@ -107,31 +120,47 @@ func (e *eventHub) publish(eventType string, target recordingEventTarget) record
 	return evt
 }
 
-// since returns the recent events after id, oldest first.
-func (e *eventHub) since(id int64) []recordingEvent {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	i := slices.IndexFunc(e.recent, func(evt recordingEvent) bool { return evt.ID > id })
-	if i < 0 {
-		return []recordingEvent{}
-	}
-	return slices.Clone(e.recent[i:])
+// eventReplay is what the buffer holds for a cursor, read at one moment.
+type eventReplay struct {
+	// Events are those after From, oldest first.
+	Events []recordingEvent
+	// From is the cursor replayed from, Last the newest id there is.
+	From, Last int64
+	// Gap reports that events after the caller's cursor may be missing: it
+	// is older than the buffer or from an earlier run of the server.
+	Gap bool
 }
 
-// lastID is the id of the newest event, 0 before the first.
+// replay returns the events after since. A since of 0 asks for whatever is
+// kept and is never a gap.
+func (e *eventHub) replay(since int64) eventReplay {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	r := eventReplay{Events: []recordingEvent{}, From: since, Last: e.seq,
+		Gap: since != 0 && (since < e.dropped || since > e.seq)}
+	if r.Gap {
+		r.From = e.dropped
+	}
+	if i := slices.IndexFunc(e.recent, func(evt recordingEvent) bool { return evt.ID > r.From }); i >= 0 {
+		r.Events = slices.Clone(e.recent[i:])
+	}
+	return r
+}
+
+// lastID is the id of the newest event, or the one before the first.
 func (e *eventHub) lastID() int64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.seq
 }
 
-func (e *eventHub) subscribe() (int, <-chan recordingEvent) {
+func (e *eventHub) subscribe() (int, <-chan struct{}) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.nextSub++
-	ch := make(chan recordingEvent, 32)
-	e.subscribers[e.nextSub] = ch
-	return e.nextSub, ch
+	wake := make(chan struct{}, 1)
+	e.subscribers[e.nextSub] = wake
+	return e.nextSub, wake
 }
 
 func (e *eventHub) unsubscribe(id int) {
@@ -399,51 +428,80 @@ func (h *Handler) eventLinks(id int64, filename string) map[string]string {
 	}
 }
 
+// eventGap tells a stream client that events may be missing before the ones
+// that follow, so it should read the recording list again.
+const eventGap = "gap"
+
 // serveRecordingEvents streams recording events as server-sent events. A
 // client resuming with Last-Event-ID, or ?since=, first gets the events it
-// missed that are still in the replay buffer.
+// missed that are still in the replay buffer, after a gap event when some may
+// not be. The credential is checked again before anything is sent, so the
+// stream ends once it is revoked or expires.
 func (h *Handler) serveRecordingEvents(w http.ResponseWriter, r *http.Request) {
-	p := h.requestPrincipal(r)
 	tool := &agentTool{Name: "recent_events", Access: roleViewer}
-	if !roleAllows(p.role, roleViewer) || !p.allowsTool(tool.Name) {
+	authorized := func() (principal, bool) {
+		p := h.requestPrincipal(r)
+		return p, roleAllows(p.role, roleViewer) && p.allowsTool(tool.Name)
+	}
+	if p, ok := authorized(); !ok {
 		writeAgentFailure(w, "", h.accessError(p, tool))
 		return
 	}
-	since := h.events.lastID()
-	if raw := r.Header.Get("Last-Event-ID"); raw != "" {
-		since, _ = strconv.ParseInt(raw, 10, 64)
-	} else if raw := r.URL.Query().Get("since"); raw != "" {
-		since, _ = strconv.ParseInt(raw, 10, 64)
-	}
-	sub, events := h.events.subscribe()
+	sub, wake := h.events.subscribe()
 	defer h.events.unsubscribe(sub)
+	cursor, resumed := h.events.lastID(), false
+	if raw := r.Header.Get("Last-Event-ID"); raw != "" {
+		cursor, _ = strconv.ParseInt(raw, 10, 64)
+		resumed = true
+	} else if raw := r.URL.Query().Get("since"); raw != "" {
+		cursor, _ = strconv.ParseInt(raw, 10, 64)
+		resumed = true
+	}
 	// The stream outlives the server's write timeout.
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
-	write := func(evt recordingEvent) {
-		data, _ := json.Marshal(evt) // its fields always encode
-		fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", evt.ID, evt.Type, data)
-		since = evt.ID
+	if !resumed {
+		// An id of its own lets a client that reconnects before the first
+		// event resume from here.
+		fmt.Fprintf(w, "id: %d\n\n", cursor)
 	}
-	for _, evt := range h.events.since(since) {
-		write(evt)
+	send := func() bool {
+		if _, ok := authorized(); !ok {
+			return false
+		}
+		missed := h.events.replay(cursor)
+		if missed.Gap {
+			cursor = missed.From
+			fmt.Fprintf(w, "id: %d\nevent: %s\ndata: {}\n\n", cursor, eventGap)
+		}
+		for _, evt := range missed.Events {
+			data, _ := json.Marshal(evt) // its fields always encode
+			fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", evt.ID, evt.Type, data)
+			cursor = evt.ID
+		}
+		flush(w)
+		return true
 	}
-	flush(w)
+	if !send() {
+		return
+	}
 	keepAlive := time.NewTicker(eventKeepAlive)
 	defer keepAlive.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
-		case evt := <-events:
-			if evt.ID > since {
-				write(evt)
-				flush(w)
+		case <-wake:
+			if !send() {
+				return
 			}
 		case <-keepAlive.C:
+			if _, ok := authorized(); !ok {
+				return
+			}
 			fmt.Fprint(w, ": keep-alive\n\n")
 			flush(w)
 		}

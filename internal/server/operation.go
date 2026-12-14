@@ -1321,6 +1321,20 @@ func (r *RepoOperation) UpdateConversionStatus(ctx context.Context, id int64, st
 	return err
 }
 
+// ClaimConversion marks a pending recording as being converted. It reports
+// false when the row is not pending, so a recording converted or claimed
+// since it was selected is not converted twice.
+func (r *RepoOperation) ClaimConversion(ctx context.Context, id int64) (bool, error) {
+	res, err := r.db.ExecContext(ctx,
+		`UPDATE operations SET conversion_status = ? WHERE id = ? AND conversion_status IN (?, '')`,
+		ConversionStatusConverting, id, ConversionStatusPending)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
 // UpdateStorageFormat updates the storage format for an operation
 func (r *RepoOperation) UpdateStorageFormat(ctx context.Context, id int64, format string) error {
 	_, err := r.db.ExecContext(ctx,

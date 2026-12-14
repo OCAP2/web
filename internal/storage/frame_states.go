@@ -36,7 +36,8 @@ var errFrameFound = errors.New("frame found")
 
 // ReadJSONFrameStates streams the JSON recording at path for the state of
 // every entity at frame. An entity without a state at frame, not yet spawned
-// or gone, is left out.
+// or gone, is left out, as is a row without coordinates: playback draws
+// neither.
 func ReadJSONFrameStates(ctx context.Context, path string, frame uint32) ([]FrameState, error) {
 	reader, err := OpenStreamingJSONReader(path)
 	if err != nil {
@@ -55,6 +56,9 @@ func ReadJSONFrameStates(ctx context.Context, path string, frame uint32) ([]Fram
 		return ignoreFound(parser.visitEntityPositions(positions, getUint32(entity, "startFrameNum"), entityType, func(pos EntityPosition) error {
 			if pos.FrameNum != frame {
 				return nil
+			}
+			if !pos.hasCoordinates {
+				return errFrameFound
 			}
 			states = append(states, FrameState{
 				EntityID: id, Vehicle: entityType == "vehicle",
@@ -126,6 +130,9 @@ func readV1FrameStates(read func(uint32) ([]byte, error), manifest *Manifest, fr
 			continue
 		}
 		for _, s := range f.Entities {
+			if s.PositionMissing {
+				continue
+			}
 			states = append(states, FrameState{
 				EntityID: s.EntityId, Vehicle: vehicles[s.EntityId],
 				X: float64(s.PosX), Y: float64(s.PosY), Z: float64(s.PosZ), Bearing: s.Direction,
@@ -143,7 +150,11 @@ func readV2FrameStates(ctx context.Context, read func(uint32) ([]byte, error), m
 	for _, e := range manifest.Entities {
 		ends[e.ID] = e.EndFrame
 	}
-	soldiers := map[uint32]*pbv2.SoldierState{}
+	type sample struct {
+		state *pbv2.SoldierState
+		frame uint32
+	}
+	soldiers := map[uint32]sample{}
 	vehicles := map[uint32]*pbv2.VehicleState{}
 	for index := uint32(0); index < manifest.ChunkCount; index++ {
 		if err := ctx.Err(); err != nil {
@@ -169,7 +180,7 @@ func readV2FrameStates(ctx context.Context, read func(uint32) ([]byte, error), m
 					delete(soldiers, s.Id)
 					continue
 				}
-				soldiers[s.Id] = s
+				soldiers[s.Id] = sample{state: s, frame: f.FrameNum}
 			}
 			for _, v := range f.Vehicles {
 				vehicles[v.Id] = v
@@ -181,10 +192,13 @@ func readV2FrameStates(ctx context.Context, read func(uint32) ([]byte, error), m
 		return known && end > 0 && end < frame
 	}
 	var states []FrameState
-	for id, s := range soldiers {
-		if gone(id) {
+	for id, sampled := range soldiers {
+		// A recorded EndFrame ends what was carried from before it, as
+		// playback does. A later sample, from a unit that rejoined, counts.
+		if end, known := ends[id]; known && sampled.frame <= end && end < frame {
 			continue
 		}
+		s := sampled.state
 		state := FrameState{
 			EntityID: id, Bearing: s.Bearing, Alive: s.Lifestate > 0, Unconscious: s.Lifestate == 2,
 			InVehicle: s.InVehicle, VehicleID: s.VehicleId, Name: s.Name, IsPlayer: s.IsPlayer,

@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/OCAP2/web/internal/server"
 	"github.com/OCAP2/web/internal/storage"
@@ -34,7 +35,7 @@ type deps struct {
 	loadSettings  func() (server.Setting, error)
 	statFile      func(string) (os.FileInfo, error)
 	readFile      func(string) ([]byte, error)
-	writeSidecars func(string, []byte) error
+	writeSidecars func(string, []byte, time.Time) error
 	stdout        io.Writer
 	stderr        io.Writer
 }
@@ -44,44 +45,32 @@ func defaultDeps() deps {
 		loadSettings:  server.NewSetting,
 		statFile:      os.Stat,
 		readFile:      os.ReadFile,
-		writeSidecars: storage.WriteSidecars,
+		writeSidecars: storage.WriteSidecarsAsOf,
 		stdout:        os.Stdout,
 		stderr:        os.Stderr,
 	}
 }
 
 // Stats is the tally reported at the end of a run.
-type Stats struct {
-	Scanned     int   `json:"scanned"`
-	Written     int   `json:"written"`
-	Skipped     int   `json:"skipped"`
-	Failed      int   `json:"failed"`
-	RawBytes    int64 `json:"rawBytes"`
-	BestBytes   int64 `json:"bestBytes"`
-	SidecarSeen int64 `json:"-"`
-}
+type Stats = server.PrecompressStats
 
 // BackfillResult is the outcome of Backfill.
-type BackfillResult struct {
-	Root   string   `json:"root"`
-	DryRun bool     `json:"dryRun"`
-	Stats  Stats    `json:"stats"`
-	Errors []string `json:"errors,omitempty"`
-}
+type BackfillResult = server.PrecompressResult
 
 // maxBackfillErrors bounds the error lines Backfill returns.
 const maxBackfillErrors = 20
 
 // Backfill runs the precompress command's backfill under root for the
 // admin API, quietly, returning its tally and first errors instead of
-// printing them. It fails when any artifact failed.
-func Backfill(ctx context.Context, root string, dryRun, force bool) (any, error) {
+// printing them. It fails when any artifact failed. The caller keeps
+// writers away from root.
+func Backfill(ctx context.Context, root string, dryRun, force bool) (server.PrecompressResult, error) {
 	return backfill(ctx, root, dryRun, force, defaultDeps())
 }
 
-func backfill(ctx context.Context, root string, dryRun, force bool, d deps) (any, error) {
+func backfill(ctx context.Context, root string, dryRun, force bool, d deps) (BackfillResult, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return BackfillResult{}, err
 	}
 	var problems bytes.Buffer
 	d.stdout, d.stderr = io.Discard, &problems
@@ -235,7 +224,9 @@ func walk(root string, dryRun, force, quiet bool, d deps) Stats {
 			stats.Failed++
 			continue
 		}
-		if err := d.writeSidecars(path, data); err != nil {
+		// info is from before the read: an artifact replaced since is newer
+		// than the sidecars, so they are not served for it.
+		if err := d.writeSidecars(path, data, info.ModTime()); err != nil {
 			fmt.Fprintf(d.stderr, "  %s: %v\n", rel, err)
 			stats.Failed++
 			continue

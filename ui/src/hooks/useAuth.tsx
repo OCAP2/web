@@ -1,6 +1,7 @@
 import { batch, createContext, useContext, createSignal, createMemo, onMount } from "solid-js";
 import type { JSX, Accessor } from "solid-js";
 import { ApiClient, getAuthToken } from "../data/apiClient";
+import { forgetNewKey } from "../data/newKeySecret";
 
 export interface Auth {
   authenticated: Accessor<boolean>;
@@ -142,6 +143,7 @@ export function AuthProvider(props: { children: JSX.Element }): JSX.Element {
     // session here as well without waiting for the server, so a stalled
     // request cannot leave private pages on screen.
     const request = api.logout();
+    forgetNewKey();
     batch(() => {
       setAuthenticated(false);
       setRole(null);

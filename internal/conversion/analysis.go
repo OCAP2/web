@@ -29,16 +29,31 @@ const (
 	massDisconnectWindow = 30.0
 )
 
+// readCurrentRecording runs read while op's files are reserved. A read that
+// does not run, because the row was replaced or its upload is being
+// recovered, is an error: an empty result would pass for the recording's.
+func (w *Worker) readCurrentRecording(ctx context.Context, op server.Operation, read func() error) error {
+	ran := false
+	err := w.withCurrentRecording(ctx, op, func() error {
+		ran = true
+		return read()
+	})
+	if err == nil && !ran {
+		return server.ErrRecordingUnavailable
+	}
+	return err
+}
+
 // AnalyzeRecording reads op's manifest, from the same copy the player index is
 // built from, and summarizes it.
 func (w *Worker) AnalyzeRecording(ctx context.Context, op server.Operation) (*server.RecordingAnalysis, error) {
 	var analysis *server.RecordingAnalysis
-	err := w.withCurrentRecording(ctx, op, func() error {
+	err := w.readCurrentRecording(ctx, op, func() error {
 		src, err := w.readManifest(ctx, op)
 		if err != nil {
 			return fmt.Errorf("read manifest for analysis: %w", err)
 		}
-		analysis = buildRecordingAnalysis(src.manifest)
+		analysis = buildRecordingAnalysis(src.manifest.WithChat())
 		analysis.Source = analysisSource(src.source)
 		return nil
 	})
@@ -416,12 +431,12 @@ func rankCounts(counts map[string]int, limit int) []server.AnalysisCount {
 // event tools.
 func (w *Worker) RecordingManifest(ctx context.Context, op server.Operation) (*storage.Manifest, error) {
 	var manifest *storage.Manifest
-	err := w.withCurrentRecording(ctx, op, func() error {
+	err := w.readCurrentRecording(ctx, op, func() error {
 		src, err := w.readManifest(ctx, op)
 		if err != nil {
 			return fmt.Errorf("read manifest: %w", err)
 		}
-		manifest = src.manifest
+		manifest = src.manifest.WithChat()
 		return nil
 	})
 	return manifest, err
@@ -432,7 +447,7 @@ func (w *Worker) RecordingManifest(ctx context.Context, op server.Operation) (*s
 // read from.
 func (w *Worker) FrameStates(ctx context.Context, op server.Operation, frame uint32) ([]storage.FrameState, error) {
 	var states []storage.FrameState
-	err := w.withCurrentRecording(ctx, op, func() error {
+	err := w.readCurrentRecording(ctx, op, func() error {
 		src, err := w.readManifest(ctx, op)
 		if err != nil {
 			return fmt.Errorf("read manifest: %w", err)

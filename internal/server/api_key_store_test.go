@@ -283,9 +283,9 @@ func TestManagedKeysThroughTheAdminRoutes(t *testing.T) {
 
 func TestScopedKeysNeedTheAgentAPI(t *testing.T) {
 	h := &Handler{apiKeys: newAPIKeyStore(newTestRepo(t))}
-	_, _, err := h.createAPIKey(t.Context(), newAPIKeyRequest{Name: "bot", Role: roleViewer, Tools: []string{"whoami"}})
+	_, _, err := h.createAPIKey(t.Context(), principal{}, newAPIKeyRequest{Name: "bot", Role: roleViewer, Tools: []string{"whoami"}})
 	require.ErrorContains(t, err, "while the agent API is enabled")
-	_, _, err = h.createAPIKey(t.Context(), newAPIKeyRequest{Name: "bot", Role: roleViewer, Tools: []string{" "}})
+	_, _, err = h.createAPIKey(t.Context(), principal{}, newAPIKeyRequest{Name: "bot", Role: roleViewer, Tools: []string{" "}})
 	require.NoError(t, err, "blank tool names are dropped")
 	keys, err := h.apiKeys.list(t.Context())
 	require.NoError(t, err)
@@ -328,4 +328,49 @@ func TestPrincipals(t *testing.T) {
 	assert.True(t, scoped.allowsTool("whoami"))
 	assert.False(t, scoped.allowsTool("search_recordings"))
 	assert.True(t, principal{}.allowsTool("anything"))
+}
+
+// A key cannot make one that reaches further or lasts longer than itself.
+func TestNewKeysStayWithinTheirIssuersAuthority(t *testing.T) {
+	a := newAgentHarness(t, "password")
+	create := func(key string, args map[string]any) createdKey {
+		t.Helper()
+		status, env := a.call("create_api_key", key, args)
+		require.Equal(t, http.StatusOK, status, env.Error)
+		return data[createdKey](t, env)
+	}
+
+	scoped := create(testAdminKey, map[string]any{"name": "delegate", "role": "admin", "tools": []string{"create_api_key"}})
+	status, env := a.call("create_api_key", scoped.Secret, map[string]any{"name": "broader", "role": "admin"})
+	assert.Equal(t, http.StatusForbidden, status)
+	assert.Equal(t, "forbidden", env.Error.Code)
+	assert.Equal(t, "a key limited to tools cannot create keys", env.Error.Message)
+	keys, err := a.h.apiKeys.list(t.Context())
+	require.NoError(t, err)
+	require.Len(t, keys, 1, "no broader key is stored")
+	rec := a.serve(http.MethodPost, "/ocap/api/v1/admin/api-keys", scoped.Secret, `{"name":"broader","role":"admin"}`)
+	assert.Equal(t, http.StatusUnauthorized, rec.Code, "nor through REST")
+
+	expiring := create(testAdminKey, map[string]any{"name": "temporary", "role": "admin", "expiresInDays": 7})
+	require.NotNil(t, expiring.Key.ExpiresAt)
+	for name, args := range map[string]map[string]any{
+		"forever": {"name": "forever", "role": "admin"},
+		"longer":  {"name": "longer", "role": "admin", "expiresInDays": 30},
+	} {
+		child := create(expiring.Secret, args)
+		require.NotNil(t, child.Key.ExpiresAt, name)
+		// The stored expiry is read back to the second, never later.
+		assert.False(t, child.Key.ExpiresAt.After(*expiring.Key.ExpiresAt), name)
+		assert.WithinDuration(t, *expiring.Key.ExpiresAt, *child.Key.ExpiresAt, time.Second, name)
+		assert.Equal(t, "key:temporary", child.Key.CreatedBy)
+	}
+	shorter := create(expiring.Secret, map[string]any{"name": "shorter", "role": "viewer", "expiresInDays": 1})
+	assert.True(t, shorter.Key.ExpiresAt.Before(*expiring.Key.ExpiresAt))
+
+	rec = a.serve(http.MethodPost, "/ocap/api/v1/admin/api-keys", expiring.Secret, `{"name":"rest","role":"admin"}`)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	var rest CreatedAPIKey
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &rest))
+	require.NotNil(t, rest.Key.ExpiresAt)
+	assert.WithinDuration(t, *expiring.Key.ExpiresAt, *rest.Key.ExpiresAt, time.Second)
 }

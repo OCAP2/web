@@ -69,6 +69,7 @@ type newAPIKeyRequest struct {
 	Role      string
 	Tools     []string
 	ExpiresAt *time.Time
+	// CreatedBy is the subject of the issuing credential, set by createAPIKey.
 	CreatedBy string
 }
 

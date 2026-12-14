@@ -458,11 +458,12 @@ func (h *Handler) unknownToolError(name string) *agentError {
 
 // runAgentTool authorizes, validates and runs one call and writes its answer.
 // Calls of admin tools and of tools that change state are audited, whether
-// they succeed, fail or are refused.
+// they succeed, fail or are refused. A refused call needs no credential, so it
+// is recorded without its arguments and within a budget of its own.
 func (h *Handler) runAgentTool(w http.ResponseWriter, r *http.Request, tool *agentTool, raw map[string]any) {
 	started := h.clock()
 	p := h.requestPrincipal(r)
-	response, status := h.callAgentTool(r, p, tool, raw)
+	response, status, arguments := h.callAgentTool(r, p, tool, raw)
 	if response.OK {
 		writeAgentJSON(w, status, response)
 	} else {
@@ -473,14 +474,24 @@ func (h *Handler) runAgentTool(w http.ResponseWriter, r *http.Request, tool *age
 		if response.Error != nil {
 			code = response.Error.Code
 		}
-		h.recordAudit(r, p, tool.Name, raw, status, code, started)
+		if arguments == nil {
+			if !h.rejectedAudits.AllowN(h.clock(), 1) {
+				return
+			}
+			arguments = map[string]any{}
+		}
+		h.recordAudit(r, p, tool.Name, arguments, status, code, started)
 	}
 }
 
 // callAgentTool runs one call for p and returns its answer and HTTP status.
-func (h *Handler) callAgentTool(r *http.Request, p principal, tool *agentTool, raw map[string]any) (agentResponse, int) {
-	fail := func(err *agentError) (agentResponse, int) {
-		return agentResponse{Tool: tool.Name, Error: err}, err.Status
+// The arguments it returns are those the caller sent that the tool declares, as
+// validated: nil when the call was refused before they were looked at, and
+// empty when they were not valid.
+func (h *Handler) callAgentTool(r *http.Request, p principal, tool *agentTool, raw map[string]any) (agentResponse, int, map[string]any) {
+	var arguments map[string]any
+	fail := func(err *agentError) (agentResponse, int, map[string]any) {
+		return agentResponse{Tool: tool.Name, Error: err}, err.Status, arguments
 	}
 	if !roleAllows(p.role, tool.Access) || !p.allowsTool(tool.Name) {
 		return fail(h.accessError(p, tool))
@@ -494,9 +505,15 @@ func (h *Handler) callAgentTool(r *http.Request, p principal, tool *agentTool, r
 				RetryAfterSeconds: seconds})
 		}
 	}
+	arguments = map[string]any{}
 	args, err := normalizeArguments(tool, raw)
 	if err != nil {
 		return fail(err)
+	}
+	for name := range raw {
+		if value, ok := args[name]; ok {
+			arguments[name] = value
+		}
 	}
 	result, runErr := tool.Run(r.Context(), &agentCall{h: h, r: r, p: p, role: p.role, args: args})
 	if runErr != nil {
@@ -508,7 +525,7 @@ func (h *Handler) callAgentTool(r *http.Request, p principal, tool *agentTool, r
 		}
 		return fail(aerr)
 	}
-	return agentResponse{Tool: tool.Name, OK: true, Summary: result.Summary, Data: result.Data, Next: result.Next}, http.StatusOK
+	return agentResponse{Tool: tool.Name, OK: true, Summary: result.Summary, Data: result.Data, Next: result.Next}, http.StatusOK, arguments
 }
 
 func (h *Handler) accessError(p principal, tool *agentTool) *agentError {
@@ -619,7 +636,12 @@ func normalizeArguments(tool *agentTool, raw map[string]any) (map[string]any, *a
 func convertArgument(p agentParam, value any) (any, error) {
 	switch p.Type {
 	case paramInteger:
-		n, err := toInt(value)
+		// Integers are 32-bit unless the parameter declares a wider maximum.
+		limit := math.MaxInt32
+		if p.Maximum != nil && *p.Maximum > limit {
+			limit = *p.Maximum
+		}
+		n, err := toInt(value, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -659,16 +681,17 @@ func checkEnum(p agentParam, value string) error {
 	return nil
 }
 
-func toInt(value any) (int, error) {
+// toInt reads a whole number no further from zero than limit.
+func toInt(value any, limit int) (int, error) {
 	switch v := value.(type) {
 	case float64:
-		if v != math.Trunc(v) || math.Abs(v) > math.MaxInt32 {
+		if v != math.Trunc(v) || math.Abs(v) > float64(limit) {
 			return 0, fmt.Errorf("must be a whole number, not %v", v)
 		}
 		return int(v), nil
 	case string:
 		n, err := strconv.Atoi(strings.TrimSpace(v))
-		if err != nil || n > math.MaxInt32 || n < math.MinInt32 {
+		if err != nil || n > limit || n < -limit {
 			return 0, fmt.Errorf("must be a whole number, not %q", v)
 		}
 		return n, nil

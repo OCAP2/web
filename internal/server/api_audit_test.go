@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -48,8 +49,7 @@ func TestAuditRecordsAdminAndMutatingCalls(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, refused.Status)
 	assert.False(t, refused.OK)
 	assert.Equal(t, "forbidden", refused.ErrorCode)
-	assert.Equal(t, "[redacted]", refused.Arguments["password"])
-	assert.Equal(t, []any{"x"}, refused.Arguments["filenames"])
+	assert.Empty(t, refused.Arguments, "a refused call's body is not stored")
 	assert.Equal(t, "192.0.2.1", refused.ClientIP)
 	assert.Equal(t, fixed, refused.At)
 
@@ -203,4 +203,60 @@ func TestRedactArgumentsAndClientHost(t *testing.T) {
 	req.RemoteAddr = "198.51.100.4"
 	assert.Equal(t, "198.51.100.4", clientHost(req))
 	assert.False(t, (&Handler{}).clock().IsZero())
+}
+
+// Refused calls need no credential, so what they write is bounded and holds
+// nothing they sent.
+func TestAuditBoundsRefusedCalls(t *testing.T) {
+	a := newAgentHarness(t, "password")
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	a.h.now = func() time.Time { return now }
+	body := map[string]any{"filenames": []string{strings.Repeat("x", 4000)}, "nested": map[string]any{"password": "hunter2"}}
+	refuse := func(n int) {
+		for range n {
+			status, _ := a.call("delete_recordings", "", body)
+			require.Equal(t, http.StatusUnauthorized, status)
+		}
+	}
+	entries := func() []auditEntry {
+		stored, _, err := a.repo.ListAudit(t.Context(), auditFilter{Limit: 1000})
+		require.NoError(t, err)
+		return stored
+	}
+
+	refuse(3 * rejectedAuditsPerMinute)
+	require.Len(t, entries(), rejectedAuditsPerMinute)
+	for _, e := range entries() {
+		assert.Equal(t, map[string]any{}, e.Arguments)
+		assert.Equal(t, "unauthorized", e.ErrorCode)
+	}
+
+	// Calls with a credential do not share that budget.
+	status, _ := a.call("list_jobs", testAdminKey, nil)
+	require.Equal(t, http.StatusOK, status)
+	require.Len(t, entries(), rejectedAuditsPerMinute+1)
+
+	now = now.Add(time.Minute / rejectedAuditsPerMinute)
+	refuse(5)
+	require.Len(t, entries(), rejectedAuditsPerMinute+2, "the budget refills slowly")
+}
+
+// Only arguments the tool declares, as validated, are stored.
+func TestAuditStoresValidatedArgumentsOnly(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	f := a.seedArchive()
+	latest := func() auditEntry {
+		stored, _, err := a.repo.ListAudit(t.Context(), auditFilter{Limit: 1})
+		require.NoError(t, err)
+		require.Len(t, stored, 1)
+		return stored[0]
+	}
+
+	status, _ := a.call("edit_recording", testAdminKey, map[string]any{"id": f.alpha.ID, "tag": "TvT"})
+	require.Equal(t, http.StatusOK, status)
+	assert.Equal(t, map[string]any{"id": idOf(f.alpha), "tag": "TvT"}, latest().Arguments, "no defaults are added")
+
+	status, _ = a.call("edit_recording", testAdminKey, map[string]any{"id": f.alpha.ID, "secretNested": map[string]any{"password": "hunter2"}})
+	require.Equal(t, http.StatusBadRequest, status)
+	assert.Equal(t, map[string]any{}, latest().Arguments, "a rejected body is not stored")
 }
