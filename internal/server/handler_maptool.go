@@ -91,21 +91,28 @@ var removeMapDir = os.RemoveAll
 
 // deleteMapToolMap removes a map directory.
 func (h *Handler) deleteMapToolMap(c ContextNoBody) (any, error) {
-	name := c.PathParam("name")
+	if err := h.deleteMap(c.PathParam("name")); err != nil {
+		return nil, err
+	}
+	c.SetStatus(http.StatusNoContent)
+	return nil, nil
+}
+
+// deleteMap removes an installed map's directory.
+func (h *Handler) deleteMap(name string) error {
 	if name == "" {
-		return nil, fuego.BadRequestError{Detail: "invalid map name"}
+		return fuego.BadRequestError{Detail: "invalid map name"}
 	}
 	dir := filepath.Join(h.maptoolCfg.mapsDir, filepath.Clean(name))
 	absDir, _ := filepath.Abs(dir)
 	absMaps, _ := filepath.Abs(h.maptoolCfg.mapsDir)
 	if !strings.HasPrefix(absDir, absMaps+string(filepath.Separator)) {
-		return nil, fuego.BadRequestError{Detail: "invalid map name"}
+		return fuego.BadRequestError{Detail: "invalid map name"}
 	}
 	if err := removeMapDir(dir); err != nil {
-		return nil, fuego.InternalServerError{Err: err, Detail: "failed to delete map"}
+		return fuego.InternalServerError{Err: err, Detail: "failed to delete map"}
 	}
-	c.SetStatus(http.StatusNoContent)
-	return nil, nil
+	return nil
 }
 
 // importMapToolZip handles ZIP upload, extraction, and pipeline submission.
@@ -143,35 +150,62 @@ func (h *Handler) importMapToolZip(c ContextNoBody) (maptool.JobInfo, error) {
 		return maptool.JobInfo{}, fuego.InternalServerError{Err: err, Detail: "failed to save upload"}
 	}
 
+	snap, err := h.importMapZip(tmpPath)
+	if err != nil {
+		return maptool.JobInfo{}, err
+	}
+	c.SetStatus(http.StatusAccepted)
+	return snap, nil
+}
+
+// importMapZip extracts a grad_meh export ZIP and submits its import job.
+func (h *Handler) importMapZip(zipPath string) (maptool.JobInfo, error) {
 	extractDir, err := mtMkdirTemp("", "ocap-maptool-uploads-")
 	if err != nil {
 		return maptool.JobInfo{}, fuego.InternalServerError{Err: err, Detail: "failed to create extraction dir"}
 	}
 
-	if err := maptool.ExtractZip(tmpPath, extractDir); err != nil {
+	if err := maptool.ExtractZip(zipPath, extractDir); err != nil {
 		os.RemoveAll(extractDir)
 		return maptool.JobInfo{}, fuego.BadRequestError{Detail: fmt.Sprintf("failed to extract zip: %v", err)}
 	}
-
-	gradMehDir, err := maptool.FindGradMehDir(extractDir)
+	snap, err := h.importMapDir(extractDir, extractDir)
 	if err != nil {
 		os.RemoveAll(extractDir)
+	}
+	return snap, err
+}
+
+// importMapDir submits the import job of the grad_meh export under dir.
+// cleanupDir, when set, is removed once the job ends.
+func (h *Handler) importMapDir(dir, cleanupDir string) (maptool.JobInfo, error) {
+	gradMehDir, err := maptool.FindGradMehDir(dir)
+	if err != nil {
 		return maptool.JobInfo{}, fuego.BadRequestError{Detail: fmt.Sprintf("not a valid grad_meh export: %v", err)}
 	}
 
 	meta, err := maptool.ReadGradMehMeta(gradMehDir)
 	if err != nil {
-		os.RemoveAll(extractDir)
 		return maptool.JobInfo{}, fuego.BadRequestError{Detail: fmt.Sprintf("invalid grad_meh meta.json: %v", err)}
 	}
-	snap, _ := h.maptoolMgr.SubmitWithCleanup(gradMehDir, meta.WorldName, extractDir)
-
-	c.SetStatus(http.StatusAccepted)
-	return snap, nil
+	if cleanupDir == "" {
+		return h.maptoolMgr.Submit(gradMehDir, meta.WorldName)
+	}
+	return h.maptoolMgr.SubmitWithCleanup(gradMehDir, meta.WorldName, cleanupDir)
 }
 
 // restyleMapToolAll restyles all existing maps.
 func (h *Handler) restyleMapToolAll(c ContextNoBody) (maptool.JobInfo, error) {
+	snap, err := h.startRestyleAll()
+	if err != nil {
+		return maptool.JobInfo{}, err
+	}
+	c.SetStatus(http.StatusAccepted)
+	return snap, nil
+}
+
+// startRestyleAll submits a job that restyles every installed map.
+func (h *Handler) startRestyleAll() (maptool.JobInfo, error) {
 	maps, err := maptool.ScanMaps(h.maptoolCfg.mapsDir)
 	if err != nil {
 		return maptool.JobInfo{}, fuego.InternalServerError{Err: err, Detail: "failed to scan maps"}
@@ -200,8 +234,6 @@ func (h *Handler) restyleMapToolAll(c ContextNoBody) (maptool.JobInfo, error) {
 		}
 		return nil
 	})
-
-	c.SetStatus(http.StatusAccepted)
 	return snap, nil
 }
 

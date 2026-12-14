@@ -30,6 +30,72 @@ export interface AdminAuthConfig {
   sessionTtl: string;
 }
 
+export interface ApiKeyRecord {
+  id: number;
+  name: string;
+  role: string;
+  prefix: string;
+  tools: string[];
+  createdAt: string;
+  createdBy: string;
+  expiresAt?: string;
+  lastUsedAt?: string;
+  revokedAt?: string;
+  status: "active" | "expired" | "revoked" | string;
+}
+
+export interface ApiKeyTool {
+  name: string;
+  title: string;
+  access: string;
+}
+
+export interface ApiKeyList {
+  keys: ApiKeyRecord[];
+  configKeys: { admin: number; viewer: number };
+  tools: ApiKeyTool[];
+}
+
+export interface NewApiKey {
+  name: string;
+  role: string;
+  tools: string[];
+  /** RFC 3339 time; empty never expires. */
+  expiresAt: string;
+}
+
+export interface CreatedApiKey {
+  key: ApiKeyRecord;
+  secret: string;
+}
+
+export interface AuditEntry {
+  id: number;
+  at: string;
+  subject: string;
+  role: string;
+  action: string;
+  arguments: Record<string, unknown> | null;
+  status: number;
+  ok: boolean;
+  errorCode?: string;
+  durationMs: number;
+  clientIp?: string;
+}
+
+export interface AuditQuery {
+  subject?: string;
+  action?: string;
+  failed?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export interface AuditPage {
+  entries: AuditEntry[];
+  total: number;
+}
+
 export interface CustomizeConfig {
   enabled?: boolean;
   websiteURL?: string;
@@ -757,6 +823,37 @@ export class ApiClient {
     await this.request(
       `${this.baseUrl}/api/v1/auth/allowlist/${encodeURIComponent(steamId)}`,
       { method: "DELETE" },
+    );
+  }
+
+  // ─── API keys and audit log (admin) ───
+
+  async getApiKeys(): Promise<ApiKeyList> {
+    return this.fetchJsonAuth<ApiKeyList>(`${this.baseUrl}/api/v1/admin/api-keys`);
+  }
+
+  async createApiKey(key: NewApiKey): Promise<CreatedApiKey> {
+    return this.requestJson<CreatedApiKey>(`${this.baseUrl}/api/v1/admin/api-keys`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(key),
+    });
+  }
+
+  async revokeApiKey(id: number): Promise<void> {
+    await this.request(`${this.baseUrl}/api/v1/admin/api-keys/${id}`, { method: "DELETE" });
+  }
+
+  async getAuditLog(query: AuditQuery = {}): Promise<AuditPage> {
+    const params = new URLSearchParams();
+    if (query.subject) params.set("subject", query.subject);
+    if (query.action) params.set("action", query.action);
+    if (query.failed) params.set("failed", "true");
+    if (query.limit) params.set("limit", String(query.limit));
+    if (query.offset) params.set("offset", String(query.offset));
+    const qs = params.toString();
+    return this.fetchJsonAuth<AuditPage>(
+      `${this.baseUrl}/api/v1/admin/audit${qs ? `?${qs}` : ""}`,
     );
   }
 

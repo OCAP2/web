@@ -1,0 +1,512 @@
+package server
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestEventHubKeepsRecentEvents(t *testing.T) {
+	fixed := time.Date(2026, 12, 1, 12, 0, 0, 0, time.FixedZone("CET", 3600))
+	hub := newEventHub(func() time.Time { return fixed })
+	assert.Equal(t, int64(0), hub.lastID())
+	assert.Equal(t, []recordingEvent{}, hub.since(0))
+
+	id, ch := hub.subscribe()
+	first := hub.publish(eventRecordingAdded, recordingEventTarget{ID: 1})
+	assert.Equal(t, int64(1), first.ID)
+	assert.Equal(t, fixed.UTC(), first.At)
+	assert.Equal(t, first, <-ch)
+
+	// A subscriber that does not read misses events instead of blocking.
+	for range 40 {
+		hub.publish(eventRecordingSaved, recordingEventTarget{ID: 1})
+	}
+	hub.unsubscribe(id)
+	assert.Len(t, ch, 32)
+
+	for range eventReplaySize {
+		hub.publish(eventRecordingSaved, recordingEventTarget{ID: 2})
+	}
+	assert.Len(t, hub.since(0), eventReplaySize, "the replay buffer is bounded")
+	assert.Equal(t, int64(241), hub.lastID())
+	assert.Equal(t, []recordingEvent{}, hub.since(241))
+	assert.Len(t, hub.since(239), 2)
+}
+
+func TestRecordingWatcherPublishesChanges(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	hub := newEventHub(time.Now)
+	w := &recordingWatcher{repo: a.repo, hub: hub, links: a.h.eventLinks}
+
+	kept := a.store(Operation{MissionName: "Kept", Filename: "kept", Date: "2026-01-01", ConversionStatus: ConversionStatusCompleted})
+	gone := a.store(Operation{MissionName: "Gone", Filename: "gone", Date: "2026-01-01", ConversionStatus: ConversionStatusCompleted})
+	live := a.store(Operation{MissionName: "Live", Filename: "live", Date: "2026-01-02", ConversionStatus: ConversionStatusStreaming})
+	require.NoError(t, w.poll(t.Context()))
+	assert.Empty(t, hub.since(0), "the first look only remembers")
+
+	require.NoError(t, a.repo.UpdateConversionStatus(t.Context(), live.ID, ConversionStatusPending))
+	require.NoError(t, a.repo.Delete(t.Context(), gone.ID))
+	uploaded := a.store(Operation{MissionName: "Upload", Filename: "upload", WorldName: "altis", Date: "2026-01-03", ConversionStatus: ConversionStatusPending})
+	streamed := a.store(Operation{MissionName: "Stream", Filename: "stream", Date: "2026-01-03", ConversionStatus: ConversionStatusStreaming})
+	broken := a.store(Operation{MissionName: "Broken", Filename: "broken", Date: "2026-01-03", ConversionStatus: ConversionStatusFailed})
+	done := a.store(Operation{MissionName: "Done", Filename: "done", Date: "2026-01-03", ConversionStatus: ConversionStatusCompleted})
+	require.NoError(t, w.poll(t.Context()))
+
+	type seen struct {
+		Type string
+		ID   int64
+	}
+	var got []seen
+	for _, evt := range hub.since(0) {
+		got = append(got, seen{evt.Type, evt.Recording.ID})
+	}
+	assert.Equal(t, []seen{
+		{eventRecordingDeleted, gone.ID},
+		{eventRecordingSaved, live.ID},
+		{eventRecordingAdded, uploaded.ID}, {eventRecordingSaved, uploaded.ID},
+		{eventRecordingAdded, streamed.ID},
+		{eventRecordingAdded, broken.ID}, {eventRecordingFailed, broken.ID},
+		{eventRecordingAdded, done.ID}, {eventRecordingSaved, done.ID}, {eventRecordingCompleted, done.ID},
+	}, got)
+	upload := hub.since(0)[2].Recording
+	assert.Equal(t, "Upload", upload.MissionName)
+	assert.Equal(t, "altis", upload.WorldName)
+	assert.Equal(t, "/ocap/recording/"+idOf(uploaded)+"/upload", upload.Links["playback"])
+
+	last := hub.lastID()
+	require.NoError(t, a.repo.UpdateConversionStatus(t.Context(), uploaded.ID, ConversionStatusCompleted))
+	require.NoError(t, a.repo.UpdateConversionStatus(t.Context(), kept.ID, ConversionStatusFailed))
+	require.NoError(t, w.poll(t.Context()))
+	got = nil
+	for _, evt := range hub.since(last) {
+		got = append(got, seen{evt.Type, evt.Recording.ID})
+	}
+	assert.Equal(t, []seen{{eventRecordingFailed, kept.ID}, {eventRecordingCompleted, uploaded.ID}}, got)
+
+	require.NoError(t, w.poll(t.Context()))
+	assert.Equal(t, hub.lastID(), last+2, "nothing changed, nothing published")
+
+	breakQueries(t, a.repo, `CREATE TEMP VIEW operations AS SELECT 1 AS x`)
+	require.Error(t, w.poll(t.Context()))
+	_, err := a.repo.RecordingStates(t.Context())
+	require.Error(t, err)
+}
+
+func TestRecordingStatesScanFailure(t *testing.T) {
+	repo := newTestRepo(t)
+	breakQueries(t, repo, `CREATE TEMP VIEW operations AS SELECT 'x' AS id, '' AS filename, '' AS mission_name, '' AS world_name,
+		'' AS tag, '' AS date, '' AS conversion_status`)
+	_, err := repo.RecordingStates(t.Context())
+	require.Error(t, err)
+}
+
+func TestRecordingWatcherRunsUntilCancelled(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	hub := newEventHub(time.Now)
+	w := &recordingWatcher{repo: a.repo, hub: hub, links: a.h.eventLinks}
+	require.NoError(t, w.poll(t.Context())) // seeded before it runs
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		w.run(ctx, time.Millisecond)
+		close(done)
+	}()
+	a.store(Operation{MissionName: "New", Filename: "new", Date: "2026-01-01", ConversionStatus: ConversionStatusCompleted})
+	require.Eventually(t, func() bool { return hub.lastID() >= 3 }, 5*time.Second, time.Millisecond)
+	cancel()
+	<-done
+
+	// A failing list is logged and the watcher keeps going.
+	broken := &recordingWatcher{repo: newTestRepo(t), hub: hub, links: a.h.eventLinks}
+	require.NoError(t, broken.repo.Close())
+	ctx, cancel = context.WithCancel(t.Context())
+	done = make(chan struct{})
+	go func() {
+		broken.run(ctx, time.Millisecond)
+		close(done)
+	}()
+	time.Sleep(5 * time.Millisecond)
+	cancel()
+	<-done
+}
+
+func TestWebhookDelivery(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []string
+	var headers []http.Header
+	answers := []int{http.StatusServiceUnavailable, http.StatusTooManyRequests, http.StatusOK}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		bodies = append(bodies, string(body))
+		headers = append(headers, r.Header.Clone())
+		status := answers[0]
+		answers = answers[1:]
+		w.WriteHeader(status)
+	}))
+	defer srv.Close()
+
+	sender := newWebhookSender(APIWebhook{URL: srv.URL, Secret: "synthetic-hook-secret", Events: []string{eventRecordingSaved}}, srv.Client())
+	var waits []time.Duration
+	sender.wait = func(ctx context.Context, d time.Duration) bool {
+		waits = append(waits, d)
+		return true
+	}
+	evt := recordingEvent{ID: 7, Type: eventRecordingSaved, At: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+		Recording: recordingEventTarget{ID: 3, Filename: "op"}}
+	require.NoError(t, sender.deliver(t.Context(), evt))
+	assert.Equal(t, webhookBackoff[:2], waits)
+	require.Len(t, bodies, 3)
+	var decoded recordingEvent
+	require.NoError(t, json.Unmarshal([]byte(bodies[2]), &decoded))
+	assert.Equal(t, evt, decoded)
+	assert.Equal(t, eventRecordingSaved, headers[2].Get("X-OCAP-Event"))
+	assert.Equal(t, "7", headers[2].Get("X-OCAP-Delivery"))
+	assert.Equal(t, signWebhook("synthetic-hook-secret", []byte(bodies[2])), headers[2].Get("X-OCAP-Signature"))
+	assert.True(t, strings.HasPrefix(headers[2].Get("User-Agent"), "OCAP2-Web/"))
+	assert.Equal(t, "application/json", headers[2].Get("Content-Type"))
+
+	// A 4xx other than 429 is final.
+	answers = []int{http.StatusNotFound}
+	require.ErrorContains(t, sender.deliver(t.Context(), evt), "endpoint answered 404 Not Found")
+
+	// Retries end after the last backoff.
+	answers = []int{500, 500, 500, 500}
+	waits = nil
+	require.ErrorContains(t, sender.deliver(t.Context(), evt), "500")
+	assert.Equal(t, webhookBackoff, waits)
+
+	// A stop during the backoff ends the delivery.
+	answers = []int{500}
+	sender.wait = func(context.Context, time.Duration) bool { return false }
+	require.Error(t, sender.deliver(t.Context(), evt))
+
+	// Without a secret there is no signature.
+	unsigned := newWebhookSender(APIWebhook{URL: srv.URL}, srv.Client())
+	answers = []int{http.StatusNoContent}
+	require.NoError(t, unsigned.deliver(t.Context(), evt))
+	assert.Empty(t, headers[len(headers)-1].Get("X-OCAP-Signature"))
+
+	// A bad URL or an unreachable endpoint fails.
+	bad := newWebhookSender(APIWebhook{URL: "http://[::1"}, srv.Client())
+	require.Error(t, bad.deliver(t.Context(), evt))
+	gone := newWebhookSender(APIWebhook{URL: "http://127.0.0.1:1"}, srv.Client())
+	gone.wait = func(context.Context, time.Duration) bool { return false }
+	require.Error(t, gone.deliver(t.Context(), evt))
+}
+
+func TestWebhookQueue(t *testing.T) {
+	sender := newWebhookSender(APIWebhook{URL: "http://hooks.example.test", Events: []string{eventRecordingDeleted}}, http.DefaultClient)
+	sender.enqueue(recordingEvent{ID: 1, Type: eventRecordingSaved})
+	assert.Empty(t, sender.queue, "an unwanted event is not queued")
+	for i := range webhookQueueSize + 3 {
+		sender.enqueue(recordingEvent{ID: int64(i + 1), Type: eventRecordingDeleted})
+	}
+	assert.Len(t, sender.queue, webhookQueueSize)
+	assert.Equal(t, int64(4), (<-sender.queue).ID, "the oldest were dropped")
+	assert.True(t, newWebhookSender(APIWebhook{}, nil).wants("anything"))
+
+	var delivered atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if delivered.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+	runner := newWebhookSender(APIWebhook{URL: srv.URL}, srv.Client())
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		runner.run(ctx)
+		close(done)
+	}()
+	runner.enqueue(recordingEvent{ID: 1, Type: eventRecordingSaved})
+	runner.enqueue(recordingEvent{ID: 2, Type: eventRecordingSaved})
+	require.Eventually(t, func() bool { return delivered.Load() == 2 }, 5*time.Second, time.Millisecond)
+	cancel()
+	<-done
+
+	assert.True(t, sleepContext(t.Context(), time.Millisecond))
+	stopped, stop := context.WithCancel(t.Context())
+	stop()
+	assert.False(t, sleepContext(stopped, time.Hour))
+}
+
+func TestStartEvents(t *testing.T) {
+	var received atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { received.Add(1) }))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	a := newAgentHarness(t, "public")
+	assert.NotNil(t, a.h.events, "the hub exists without a background context")
+
+	h := &Handler{repoOperation: a.repo, backgroundCtx: ctx, setting: Setting{API: APIConfig{
+		EventInterval: 5 * time.Millisecond, Webhooks: []APIWebhook{{URL: srv.URL}},
+	}}}
+	h.startEvents()
+	require.Len(t, h.events.webhooks, 1)
+	// Recordings stored before the watcher's first look are not new to it;
+	// keep adding until one is.
+	n := 0
+	require.Eventually(t, func() bool {
+		n++
+		a.store(Operation{MissionName: "New", Filename: "new" + strconv.Itoa(n), Date: "2026-01-01", ConversionStatus: ConversionStatusCompleted})
+		return received.Load() > 0
+	}, 5*time.Second, 10*time.Millisecond, "events reach the webhook")
+
+	idle := &Handler{setting: Setting{}}
+	idle.startEvents()
+	assert.NotNil(t, idle.events)
+}
+
+func TestEventLinks(t *testing.T) {
+	h := &Handler{setting: Setting{PrefixURL: "/ocap/"}}
+	assert.Equal(t, map[string]string{
+		"playback":   "/ocap/recording/4/op",
+		"statistics": "/ocap/statistics?mission=4",
+		"api":        "/ocap" + agentBasePath + "/tools/get_recording?id=4",
+	}, h.eventLinks(4, "op"))
+	h.setting.API.PublicURL = "https://ocap.example.test/"
+	assert.Equal(t, "https://ocap.example.test/recording/4/op", h.eventLinks(4, "op")["playback"])
+}
+
+func TestRecentEventsTool(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	status, env := a.call("recent_events", "", nil)
+	require.Equal(t, http.StatusOK, status)
+	assert.Equal(t, "0 recording events.", env.Summary)
+	empty := data[map[string]any](t, env)
+	assert.Equal(t, float64(0), empty["lastId"])
+	assert.Equal(t, "http://example.com/ocap"+agentBasePath+"/events", empty["stream"])
+
+	a.h.events.publish(eventRecordingAdded, recordingEventTarget{ID: 1})
+	a.h.events.publish(eventRecordingSaved, recordingEventTarget{ID: 1})
+	a.h.events.publish(eventRecordingAdded, recordingEventTarget{ID: 2})
+
+	status, env = a.call("recent_events", "", map[string]any{"types": []string{eventRecordingAdded}, "limit": 1})
+	require.Equal(t, http.StatusOK, status)
+	page := data[struct {
+		Events []recordingEvent `json:"events"`
+		LastID int64            `json:"lastId"`
+	}](t, env)
+	require.Len(t, page.Events, 1)
+	assert.Equal(t, int64(1), page.LastID)
+	assert.Equal(t, map[string]any{"sinceId": float64(1)}, env.Next[0].Arguments)
+
+	status, env = a.call("recent_events", "", map[string]any{"sinceId": 1, "types": []string{eventRecordingDeleted}})
+	require.Equal(t, http.StatusOK, status)
+	page = data[struct {
+		Events []recordingEvent `json:"events"`
+		LastID int64            `json:"lastId"`
+	}](t, env)
+	assert.Empty(t, page.Events)
+	assert.Equal(t, int64(3), page.LastID, "with nothing new the newest id is returned")
+}
+
+// sseEvent is one event read from the stream.
+type sseEvent struct {
+	id, event, data string
+}
+
+func readSSE(t *testing.T, r *bufio.Reader) sseEvent {
+	t.Helper()
+	var evt sseEvent
+	for {
+		line, err := r.ReadString('\n')
+		require.NoError(t, err)
+		line = strings.TrimRight(line, "\n")
+		switch {
+		case line == "":
+			if evt.event != "" || evt.data != "" {
+				return evt
+			}
+		case strings.HasPrefix(line, "id: "):
+			evt.id = strings.TrimPrefix(line, "id: ")
+		case strings.HasPrefix(line, "event: "):
+			evt.event = strings.TrimPrefix(line, "event: ")
+		case strings.HasPrefix(line, "data: "):
+			evt.data = strings.TrimPrefix(line, "data: ")
+		case strings.HasPrefix(line, ": "):
+			return sseEvent{event: "comment", data: strings.TrimPrefix(line, ": ")}
+		}
+	}
+}
+
+func TestRecordingEventStream(t *testing.T) {
+	keepAlive := eventKeepAlive
+	eventKeepAlive = 20 * time.Millisecond
+	defer func() { eventKeepAlive = keepAlive }()
+
+	a := newAgentHarness(t, "password")
+	srv := httptest.NewServer(a.srv.Mux)
+	defer srv.Close()
+	a.h.events.publish(eventRecordingAdded, recordingEventTarget{ID: 1})
+	a.h.events.publish(eventRecordingSaved, recordingEventTarget{ID: 1})
+
+	open := func(key, query, lastID string) *http.Response {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/ocap"+agentBasePath+"/events"+query, nil)
+		require.NoError(t, err)
+		if key != "" {
+			req.Header.Set(apiKeyHeader, key)
+		}
+		if lastID != "" {
+			req.Header.Set("Last-Event-ID", lastID)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		return resp
+	}
+
+	resp := open("", "", "")
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	resp.Body.Close()
+
+	resp = open(testViewerKey, "", "1")
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "text/event-stream", resp.Header.Get("Content-Type"))
+	r := bufio.NewReader(resp.Body)
+	replayed := readSSE(t, r)
+	assert.Equal(t, sseEvent{id: "2", event: eventRecordingSaved, data: replayed.data}, replayed, "the missed event is replayed")
+	a.h.events.publish(eventRecordingDeleted, recordingEventTarget{ID: 1})
+	live := readSSE(t, r)
+	assert.Equal(t, "3", live.id)
+	assert.Equal(t, eventRecordingDeleted, live.event)
+	assert.Equal(t, sseEvent{event: "comment", data: "keep-alive"}, readSSE(t, r))
+	resp.Body.Close()
+
+	resp = open(testViewerKey, "?since=0", "")
+	r = bufio.NewReader(resp.Body)
+	assert.Equal(t, "1", readSSE(t, r).id)
+	resp.Body.Close()
+
+	// Without a resume point the stream starts with what happens next.
+	resp = open(testAdminKey, "", "")
+	r = bufio.NewReader(resp.Body)
+	a.h.events.publish(eventRecordingAdded, recordingEventTarget{ID: 9})
+	next := readSSE(t, r)
+	for next.event == "comment" {
+		next = readSSE(t, r)
+	}
+	assert.Equal(t, "4", next.id)
+	resp.Body.Close()
+}
+
+func TestRecordingEventStreamSkipsEventsAlreadySent(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	ctx, cancel := context.WithCancel(t.Context())
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/ocap"+agentBasePath+"/events?since=0", nil)
+	rec := httptest.NewRecorder()
+	a.h.events.publish(eventRecordingAdded, recordingEventTarget{ID: 1})
+	done := make(chan struct{})
+	go func() {
+		a.h.serveRecordingEvents(rec, req)
+		close(done)
+	}()
+	// The replayed event may reach the subscription too; it is sent once.
+	require.Eventually(t, func() bool {
+		a.h.events.mu.Lock()
+		defer a.h.events.mu.Unlock()
+		return len(a.h.events.subscribers) == 1
+	}, time.Second, time.Millisecond)
+	a.h.events.mu.Lock()
+	for _, ch := range a.h.events.subscribers {
+		ch <- recordingEvent{ID: 1, Type: eventRecordingAdded}
+	}
+	a.h.events.mu.Unlock()
+	time.Sleep(10 * time.Millisecond)
+	cancel()
+	<-done
+	assert.Equal(t, 1, strings.Count(rec.Body.String(), "id: 1\n"))
+}
+
+func TestToolFormats(t *testing.T) {
+	a := newAgentHarness(t, "password")
+	list := func(query, key string) (int, []byte) {
+		rec := a.serve(http.MethodGet, "/ocap"+agentBasePath+"/tools"+query, key, "")
+		return rec.Code, rec.Body.Bytes()
+	}
+
+	status, body := list("?format=mcp", testAdminKey)
+	require.Equal(t, http.StatusOK, status)
+	var mcp struct {
+		Tools []struct {
+			Name        string         `json:"name"`
+			Title       string         `json:"title"`
+			Description string         `json:"description"`
+			InputSchema map[string]any `json:"inputSchema"`
+			Annotations map[string]any `json:"annotations"`
+		} `json:"tools"`
+	}
+	require.NoError(t, json.Unmarshal(body, &mcp))
+	assert.Len(t, mcp.Tools, len(a.h.agentToolSet.tools))
+	byName := map[string]int{}
+	for i, tool := range mcp.Tools {
+		byName[tool.Name] = i
+	}
+	del := mcp.Tools[byName["delete_recordings"]]
+	assert.Equal(t, map[string]any{"title": "Delete recordings", "readOnlyHint": false, "openWorldHint": false,
+		"destructiveHint": true, "idempotentHint": false}, del.Annotations)
+	assert.True(t, strings.HasSuffix(del.Description, " Requires the admin role."))
+	assert.Equal(t, "object", del.InputSchema["type"])
+	search := mcp.Tools[byName["search_recordings"]]
+	assert.Equal(t, map[string]any{"title": search.Title, "readOnlyHint": true, "openWorldHint": false}, search.Annotations)
+
+	// Only the tools the caller may call are listed.
+	status, body = list("?format=anthropic", testViewerKey)
+	require.Equal(t, http.StatusOK, status)
+	var anthropic []map[string]any
+	require.NoError(t, json.Unmarshal(body, &anthropic))
+	assert.NotEmpty(t, anthropic)
+	for _, tool := range anthropic {
+		assert.Equal(t, roleViewer, a.h.agentToolSet.byName[tool["name"].(string)].Access)
+		assert.Contains(t, tool, "input_schema")
+	}
+	status, body = list("?format=anthropic", "")
+	require.Equal(t, http.StatusOK, status)
+	assert.JSONEq(t, "[]", string(body), "no credential, no tools")
+
+	status, body = list("?format=OpenAI", testAdminKey)
+	require.Equal(t, http.StatusOK, status)
+	var openai []struct {
+		Type     string         `json:"type"`
+		Function map[string]any `json:"function"`
+	}
+	require.NoError(t, json.Unmarshal(body, &openai))
+	assert.Equal(t, "function", openai[0].Type)
+	assert.Equal(t, "server_overview", openai[0].Function["name"])
+	assert.Contains(t, openai[0].Function, "parameters")
+
+	status, body = list("?format=openai-responses", testAdminKey)
+	require.Equal(t, http.StatusOK, status)
+	var responses []map[string]any
+	require.NoError(t, json.Unmarshal(body, &responses))
+	assert.Equal(t, "function", responses[0]["type"])
+	assert.Equal(t, "server_overview", responses[0]["name"])
+
+	status, body = list("?format=yaml", testAdminKey)
+	assert.Equal(t, http.StatusBadRequest, status)
+	assert.Contains(t, string(body), "format is one of: mcp, anthropic, openai, openai-responses")
+
+	status, body = list("", "")
+	require.Equal(t, http.StatusOK, status)
+	assert.Contains(t, string(body), `"inputSchema"`, "without format the full catalog is listed")
+
+	_, ok := a.h.formattedTools(principal{role: roleAdmin}, "none")
+	assert.False(t, ok)
+}

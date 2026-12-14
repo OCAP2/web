@@ -1,0 +1,191 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-fuego/fuego"
+)
+
+const (
+	defaultAuditPage = 50
+	maxAuditPage     = 200
+)
+
+// APIKeyList is the admin page's view of the API keys.
+type APIKeyList struct {
+	Keys []apiKeyRecord `json:"keys"`
+	// ConfigKeys counts the keys in setting.json, which are not listed.
+	ConfigKeys struct {
+		Admin  int `json:"admin"`
+		Viewer int `json:"viewer"`
+	} `json:"configKeys"`
+	// Tools a key can be restricted to; empty when the agent API is off.
+	Tools []APIKeyTool `json:"tools"`
+}
+
+// APIKeyTool is an agent tool a key can be restricted to.
+type APIKeyTool struct {
+	Name   string `json:"name"`
+	Title  string `json:"title"`
+	Access string `json:"access"`
+}
+
+// CreateAPIKeyRequest is the body of a key creation.
+type CreateAPIKeyRequest struct {
+	Name  string   `json:"name"`
+	Role  string   `json:"role"`
+	Tools []string `json:"tools"`
+	// ExpiresAt is an RFC 3339 time; empty never expires.
+	ExpiresAt string `json:"expiresAt"`
+}
+
+// CreatedAPIKey is a new key and its secret, shown this once.
+type CreatedAPIKey struct {
+	Key    apiKeyRecord `json:"key"`
+	Secret string       `json:"secret"`
+}
+
+// AuditPage is a page of the audit log.
+type AuditPage struct {
+	Entries []auditEntry `json:"entries"`
+	Total   int          `json:"total"`
+}
+
+// ListAPIKeys returns the managed keys and what the admin page needs to make
+// one.
+func (h *Handler) ListAPIKeys(c ContextNoBody) (*APIKeyList, error) {
+	keys, err := h.apiKeys.list(c.Context())
+	if err != nil {
+		return nil, err
+	}
+	list := &APIKeyList{Keys: keys, Tools: []APIKeyTool{}}
+	list.ConfigKeys.Admin, list.ConfigKeys.Viewer = len(h.setting.API.AdminKeys), len(h.setting.API.ViewerKeys)
+	if h.agentToolSet != nil {
+		for _, tool := range h.agentToolSet.tools {
+			list.Tools = append(list.Tools, APIKeyTool{Name: tool.Name, Title: tool.Title, Access: tool.Access})
+		}
+	}
+	return list, nil
+}
+
+// CreateAPIKey makes a managed key and returns its secret, which is not
+// stored.
+func (h *Handler) CreateAPIKey(c ContextNoBody) (*CreatedAPIKey, error) {
+	var req CreateAPIKeyRequest
+	if err := json.NewDecoder(io.LimitReader(c.Request().Body, maxAgentBody)).Decode(&req); err != nil {
+		return nil, fuego.BadRequestError{Err: err, Detail: "send {name, role, tools, expiresAt}"}
+	}
+	var expires *time.Time
+	if req.ExpiresAt != "" {
+		t, err := time.Parse(time.RFC3339, req.ExpiresAt)
+		if err != nil {
+			return nil, fuego.BadRequestError{Err: err, Detail: "expiresAt must be an RFC 3339 time"}
+		}
+		expires = &t
+	}
+	record, secret, err := h.createAPIKey(c.Context(), newAPIKeyRequest{
+		Name: req.Name, Role: req.Role, Tools: req.Tools, ExpiresAt: expires,
+		CreatedBy: h.requestPrincipal(c.Request()).subject,
+	})
+	if err != nil {
+		return nil, err
+	}
+	c.SetStatus(http.StatusCreated)
+	return &CreatedAPIKey{Key: record, Secret: secret}, nil
+}
+
+// RevokeAPIKey revokes a managed key.
+func (h *Handler) RevokeAPIKey(c ContextNoBody) (any, error) {
+	id, err := strconv.ParseInt(c.PathParam("id"), 10, 64)
+	if err != nil {
+		return nil, fuego.BadRequestError{Err: err, Detail: "id must be a key id"}
+	}
+	if err := h.revokeAPIKey(c.Context(), id); err != nil {
+		return nil, err
+	}
+	c.SetStatus(http.StatusNoContent)
+	return nil, nil
+}
+
+// ListAuditLog returns a page of the audit log, newest first.
+func (h *Handler) ListAuditLog(c ContextNoBody) (*AuditPage, error) {
+	limit, err := queryInt(c, "limit", maxAuditPage)
+	if err != nil {
+		return nil, fuego.BadRequestError{Err: err, Detail: err.Error()}
+	}
+	if limit == 0 {
+		limit = defaultAuditPage
+	}
+	offset, err := queryInt(c, "offset", math.MaxInt32)
+	if err != nil {
+		return nil, fuego.BadRequestError{Err: err, Detail: err.Error()}
+	}
+	entries, total, err := h.repoOperation.ListAudit(c.Context(), auditFilter{
+		Subject: strings.TrimSpace(c.QueryParam("subject")), Action: strings.TrimSpace(c.QueryParam("action")),
+		Failed: c.QueryParam("failed") == "true", Limit: limit, Offset: offset,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &AuditPage{Entries: entries, Total: total}, nil
+}
+
+// createAPIKey validates and makes a key, for the admin page and the agent
+// API alike. Its errors are fuego errors with the status to answer with.
+func (h *Handler) createAPIKey(ctx context.Context, req newAPIKeyRequest) (apiKeyRecord, string, error) {
+	if req.Role != roleViewer && req.Role != roleAdmin {
+		return apiKeyRecord{}, "", fuego.BadRequestError{Detail: fmt.Sprintf("role must be %s or %s", roleViewer, roleAdmin)}
+	}
+	tools := []string{}
+	for _, name := range req.Tools {
+		if name = strings.TrimSpace(name); name != "" && !slices.Contains(tools, name) {
+			tools = append(tools, name)
+		}
+	}
+	if len(tools) > 0 && h.agentToolSet == nil {
+		return apiKeyRecord{}, "", fuego.BadRequestError{Detail: "a key can only be restricted to tools while the agent API is enabled"}
+	}
+	for _, name := range tools {
+		tool, ok := h.agentToolSet.byName[name]
+		if !ok {
+			return apiKeyRecord{}, "", fuego.BadRequestError{Detail: fmt.Sprintf("there is no tool named %q", name)}
+		}
+		if !roleAllows(req.Role, tool.Access) {
+			return apiKeyRecord{}, "", fuego.BadRequestError{Detail: fmt.Sprintf("%s needs the admin role", name)}
+		}
+	}
+	req.Tools = tools
+	record, secret, err := h.apiKeys.create(ctx, req)
+	var invalid *apiKeyInvalid
+	switch {
+	case errors.As(err, &invalid) && invalid.conflict:
+		return apiKeyRecord{}, "", fuego.ConflictError{Err: err, Detail: err.Error()}
+	case errors.As(err, &invalid):
+		return apiKeyRecord{}, "", fuego.BadRequestError{Err: err, Detail: err.Error()}
+	case err != nil:
+		return apiKeyRecord{}, "", err
+	}
+	return record, secret, nil
+}
+
+// revokeAPIKey revokes a key, answering 404 for an unknown or revoked one.
+func (h *Handler) revokeAPIKey(ctx context.Context, id int64) error {
+	revoked, err := h.apiKeys.revoke(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !revoked {
+		return fuego.NotFoundError{Detail: fmt.Sprintf("no active key %d", id)}
+	}
+	return nil
+}

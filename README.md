@@ -151,6 +151,28 @@ Admin access uses Steam OpenID — no passwords. Admins authenticate via their S
 
 The Steam API key is optional. Without it, the admin badge shows the raw Steam64 ID. With it, the admin's Steam profile picture and display name are shown.
 
+### Agent API
+
+`/api/v1/agent` serves the archive to scripts and language-model assistants as a catalog of named tools with JSON arguments and answers. It covers what the UI shows and downloads, mission analysis, player timelines, chat and events, positions at a moment, mission history, and the admin and CLI operations: conversion, reindexing, editing, deletion, precompression, archive checks and cleanup, live sessions, map imports, API keys and the audit log. `GET /api/v1/agent/guide` (also `/llms.txt`) describes every tool in Markdown. `GET /api/v1/agent/tools?format=mcp|anthropic|openai|openai-responses` returns the callable tools in a model client's own format. See [Agent API](docs/agent-api.md) for the contract.
+
+| Setting | Env Var | Description | Default |
+|---------|---------|-------------|---------|
+| `api.enabled` | `OCAP_API_ENABLED` | Serve the agent API | `true` |
+| `api.adminKeys` | `OCAP_API_ADMINKEYS` | API keys that act as admin (comma-separated in the env var) | `[]` |
+| `api.viewerKeys` | `OCAP_API_VIEWERKEYS` | API keys that act as viewer (comma-separated in the env var) | `[]` |
+| `api.publicURL` | `OCAP_API_PUBLICURL` | The server's address as clients reach it, prefix included, for absolute links in webhook payloads | `""` |
+| `api.rateLimit.perMinute` | `OCAP_API_RATELIMIT_PERMINUTE` | Agent API calls per minute of one caller; `0` disables the limit | `120` |
+| `api.rateLimit.expensivePerMinute` | `OCAP_API_RATELIMIT_EXPENSIVEPERMINUTE` | Calls per minute of one caller to tools that read a whole recording; `0` disables the limit | `20` |
+| `api.webhooks` | `OCAP_API_WEBHOOKS` | Endpoints that receive signed recording events (a JSON array in the env var) | `[]` |
+| `api.eventInterval` | `OCAP_API_EVENTINTERVAL` | How often the recording list is checked for events, at least `1s` | `10s` |
+| `api.auditRetention` | `OCAP_API_AUDITRETENTION` | How long the audit log keeps an entry; `0` keeps every entry | `2160h` |
+
+Send a key in the `X-API-Key` header or as `Authorization: Bearer <key>`. Keys also authorize the UI's REST routes with the same role. Each key must be at least 16 characters, contain no whitespace, and differ from `secret`, which stays the recording producers' credential.
+
+Admins can also create keys on the admin page under **API keys**, with an optional expiry and a list of the agent tools a key is limited to. Those keys take effect at once, without a restart, and can be revoked there. The **Audit log** page lists every state-changing call made by an admin session or a key.
+
+`ocap-webserver mcp --url https://ocap.example.com` serves the same tools to an MCP client, such as a desktop assistant, over stdio. It reads the key from `OCAP_API_KEY`.
+
 ### Customization
 
 For a full theming guide with example themes and an AI prompt to generate your own, see [Customization Docs](docs/customization.md).
@@ -282,6 +304,7 @@ The recording list is paged on the server. `GET /api/v1/operations` takes these 
 | `filename` | Exact stored recording filename (unambiguous even for numeric filenames) |
 | `tagExact` | Tag equals, in the same case, as a tag chip in the UI selects |
 | `name`, `tag`, `newer`, `older` | Mission name contains, tag contains, date range |
+| `sinceId` | Only recordings with an id above this one, to pick up recordings added since a previous check |
 
 `GET /api/v1/operations/summary` returns the totals and filter options of every recording. World names are stored in lower case, so each world it offers selects its recordings.
 
@@ -380,6 +403,12 @@ Add compressed sidecars to recordings converted by an older build (see [Compress
 
 # Write the missing sidecars
 ./ocap-webserver precompress
+```
+
+Serve a running server's agent API to an MCP client over stdio (see [Agent API](docs/agent-api.md#mcp-adapter)):
+
+```bash
+OCAP_API_KEY=... ./ocap-webserver mcp --url https://ocap.example.com
 ```
 
 ### File Structure After Conversion

@@ -58,5 +58,18 @@
 	},
 	"cors": {
 		"allowedOrigins": []
+	},
+	"api": {
+		"enabled": true,
+		"adminKeys": [],
+		"viewerKeys": [],
+		"publicURL": "",
+		"rateLimit": {
+			"perMinute": 120,
+			"expensivePerMinute": 20
+		},
+		"webhooks": [],
+		"eventInterval": "10s",
+		"auditRetention": "2160h"
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/OCAP2/web/internal/conversion"
 	"github.com/OCAP2/web/internal/frontend"
 	"github.com/OCAP2/web/internal/maptool"
+	"github.com/OCAP2/web/internal/precompresscli"
 	"github.com/OCAP2/web/internal/server"
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/go-fuego/fuego"
@@ -202,6 +203,14 @@ func runApp(d appDeps) error {
 	// Streamed recordings reach player search through the indexer; uploads
 	// through conversion or the stats computer below.
 	handlerOpts = append(handlerOpts, server.WithPlayerIndexer(worker))
+
+	// The agent API analyzes recordings and runs the CLI's convert, reindex
+	// and precompress commands through the same worker and backfill.
+	handlerOpts = append(handlerOpts,
+		server.WithRecordingWorker(worker),
+		server.WithPrecompress(precompresscli.Backfill),
+		server.WithBackgroundContext(ctx),
+	)
 
 	if setting.Conversion.Enabled {
 		// Pass worker to handler for event-driven conversion on upload

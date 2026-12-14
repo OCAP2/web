@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/OCAP2/web/internal/ingestion"
@@ -102,6 +103,19 @@ type Handler struct {
 
 	streamsOnce sync.Once
 	streams     *streamRegistry // resumable streaming sessions
+
+	backgroundCtx   context.Context                 // ends with the server; jobs run in it
+	recordingWorker RecordingWorker                 // optional, nil disables analysis and admin recording jobs
+	precompress     PrecompressFunc                 // optional, nil disables the precompress job
+	agentToolSet    *agentToolSet                   // the agent API's tools, nil while api.enabled is off
+	agentJobs       *agentJobs                      // background jobs the admin tools started
+	analyses        *analysisCache                  // recent recording analyses
+	manifests       *recentCache[*storage.Manifest] // recent recording manifests
+	apiKeys         *apiKeyStore                    // managed API keys, nil without a database
+	auditWrites     atomic.Int64                    // audit rows written, to prune every so often
+	rateLimiter     *rateLimiter                    // per-caller agent API limits, nil when off
+	events          *eventHub                       // recording changes for the event stream and webhooks
+	now             func() time.Time                // clock override for tests; nil uses time.Now
 }
 
 // HandlerOption configures the Handler
@@ -127,6 +141,29 @@ func WithStatsComputer(computer StatsComputer) HandlerOption {
 func WithPlayerIndexer(indexer PlayerIndexer) HandlerOption {
 	return func(h *Handler) {
 		h.playerIndexer = indexer
+	}
+}
+
+// WithRecordingWorker sets the worker the agent API analyzes recordings with
+// and runs the CLI's conversion and reindex commands through.
+func WithRecordingWorker(worker RecordingWorker) HandlerOption {
+	return func(h *Handler) {
+		h.recordingWorker = worker
+	}
+}
+
+// WithBackgroundContext sets the context background work started by a
+// request runs in, so shutting the server down cancels it.
+func WithBackgroundContext(ctx context.Context) HandlerOption {
+	return func(h *Handler) {
+		h.backgroundCtx = ctx
+	}
+}
+
+// WithPrecompress sets the sidecar backfill the precompress admin tool runs.
+func WithPrecompress(fn PrecompressFunc) HandlerOption {
+	return func(h *Handler) {
+		h.precompress = fn
 	}
 }
 
@@ -164,7 +201,19 @@ func NewHandler(
 	setting Setting,
 	opts ...HandlerOption,
 ) {
-	hdlr := Handler{
+	newHandler(s, repoOperation, repoMarker, repoAmmo, setting, opts...)
+}
+
+// newHandler registers the routes and returns the handler serving them.
+func newHandler(
+	s *fuego.Server,
+	repoOperation *RepoOperation,
+	repoMarker *RepoMarker,
+	repoAmmo *RepoAmmo,
+	setting Setting,
+	opts ...HandlerOption,
+) *Handler {
+	hdlr := &Handler{
 		repoOperation: repoOperation,
 		repoMarker:    repoMarker,
 		repoAmmo:      repoAmmo,
@@ -173,10 +222,13 @@ func NewHandler(
 
 	// Apply options
 	for _, opt := range opts {
-		opt(&hdlr)
+		opt(hdlr)
 	}
 	if hdlr.chatRedactor == nil {
 		hdlr.chatRedactor = NewChatRedactor(repoOperation, setting.Data)
+	}
+	if repoOperation != nil {
+		hdlr.apiKeys = newAPIKeyStore(repoOperation)
 	}
 
 	hdlr.jwt = NewJWTManager(setting.Secret, setting.Auth.SessionTTL)
@@ -241,6 +293,7 @@ func NewHandler(
 	// Admin (require JWT)
 	admin := fuego.Group(g, "")
 	fuego.Use(admin, hdlr.requireAdmin)
+	fuego.Use(admin, hdlr.auditAdminWrites)
 	fuego.Patch(admin, "/api/v1/operations/{id}", hdlr.EditOperation, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
 	fuego.Delete(admin, "/api/v1/operations/{id}", hdlr.DeleteOperation, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
 	fuego.Post(admin, "/api/v1/operations/{id}/retry", hdlr.RetryConversion, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
@@ -250,6 +303,10 @@ func NewHandler(
 	fuego.Get(admin, "/api/v1/auth/allowlist", hdlr.GetAllowlist, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
 	fuego.Put(admin, "/api/v1/auth/allowlist/{steamId}", hdlr.AddToAllowlist, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
 	fuego.Delete(admin, "/api/v1/auth/allowlist/{steamId}", hdlr.RemoveFromAllowlist, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
+	fuego.Get(admin, "/api/v1/admin/api-keys", hdlr.ListAPIKeys, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
+	fuego.Post(admin, "/api/v1/admin/api-keys", hdlr.CreateAPIKey, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
+	fuego.Delete(admin, "/api/v1/admin/api-keys/{id}", hdlr.RevokeAPIKey, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
+	fuego.Get(admin, "/api/v1/admin/audit", hdlr.ListAuditLog, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
 
 	// MapTool (require admin JWT; SSE endpoint handles its own auth via query param)
 	if hdlr.maptoolMgr != nil {
@@ -266,12 +323,19 @@ func NewHandler(
 		fuego.GetStd(g, "/api/v1/maptool/events", hdlr.mapToolEventStream, fuego.OptionTags("MapTool"), fuego.OptionSecurity(bearerAuth))
 	}
 
+	// Agent API: viewer and admin tools for scripts and assistants. Each
+	// handler checks the role with requestRole, as the groups above do.
+	if hdlr.setting.API.Enabled {
+		hdlr.registerAgentAPI(g)
+	}
+
 	if hdlr.staticFS != nil {
 		// Serve the SPA frontend with fallback to index.html for client-side
 		// routing. Cache headers are set per path inside the handler, because
 		// the hashed bundles and the HTML shell need opposite policies.
 		fuego.Handle(g, "/{path...}", spaFileServer(hdlr.staticFS, prefixURL))
 	}
+	return hdlr
 }
 
 // The recording list's paging headers.

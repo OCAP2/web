@@ -2,6 +2,8 @@ package precompresscli
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -269,4 +271,57 @@ func TestWalk_NonexistentRootLogsSkip(t *testing.T) {
 
 func TestRun_EntryPoint(t *testing.T) {
 	assert.Equal(t, 2, Run([]string{"--unknown-flag-for-test"}))
+}
+
+func TestBackfill_WritesSidecarsQuietly(t *testing.T) {
+	root := t.TempDir()
+	paths := legacyRecording(t, root, "old_mission")
+
+	out, err := Backfill(t.Context(), root, false, false)
+	require.NoError(t, err)
+	result := out.(BackfillResult)
+	assert.Equal(t, root, result.Root)
+	assert.False(t, result.DryRun)
+	assert.Equal(t, 3, result.Stats.Written)
+	assert.Empty(t, result.Errors)
+	for _, p := range paths {
+		assert.FileExists(t, p+".gz")
+	}
+}
+
+func TestBackfill_DryRunWritesNothing(t *testing.T) {
+	root := t.TempDir()
+	paths := legacyRecording(t, root, "old_mission")
+
+	out, err := Backfill(t.Context(), root, true, false)
+	require.NoError(t, err)
+	assert.True(t, out.(BackfillResult).DryRun)
+	assert.Equal(t, 3, out.(BackfillResult).Stats.Written)
+	assert.NoFileExists(t, paths[0]+".gz")
+}
+
+func TestBackfill_CanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	out, err := Backfill(ctx, t.TempDir(), false, false)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, out)
+}
+
+func TestBackfill_ReportsFailuresAndBoundsErrors(t *testing.T) {
+	root := t.TempDir()
+	for i := range maxBackfillErrors {
+		legacyRecording(t, root, fmt.Sprintf("mission_%02d", i))
+	}
+	var stdout, stderr bytes.Buffer
+	d := testDeps(&stdout, &stderr)
+	d.writeSidecars = func(string, []byte) error { return os.ErrPermission }
+
+	out, err := backfill(t.Context(), root, false, false, d)
+	assert.EqualError(t, err, fmt.Sprintf("%d artifacts failed", 3*maxBackfillErrors))
+	result := out.(BackfillResult)
+	assert.Equal(t, 3*maxBackfillErrors, result.Stats.Failed)
+	assert.Len(t, result.Errors, maxBackfillErrors)
+	assert.Contains(t, result.Errors[0], "permission")
+	assert.Empty(t, stdout.String()+stderr.String(), "backfill prints nothing")
 }

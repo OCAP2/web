@@ -138,7 +138,16 @@ func TestGetOperationsPaging(t *testing.T) {
 		assert.Equal(t, "three", ops[0].Filename)
 	})
 
+	t.Run("sinceId keeps recordings added after that id", func(t *testing.T) {
+		ops, err := h.GetOperations(listContext(map[string]string{"sinceId": "1"}))
+		require.NoError(t, err)
+		require.Len(t, ops, 2)
+		assert.Equal(t, "two", ops[0].Filename)
+		assert.Equal(t, "three", ops[1].Filename)
+	})
+
 	for name, params := range map[string]map[string]string{
+		"bad sinceId":    {"sinceId": "-1"},
 		"unknown sort":   {"sort": "players"},
 		"unknown dir":    {"dir": "up"},
 		"limit not int":  {"limit": "ten"},

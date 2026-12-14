@@ -8,6 +8,8 @@
 package precompresscli
 
 import (
+	"bytes"
+	"context"
 	"flag"
 	"fmt"
 	"io"
@@ -50,13 +52,49 @@ func defaultDeps() deps {
 
 // Stats is the tally reported at the end of a run.
 type Stats struct {
-	Scanned     int
-	Written     int
-	Skipped     int
-	Failed      int
-	RawBytes    int64
-	BestBytes   int64
-	SidecarSeen int64
+	Scanned     int   `json:"scanned"`
+	Written     int   `json:"written"`
+	Skipped     int   `json:"skipped"`
+	Failed      int   `json:"failed"`
+	RawBytes    int64 `json:"rawBytes"`
+	BestBytes   int64 `json:"bestBytes"`
+	SidecarSeen int64 `json:"-"`
+}
+
+// BackfillResult is the outcome of Backfill.
+type BackfillResult struct {
+	Root   string   `json:"root"`
+	DryRun bool     `json:"dryRun"`
+	Stats  Stats    `json:"stats"`
+	Errors []string `json:"errors,omitempty"`
+}
+
+// maxBackfillErrors bounds the error lines Backfill returns.
+const maxBackfillErrors = 20
+
+// Backfill runs the precompress command's backfill under root for the
+// admin API, quietly, returning its tally and first errors instead of
+// printing them. It fails when any artifact failed.
+func Backfill(ctx context.Context, root string, dryRun, force bool) (any, error) {
+	return backfill(ctx, root, dryRun, force, defaultDeps())
+}
+
+func backfill(ctx context.Context, root string, dryRun, force bool, d deps) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var problems bytes.Buffer
+	d.stdout, d.stderr = io.Discard, &problems
+	result := BackfillResult{Root: root, DryRun: dryRun, Stats: walk(root, dryRun, force, true, d)}
+	for _, line := range strings.Split(strings.TrimSpace(problems.String()), "\n") {
+		if line = strings.TrimSpace(line); line != "" && len(result.Errors) < maxBackfillErrors {
+			result.Errors = append(result.Errors, line)
+		}
+	}
+	if result.Stats.Failed > 0 {
+		return result, fmt.Errorf("%d artifacts failed", result.Stats.Failed)
+	}
+	return result, nil
 }
 
 func run(args []string, d deps) int {

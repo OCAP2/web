@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -164,10 +165,27 @@ func (h *Handler) RetryConversion(c ContextNoBody) (RetryResponse, error) {
 		return RetryResponse{}, fuego.BadRequestError{Err: err, Detail: err.Error()}
 	}
 
-	ctx := c.Context()
-	op, err := h.repoOperation.GetByID(ctx, c.PathParam("id"))
+	filename, err := h.resetFailedConversion(c.Context(), id)
 	if err != nil {
-		return RetryResponse{}, fuego.NotFoundError{Err: err, Detail: "recording not found"}
+		return RetryResponse{}, err
+	}
+
+	// Trigger immediate conversion if available
+	if h.conversionTrigger != nil {
+		h.conversionTrigger.TriggerConversion(id, filename)
+	}
+
+	return RetryResponse{Status: ConversionStatusPending}, nil
+}
+
+// resetFailedConversion resets a failed operation to pending, removing its
+// partial output, and returns its filename. The agent API's convert tools
+// share it with RetryConversion.
+func (h *Handler) resetFailedConversion(ctx context.Context, id int64) (string, error) {
+	idText := strconv.FormatInt(id, 10)
+	op, err := h.repoOperation.GetByID(ctx, idText)
+	if err != nil {
+		return "", fuego.NotFoundError{Err: err, Detail: "recording not found"}
 	}
 
 	// Hold the same publication and recording locks as DELETE across ownership,
@@ -187,7 +205,7 @@ func (h *Handler) RetryConversion(c ContextNoBody) (RetryResponse, error) {
 		if pending {
 			return fuego.ConflictError{Err: errors.New("recording upload recovery is pending"), Detail: "recording upload recovery is pending"}
 		}
-		current, err := h.repoOperation.GetByID(ctx, c.PathParam("id"))
+		current, err := h.repoOperation.GetByID(ctx, idText)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return fuego.NotFoundError{Err: err, Detail: "recording not found"}
@@ -212,16 +230,7 @@ func (h *Handler) RetryConversion(c ContextNoBody) (RetryResponse, error) {
 		filename = current.Filename
 		return nil
 	}()
-	if retryErr != nil {
-		return RetryResponse{}, retryErr
-	}
-
-	// Trigger immediate conversion if available
-	if h.conversionTrigger != nil {
-		h.conversionTrigger.TriggerConversion(id, filename)
-	}
-
-	return RetryResponse{Status: ConversionStatusPending}, nil
+	return filename, retryErr
 }
 
 // DeleteOperation removes an operation from DB and cleans up data files.
@@ -236,30 +245,38 @@ func (h *Handler) DeleteOperation(c ContextNoBody) (any, error) {
 	if err != nil {
 		return nil, fuego.NotFoundError{Err: err, Detail: "recording not found"}
 	}
+	if err := h.deleteRecording(ctx, id, op.Filename); err != nil {
+		return nil, err
+	}
 
+	c.SetStatus(http.StatusNoContent)
+	return nil, nil
+}
+
+// deleteRecording removes the operation id, stored as filename, and its data
+// files. The agent API's delete tool shares it with DeleteOperation.
+func (h *Handler) deleteRecording(ctx context.Context, id int64, filename string) error {
 	// Serialize with uploads before taking the recording lock, matching the
 	// publication lock order. A failed upload rollback keeps a journal that
 	// startup needs in order to restore the prior recording.
-	defer h.repoOperation.holdPublication(op.Filename)()
-	release := h.holdRecording(op.Filename)
+	defer h.repoOperation.holdPublication(filename)()
+	release := h.holdRecording(filename)
 	defer release()
-	pending, err := h.repoOperation.uploadSwapPending(ctx, op.Filename)
+	pending, err := h.repoOperation.uploadSwapPending(ctx, filename)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if pending {
-		return nil, fuego.ConflictError{Err: errors.New("recording upload recovery is pending"), Detail: "recording upload recovery is pending"}
+		return fuego.ConflictError{Err: errors.New("recording upload recovery is pending"), Detail: "recording upload recovery is pending"}
 	}
 	// Delete DB record first, then clean up files (best-effort, don't fail
 	// the request). The locks prevent publication or a check rewriting its
 	// files after the removal.
 	if err := h.repoOperation.Delete(ctx, id); err != nil {
-		return nil, err
+		return err
 	}
-	removeRecordingArtifacts(h.setting.Data, op.Filename)
-
-	c.SetStatus(http.StatusNoContent)
-	return nil, nil
+	removeRecordingArtifacts(h.setting.Data, filename)
+	return nil
 }
 
 // removeRecordingArtifacts removes a recording's on-disk data: the

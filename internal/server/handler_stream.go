@@ -868,6 +868,17 @@ func (h *Handler) expireStream(ss *streamSession, gen uint64) {
 		// the spool is not superseded (see byProducer).
 		return
 	}
+	reason := "resume grace expired"
+	if gen == 0 {
+		reason = "superseded by a new mission"
+	}
+	h.abandonStream(ss, reason)
+}
+
+// abandonStream ends a session its producer will not finish: what it
+// recorded is saved as partial, and a session that recorded nothing is
+// dropped. Caller must hold ss.mu and have checked that it is not done.
+func (h *Handler) abandonStream(ss *streamSession, reason string) (saved bool) {
 	if ss.owner != nil {
 		ss.owner.kick()
 		ss.owner = nil
@@ -876,21 +887,30 @@ func (h *Handler) expireStream(ss *streamSession, gen uint64) {
 		ss.grace.Stop()
 		ss.grace = nil
 	}
-	reason := "resume grace expired"
-	if gen == 0 {
-		reason = "superseded by a new mission"
-	}
 	ss.done = true
 	if len(ss.counts) == 0 {
 		// Nothing was received after the start, for example a start the
 		// producer gave up waiting for.
 		slog.Info("stream: dropping abandoned mission that recorded nothing", "missionId", ss.missionID, "reason", reason)
 		h.dropEmptySession(ss, false)
-		return
+		return false
 	}
 	slog.Warn("stream: saving abandoned mission as partial", "missionId", ss.missionID, "reason", reason)
 	_ = h.saveStream(ss, "partial")
 	h.streamRegistry().remove(ss, false)
+	return true
+}
+
+// finishStreamNow saves a session as partial on an admin's request, whether
+// or not its producer is connected. It reports false when the session was
+// already finalized.
+func (h *Handler) finishStreamNow(ss *streamSession) (done, saved bool) {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if ss.done {
+		return false, false
+	}
+	return true, h.abandonStream(ss, "finalized by an admin")
 }
 
 // saveStream finalizes the session, marking the row failed on error. Caller

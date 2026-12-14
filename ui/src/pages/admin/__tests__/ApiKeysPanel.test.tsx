@@ -1,0 +1,231 @@
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
+import { render, cleanup, fireEvent, waitFor } from "@solidjs/testing-library";
+import { I18nProvider } from "../../../hooks/useLocale";
+import { ApiKeysPanel, expiresAt, formatWhen, toolAllowed } from "../ApiKeysPanel";
+import type { ApiKeyList, ApiKeyRecord } from "../../../data/apiClient";
+
+const { mockGetApiKeys, mockCreateApiKey, mockRevokeApiKey } = vi.hoisted(() => ({
+  mockGetApiKeys: vi.fn(),
+  mockCreateApiKey: vi.fn(),
+  mockRevokeApiKey: vi.fn(),
+}));
+
+vi.mock("../../../data/apiClient", async () => {
+  const actual = await vi.importActual<typeof import("../../../data/apiClient")>("../../../data/apiClient");
+  return {
+    ...actual,
+    ApiClient: class {
+      getApiKeys = mockGetApiKeys;
+      createApiKey = mockCreateApiKey;
+      revokeApiKey = mockRevokeApiKey;
+    },
+  };
+});
+
+function key(overrides: Partial<ApiKeyRecord> = {}): ApiKeyRecord {
+  return {
+    id: 1,
+    name: "stats-bot",
+    role: "viewer",
+    prefix: "ocap_ab12",
+    tools: [],
+    createdAt: "2026-01-02T03:04:05Z",
+    createdBy: "login:76561198000000001",
+    status: "active",
+    ...overrides,
+  };
+}
+
+function listFixture(overrides: Partial<ApiKeyList> = {}): ApiKeyList {
+  return {
+    keys: [key()],
+    configKeys: { admin: 0, viewer: 0 },
+    tools: [
+      { name: "search_recordings", title: "Search recordings", access: "viewer" },
+      { name: "delete_recordings", title: "Delete recordings", access: "admin" },
+    ],
+    ...overrides,
+  };
+}
+
+function renderPanel(): {
+  screen: ReturnType<typeof render>;
+  notify: ReturnType<typeof vi.fn>;
+} {
+  const notify = vi.fn();
+  const describeError = (err: unknown): string => (err instanceof Error ? err.message : "failed");
+  const screen = render(() => (
+    <I18nProvider locale="en">
+      <ApiKeysPanel notify={notify} describeError={describeError} />
+    </I18nProvider>
+  ));
+  return { screen, notify };
+}
+
+function nameInput(screen: ReturnType<typeof render>): HTMLInputElement {
+  return screen.getByPlaceholderText(/What the key is for/) as HTMLInputElement;
+}
+
+describe("ApiKeysPanel helpers", () => {
+  it("expiresAt is empty for never and an RFC 3339 time otherwise", () => {
+    expect(expiresAt(0, 0)).toBe("");
+    expect(expiresAt(30, Date.UTC(2026, 0, 1))).toBe("2026-01-31T00:00:00.000Z");
+  });
+
+  it("toolAllowed keeps admin tools for admin keys only", () => {
+    const adminTool = { name: "delete_recordings", title: "", access: "admin" };
+    const viewerTool = { name: "search_recordings", title: "", access: "viewer" };
+    expect(toolAllowed("admin", adminTool)).toBe(true);
+    expect(toolAllowed("viewer", adminTool)).toBe(false);
+    expect(toolAllowed("viewer", viewerTool)).toBe(true);
+  });
+
+  it("formatWhen renders a date", () => {
+    expect(formatWhen("2026-01-02T03:04:05Z")).toMatch(/2026/);
+  });
+});
+
+describe("ApiKeysPanel", () => {
+  beforeEach(() => {
+    mockGetApiKeys.mockReset();
+    mockCreateApiKey.mockReset();
+    mockRevokeApiKey.mockReset();
+  });
+  afterEach(() => cleanup());
+
+  it("reports a load failure", async () => {
+    mockGetApiKeys.mockRejectedValue(new Error("boom"));
+    const { screen, notify } = renderPanel();
+    await waitFor(() => expect(notify).toHaveBeenCalledWith("error", "boom"));
+    expect(screen.getByText("No API keys yet.")).toBeTruthy();
+    expect(screen.queryByText(/Limit to tools/)).toBeNull();
+  });
+
+  it("lists active keys and shows inactive ones on request", async () => {
+    mockGetApiKeys.mockResolvedValue(listFixture({
+      configKeys: { admin: 1, viewer: 2 },
+      keys: [
+        key({ tools: ["search_recordings"], lastUsedAt: "2026-02-01T00:00:00Z", expiresAt: "2027-01-01T00:00:00Z" }),
+        key({ id: 2, name: "old-bot", status: "expired" }),
+        key({ id: 3, name: "gone-bot", status: "revoked", revokedAt: "2026-03-01T00:00:00Z" }),
+      ],
+    }));
+    const { screen } = renderPanel();
+    await screen.findByText("stats-bot");
+    expect(screen.getByText(/1 admin and 2 viewer keys/)).toBeTruthy();
+    expect(screen.getByText("search_recordings")).toBeTruthy();
+    expect(screen.getByText(/last used/)).toBeTruthy();
+    expect(screen.getByText(/expires/)).toBeTruthy();
+    expect(screen.queryByText("old-bot")).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("Show revoked and expired"), { target: { checked: true } });
+    await screen.findByText("old-bot");
+    expect(screen.getByText("gone-bot")).toBeTruthy();
+    expect(screen.getByText("EXPIRED")).toBeTruthy();
+    expect(screen.getByText("REVOKED")).toBeTruthy();
+    expect(screen.getAllByText(/never used/).length).toBe(2);
+    expect(screen.getAllByText("All tools").length).toBe(2);
+    expect(screen.getAllByTitle("Revoke key").length).toBe(1);
+  });
+
+  it("creates a key limited to tools and shows its secret once", async () => {
+    mockGetApiKeys.mockResolvedValue(listFixture({ keys: [] }));
+    mockCreateApiKey.mockResolvedValue({ key: key({ name: "ops-bot" }), secret: "ocap_synthetic_secret" });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const { screen, notify } = renderPanel();
+    await screen.findByText("No API keys yet.");
+
+    const create = screen.getByText("CREATE KEY").closest("button")!;
+    expect(create.disabled).toBe(true);
+    fireEvent.keyDown(nameInput(screen), { key: "Enter" });
+    fireEvent.keyDown(nameInput(screen), { key: "a" });
+    expect(mockCreateApiKey).not.toHaveBeenCalled();
+
+    fireEvent.input(nameInput(screen), { target: { value: "  ops-bot " } });
+    const [roleSelect, expirySelect] = screen.getAllByRole("combobox") as HTMLSelectElement[];
+    fireEvent.change(roleSelect, { target: { value: "admin" } });
+    fireEvent.change(expirySelect, { target: { value: "30" } });
+    fireEvent.click(screen.getByText("Limit to tools"));
+    fireEvent.click(screen.getByLabelText("delete_recordings"));
+    fireEvent.click(screen.getByLabelText("search_recordings"));
+    fireEvent.click(screen.getByLabelText("search_recordings"));
+    fireEvent.click(screen.getByLabelText("search_recordings"));
+    expect(screen.getByText("Limit to tools (2)")).toBeTruthy();
+
+    // A viewer key cannot keep an admin tool.
+    fireEvent.change(roleSelect, { target: { value: "viewer" } });
+    expect(screen.queryByLabelText("delete_recordings")).toBeNull();
+    expect(screen.getByText("Limit to tools (1)")).toBeTruthy();
+
+    fireEvent.click(create);
+    await screen.findByText("ocap_synthetic_secret");
+    const sent = mockCreateApiKey.mock.calls[0][0];
+    expect(sent).toMatchObject({ name: "ops-bot", role: "viewer", tools: ["search_recordings"] });
+    expect(sent.expiresAt).toMatch(/^\d{4}-\d\d-\d\dT/);
+    expect(notify).toHaveBeenCalledWith("success", "Created key ops-bot.");
+    expect(mockGetApiKeys).toHaveBeenCalledTimes(2);
+    expect(nameInput(screen).value).toBe("");
+
+    fireEvent.click(screen.getByText(/COPY/));
+    expect(writeText).toHaveBeenCalledWith("ocap_synthetic_secret");
+    expect(notify).toHaveBeenCalledWith("success", "Copied to clipboard.");
+
+    fireEvent.click(screen.getByText("Limit to tools"));
+    expect(screen.queryByLabelText("search_recordings")).toBeNull();
+    fireEvent.click(screen.getByText("DONE"));
+    expect(screen.queryByText("ocap_synthetic_secret")).toBeNull();
+  });
+
+  it("copies without a clipboard API and creates a key that never expires", async () => {
+    mockGetApiKeys.mockResolvedValue(listFixture({ keys: [], tools: [] }));
+    mockCreateApiKey.mockResolvedValue({ key: key(), secret: "ocap_other_secret" });
+    Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+    const { screen, notify } = renderPanel();
+    await screen.findByText("No API keys yet.");
+    expect(screen.queryByText(/Limit to tools/)).toBeNull();
+
+    fireEvent.input(nameInput(screen), { target: { value: "stats-bot" } });
+    fireEvent.keyDown(nameInput(screen), { key: "Enter" });
+    await screen.findByText("ocap_other_secret");
+    expect(mockCreateApiKey.mock.calls[0][0]).toEqual({ name: "stats-bot", role: "viewer", tools: [], expiresAt: "" });
+    fireEvent.click(screen.getByText(/COPY/));
+    expect(notify).toHaveBeenCalledWith("success", "Copied to clipboard.");
+  });
+
+  it("ignores a second create while one is running and reports a failure", async () => {
+    mockGetApiKeys.mockResolvedValue(listFixture({ keys: [] }));
+    let fail: (err: Error) => void = () => undefined;
+    mockCreateApiKey.mockReturnValue(new Promise((_, reject) => (fail = reject)));
+    const { screen, notify } = renderPanel();
+    await screen.findByText("No API keys yet.");
+
+    fireEvent.input(nameInput(screen), { target: { value: "bot" } });
+    fireEvent.keyDown(nameInput(screen), { key: "Enter" });
+    fireEvent.keyDown(nameInput(screen), { key: "Enter" });
+    expect(mockCreateApiKey).toHaveBeenCalledTimes(1);
+    fail(new Error("409 Conflict"));
+    await waitFor(() => expect(notify).toHaveBeenCalledWith("error", "409 Conflict"));
+    expect(nameInput(screen).value).toBe("bot");
+  });
+
+  it("revokes a key after confirmation", async () => {
+    mockGetApiKeys.mockResolvedValue(listFixture());
+    mockRevokeApiKey.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("404 Not Found"));
+    const { screen, notify } = renderPanel();
+    await screen.findByText("stats-bot");
+
+    fireEvent.click(screen.getByTitle("Revoke key"));
+    fireEvent.click(screen.getByText("Cancel"));
+    expect(screen.queryByText("Revoke this key?")).toBeNull();
+
+    fireEvent.click(screen.getByTitle("Revoke key"));
+    fireEvent.click(screen.getByText("REVOKE"));
+    await waitFor(() => expect(notify).toHaveBeenCalledWith("success", "Revoked key stats-bot."));
+    expect(mockRevokeApiKey).toHaveBeenCalledWith(1);
+
+    fireEvent.click(await screen.findByTitle("Revoke key"));
+    fireEvent.click(screen.getByText("REVOKE"));
+    await waitFor(() => expect(notify).toHaveBeenCalledWith("error", "404 Not Found"));
+  });
+});

@@ -135,6 +135,14 @@
   background: rgba(255, 255, 255, 0.03);
 }
 
+.sidebarButton {
+  width: 100%;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
 .sidebarItemActive {
   background: color-mix(in srgb, var(--accent-primary) 8%, transparent);
   border-color: color-mix(in srgb, var(--accent-primary) 15%, transparent);

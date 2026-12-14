@@ -210,6 +210,17 @@ func (r *streamRegistry) byProducer(producer string, keep string) []*streamSessi
 	return out
 }
 
+// all returns the registered sessions.
+func (r *streamRegistry) all() []*streamSession {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	sessions := make([]*streamSession, 0, len(r.sessions))
+	for _, s := range r.sessions {
+		sessions = append(sessions, s)
+	}
+	return sessions
+}
+
 func (r *streamRegistry) count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()

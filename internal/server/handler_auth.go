@@ -275,15 +275,10 @@ func (h *Handler) Logout(c ContextNoBody) (any, error) {
 
 // requireViewer is middleware that enforces site-wide access control.
 // In "public" mode it passes all requests through. In all other modes
-// it requires a valid JWT with any role (viewer or admin).
+// it requires a valid JWT with any role (viewer or admin) or an API key.
 func (h *Handler) requireViewer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if h.setting.Auth.Mode == "public" {
-			next.ServeHTTP(w, r)
-			return
-		}
-		token := bearerToken(r)
-		if token == "" || h.jwt.Validate(token) != nil {
+		if h.requestRole(r) == roleNone {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -291,12 +286,11 @@ func (h *Handler) requireViewer(next http.Handler) http.Handler {
 	})
 }
 
-// requireAdmin is middleware that checks for a valid JWT Bearer token with admin role.
+// requireAdmin is middleware that checks for a valid JWT Bearer token with
+// admin role, or an admin API key.
 func (h *Handler) requireAdmin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		token := bearerToken(r)
-		claims := h.jwt.Claims(token)
-		if claims == nil || claims.Role != "admin" {
+		if h.requestRole(r) != roleAdmin {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}

@@ -1,0 +1,206 @@
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// auditPage lists the audit log through the agent API.
+func (a *agentHarness) auditPage(args map[string]any) (int, []auditEntry) {
+	a.t.Helper()
+	status, env := a.call("audit_log", testAdminKey, args)
+	require.Equal(a.t, http.StatusOK, status, env.Error)
+	page := data[struct {
+		Entries []auditEntry `json:"entries"`
+		Total   int          `json:"total"`
+	}](a.t, env)
+	return page.Total, page.Entries
+}
+
+func TestAuditRecordsAdminAndMutatingCalls(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	fixed := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	a.h.now = func() time.Time { return fixed }
+	f := a.seedArchive()
+
+	// A viewer read is not recorded.
+	status, _ := a.call("search_recordings", "", nil)
+	require.Equal(t, http.StatusOK, status)
+	// An admin tool is, with its outcome.
+	status, _ = a.call("edit_recording", testAdminKey, map[string]any{"id": f.alpha.ID, "tag": "TvT"})
+	require.Equal(t, http.StatusOK, status)
+	// So is a refused one.
+	status, _ = a.call("delete_recordings", testViewerKey, map[string]any{"filenames": []string{"x"}, "password": "hunter2"})
+	require.Equal(t, http.StatusForbidden, status)
+
+	total, entries := a.auditPage(nil)
+	require.Equal(t, 2, total)
+	refused, edit := entries[0], entries[1]
+	assert.Equal(t, "delete_recordings", refused.Action)
+	assert.Equal(t, "config:viewer#1", refused.Subject)
+	assert.Equal(t, roleViewer, refused.Role)
+	assert.Equal(t, http.StatusForbidden, refused.Status)
+	assert.False(t, refused.OK)
+	assert.Equal(t, "forbidden", refused.ErrorCode)
+	assert.Equal(t, "[redacted]", refused.Arguments["password"])
+	assert.Equal(t, []any{"x"}, refused.Arguments["filenames"])
+	assert.Equal(t, "192.0.2.1", refused.ClientIP)
+	assert.Equal(t, fixed, refused.At)
+
+	assert.Equal(t, "edit_recording", edit.Action)
+	assert.Equal(t, "config:admin#1", edit.Subject)
+	assert.True(t, edit.OK)
+	assert.Empty(t, edit.ErrorCode)
+
+	total, entries = a.auditPage(map[string]any{"failed": true})
+	assert.Equal(t, 1, total)
+	assert.Equal(t, "delete_recordings", entries[0].Action)
+	total, _ = a.auditPage(map[string]any{"subject": "ADMIN#", "action": "edit_"})
+	assert.Equal(t, 1, total, "filters match a part, in any case")
+	total, _ = a.auditPage(map[string]any{"action": "%"})
+	assert.Equal(t, 0, total, "a wildcard character is matched literally")
+	total, entries = a.auditPage(map[string]any{"limit": 1, "offset": 1})
+	// The audit_log calls above were recorded too: they are admin tools.
+	assert.Equal(t, 6, total)
+	require.Len(t, entries, 1)
+}
+
+func TestAuditRecordsAdminRESTWrites(t *testing.T) {
+	a := newAgentHarness(t, "password")
+	f := a.seedArchive()
+
+	rec := a.serve(http.MethodGet, "/ocap/api/v1/admin/api-keys", testAdminKey, "")
+	require.Equal(t, http.StatusOK, rec.Code)
+	rec = a.serve(http.MethodPost, "/ocap/api/v1/admin/api-keys", testAdminKey, `{"name":"bot","role":"viewer"}`)
+	require.Equal(t, http.StatusCreated, rec.Code)
+	rec = a.serve(http.MethodPost, "/ocap/api/v1/admin/api-keys", testAdminKey, `{"name":"bot","role":"viewer"}`)
+	require.Equal(t, http.StatusConflict, rec.Code)
+	rec = a.serve(http.MethodDelete, "/ocap/api/v1/operations/"+idOf(f.alpha), testAdminKey, "")
+	require.Equal(t, http.StatusNoContent, rec.Code)
+
+	rec = a.serve(http.MethodGet, "/ocap/api/v1/admin/audit?limit=10", testAdminKey, "")
+	require.Equal(t, http.StatusOK, rec.Code)
+	var page AuditPage
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page))
+	require.Equal(t, 3, page.Total, "reads are not recorded")
+	assert.Equal(t, "DELETE /api/v1/operations/"+idOf(f.alpha), page.Entries[0].Action)
+	assert.Equal(t, http.StatusNoContent, page.Entries[0].Status)
+	assert.Equal(t, http.StatusConflict, page.Entries[1].Status)
+	assert.False(t, page.Entries[1].OK)
+	assert.Equal(t, "POST /api/v1/admin/api-keys", page.Entries[2].Action)
+	assert.Equal(t, http.StatusCreated, page.Entries[2].Status)
+
+	rec = a.serve(http.MethodGet, "/ocap/api/v1/admin/audit?failed=true&subject=admin&action=api-keys", testAdminKey, "")
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page))
+	assert.Equal(t, 1, page.Total)
+	rec = a.serve(http.MethodGet, "/ocap/api/v1/admin/audit", testAdminKey, "")
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page))
+	assert.Len(t, page.Entries, 3, "the default page holds them all")
+
+	for _, query := range []string{"?limit=500", "?limit=x", "?offset=-1"} {
+		assert.Equal(t, http.StatusBadRequest, a.serve(http.MethodGet, "/ocap/api/v1/admin/audit"+query, testAdminKey, "").Code, query)
+	}
+	assert.Equal(t, http.StatusUnauthorized, a.serve(http.MethodGet, "/ocap/api/v1/admin/audit", testViewerKey, "").Code)
+
+	breakQueries(t, a.repo, `CREATE TEMP VIEW api_audit AS SELECT 1 AS x`)
+	assert.Equal(t, http.StatusInternalServerError, a.serve(http.MethodGet, "/ocap/api/v1/admin/audit", testAdminKey, "").Code)
+	status, _ := a.call("audit_log", testAdminKey, nil)
+	assert.Equal(t, http.StatusInternalServerError, status)
+}
+
+func TestAuditMiddlewareDefaultsToOK(t *testing.T) {
+	a := newAgentHarness(t, "password")
+	handler := a.h.auditAdminWrites(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	req := httptest.NewRequest(http.MethodPut, "/ocap/api/v1/auth/allowlist/1", nil)
+	req.Header.Set(apiKeyHeader, testAdminKey)
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+	written := a.h.auditAdminWrites(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+		w.WriteHeader(http.StatusTeapot) // ignored: the status was sent with the body
+	}))
+	written.ServeHTTP(httptest.NewRecorder(), req)
+	total, entries := a.auditPage(nil)
+	require.Equal(t, 2, total)
+	for _, e := range entries {
+		assert.Equal(t, http.StatusOK, e.Status)
+		assert.Equal(t, "PUT /api/v1/auth/allowlist/1", e.Action)
+	}
+}
+
+func TestAuditPrunesOldEntries(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	a.h.setting.API.AuditRetention = 24 * time.Hour
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	a.h.now = func() time.Time { return now }
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	p := principal{role: roleAdmin, subject: "config:admin#1"}
+
+	a.h.recordAudit(req, p, "old", nil, http.StatusOK, "", now)
+	now = now.Add(48 * time.Hour)
+	a.h.auditWrites.Store(auditPruneEvery - 1)
+	a.h.recordAudit(req, p, "new", nil, http.StatusOK, "", now)
+	entries, total, err := a.repo.ListAudit(t.Context(), auditFilter{Limit: 10})
+	require.NoError(t, err)
+	require.Equal(t, 1, total, "the hundredth write prunes the entries past retention")
+	assert.Equal(t, "new", entries[0].Action)
+	assert.Equal(t, map[string]any{}, entries[0].Arguments)
+
+	// With retention 0 nothing is pruned.
+	a.h.setting.API.AuditRetention = 0
+	a.h.auditWrites.Store(auditPruneEvery - 1)
+	now = now.Add(480 * time.Hour)
+	a.h.recordAudit(req, p, "newer", nil, http.StatusOK, "", now)
+	_, total, err = a.repo.ListAudit(t.Context(), auditFilter{Limit: 10})
+	require.NoError(t, err)
+	assert.Equal(t, 2, total)
+
+	// A prune that fails is logged.
+	a.h.setting.API.AuditRetention = time.Hour
+	a.h.auditWrites.Store(auditPruneEvery - 1)
+	breakQueries(t, a.repo, `CREATE TRIGGER no_delete BEFORE DELETE ON api_audit BEGIN SELECT RAISE(ABORT, 'kept'); END`)
+	a.h.recordAudit(req, p, "kept", nil, http.StatusOK, "", now)
+	_, total, err = a.repo.ListAudit(t.Context(), auditFilter{Limit: 10})
+	require.NoError(t, err)
+	assert.Equal(t, 3, total)
+
+	// A write that fails is logged; the call it describes stands.
+	breakQueries(t, a.repo, `CREATE TRIGGER no_insert BEFORE INSERT ON api_audit BEGIN SELECT RAISE(ABORT, 'full'); END`)
+	a.h.recordAudit(req, p, "lost", nil, http.StatusOK, "", now)
+	_, total, err = a.repo.ListAudit(t.Context(), auditFilter{Limit: 10})
+	require.NoError(t, err)
+	assert.Equal(t, 3, total)
+}
+
+func TestAuditRepositoryFailures(t *testing.T) {
+	repo := newTestRepo(t)
+	breakQueries(t, repo, `CREATE TEMP VIEW api_audit AS SELECT 1 AS x`)
+	_, _, err := repo.ListAudit(t.Context(), auditFilter{Limit: 10, Subject: "x"})
+	require.Error(t, err, "the count fails")
+	breakQueries(t, repo, `DROP VIEW temp.api_audit`, `CREATE TEMP VIEW api_audit AS SELECT 0 AS ok, '' AS subject, '' AS action`)
+	_, _, err = repo.ListAudit(t.Context(), auditFilter{Limit: 10})
+	require.Error(t, err, "the page query fails after the count")
+
+	breakQueries(t, repo, `DROP VIEW temp.api_audit`, `CREATE TEMP VIEW api_audit AS SELECT 'x' AS id, '' AS at, '' AS subject, '' AS role,
+		'' AS action, '{}' AS arguments, 200 AS status, 1 AS ok, '' AS error_code, 0 AS duration_ms, '' AS client_ip`)
+	_, _, err = repo.ListAudit(t.Context(), auditFilter{Limit: 10})
+	require.Error(t, err, "a row that does not scan fails the list")
+
+	require.NoError(t, repo.Close())
+	_, err = repo.PruneAudit(t.Context(), time.Now())
+	require.Error(t, err)
+}
+
+func TestRedactArgumentsAndClientHost(t *testing.T) {
+	assert.Equal(t, map[string]any{"Secret": "[redacted]", "apiToken": "[redacted]", "name": "x"},
+		redactArguments(map[string]any{"Secret": "s", "apiToken": "t", "name": "x"}))
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "198.51.100.4"
+	assert.Equal(t, "198.51.100.4", clientHost(req))
+	assert.False(t, (&Handler{}).clock().IsZero())
+}

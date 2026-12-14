@@ -1,0 +1,537 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"net/http"
+	"os"
+	"runtime"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/OCAP2/web/internal/maptool"
+)
+
+// processStart is when the server process started, for its uptime.
+var processStart = time.Now()
+
+const (
+	defaultConvertPending = 50
+	maxConvertPending     = 500
+	maxAgentDeletes       = 100
+)
+
+// adminAgentTools are the tools that run the web server's CLI commands and
+// change recordings. They require the admin role.
+func (h *Handler) adminAgentTools() []*agentTool {
+	return []*agentTool{
+		{
+			Name: "server_status", Title: "Server status", Access: roleAdmin,
+			Description: "The running server: version, uptime, memory, active streams, background jobs, recordings by conversion state, and its configuration without secrets.",
+			Run:         h.toolServerStatus,
+		},
+		{
+			Name: "conversion_status", Title: "Conversion status", Access: roleAdmin,
+			Description: "Like `ocap-webserver convert --status`: recordings by conversion state and storage format, and those not yet completed.",
+			Params: []agentParam{
+				{Name: "limit", Type: paramInteger, Minimum: intPtr(1), Maximum: intPtr(maxAgentListItems), Default: defaultAgentListItems, Description: "Incomplete recordings to list"},
+			},
+			Run: h.toolConversionStatus,
+		},
+		{
+			Name: "convert_recording", Title: "Convert a recording", Access: roleAdmin, Mutates: true,
+			Description: "Like `ocap-webserver convert --input`: convert one pending recording to protobuf storage, or retry a failed one. Runs as a background job; follow it with list_jobs.",
+			Params:      []agentParam{recordingIDParam},
+			Example:     map[string]any{"id": "42"},
+			Run:         h.toolConvertRecording,
+		},
+		{
+			Name: "convert_pending", Title: "Convert pending recordings", Access: roleAdmin, Mutates: true,
+			Description: "Like `ocap-webserver convert --all`: convert every pending recording, and with includeFailed retry failed ones too. Runs as a background job.",
+			Params: []agentParam{
+				{Name: "limit", Type: paramInteger, Minimum: intPtr(1), Maximum: intPtr(maxConvertPending), Default: defaultConvertPending, Description: "Recordings to convert"},
+				{Name: "includeFailed", Type: paramBoolean, Default: false, Description: "Also retry recordings whose conversion failed"},
+			},
+			Run: h.toolConvertPending,
+		},
+		{
+			Name: "set_storage_format", Title: "Set storage format", Access: roleAdmin, Mutates: true, Idempotent: true,
+			Description: "Like `ocap-webserver convert --set-format`: record which format a recording is stored in, to repair a row that disagrees with its files.",
+			Params: []agentParam{
+				recordingIDParam,
+				{Name: "format", Type: paramString, Required: true, Enum: []string{"json", "protobuf"}, Description: "Storage format"},
+			},
+			Example: map[string]any{"id": "42", "format": "json"},
+			Run:     h.toolSetStorageFormat,
+		},
+		{
+			Name: "reindex_recording", Title: "Reindex a recording", Access: roleAdmin, Mutates: true,
+			Description: "Rebuild one recording's dashboard stats, player index and statistics from its stored copy, as the background backfill does. Runs as a background job.",
+			Params:      []agentParam{recordingIDParam},
+			Example:     map[string]any{"id": "42"},
+			Run:         h.toolReindexRecording,
+		},
+		{
+			Name: "edit_recording", Title: "Edit a recording", Access: roleAdmin, Mutates: true, Idempotent: true,
+			Description: "Change a recording's mission name, tag or date, as the admin page does. Omitted fields keep their value.",
+			Params: []agentParam{
+				recordingIDParam,
+				{Name: "missionName", Type: paramString, Description: "New mission name"},
+				{Name: "tag", Type: paramString, Description: "New tag"},
+				{Name: "date", Type: paramString, Description: "New date, YYYY-MM-DD or RFC 3339"},
+			},
+			Example: map[string]any{"id": "42", "tag": "TvT"},
+			Run:     h.toolEditRecording,
+		},
+		{
+			Name: "delete_recordings", Title: "Delete recordings", Access: roleAdmin, Mutates: true, Destructive: true,
+			Description: "Delete recordings and their data files, by id or by filename with or without extension. dryRun defaults to true and only reports what would be deleted; pass dryRun=false to delete.",
+			Params: []agentParam{
+				{Name: "ids", Type: paramArray, Description: "Recording ids"},
+				{Name: "filenames", Type: paramArray, Description: "Recording filenames; every stored spelling of each is matched"},
+				{Name: "dryRun", Type: paramBoolean, Default: true, Description: "Report without deleting"},
+			},
+			Example: map[string]any{"filenames": []string{"2026_01_31__20_00_mission"}, "dryRun": true},
+			Run:     h.toolDeleteRecordings,
+		},
+		{
+			Name: "precompress", Title: "Precompress recordings", Access: roleAdmin, Mutates: true,
+			Description: "Like `ocap-webserver precompress`: write missing .zst and .gz sidecars next to every protobuf artifact, so they are served compressed. Runs as a background job.",
+			Params: []agentParam{
+				{Name: "dryRun", Type: paramBoolean, Default: false, Description: "Count what would be written without writing"},
+				{Name: "force", Type: paramBoolean, Default: false, Description: "Rewrite sidecars that are already current"},
+			},
+			Run: h.toolPrecompress,
+		},
+		{
+			Name: "maptool_status", Title: "Map tool status", Access: roleAdmin,
+			Description: "Like `ocap-webserver maptool tools`: the map toolchain's tools, the installed maps and the map import jobs.",
+			Run:         h.toolMaptoolStatus,
+		},
+		{
+			Name: "list_jobs", Title: "List jobs", Access: roleAdmin,
+			Description: "Background jobs the admin tools started, newest first, with progress and result; or one job by id. Jobs are recorded, so their outcome survives a restart; one the restart cut short is interrupted.",
+			Params: []agentParam{
+				{Name: "id", Type: paramString, Description: "Job id a tool returned"},
+				{Name: "limit", Type: paramInteger, Minimum: intPtr(1), Maximum: intPtr(maxAgentJobs), Default: 25, Description: "Jobs to list"},
+			},
+			Run: h.toolListJobs,
+		},
+	}
+}
+
+func (h *Handler) toolServerStatus(ctx context.Context, call *agentCall) (*agentResult, error) {
+	all, err := h.repoOperation.SelectAll(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byStatus := map[string]int{}
+	for _, op := range all {
+		byStatus[op.ConversionStatus]++
+	}
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	uptime := time.Since(processStart)
+	s := h.setting
+	data := map[string]any{
+		"version": VersionResponse{BuildVersion: BuildVersion, BuildCommit: BuildCommit, BuildDate: BuildDate},
+		"process": map[string]any{
+			"pid":           os.Getpid(),
+			"uptimeSeconds": int(uptime.Seconds()),
+			"uptime":        formatDuration(uptime.Seconds()),
+			"goVersion":     runtime.Version(),
+			"os":            runtime.GOOS,
+			"arch":          runtime.GOARCH,
+			"cpus":          runtime.NumCPU(),
+			"goroutines":    runtime.NumGoroutine(),
+			"heapBytes":     mem.HeapAlloc,
+			"systemBytes":   mem.Sys,
+		},
+		"recordings":    map[string]any{"total": len(all), "byStatus": byStatus},
+		"activeStreams": h.streamRegistry().activeCount(),
+		"runningJobs":   h.agentJobs.runningCount(),
+		"configuration": map[string]any{
+			"listen": s.Listen, "prefixURL": s.PrefixURL, "data": s.Data, "db": s.DB, "maps": s.Maps,
+			"logLevel": s.LogLevel, "logFile": s.Logger,
+			"auth": map[string]any{
+				"mode": s.Auth.Mode, "sessionTTL": s.Auth.SessionTTL.String(), "adminSteamIds": len(s.Auth.AdminSteamIDs),
+				"steamApiKeyConfigured": s.Auth.SteamAPIKey != "",
+			},
+			"api":        map[string]any{"enabled": s.API.Enabled, "adminKeys": len(s.API.AdminKeys), "viewerKeys": len(s.API.ViewerKeys)},
+			"conversion": s.Conversion,
+			"streaming": map[string]any{
+				"enabled": s.Streaming.Enabled, "maxSessions": s.Streaming.MaxSessions, "resumeGrace": s.Streaming.ResumeGrace.String(),
+				"protobufOnly": s.Streaming.ProtobufOnly, "disableV1Fallback": s.Streaming.DisableV1Fallback,
+			},
+			"mapTool":     h.maptoolMgr != nil,
+			"precompress": h.precompress != nil,
+		},
+	}
+	return &agentResult{
+		Summary: fmt.Sprintf("OCAP2 Web %s up %s, %d recordings, %d active streams, %d jobs running.",
+			BuildVersion, formatDuration(uptime.Seconds()), len(all), h.streamRegistry().activeCount(), h.agentJobs.runningCount()),
+		Data: data,
+	}, nil
+}
+
+func (h *Handler) toolConversionStatus(ctx context.Context, call *agentCall) (*agentResult, error) {
+	all, err := h.repoOperation.SelectAll(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byStatus, byFormat := map[string]int{}, map[string]int{}
+	incomplete := []agentRecording{}
+	for _, op := range all {
+		byStatus[op.ConversionStatus]++
+		byFormat[op.StorageFormat]++
+		if op.ConversionStatus != ConversionStatusCompleted && len(incomplete) < call.integer("limit") {
+			incomplete = append(incomplete, h.recordingView(call.r, op))
+		}
+	}
+	var next []agentNext
+	if byStatus[ConversionStatusPending] > 0 || byStatus[ConversionStatusFailed] > 0 {
+		next = append(next, agentNext{Tool: "convert_pending", Arguments: map[string]any{"includeFailed": byStatus[ConversionStatusFailed] > 0},
+			Reason: "convert what is waiting"})
+	}
+	return &agentResult{
+		Summary: fmt.Sprintf("%d recordings: %d completed, %d pending, %d converting, %d failed, %d streaming.", len(all),
+			byStatus[ConversionStatusCompleted], byStatus[ConversionStatusPending], byStatus[ConversionStatusConverting],
+			byStatus[ConversionStatusFailed], byStatus[ConversionStatusStreaming]),
+		Data: map[string]any{"byStatus": byStatus, "byFormat": byFormat, "incomplete": incomplete},
+		Next: next,
+	}, nil
+}
+
+// requireWorker reports that a tool needs the recording worker.
+func (h *Handler) requireWorker() error {
+	if h.recordingWorker == nil {
+		return agentErrorf(http.StatusServiceUnavailable, "unavailable", "run the ocap-webserver command on the server instead",
+			"this server was started without a recording worker")
+	}
+	return nil
+}
+
+// convertible returns why op cannot be converted now, or nil.
+func convertible(op *Operation) error {
+	switch op.ConversionStatus {
+	case ConversionStatusStreaming:
+		return agentErrorf(http.StatusConflict, "recording_in_progress", "convert it once the mission has ended", "%q is still being recorded", op.MissionName)
+	case ConversionStatusConverting:
+		return agentErrorf(http.StatusConflict, "conflict", "list_jobs and conversion_status show its progress", "%q is already being converted", op.MissionName)
+	case ConversionStatusCompleted:
+		return agentErrorf(http.StatusConflict, "conflict", "reindex_recording rebuilds its stats and player index", "%q is already converted", op.MissionName)
+	}
+	return nil
+}
+
+func (h *Handler) toolConvertRecording(ctx context.Context, call *agentCall) (*agentResult, error) {
+	if err := h.requireWorker(); err != nil {
+		return nil, err
+	}
+	op, err := h.findRecording(ctx, call.str("id"))
+	if err != nil {
+		return nil, err
+	}
+	if err := convertible(op); err != nil {
+		return nil, err
+	}
+	if op.ConversionStatus == ConversionStatusFailed {
+		if _, err := h.resetFailedConversion(ctx, op.ID); err != nil {
+			return nil, agentFromFuego(err)
+		}
+	}
+	id, filename := op.ID, op.Filename
+	job, err := h.agentJobs.start("convert", map[string]any{"id": id}, call.p.subject, func(ctx context.Context, progress func(string)) (any, error) {
+		progress("converting " + filename)
+		return h.convertForJob(ctx, id, filename)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return jobStarted(job, fmt.Sprintf("Converting %q.", op.MissionName)), nil
+}
+
+// convertForJob converts one recording, marking it failed when conversion
+// fails as the background worker does, and returns its new state.
+func (h *Handler) convertForJob(ctx context.Context, id int64, filename string) (any, error) {
+	if err := h.recordingWorker.ConvertOne(ctx, id, filename); err != nil {
+		return nil, errors.Join(err, h.repoOperation.UpdateConversionStatus(ctx, id, ConversionStatusFailed))
+	}
+	op, err := h.repoOperation.GetByID(ctx, strconv.FormatInt(id, 10))
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"id": op.ID, "status": op.ConversionStatus, "storageFormat": op.StorageFormat}, nil
+}
+
+func (h *Handler) toolConvertPending(ctx context.Context, call *agentCall) (*agentResult, error) {
+	if err := h.requireWorker(); err != nil {
+		return nil, err
+	}
+	limit := call.integer("limit")
+	retried := 0
+	if call.boolean("includeFailed") {
+		failed, err := h.repoOperation.SelectByStatus(ctx, ConversionStatusFailed)
+		if err != nil {
+			return nil, err
+		}
+		for _, op := range failed[:min(len(failed), limit)] {
+			// A native v2 recording or a pending upload swap is skipped,
+			// as the retry route refuses it.
+			if _, err := h.resetFailedConversion(ctx, op.ID); err == nil {
+				retried++
+			}
+		}
+	}
+	pending, err := h.repoOperation.SelectPending(ctx, limit)
+	if err != nil {
+		return nil, err
+	}
+	if len(pending) == 0 {
+		return &agentResult{Summary: "No recordings are waiting for conversion.", Data: map[string]any{"queued": 0, "retried": retried}}, nil
+	}
+	job, err := h.agentJobs.start("convert", map[string]any{"limit": limit, "includeFailed": call.boolean("includeFailed")}, call.p.subject,
+		func(ctx context.Context, progress func(string)) (any, error) {
+			converted, failures := 0, []map[string]any{}
+			for i, op := range pending {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				progress(fmt.Sprintf("%d/%d converting %s", i+1, len(pending), op.Filename))
+				if _, err := h.convertForJob(ctx, op.ID, op.Filename); err != nil {
+					failures = append(failures, map[string]any{"id": op.ID, "filename": op.Filename, "error": err.Error()})
+					continue
+				}
+				converted++
+			}
+			result := map[string]any{"converted": converted, "failed": len(failures), "failures": failures}
+			if len(failures) > 0 {
+				return result, fmt.Errorf("%d of %d conversions failed", len(failures), len(pending))
+			}
+			return result, nil
+		})
+	if err != nil {
+		return nil, err
+	}
+	return jobStarted(job, fmt.Sprintf("Converting %d recordings (%d failed ones reset).", len(pending), retried)), nil
+}
+
+func (h *Handler) toolSetStorageFormat(ctx context.Context, call *agentCall) (*agentResult, error) {
+	op, err := h.findRecording(ctx, call.str("id"))
+	if err != nil {
+		return nil, err
+	}
+	if op.ConversionStatus == ConversionStatusStreaming || op.ConversionStatus == ConversionStatusConverting {
+		return nil, agentErrorf(http.StatusConflict, "conflict", "wait until it is completed or failed",
+			"%q is %s", op.MissionName, op.ConversionStatus)
+	}
+	format := call.str("format")
+	if err := h.repoOperation.UpdateStorageFormat(ctx, op.ID, format); err != nil {
+		return nil, err
+	}
+	op.StorageFormat = format
+	return &agentResult{
+		Summary: fmt.Sprintf("%q is now recorded as %s.", op.MissionName, format),
+		Data:    h.recordingView(call.r, *op),
+	}, nil
+}
+
+func (h *Handler) toolReindexRecording(ctx context.Context, call *agentCall) (*agentResult, error) {
+	if err := h.requireWorker(); err != nil {
+		return nil, err
+	}
+	op, err := h.findRecording(ctx, call.str("id"))
+	if err != nil {
+		return nil, err
+	}
+	if op.ConversionStatus == ConversionStatusStreaming {
+		return nil, agentErrorf(http.StatusConflict, "recording_in_progress", "reindex it once the mission has ended", "%q is still being recorded", op.MissionName)
+	}
+	target := *op
+	job, err := h.agentJobs.start("reindex", map[string]any{"id": op.ID}, call.p.subject, func(ctx context.Context, progress func(string)) (any, error) {
+		progress("reading " + target.Filename)
+		if err := h.recordingWorker.ComputeStatsFor(ctx, target); err != nil {
+			return nil, err
+		}
+		return map[string]any{"id": target.ID, "reindexed": true}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return jobStarted(job, fmt.Sprintf("Reindexing %q.", op.MissionName)), nil
+}
+
+func (h *Handler) toolEditRecording(ctx context.Context, call *agentCall) (*agentResult, error) {
+	if !call.has("missionName") && !call.has("tag") && !call.has("date") {
+		return nil, agentErrorf(http.StatusBadRequest, "missing_argument", "give missionName, tag or date", "nothing to change")
+	}
+	op, err := h.findRecording(ctx, call.str("id"))
+	if err != nil {
+		return nil, err
+	}
+	if call.has("missionName") {
+		op.MissionName = call.str("missionName")
+	}
+	if call.has("tag") {
+		op.Tag = call.str("tag")
+	}
+	if call.has("date") {
+		op.Date = call.str("date")
+	}
+	if err := h.repoOperation.UpdateOperation(ctx, op.ID, op.MissionName, op.Tag, op.Date, op.FocusStart, op.FocusEnd); err != nil {
+		return nil, err
+	}
+	return &agentResult{Summary: fmt.Sprintf("Recording %d updated.", op.ID), Data: h.recordingView(call.r, *op)}, nil
+}
+
+// deleteOutcome is what delete_recordings did, or would do, to a recording.
+type deleteOutcome struct {
+	Recording agentRecording `json:"recording"`
+	Deleted   bool           `json:"deleted"`
+	Error     string         `json:"error,omitempty"`
+}
+
+func (h *Handler) toolDeleteRecordings(ctx context.Context, call *agentCall) (*agentResult, error) {
+	ids, names := call.strs("ids"), call.strs("filenames")
+	if len(ids)+len(names) == 0 {
+		return nil, agentErrorf(http.StatusBadRequest, "missing_argument", "give ids or filenames", "nothing to delete")
+	}
+	if len(ids)+len(names) > maxAgentDeletes {
+		return nil, agentErrorf(http.StatusBadRequest, "invalid_argument", "split the list into several calls",
+			"at most %d recordings per call", maxAgentDeletes)
+	}
+	matched := map[int64]Operation{}
+	notFound := []string{}
+	for _, id := range ids {
+		op, err := h.findRecording(ctx, id)
+		if err != nil {
+			var aerr *agentError
+			if !errors.As(err, &aerr) {
+				return nil, err
+			}
+			notFound = append(notFound, id)
+			continue
+		}
+		matched[op.ID] = *op
+	}
+	for _, name := range names {
+		base, valid := recordingBase(name)
+		if !valid {
+			notFound = append(notFound, name)
+			continue
+		}
+		ops, err := h.recordingsByFilename(ctx, base)
+		if err != nil {
+			return nil, err
+		}
+		if len(ops) == 0 {
+			notFound = append(notFound, name)
+		}
+		for _, op := range ops {
+			matched[op.ID] = op
+		}
+	}
+	order := slices.Sorted(maps.Keys(matched))
+	dryRun := call.boolean("dryRun")
+	outcomes := make([]deleteOutcome, 0, len(order))
+	deleted := 0
+	for _, id := range order {
+		op := matched[id]
+		outcome := deleteOutcome{Recording: h.recordingView(call.r, op)}
+		if !dryRun {
+			if err := h.deleteRecording(ctx, op.ID, op.Filename); err != nil {
+				outcome.Error = agentFromFuego(err).Error()
+			} else {
+				outcome.Deleted = true
+				deleted++
+			}
+		}
+		outcomes = append(outcomes, outcome)
+	}
+	data := map[string]any{"dryRun": dryRun, "recordings": outcomes, "notFound": notFound}
+	if dryRun {
+		args := map[string]any{"dryRun": false}
+		if len(ids) > 0 {
+			args["ids"] = ids
+		}
+		if len(names) > 0 {
+			args["filenames"] = names
+		}
+		var next []agentNext
+		if len(order) > 0 {
+			next = []agentNext{{Tool: "delete_recordings", Arguments: args, Reason: "delete them; this cannot be undone"}}
+		}
+		return &agentResult{
+			Summary: fmt.Sprintf("Dry run: %d recordings would be deleted, %d not found.", len(order), len(notFound)),
+			Data:    data, Next: next,
+		}, nil
+	}
+	return &agentResult{
+		Summary: fmt.Sprintf("%d of %d recordings deleted, %d not found.", deleted, len(order), len(notFound)),
+		Data:    data,
+	}, nil
+}
+
+func (h *Handler) toolPrecompress(ctx context.Context, call *agentCall) (*agentResult, error) {
+	if h.precompress == nil {
+		return nil, agentErrorf(http.StatusServiceUnavailable, "unavailable", "run `ocap-webserver precompress` on the server instead",
+			"precompression is not available on this server")
+	}
+	dryRun, force := call.boolean("dryRun"), call.boolean("force")
+	job, err := h.agentJobs.start("precompress", map[string]any{"dryRun": dryRun, "force": force}, call.p.subject,
+		func(ctx context.Context, progress func(string)) (any, error) {
+			progress("scanning " + h.setting.Data)
+			return h.precompress(ctx, h.setting.Data, dryRun, force)
+		})
+	if err != nil {
+		return nil, err
+	}
+	return jobStarted(job, "Precompressing recordings."), nil
+}
+
+func (h *Handler) toolMaptoolStatus(ctx context.Context, call *agentCall) (*agentResult, error) {
+	if h.maptoolMgr == nil {
+		return &agentResult{
+			Summary: "The map tool is disabled: its required tools were not found at startup.",
+			Data:    map[string]any{"enabled": false, "hint": "run `ocap-webserver maptool doctor` on the server"},
+		}, nil
+	}
+	installed, err := maptool.ScanMaps(h.maptoolCfg.mapsDir)
+	if err != nil {
+		return nil, err
+	}
+	jobs := h.maptoolMgr.ListJobs()
+	return &agentResult{
+		Summary: fmt.Sprintf("Map tool enabled, %d maps installed, %d jobs.", len(installed), len(jobs)),
+		Data:    map[string]any{"enabled": true, "tools": h.maptoolCfg.tools, "maps": installed, "jobs": jobs},
+	}, nil
+}
+
+func (h *Handler) toolListJobs(ctx context.Context, call *agentCall) (*agentResult, error) {
+	if id := call.str("id"); id != "" {
+		job, ok, err := h.agentJobs.get(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, agentErrorf(http.StatusNotFound, "not_found", "list_jobs without id lists the recorded jobs", "no job %q", id)
+		}
+		return &agentResult{Summary: fmt.Sprintf("Job %s (%s) %s.", job.ID, job.Kind, job.Status), Data: job}, nil
+	}
+	jobs, err := h.agentJobs.list(ctx, call.integer("limit"))
+	if err != nil {
+		return nil, err
+	}
+	return &agentResult{Summary: fmt.Sprintf("%d jobs listed, %d running.", len(jobs), h.agentJobs.runningCount()), Data: map[string]any{"jobs": jobs}}, nil
+}
+
+func jobStarted(job agentJob, summary string) *agentResult {
+	return &agentResult{
+		Summary: summary + " Job " + job.ID + " started.",
+		Data:    map[string]any{"job": job},
+		Next:    []agentNext{{Tool: "list_jobs", Arguments: map[string]any{"id": job.ID}, Reason: "follow the job"}},
+	}
+}

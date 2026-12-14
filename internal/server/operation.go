@@ -100,6 +100,7 @@ type Filter struct {
 	Worlds    []string `query:"world" description:"Recorded on one of these worlds; repeat or comma-separate"`
 	Player    string   `query:"player" description:"Recordings a player of this in-game name, any case, took part in"`
 	PlayerUID string   `query:"playerUid" description:"Recordings the player with this Steam UID took part in"`
+	SinceID   int64    `query:"sinceId" description:"Only recordings with an id above this, to pick up recordings added since a previous check"`
 	Sort      string   `query:"sort" description:"date, name or duration; omitted keeps id order"`
 	Dir       string   `query:"dir" description:"asc (default) or desc"`
 	Limit     int      `query:"limit" description:"Page size, at most 500; omitted or 0 returns every match"`
@@ -629,6 +630,54 @@ func (r *RepoOperation) migration() (err error) {
 			return err
 		}
 	}
+	if version < 27 {
+		// The agent API's managed keys, its audit trail of admin calls, and
+		// the background jobs its admin tools start, so their outcome
+		// outlives a restart.
+		if err = r.runMigration(27,
+			`CREATE TABLE IF NOT EXISTS api_keys (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				name TEXT NOT NULL UNIQUE,
+				role TEXT NOT NULL,
+				key_hash TEXT NOT NULL UNIQUE,
+				key_prefix TEXT NOT NULL,
+				tools TEXT NOT NULL DEFAULT '[]',
+				created_at TEXT NOT NULL,
+				created_by TEXT NOT NULL DEFAULT '',
+				expires_at TEXT,
+				last_used_at TEXT,
+				revoked_at TEXT
+			)`,
+			`CREATE TABLE IF NOT EXISTS api_audit (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				at TEXT NOT NULL,
+				subject TEXT NOT NULL,
+				role TEXT NOT NULL,
+				action TEXT NOT NULL,
+				arguments TEXT NOT NULL DEFAULT '{}',
+				status INTEGER NOT NULL,
+				ok INTEGER NOT NULL,
+				error_code TEXT NOT NULL DEFAULT '',
+				duration_ms INTEGER NOT NULL DEFAULT 0,
+				client_ip TEXT NOT NULL DEFAULT ''
+			)`,
+			`CREATE INDEX IF NOT EXISTS api_audit_at ON api_audit (at)`,
+			`CREATE TABLE IF NOT EXISTS agent_jobs (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				kind TEXT NOT NULL,
+				status TEXT NOT NULL,
+				arguments TEXT NOT NULL DEFAULT '{}',
+				started_by TEXT NOT NULL DEFAULT '',
+				started_at TEXT NOT NULL,
+				finished_at TEXT,
+				progress TEXT NOT NULL DEFAULT '',
+				result TEXT,
+				error TEXT NOT NULL DEFAULT ''
+			)`,
+		); err != nil {
+			return err
+		}
+	}
 
 	return nil
 }
@@ -1079,6 +1128,10 @@ func (f Filter) where() (string, []any) {
 	if f.PlayerUID != "" {
 		clauses = append(clauses, `id IN (SELECT operation_id FROM operation_players WHERE player_key = ?)`)
 		args = append(args, PlayerKey(f.PlayerUID, ""))
+	}
+	if f.SinceID > 0 {
+		clauses = append(clauses, `id > ?`)
+		args = append(args, f.SinceID)
 	}
 
 	return strings.Join(clauses, " AND "), args

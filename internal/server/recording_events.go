@@ -1,0 +1,463 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Recording events tell scripts and bots what changed in the archive without
+// polling it. A watcher compares the recording list with what it saw last,
+// so changes made by any path are reported: uploads, streams, conversions,
+// the admin page and the CLI in another process alike.
+const (
+	eventRecordingAdded     = "recording.added"
+	eventRecordingSaved     = "recording.saved"
+	eventRecordingCompleted = "recording.completed"
+	eventRecordingFailed    = "recording.failed"
+	eventRecordingDeleted   = "recording.deleted"
+)
+
+// recordingEventTypes are the event types, in the order they can occur.
+var recordingEventTypes = []string{
+	eventRecordingAdded, eventRecordingSaved, eventRecordingCompleted, eventRecordingFailed, eventRecordingDeleted,
+}
+
+const (
+	// eventReplaySize is how many recent events a reconnecting client or
+	// recent_events can catch up on.
+	eventReplaySize = 200
+	// webhookQueueSize bounds the deliveries waiting per webhook; the oldest
+	// is dropped when a slow endpoint lets it fill.
+	webhookQueueSize = 100
+	webhookTimeout   = 10 * time.Second
+)
+
+// webhookBackoff spaces the attempts of one delivery; tests shorten it.
+var webhookBackoff = []time.Duration{time.Second, 5 * time.Second, 25 * time.Second}
+
+// recordingEvent is one change of a recording.
+type recordingEvent struct {
+	ID        int64                `json:"id"`
+	Type      string               `json:"type"`
+	At        time.Time            `json:"at"`
+	Recording recordingEventTarget `json:"recording"`
+}
+
+// recordingEventTarget is the recording an event is about, as it was then.
+type recordingEventTarget struct {
+	ID          int64             `json:"id"`
+	Filename    string            `json:"filename"`
+	MissionName string            `json:"missionName"`
+	WorldName   string            `json:"worldName"`
+	Tag         string            `json:"tag"`
+	Date        string            `json:"date"`
+	Status      string            `json:"status"`
+	Links       map[string]string `json:"links"`
+}
+
+// eventHub numbers events, keeps the recent ones, and hands each to the
+// stream subscribers and the webhooks.
+type eventHub struct {
+	now func() time.Time
+
+	mu          sync.Mutex
+	seq         int64
+	recent      []recordingEvent
+	subscribers map[int]chan recordingEvent
+	nextSub     int
+	webhooks    []*webhookSender
+}
+
+func newEventHub(now func() time.Time) *eventHub {
+	return &eventHub{now: now, subscribers: map[int]chan recordingEvent{}}
+}
+
+// publish records an event and passes it on. A subscriber too slow to take
+// it misses it; it can catch up from the replay buffer.
+func (e *eventHub) publish(eventType string, target recordingEventTarget) recordingEvent {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.seq++
+	evt := recordingEvent{ID: e.seq, Type: eventType, At: e.now().UTC(), Recording: target}
+	e.recent = append(e.recent, evt)
+	if len(e.recent) > eventReplaySize {
+		e.recent = e.recent[len(e.recent)-eventReplaySize:]
+	}
+	for _, ch := range e.subscribers {
+		select {
+		case ch <- evt:
+		default:
+		}
+	}
+	for _, hook := range e.webhooks {
+		hook.enqueue(evt)
+	}
+	return evt
+}
+
+// since returns the recent events after id, oldest first.
+func (e *eventHub) since(id int64) []recordingEvent {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	i := slices.IndexFunc(e.recent, func(evt recordingEvent) bool { return evt.ID > id })
+	if i < 0 {
+		return []recordingEvent{}
+	}
+	return slices.Clone(e.recent[i:])
+}
+
+// lastID is the id of the newest event, 0 before the first.
+func (e *eventHub) lastID() int64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.seq
+}
+
+func (e *eventHub) subscribe() (int, <-chan recordingEvent) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.nextSub++
+	ch := make(chan recordingEvent, 32)
+	e.subscribers[e.nextSub] = ch
+	return e.nextSub, ch
+}
+
+func (e *eventHub) unsubscribe(id int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.subscribers, id)
+}
+
+// watchedRecording is what the watcher compares between two looks.
+type watchedRecording struct {
+	target recordingEventTarget
+}
+
+// recordingWatcher turns changes of the recording list into events.
+type recordingWatcher struct {
+	repo  *RepoOperation
+	hub   *eventHub
+	links func(id int64, filename string) map[string]string
+
+	seen   map[int64]watchedRecording
+	seeded bool
+}
+
+// poll compares the recording list with the last look and publishes what
+// changed. The first look only remembers the list.
+func (w *recordingWatcher) poll(ctx context.Context) error {
+	states, err := w.repo.RecordingStates(ctx)
+	if err != nil {
+		return err
+	}
+	current := make(map[int64]watchedRecording, len(states))
+	for _, target := range states {
+		target.Links = w.links(target.ID, target.Filename)
+		current[target.ID] = watchedRecording{target: target}
+	}
+	if w.seeded {
+		w.publishChanges(current)
+	}
+	w.seen, w.seeded = current, true
+	return nil
+}
+
+func (w *recordingWatcher) publishChanges(current map[int64]watchedRecording) {
+	ids := make([]int64, 0, len(current)+len(w.seen))
+	for id := range current {
+		ids = append(ids, id)
+	}
+	for id := range w.seen {
+		if _, ok := current[id]; !ok {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		before, existed := w.seen[id]
+		now, exists := current[id]
+		if !exists {
+			w.hub.publish(eventRecordingDeleted, before.target)
+			continue
+		}
+		status := now.target.Status
+		if !existed {
+			w.hub.publish(eventRecordingAdded, now.target)
+		}
+		wasStreaming := existed && before.target.Status == ConversionStatusStreaming
+		if status != ConversionStatusStreaming && status != ConversionStatusFailed && (!existed || wasStreaming) {
+			w.hub.publish(eventRecordingSaved, now.target)
+		}
+		if status == ConversionStatusCompleted && (!existed || before.target.Status != ConversionStatusCompleted) {
+			w.hub.publish(eventRecordingCompleted, now.target)
+		}
+		if status == ConversionStatusFailed && (!existed || before.target.Status != ConversionStatusFailed) {
+			w.hub.publish(eventRecordingFailed, now.target)
+		}
+	}
+}
+
+// run polls every interval until ctx ends.
+func (w *recordingWatcher) run(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		if err := w.poll(ctx); err != nil && ctx.Err() == nil {
+			slog.Warn("recording events: list recordings", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// startEvents sets up the event hub and its webhooks, and starts the
+// watcher and the webhook senders. Those run only with a background context
+// and a database: without a context nothing would stop them.
+func (h *Handler) startEvents() {
+	h.events = newEventHub(h.clock)
+	for _, hook := range h.setting.API.Webhooks {
+		h.events.webhooks = append(h.events.webhooks, newWebhookSender(hook, &http.Client{}))
+	}
+	if h.backgroundCtx == nil || h.repoOperation == nil {
+		return
+	}
+	for _, sender := range h.events.webhooks {
+		go sender.run(h.backgroundCtx)
+	}
+	interval := h.setting.API.EventInterval
+	if interval <= 0 {
+		interval = defaultEventInterval
+	}
+	watcher := &recordingWatcher{repo: h.repoOperation, hub: h.events, links: h.eventLinks}
+	go watcher.run(h.backgroundCtx, interval)
+}
+
+// RecordingStates lists every recording with what its events report.
+func (r *RepoOperation) RecordingStates(ctx context.Context) ([]recordingEventTarget, error) {
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT id, filename, mission_name, world_name, tag, date, conversion_status FROM operations ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var states []recordingEventTarget
+	for rows.Next() {
+		var t recordingEventTarget
+		if err := rows.Scan(&t.ID, &t.Filename, &t.MissionName, &t.WorldName, &t.Tag, &t.Date, &t.Status); err != nil {
+			return nil, err
+		}
+		states = append(states, t)
+	}
+	return states, rows.Err()
+}
+
+// webhookSender delivers events to one endpoint, one at a time and in order.
+type webhookSender struct {
+	hook      APIWebhook
+	client    *http.Client
+	userAgent string
+	queue     chan recordingEvent
+	// wait sleeps between attempts; it returns early when ctx ends.
+	wait func(ctx context.Context, d time.Duration) bool
+}
+
+func newWebhookSender(hook APIWebhook, client *http.Client) *webhookSender {
+	return &webhookSender{
+		hook: hook, client: client, userAgent: "OCAP2-Web/" + BuildVersion,
+		queue: make(chan recordingEvent, webhookQueueSize), wait: sleepContext,
+	}
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// wants reports whether the webhook subscribed to an event type.
+func (s *webhookSender) wants(eventType string) bool {
+	return len(s.hook.Events) == 0 || slices.Contains(s.hook.Events, eventType)
+}
+
+// enqueue queues an event the webhook wants, dropping the oldest queued one
+// when the queue is full.
+func (s *webhookSender) enqueue(evt recordingEvent) {
+	if !s.wants(evt.Type) {
+		return
+	}
+	for {
+		select {
+		case s.queue <- evt:
+			return
+		default:
+		}
+		select {
+		case dropped := <-s.queue:
+			slog.Warn("webhook queue full, dropping event", "url", s.hook.URL, "event", dropped.ID)
+		default:
+		}
+	}
+}
+
+// run delivers queued events until ctx ends.
+func (s *webhookSender) run(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case evt := <-s.queue:
+			if err := s.deliver(ctx, evt); err != nil {
+				slog.Warn("webhook delivery failed", "url", s.hook.URL, "event", evt.ID, "type", evt.Type, "error", err)
+			}
+		}
+	}
+}
+
+// deliver posts one event, retrying a network failure, a 429 or a 5xx
+// answer with backoff. Another 4xx answer is final.
+func (s *webhookSender) deliver(ctx context.Context, evt recordingEvent) error {
+	body, _ := json.Marshal(evt) // its fields always encode
+	var lastErr error
+	for attempt := 0; ; attempt++ {
+		retry, err := s.post(ctx, evt, body)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !retry || attempt >= len(webhookBackoff) || !s.wait(ctx, webhookBackoff[attempt]) {
+			return lastErr
+		}
+	}
+}
+
+func (s *webhookSender) post(ctx context.Context, evt recordingEvent, body []byte) (retry bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, webhookTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.hook.URL, bytes.NewReader(body))
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", s.userAgent)
+	req.Header.Set("X-OCAP-Event", evt.Type)
+	req.Header.Set("X-OCAP-Delivery", strconv.FormatInt(evt.ID, 10))
+	if s.hook.Secret != "" {
+		req.Header.Set("X-OCAP-Signature", signWebhook(s.hook.Secret, body))
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return true, err
+	}
+	resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return false, nil
+	}
+	retry = resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+	return retry, fmt.Errorf("endpoint answered %s", resp.Status)
+}
+
+// signWebhook is the X-OCAP-Signature of a body: sha256= and the hex
+// HMAC-SHA256 of the body with the webhook's secret.
+func signWebhook(secret string, body []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+// eventLinks returns the links of a recording event: absolute under
+// api.publicURL, else relative to this server's root.
+func (h *Handler) eventLinks(id int64, filename string) map[string]string {
+	base := strings.TrimRight(h.setting.API.PublicURL, "/")
+	if base == "" {
+		base = strings.TrimRight(h.setting.PrefixURL, "/")
+	}
+	ids := strconv.FormatInt(id, 10)
+	return map[string]string{
+		"playback":   base + "/recording/" + ids + "/" + filename,
+		"statistics": base + "/statistics?mission=" + ids,
+		"api":        base + agentBasePath + "/tools/get_recording?id=" + ids,
+	}
+}
+
+// serveRecordingEvents streams recording events as server-sent events. A
+// client resuming with Last-Event-ID, or ?since=, first gets the events it
+// missed that are still in the replay buffer.
+func (h *Handler) serveRecordingEvents(w http.ResponseWriter, r *http.Request) {
+	p := h.requestPrincipal(r)
+	tool := &agentTool{Name: "recent_events", Access: roleViewer}
+	if !roleAllows(p.role, roleViewer) || !p.allowsTool(tool.Name) {
+		writeAgentFailure(w, "", h.accessError(p, tool))
+		return
+	}
+	since := h.events.lastID()
+	if raw := r.Header.Get("Last-Event-ID"); raw != "" {
+		since, _ = strconv.ParseInt(raw, 10, 64)
+	} else if raw := r.URL.Query().Get("since"); raw != "" {
+		since, _ = strconv.ParseInt(raw, 10, 64)
+	}
+	sub, events := h.events.subscribe()
+	defer h.events.unsubscribe(sub)
+	// The stream outlives the server's write timeout.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	write := func(evt recordingEvent) {
+		data, _ := json.Marshal(evt) // its fields always encode
+		fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", evt.ID, evt.Type, data)
+		since = evt.ID
+	}
+	for _, evt := range h.events.since(since) {
+		write(evt)
+	}
+	flush(w)
+	keepAlive := time.NewTicker(eventKeepAlive)
+	defer keepAlive.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case evt := <-events:
+			if evt.ID > since {
+				write(evt)
+				flush(w)
+			}
+		case <-keepAlive.C:
+			fmt.Fprint(w, ": keep-alive\n\n")
+			flush(w)
+		}
+	}
+}
+
+// defaultEventInterval is the watcher's interval when api.eventInterval is
+// unset, as it is for a Handler built without the settings loader.
+const defaultEventInterval = 10 * time.Second
+
+// eventKeepAlive spaces the comments that keep an idle stream open through
+// proxies; tests shorten it.
+var eventKeepAlive = 25 * time.Second
+
+func flush(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).Flush()
+}

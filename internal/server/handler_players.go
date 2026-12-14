@@ -89,6 +89,11 @@ func (h *Handler) operationFilter(c fuego.Context[any, Filter]) (Filter, error) 
 	if f.Offset, err = queryInt(c, "offset", math.MaxInt32); err != nil {
 		return f, err
 	}
+	sinceID, err := queryInt(c, "sinceId", math.MaxInt32)
+	if err != nil {
+		return f, err
+	}
+	f.SinceID = int64(sinceID)
 	if f.Query != "" {
 		f.queryWorlds = h.worldsNamed(f.Query)
 	}

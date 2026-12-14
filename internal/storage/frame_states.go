@@ -1,0 +1,214 @@
+package storage
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sort"
+
+	pbv1 "github.com/OCAP2/web/pkg/schemas/protobuf/v1"
+	pbv2 "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
+	"google.golang.org/protobuf/proto"
+)
+
+// FrameState is one entity's recorded state at a frame: where it was and
+// what it was doing, as the playback draws it.
+type FrameState struct {
+	EntityID    uint32
+	Vehicle     bool
+	X, Y, Z     float64
+	Bearing     uint32
+	Alive       bool
+	Unconscious bool
+	InVehicle   bool
+	VehicleID   uint32
+	Name        string
+	IsPlayer    bool
+	Group       string
+	Side        string
+	Role        string
+	CrewIDs     []uint32
+}
+
+// errFrameFound stops a JSON entity's position walk at the wanted frame.
+var errFrameFound = errors.New("frame found")
+
+// ReadJSONFrameStates streams the JSON recording at path for the state of
+// every entity at frame. An entity without a state at frame, not yet spawned
+// or gone, is left out.
+func ReadJSONFrameStates(ctx context.Context, path string, frame uint32) ([]FrameState, error) {
+	reader, err := OpenStreamingJSONReader(path)
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+	var states []FrameState
+	parser := &ParserV1{}
+	_, err = reader.Process(StreamingCallbacks{OnEntity: func(entity map[string]interface{}) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		positions, _ := entity["positions"].([]interface{})
+		entityType := getString(entity, "type")
+		id := getUint32(entity, "id")
+		return ignoreFound(parser.visitEntityPositions(positions, getUint32(entity, "startFrameNum"), entityType, func(pos EntityPosition) error {
+			if pos.FrameNum != frame {
+				return nil
+			}
+			states = append(states, FrameState{
+				EntityID: id, Vehicle: entityType == "vehicle",
+				X: float64(pos.PosX), Y: float64(pos.PosY), Z: float64(pos.PosZ), Bearing: pos.Direction,
+				Alive: pos.Alive > 0, Unconscious: pos.Alive == 2, InVehicle: pos.IsInVehicle, VehicleID: pos.VehicleID,
+				Name: pos.Name, IsPlayer: pos.IsPlayer, Group: pos.GroupName, Side: pos.Side, CrewIDs: pos.CrewIDs,
+			})
+			return errFrameFound
+		}))
+	}})
+	if err != nil {
+		return nil, err
+	}
+	sortFrameStates(states)
+	return states, nil
+}
+
+func ignoreFound(err error) error {
+	if errors.Is(err, errFrameFound) {
+		return nil
+	}
+	return err
+}
+
+// ReadProtobufFrameStates reads the state of every entity at frame from the
+// chunks of a converted (v1) or native (v2) recording. A v1 chunk holds every
+// state of its frames; a v2 chunk holds the states that changed, so v2
+// states are carried forward from the first chunk.
+func ReadProtobufFrameStates(ctx context.Context, dataDir, filename string, manifest *Manifest, frame uint32) ([]FrameState, error) {
+	if manifest.ChunkCount == 0 {
+		return nil, fmt.Errorf("the recording has no position chunks")
+	}
+	chunksDir := filepath.Join(dataDir, filename, "chunks")
+	read := func(index uint32) ([]byte, error) {
+		data, err := readMovementChunk(filepath.Join(chunksDir, fmt.Sprintf("%04d.pb", index)))
+		if err != nil {
+			return nil, fmt.Errorf("read chunk %d: %w", index, err)
+		}
+		return data, nil
+	}
+	if manifest.Version >= 2 {
+		return readV2FrameStates(ctx, read, manifest, frame)
+	}
+	return readV1FrameStates(read, manifest, frame)
+}
+
+func readV1FrameStates(read func(uint32) ([]byte, error), manifest *Manifest, frame uint32) ([]FrameState, error) {
+	index := uint32(0)
+	if manifest.ChunkSize > 0 {
+		index = min(frame/manifest.ChunkSize, manifest.ChunkCount-1)
+	}
+	data, err := read(index)
+	if err != nil {
+		return nil, err
+	}
+	var chunk pbv1.Chunk
+	if err := proto.Unmarshal(data, &chunk); err != nil {
+		return nil, fmt.Errorf("decode chunk %d: %w", index, err)
+	}
+	vehicles := map[uint32]bool{}
+	for _, e := range manifest.Entities {
+		if e.Type == "vehicle" {
+			vehicles[e.ID] = true
+		}
+	}
+	var states []FrameState
+	for _, f := range chunk.Frames {
+		if f.FrameNum != frame {
+			continue
+		}
+		for _, s := range f.Entities {
+			states = append(states, FrameState{
+				EntityID: s.EntityId, Vehicle: vehicles[s.EntityId],
+				X: float64(s.PosX), Y: float64(s.PosY), Z: float64(s.PosZ), Bearing: s.Direction,
+				Alive: s.Alive > 0, Unconscious: s.Alive == 2, InVehicle: s.IsInVehicle, VehicleID: s.VehicleId,
+				Name: s.Name, IsPlayer: s.IsPlayer, Group: s.GroupName, Side: s.Side, CrewIDs: s.CrewIds,
+			})
+		}
+	}
+	sortFrameStates(states)
+	return states, nil
+}
+
+func readV2FrameStates(ctx context.Context, read func(uint32) ([]byte, error), manifest *Manifest, frame uint32) ([]FrameState, error) {
+	ends := make(map[uint32]uint32, len(manifest.Entities))
+	for _, e := range manifest.Entities {
+		ends[e.ID] = e.EndFrame
+	}
+	soldiers := map[uint32]*pbv2.SoldierState{}
+	vehicles := map[uint32]*pbv2.VehicleState{}
+	for index := uint32(0); index < manifest.ChunkCount; index++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		data, err := read(index)
+		if err != nil {
+			return nil, err
+		}
+		var chunk pbv2.Chunk
+		if err := proto.Unmarshal(data, &chunk); err != nil {
+			return nil, fmt.Errorf("decode chunk %d: %w", index, err)
+		}
+		if chunk.StartFrame > frame {
+			break
+		}
+		for _, f := range chunk.Frames {
+			if f.FrameNum > frame {
+				break
+			}
+			for _, s := range f.Soldiers {
+				if isV2DisconnectBreak(s) {
+					delete(soldiers, s.Id)
+					continue
+				}
+				soldiers[s.Id] = s
+			}
+			for _, v := range f.Vehicles {
+				vehicles[v.Id] = v
+			}
+		}
+	}
+	gone := func(id uint32) bool {
+		end, known := ends[id]
+		return known && end > 0 && end < frame
+	}
+	var states []FrameState
+	for id, s := range soldiers {
+		if gone(id) {
+			continue
+		}
+		state := FrameState{
+			EntityID: id, Bearing: s.Bearing, Alive: s.Lifestate > 0, Unconscious: s.Lifestate == 2,
+			InVehicle: s.InVehicle, VehicleID: s.VehicleId, Name: s.Name, IsPlayer: s.IsPlayer,
+			Group: s.GroupName, Side: s.Side, Role: s.Role,
+		}
+		if s.Position != nil {
+			state.X, state.Y, state.Z = float64(s.Position.X), float64(s.Position.Y), float64(s.Position.Z)
+		}
+		states = append(states, state)
+	}
+	for id, v := range vehicles {
+		if gone(id) {
+			continue
+		}
+		state := FrameState{EntityID: id, Vehicle: true, Bearing: v.Bearing, Alive: v.Alive, Side: v.Side, CrewIDs: v.CrewIds}
+		if v.Position != nil {
+			state.X, state.Y, state.Z = float64(v.Position.X), float64(v.Position.Y), float64(v.Position.Z)
+		}
+		states = append(states, state)
+	}
+	sortFrameStates(states)
+	return states, nil
+}
+
+func sortFrameStates(states []FrameState) {
+	sort.Slice(states, func(i, j int) bool { return states[i].EntityID < states[j].EntityID })
+}
