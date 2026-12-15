@@ -688,8 +688,27 @@ func (r *RepoOperation) migration() (err error) {
 			return err
 		}
 	}
+	if version < 29 {
+		// Counters that outlive a restart, such as the run number recording
+		// event ids are numbered from.
+		if err = r.runMigration(29, `CREATE TABLE IF NOT EXISTS server_counters (
+			name TEXT PRIMARY KEY NOT NULL, value INTEGER NOT NULL
+		)`); err != nil {
+			return err
+		}
+	}
 
 	return nil
+}
+
+// NextCounter increments the counter name, which starts at 0, and returns
+// its new value.
+func (r *RepoOperation) NextCounter(ctx context.Context, name string) (int64, error) {
+	var n int64
+	err := r.db.QueryRowContext(ctx, `INSERT INTO server_counters (name, value) VALUES (?, 1)
+		ON CONFLICT (name) DO UPDATE SET value = server_counters.value + 1
+		RETURNING value`, name).Scan(&n)
+	return n, err
 }
 
 // sessionKeyName names the generated login-token signing key.

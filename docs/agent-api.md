@@ -61,7 +61,7 @@ A failure sets `ok` to `false` and carries an `error` with a stable `code`, a `m
 
 Arguments are a flat JSON object. Integers and booleans may also be sent as strings, as query arguments always are. A list can be a JSON array, a repeated query parameter, or a comma-separated string. An empty string counts as absent, and absent arguments take their default. An argument a tool does not declare is rejected, so a misspelled name is not silently ignored.
 
-Recording ids are the numeric ids of `GET /api/v1/operations`. A tool that takes `id` also accepts the stored filename. `lookup_recordings` resolves filenames with `.json.gz`, `.json` or `.gz` extensions and reports whether each recording is listed, has its files on disk, or both.
+Recording ids are the numeric ids of `GET /api/v1/operations`. A tool that takes `id` also accepts the stored filename. The `ids` of `delete_recordings` are only numeric ids, so a filename that looks like a number never selects a recording by name there. `lookup_recordings` resolves filenames with `.json.gz`, `.json` or `.gz` extensions and reports whether each recording is listed, has its files on disk, or both.
 
 ## Authentication
 
@@ -136,7 +136,7 @@ Admin tools:
 | `set_storage_format` | `convert --set-format` | Record a recording's storage format |
 | `reindex_recording` | | Rebuild one recording's stats and player index |
 | `edit_recording` | | Change mission name, tag or date |
-| `delete_recordings` | | Delete recordings and their files. `dryRun` defaults to `true`; the dry run's suggested confirmation names the previewed recordings by id, so a recording uploaded under the same name meanwhile is not deleted |
+| `delete_recordings` | | Delete recordings and their files. `dryRun` defaults to `true`. Confirm with the dry run's `next` call, which names the previewed recordings by id, so a recording uploaded under the same name meanwhile is not deleted |
 | `precompress` | `precompress` | Write missing compressed sidecars |
 | `maptool_status` | `maptool tools` | Map toolchain, installed maps and import jobs |
 | `list_jobs` | | Background jobs started by admin tools |
@@ -147,7 +147,7 @@ Admin tools:
 | `import_map` | | Import a grad_meh export from a path on the server |
 | `restyle_maps` | | Rebuild the style of every installed map |
 | `cancel_map_job` | | Cancel a running or queued map tool job |
-| `delete_map` | | Delete an installed map and its tiles |
+| `delete_map` | | Delete an installed map and its tiles. `name` is one installed world's directory name; a path or a name that is not an installed map answers `404` or `400` |
 | `list_api_keys` | | Managed API keys and their state |
 | `create_api_key` | | Make a managed key, optionally expiring and limited to tools |
 | `revoke_api_key` | | Revoke a managed key |
@@ -157,11 +157,13 @@ Admin tools:
 
 `positions_at` leaves out a unit or vehicle that has no recorded position at that moment.
 
-`analyze_recording`, `player_timeline`, `recording_events`, `positions_at` and `mission_history` read the same copy of a recording the player index is built from. They run at most two whole-recording reads at once and cache recent results until the recording changes. A cached result is not served while a failed upload of the recording waits to be rolled back, and is read again once the files it chose between change. For a protobuf recording, `positions_at` reads only the chunk that holds the requested moment, and for a native one the chunks before it. `analyze_recording` and `player_timeline` credit kills and judge friendly fire as the statistics do: by who controlled the unit and the sides at the event. When those samples cannot be read, `attribution` is `estimate` and the figures come from the units' spawn definitions. Server FPS comes from the recording's `serverFps` events, or when it has none, from a native recording's telemetry, as replay shows it.
+`analyze_recording`, `player_timeline`, `recording_events`, `positions_at` and `mission_history` read the same copy of a recording the player index is built from. They run at most two whole-recording reads at once and cache recent results until the recording changes. A cached result is not served while a failed upload of the recording waits to be rolled back, and is read again once the files it chose between change, including a native recording's chunks, so restoring one chunk refreshes the figures built from them. For a protobuf recording, `positions_at` reads only the chunk that holds the requested moment, and for a native one the chunks before it. A native chunk whose digest does not match the manifest is refused rather than read in part. `analyze_recording` and `player_timeline` credit kills and judge friendly fire as the statistics do: by who controlled the unit and the sides at the event. Like the statistics, a destroyed vehicle is a vehicle kill, not a kill, and a kill of the killer's own side is a team kill, civilians included. The combat section's `killsByPlayers`, `teamKillsByPlayers` and `vehicleKillsByPlayers` add up the players' statistics; `kills`, `vehicleKills` and `sameSideKills` count every unit, AI included. The timeline lists a destroyed vehicle as `vehicle_kill` and counts it in `vehicleKills`. When those samples cannot be read, `attribution` is `estimate` and the figures come from the units' spawn definitions. Server FPS comes from the recording's `serverFps` events, or when it has none, from a native recording's telemetry, as replay shows it.
 
-`cleanup_archive` takes `actions` from `deleteMissingRows`, `removeOrphanFiles`, `retryFailed` and `reindexStale`. `deleteMissingRows` skips recordings that are being streamed, and `removeOrphanFiles` skips hidden files and the upload staging directory. Both check each recording or file again, while it is reserved against uploads, before removing it, and leave one that is waiting for upload recovery.
+`cleanup_archive` takes `actions` from `deleteMissingRows`, `removeOrphanFiles`, `retryFailed` and `reindexStale`. `deleteMissingRows` skips recordings that are being streamed, and `removeOrphanFiles` skips hidden files and the upload staging directory. Both check each recording or file again, while it is reserved against uploads, before removing it, and leave one that is waiting for upload recovery. `retryFailed` leaves a native recording, and a recording that has no JSON copy to convert from, as they are: their chunks may be all that is left of them. With `reindexStale`, the reindex job is recorded before any other action changes anything, so a cleanup refused with `job_running` changes nothing.
 
-`convert_recording` and `convert_pending` change no recording when their job is refused with `job_running`. A job result counts a recording that was converted by something else in the meantime as skipped.
+`convert_recording` and `convert_pending` change no recording when their job is refused with `job_running`. A job result counts a recording that was converted by something else in the meantime as skipped. `convert_pending` applies `limit` to pending and failed recordings together, oldest first, before it resets any failed one, and lists the failed recordings it cannot retry as `refused`. The REST retry and both tools refuse with `409` to convert a native recording, or a failed one with chunks but no JSON copy, and keep its files.
+
+`reindex_recording` answers `incomplete: true` and an error when a native recording's control or position data cannot be read: the player index is then kept as it was and marked incomplete. A cleanup job counts such a recording under `incomplete`, not as reindexed.
 
 The `precompress` tool covers the recordings whose conversion is complete, one at a time, and leaves those still streaming or converting and files no recording lists. The CLI command walks the whole data directory.
 
@@ -191,12 +193,12 @@ The server checks the recording list every `api.eventInterval` and reports chang
 | Event | When |
 |-------|------|
 | `recording.added` | A recording was listed, by upload or when a stream started |
-| `recording.saved` | A recording's data was stored: an upload, or a stream that ended |
+| `recording.saved` | A recording's data was stored: an upload, or a stream that ended. An upload whose conversion failed still counts as saved |
 | `recording.completed` | A recording finished conversion and can be played |
 | `recording.failed` | A recording's conversion failed |
 | `recording.deleted` | A recording was deleted |
 
-Each event has an `id` that increases, also across restarts, its `type`, its time `at`, and the recording as it was then: `id`, `filename`, `missionName`, `worldName`, `tag`, `date`, `status` and `links`. The links are absolute when `api.publicURL` is set.
+Events come from comparing snapshots of the recording list, so a change undone between two checks is not reported. Each event has an `id` that increases, also across restarts: each start of the server takes the next run number from the database, and its ids start at that number times 2^30. Each event also has its `type`, its time `at`, and the recording as it was then: `id`, `filename`, `missionName`, `worldName`, `tag`, `date`, `status` and `links`. The links are absolute when `api.publicURL` is set.
 
 `GET /api/v1/agent/events` streams events as server-sent events with the viewer role. A client that reconnects with `Last-Event-ID`, or `?since=<id>`, first receives the events it missed, from the last 200 kept in memory. When some can no longer be replayed, because they were dropped or the server restarted, the stream sends an `event: gap` first: read the recording list again, for example with `search_recordings`. A stream that falls behind is told the same way. The stream closes once its credential is revoked or expires, or when a write to it fails or takes longer than 10 seconds. A caller may hold 4 streams at once and the server 256; past that the request is refused with `too_many_streams`.
 
@@ -212,7 +214,7 @@ Each entry of `api.webhooks` receives events as JSON POSTs:
 }
 ```
 
-A delivery carries `X-OCAP-Event` with the type, `X-OCAP-Delivery` with the event id, and with a secret `X-OCAP-Signature: sha256=<hex>`: the HMAC-SHA256 of the body. A delivery that fails with a network error, `429` or a `5xx` is retried after 1, 5 and 25 seconds. Each webhook queues up to 100 deliveries and drops the oldest when a slow endpoint lets the queue fill. `OCAP_API_WEBHOOKS` takes the list as a JSON array.
+A delivery carries `X-OCAP-Event` with the type, `X-OCAP-Delivery` with the event id, and with a secret `X-OCAP-Signature: sha256=<hex>`: the HMAC-SHA256 of the body. A redirect is not followed and counts as a failed delivery, so a signed payload goes only to the configured URL. A delivery that fails with a network error, `429` or a `5xx` is retried after 1, 5 and 25 seconds. Each webhook queues up to 100 deliveries and drops the oldest when a slow endpoint lets the queue fill. `OCAP_API_WEBHOOKS` takes the list as a JSON array.
 
 ## Audit log
 
@@ -261,11 +263,12 @@ curl -s 'https://ocap.example.com/api/v1/agent/tools/search_recordings?player=Vi
 curl -s -H "X-API-Key: $OCAP_VIEWER_KEY" \
   'https://ocap.example.com/api/v1/agent/tools/analyze_recording?id=42&sections=combat,fps'
 
-# Preview, then delete a recording by filename
+# Preview the deletion of a recording by filename. The answer's next call
+# names the previewed recording by id: send it to confirm.
 curl -s -X POST -H "X-API-Key: $OCAP_ADMIN_KEY" \
   -d '{"filenames": ["2026_01_05__21_30_op_example.json.gz"]}' \
-  https://ocap.example.com/api/v1/agent/tools/delete_recordings
+  https://ocap.example.com/api/v1/agent/tools/delete_recordings \
+  | jq '.next[0]' > confirm.json
 curl -s -X POST -H "X-API-Key: $OCAP_ADMIN_KEY" \
-  -d '{"tool": "delete_recordings", "arguments": {"filenames": ["2026_01_05__21_30_op_example"], "dryRun": false}}' \
-  https://ocap.example.com/api/v1/agent/call
+  -d @confirm.json https://ocap.example.com/api/v1/agent/call
 ```

@@ -53,6 +53,7 @@ func TestBuildRecordingAnalysis(t *testing.T) {
 			killed(45, 4, 4, "Grenade", 0),
 			killed(46, 0, 77, "MX", float32(math.NaN())),
 			killed(47, 6, 5, "", 10),
+			killed(48, 0, 3, "AT", 0),
 			connection(5, "disconnected", "Alice", "u1"),
 			connection(6, "connected", "Alice", "u1"),
 			connection(7, "disconnected", "Bob", "u2"),
@@ -101,23 +102,27 @@ func TestBuildRecordingAnalysis(t *testing.T) {
 	assert.Equal(t, 3, r.Players[0].Shots)
 
 	c := a.Combat
-	assert.Equal(t, 7, c.Kills)
+	assert.Equal(t, 8, c.Kills)
+	assert.Equal(t, 1, c.VehicleKills)
 	assert.Equal(t, 2, c.Hits)
 	assert.Equal(t, 3, c.Shots)
 	assert.Equal(t, 4, c.PlayerDeaths, "Bob twice, Alice by the environment and Alice's own suicide")
 	assert.Equal(t, 2, c.SelfOrEnvironmentKills)
-	assert.Equal(t, 1, c.SameSideKills, "WEST on WEST counts, CIV on CIV does not")
-	assert.Equal(t, 4, c.KillsByPlayers)
+	assert.Equal(t, 2, c.SameSideKills, "WEST on WEST and CIV on CIV count, as in the statistics")
+	assert.Equal(t, 3, c.KillsByPlayers, "units only: not the vehicle, not the unknown entity")
+	assert.Equal(t, 2, c.TeamKillsByPlayers)
+	assert.Equal(t, 1, c.VehicleKillsByPlayers)
 	require.NotNil(t, c.FirstKillSeconds)
 	assert.Equal(t, 20.0, *c.FirstKillSeconds)
 	require.NotNil(t, c.LongestKill)
 	assert.Equal(t, 300.0, c.LongestKill.Distance)
 	assert.Equal(t, "Bob", c.LongestKill.Victim)
-	assert.Equal(t, []server.AnalysisCount{{Name: "Alice", Count: 3}, {Name: "Farmer", Count: 1}}, c.TopKillers)
+	assert.Equal(t, []server.AnalysisCount{{Name: "Alice", Count: 4}, {Name: "Farmer", Count: 1}}, c.TopKillers)
 	assert.Equal(t, []server.AnalysisCount{{Name: "Alice", Count: 2}, {Name: "Bob", Count: 2}}, c.TopVictims)
 	assert.Equal(t, server.AnalysisCount{Name: "MX", Count: 3}, c.TopWeapons[0])
-	require.Len(t, c.SameSideKillList, 1)
+	require.Len(t, c.SameSideKillList, 2)
 	assert.Equal(t, "Alice", c.SameSideKillList[0].Killer)
+	assert.Equal(t, "Farmer", c.SameSideKillList[1].Killer)
 	assert.Len(t, c.PlayerDeathTimeline, 4)
 	assert.Equal(t, "", c.PlayerDeathTimeline[2].Killer, "an environment kill has no killer")
 	assert.Equal(t, "entity 2", c.PlayerDeathTimeline[0].Killer, "an unnamed unit is labeled by id")
@@ -146,7 +151,7 @@ func TestBuildRecordingAnalysis(t *testing.T) {
 	assert.Equal(t, 2, ig.UnknownEntityReferences)
 	assert.Equal(t, []server.AnalysisCount{{Name: "Alice", Count: 2}}, ig.PlayersWithMultipleUnits)
 	assert.Len(t, ig.Issues, 3)
-	assert.Contains(t, a.EventCounts, server.AnalysisCount{Name: "killed", Count: 7})
+	assert.Contains(t, a.EventCounts, server.AnalysisCount{Name: "killed", Count: 8})
 }
 
 func TestBuildRecordingAnalysisOfAnEmptyManifest(t *testing.T) {

@@ -198,3 +198,34 @@ func TestRunApp_FullPaths(t *testing.T) {
 		assert.Contains(t, err.Error(), "Server closed")
 	}
 }
+
+// With automatic conversion off, a conversion the agent API started and a
+// shutdown interrupted is pending again after the restart, with its partial
+// output removed, so it can be converted again.
+func TestRunApp_RecoversInterruptedConversionWithoutTheLoop(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	setting := baseTestSetting(t, dir)
+	setting.Conversion.Enabled = false
+
+	repo, err := server.NewRepoOperationWithDataDir(setting.DB, setting.Data)
+	require.NoError(t, err)
+	op := &server.Operation{WorldName: "altis", MissionName: "Synthetic", Filename: "interrupted", Date: "2026-01-01",
+		StorageFormat: "json", ConversionStatus: server.ConversionStatusConverting}
+	require.NoError(t, repo.Store(context.Background(), op))
+	require.NoError(t, repo.Close())
+	require.NoError(t, os.WriteFile(filepath.Join(setting.Data, "interrupted.json.gz"), []byte("synthetic"), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(setting.Data, "interrupted", "chunks"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(setting.Data, "interrupted", "chunks", "0000.pb"), []byte("partial"), 0o644))
+
+	require.NoError(t, runApp(testAppDeps(t, dir, setting)))
+
+	reopened, err := server.NewRepoOperationWithDataDir(setting.DB, setting.Data)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, reopened.Close()) })
+	got, err := reopened.GetByID(context.Background(), "1")
+	require.NoError(t, err)
+	assert.Equal(t, server.ConversionStatusPending, got.ConversionStatus, "the row can be converted again")
+	assert.NoDirExists(t, filepath.Join(setting.Data, "interrupted"), "the partial output is gone")
+	assert.FileExists(t, filepath.Join(setting.Data, "interrupted.json.gz"), "the source is kept")
+}

@@ -87,6 +87,9 @@ type analysisEntity struct {
 	name     string
 	side     string
 	isPlayer bool
+	// vehicle is anything but a unit, as the statistics tell kills of
+	// vehicles from kills.
+	vehicle bool
 }
 
 // buildRecordingAnalysis summarizes a manifest. It reads entities and events
@@ -160,7 +163,7 @@ func analyzeEntities(m *storage.Manifest, entities map[uint32]analysisEntity) (s
 				integrity.DuplicateEntityIDs = append(integrity.DuplicateEntityIDs, ent.ID)
 			}
 		} else {
-			entities[ent.ID] = analysisEntity{name: ent.Name, side: normalizedSide(ent.Side), isPlayer: ent.IsPlayer && ent.Type == "unit"}
+			entities[ent.ID] = analysisEntity{name: ent.Name, side: normalizedSide(ent.Side), isPlayer: ent.IsPlayer && ent.Type == "unit", vehicle: ent.Type != "unit"}
 		}
 		if ent.Type == "vehicle" {
 			roster.Vehicles++
@@ -272,6 +275,10 @@ func analyzeCombat(m *storage.Manifest, entities map[uint32]analysisEntity, seco
 			first := kill.TimeSeconds
 			combat.FirstKillSeconds = &first
 		}
+		victim, victimKnown := entities[e.TargetID]
+		if victimKnown && victim.vehicle {
+			combat.VehicleKills++
+		}
 		if kill.VictimIsPlayer {
 			combat.PlayerDeaths++
 			victims[kill.Victim]++
@@ -283,11 +290,24 @@ func analyzeCombat(m *storage.Manifest, entities map[uint32]analysisEntity, seco
 			combat.SelfOrEnvironmentKills++
 			continue
 		}
+		// As the statistics classify them: a vehicle destroyed is not a
+		// kill, and a unit killed by a unit of its side at the kill, civilians
+		// included, is a team kill.
+		unitKill := victimKnown && !victim.vehicle
+		sameSide := unitKill && !entities[e.SourceID].vehicle && kill.KillerSide != "" && kill.KillerSide == kill.VictimSide
 		if kill.KillerIsPlayer {
-			combat.KillsByPlayers++
 			killers[kill.Killer]++
+			switch {
+			case victimKnown && victim.vehicle:
+				combat.VehicleKillsByPlayers++
+			case unitKill:
+				combat.KillsByPlayers++
+				if sameSide {
+					combat.TeamKillsByPlayers++
+				}
+			}
 		}
-		if kill.KillerSide != "" && kill.KillerSide == kill.VictimSide && kill.KillerSide != "CIV" {
+		if sameSide {
 			combat.SameSideKills++
 			if len(combat.SameSideKillList) < analysisMaxKillList {
 				combat.SameSideKillList = append(combat.SameSideKillList, kill)

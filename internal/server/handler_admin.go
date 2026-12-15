@@ -218,9 +218,20 @@ func (h *Handler) resetFailedConversion(ctx context.Context, id int64) (string, 
 		if m, err := storage.NewProtobufEngine(h.setting.Data).GetManifest(ctx, current.Filename); err == nil && m.Version >= 2 {
 			return fuego.ConflictError{Detail: "native v2 recording cannot be replaced by legacy conversion"}
 		}
+		// A native row without a readable manifest is a stream that ended
+		// before finalization: its chunks are the recording, not partial
+		// conversion output.
+		if current.StorageFormat == "protobuf" && current.SchemaVersion >= uint32(storage.SchemaVersionV2) {
+			return fuego.ConflictError{Detail: "native v2 recording cannot be replaced by legacy conversion; its files are kept"}
+		}
+		// Legacy conversion reads the .json.gz. Without it the directory is
+		// all that is left of the recording.
+		pbDir := filepath.Join(h.setting.Data, current.Filename)
+		if !isRegularFile(filepath.Join(h.setting.Data, current.Filename+".json.gz")) && recordingDirPresent(pbDir) {
+			return fuego.ConflictError{Detail: "recording has no JSON copy to convert from; its files are kept"}
+		}
 
 		// Remove partial protobuf output
-		pbDir := filepath.Join(h.setting.Data, current.Filename)
 		_ = removeRecordingDir(pbDir)
 
 		// Reset to pending so the conversion worker picks it up
@@ -320,6 +331,23 @@ func removeRecordingFile(path string) error {
 		return nil
 	}
 	return os.Remove(path)
+}
+
+// isRegularFile reports whether path is a regular file.
+func isRegularFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+// recordingDirPresent reports whether removeRecordingDir would remove
+// something at path. A stat that fails for another reason than absence
+// counts as present, so nothing is removed on a guess.
+func recordingDirPresent(path string) bool {
+	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	return err != nil || info.IsDir()
 }
 
 // removeRecordingDir removes path only when it is a directory, so cleaning up

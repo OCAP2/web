@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"path/filepath"
 	"strings"
@@ -53,13 +54,21 @@ func (r *EventResolution) ControlledByAI(entityID, frame uint32) bool {
 }
 
 // SideAt is the side recorded for the unit at frame, or fallback when none
-// was.
+// was. Only WEST, EAST, GUER and CIV are sides; anything else is "", which
+// never matches, as in the statistics.
 func (r *EventResolution) SideAt(entityID, frame uint32, fallback string) string {
-	switch side := strings.ToUpper(strings.TrimSpace(r.Sides[frame][entityID])); side {
+	if side := knownSide(r.Sides[frame][entityID]); side != "" {
+		return side
+	}
+	return knownSide(fallback)
+}
+
+func knownSide(side string) string {
+	switch side = strings.ToUpper(strings.TrimSpace(side)); side {
 	case "WEST", "EAST", "GUER", "CIV":
 		return side
 	}
-	return fallback
+	return ""
 }
 
 // Attribution values: how kills were credited and sides read.
@@ -181,12 +190,22 @@ type AnalysisCombat struct {
 	// Attribution is how kills by players and same-side kills were told:
 	// event-frame, as the statistics do, or estimate, from spawn
 	// definitions.
-	Attribution            string          `json:"attribution"`
-	Kills                  int             `json:"kills"`
-	KillsByPlayers         int             `json:"killsByPlayers"`
-	PlayerDeaths           int             `json:"playerDeaths"`
-	Hits                   int             `json:"hits"`
-	Shots                  int             `json:"shots"`
+	Attribution string `json:"attribution"`
+	// Kills counts every killed event, vehicles destroyed included.
+	Kills        int `json:"kills"`
+	VehicleKills int `json:"vehicleKills"`
+	// KillsByPlayers, TeamKillsByPlayers and VehicleKillsByPlayers are the
+	// statistics' kills, team kills and vehicle kills of all players: units
+	// killed, units killed of the killer's side at the kill (civilians
+	// included), and vehicles destroyed, by units under player control.
+	KillsByPlayers        int `json:"killsByPlayers"`
+	TeamKillsByPlayers    int `json:"teamKillsByPlayers"`
+	VehicleKillsByPlayers int `json:"vehicleKillsByPlayers"`
+	PlayerDeaths          int `json:"playerDeaths"`
+	Hits                  int `json:"hits"`
+	Shots                 int `json:"shots"`
+	// SameSideKills counts units killed by a unit of their side at the
+	// kill, by AI or players, civilians included.
 	SameSideKills          int             `json:"sameSideKills"`
 	SelfOrEnvironmentKills int             `json:"selfOrEnvironmentKills"`
 	FirstKillSeconds       *float64        `json:"firstKillSeconds,omitempty"`
@@ -305,19 +324,19 @@ func (c *recentCache[T]) put(key string, value T) {
 // analyzeRecording returns the analysis of op, from the cache when the same
 // copy was analyzed recently.
 func (h *Handler) analyzeRecording(ctx context.Context, op Operation) (*RecordingAnalysis, error) {
-	return cachedRead(ctx, h, h.analyses, op, h.recordingWorker.AnalyzeRecording)
+	return cachedRead(ctx, h, h.analyses, op, true, h.recordingWorker.AnalyzeRecording)
 }
 
 // eventResolution returns op's event resolution, from the cache when the
 // same copy was read recently.
 func (h *Handler) eventResolution(ctx context.Context, op Operation) (*EventResolution, error) {
-	return cachedRead(ctx, h, h.resolutions, op, h.recordingWorker.EventResolution)
+	return cachedRead(ctx, h, h.resolutions, op, true, h.recordingWorker.EventResolution)
 }
 
 // recordingManifest returns op's manifest, from the cache when the same copy
 // was read recently.
 func (h *Handler) recordingManifest(ctx context.Context, op Operation) (*storage.Manifest, error) {
-	return cachedRead(ctx, h, h.manifests, op, h.recordingWorker.RecordingManifest)
+	return cachedRead(ctx, h, h.manifests, op, false, h.recordingWorker.RecordingManifest)
 }
 
 // artifactFiles are the files a read of filename chooses its copy from: the
@@ -345,10 +364,29 @@ func artifactGeneration(dataDir string, op Operation) string {
 	return b.String()
 }
 
+// chunkGeneration fingerprints the position chunks of filename: their names,
+// sizes and times. A chunk restored or repaired leaves the manifest and the
+// row as they were; this changes.
+func chunkGeneration(dataDir, filename string) string {
+	entries, err := os.ReadDir(filepath.Join(dataDir, filename, "chunks"))
+	if err != nil {
+		return "|chunks-"
+	}
+	sum := fnv.New64a()
+	for _, entry := range entries {
+		if info, err := entry.Info(); err == nil {
+			fmt.Fprintf(sum, "%s:%d:%d;", entry.Name(), info.Size(), info.ModTime().UnixNano())
+		}
+	}
+	return fmt.Sprintf("|chunks:%d:%x", len(entries), sum.Sum64())
+}
+
 // cachedRead returns the cached value of op's copy or reads it, holding one
 // of the analysis slots while it reads. A recording whose upload is waiting
-// to be rolled back is unavailable, cached or not, as a read of it is.
-func cachedRead[T any](ctx context.Context, h *Handler, cache *recentCache[T], op Operation, read func(context.Context, Operation) (T, error)) (T, error) {
+// to be rolled back is unavailable, cached or not, as a read of it is. A
+// value read from the position chunks, as the control and sides are, is
+// read again once they change.
+func cachedRead[T any](ctx context.Context, h *Handler, cache *recentCache[T], op Operation, chunks bool, read func(context.Context, Operation) (T, error)) (T, error) {
 	var zero T
 	pending, err := h.repoOperation.uploadSwapPending(ctx, op.Filename)
 	if err != nil {
@@ -358,6 +396,9 @@ func cachedRead[T any](ctx context.Context, h *Handler, cache *recentCache[T], o
 		return zero, ErrRecordingUnavailable
 	}
 	key := analysisKey(op) + artifactGeneration(h.setting.Data, op)
+	if chunks {
+		key += chunkGeneration(h.setting.Data, op.Filename)
+	}
 	if cached, ok := cache.get(key); ok {
 		return cached, nil
 	}

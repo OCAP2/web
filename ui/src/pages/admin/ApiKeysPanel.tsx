@@ -1,7 +1,14 @@
 import type { JSX } from "solid-js";
 import { createMemo, createResource, createSignal, For, Show } from "solid-js";
-import { ApiClient, type ApiKeyRecord, type ApiKeyTool } from "../../data/apiClient";
-import { createdKeys, creatingKey, dismissKeySecret, issueKey, newKeySecret } from "../../data/newKeySecret";
+import { ApiClient, getAuthToken, type ApiKeyRecord, type ApiKeyTool } from "../../data/apiClient";
+import {
+  createdKeys,
+  creatingKey,
+  dismissKeySecret,
+  forgetRejectedSession,
+  issueKey,
+  newKeySecret,
+} from "../../data/newKeySecret";
 import { useI18n } from "../../hooks/useLocale";
 import { CopyIcon, LockIcon, PlusIcon, TrashIcon } from "../../components/Icons";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -52,10 +59,14 @@ export function ApiKeysPanel(props: AdminPanelProps): JSX.Element {
   const [revoking, setRevoking] = createSignal<ApiKeyRecord | null>(null);
   const [copyFailed, setCopyFailed] = createSignal(false);
 
+  // A request the server refuses for the session ends the session's
+  // one-time secret: the key it shows must not outlive the admin's access.
   const [list, { refetch }] = createResource(createdKeys, async () => {
+    const session = getAuthToken();
     try {
       return await api.getApiKeys();
     } catch (err) {
+      forgetRejectedSession(err, session);
       props.notify("error", props.describeError(err));
       return undefined;
     }
@@ -110,11 +121,13 @@ export function ApiKeysPanel(props: AdminPanelProps): JSX.Element {
 
   async function revoke(key: ApiKeyRecord): Promise<void> {
     setRevoking(null);
+    const session = getAuthToken();
     try {
       await api.revokeApiKey(key.id);
       props.notify("success", t("admin_keys_toast_revoked", { name: key.name }));
       await refetch();
     } catch (err) {
+      forgetRejectedSession(err, session);
       props.notify("error", props.describeError(err));
     }
   }

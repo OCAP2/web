@@ -95,7 +95,23 @@ func NewWorker(repo OperationRepo, cfg Config) *Worker {
 // Streaming sessions interrupted by a shutdown are handled by
 // server.FailInterruptedStreams: they have no JSON source to convert.
 func (w *Worker) cleanupInterrupted(ctx context.Context) {
-	// Always reset 'converting' status (these were interrupted by shutdown)
+	w.RecoverInterrupted(ctx)
+
+	// Optionally reset 'failed' status
+	if w.retryFailed {
+		if count, err := w.repo.ResetConversionStatus(ctx, server.ConversionStatusFailed, server.ConversionStatusPending); err != nil {
+			slog.Error("failed to reset failed status", "error", err)
+		} else if count > 0 {
+			slog.Info("reset failed conversions for retry", "count", count)
+		}
+	}
+}
+
+// RecoverInterrupted returns the conversions a shutdown interrupted to
+// pending, removing their partial output, so they can be converted again.
+// The conversion loop runs it as it starts; a server without the loop, which
+// still converts on request, runs it before it serves.
+func (w *Worker) RecoverInterrupted(ctx context.Context) {
 	ops, err := w.repo.SelectByStatus(ctx, server.ConversionStatusConverting)
 	if err != nil {
 		slog.Error("failed to select converting operations", "error", err)
@@ -119,15 +135,6 @@ func (w *Worker) cleanupInterrupted(ctx context.Context) {
 			slog.Error("failed to reset converting status", "error", err)
 		} else if count > 0 {
 			slog.Info("reset interrupted conversions", "count", count)
-		}
-	}
-
-	// Optionally reset 'failed' status
-	if w.retryFailed {
-		if count, err := w.repo.ResetConversionStatus(ctx, server.ConversionStatusFailed, server.ConversionStatusPending); err != nil {
-			slog.Error("failed to reset failed status", "error", err)
-		} else if count > 0 {
-			slog.Info("reset failed conversions for retry", "count", count)
 		}
 	}
 }
@@ -910,9 +917,11 @@ func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, src 
 			return ctx.Err()
 		}
 		// Missing telemetry can change which combat events are attributed to
-		// players as well as movement totals. Keep the existing rows for the retry.
+		// players as well as movement totals. Keep the existing rows for the
+		// retry, and say so: a reindex did not rebuild anything.
 		slog.Debug("skipping player index with unavailable telemetry", "filename", filename, "error", telemetryErr)
-		return w.repo.MarkPlayerIndexIncomplete(ctx, op.ID)
+		return errors.Join(server.ErrPlayerIndexIncomplete, fmt.Errorf("read control and position data: %w", telemetryErr),
+			w.repo.MarkPlayerIndexIncomplete(ctx, op.ID))
 	}
 	players := applyPlayerStats(manifest, roster, telemetry)
 	for _, player := range roster.owners {

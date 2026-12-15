@@ -3,13 +3,14 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"log/slog"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -86,8 +87,9 @@ func (h *Handler) getMapToolMaps(c ContextNoBody) ([]maptool.MapInfo, error) {
 	return maps, nil
 }
 
-// removeMapDir deletes a map directory; tests replace it to simulate failure.
-var removeMapDir = os.RemoveAll
+// removeMapDir deletes the map directory name inside root, which keeps the
+// deletion inside the maps directory; tests replace it to simulate failure.
+var removeMapDir = func(root *os.Root, name string) error { return root.RemoveAll(name) }
 
 // deleteMapToolMap removes a map directory.
 func (h *Handler) deleteMapToolMap(c ContextNoBody) (any, error) {
@@ -98,18 +100,27 @@ func (h *Handler) deleteMapToolMap(c ContextNoBody) (any, error) {
 	return nil, nil
 }
 
-// deleteMap removes an installed map's directory.
+// deleteMap removes an installed map: a directory directly inside the maps
+// directory, as the map list shows it. A nested path, a link or any other
+// file is refused, and the removal runs inside the maps directory, so it
+// cannot reach past it through a link.
 func (h *Handler) deleteMap(name string) error {
-	if name == "" {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\:`) {
 		return fuego.BadRequestError{Detail: "invalid map name"}
 	}
-	dir := filepath.Join(h.maptoolCfg.mapsDir, filepath.Clean(name))
-	absDir, _ := filepath.Abs(dir)
-	absMaps, _ := filepath.Abs(h.maptoolCfg.mapsDir)
-	if !strings.HasPrefix(absDir, absMaps+string(filepath.Separator)) {
-		return fuego.BadRequestError{Detail: "invalid map name"}
+	root, err := os.OpenRoot(h.maptoolCfg.mapsDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fuego.NotFoundError{Err: err, Detail: "map not found"}
+		}
+		return fuego.InternalServerError{Err: err, Detail: "failed to open maps directory"}
 	}
-	if err := removeMapDir(dir); err != nil {
+	defer root.Close()
+	info, err := root.Lstat(name)
+	if err != nil || !info.IsDir() {
+		return fuego.NotFoundError{Err: err, Detail: "map not found"}
+	}
+	if err := removeMapDir(root, name); err != nil {
 		return fuego.InternalServerError{Err: err, Detail: "failed to delete map"}
 	}
 	return nil

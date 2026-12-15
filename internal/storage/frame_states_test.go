@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -97,7 +98,7 @@ func TestReadProtobufFrameStatesV2(t *testing.T) {
 	data := t.TempDir()
 	dir := filepath.Join(data, "native")
 	pos := func(x float32) *pbv2.Position3D { return &pbv2.Position3D{X: x, Y: x + 1, Z: 0} }
-	writeChunk(t, dir, 0, &pbv2.Chunk{StartFrame: 0, Frames: []*pbv2.Frame{
+	writeChunk(t, dir, 0, &pbv2.Chunk{Index: 0, StartFrame: 0, FrameCount: 10, Frames: []*pbv2.Frame{
 		{FrameNum: 0,
 			Soldiers: []*pbv2.SoldierState{
 				{Id: 1, Position: pos(100), Lifestate: 1, Name: "Alice", IsPlayer: true, Side: "WEST", GroupName: "Alpha", Role: "Medic"},
@@ -105,16 +106,18 @@ func TestReadProtobufFrameStatesV2(t *testing.T) {
 				{Id: 5, Position: pos(500), Lifestate: 1, Side: "WEST"},
 				{Id: 6, Lifestate: 1, Side: "CIV"},
 			},
-			Vehicles: []*pbv2.VehicleState{{Id: 9, Position: pos(900), Alive: true, Side: "WEST", CrewIds: []uint32{1}}, {Id: 10, Alive: true}, {Id: 11, Alive: true}, {Id: 12, Alive: true}},
+			Vehicles: []*pbv2.VehicleState{{Id: 9, Position: pos(900), Alive: true, Side: "WEST", CrewIds: []uint32{1}},
+				{Id: 10, Position: pos(1000), Alive: true}, {Id: 11, Position: pos(1100), Alive: true}, {Id: 12, Position: pos(1200), Alive: true},
+				{Id: 13, Alive: true}},
 		},
 		{FrameNum: 5, Soldiers: []*pbv2.SoldierState{{Id: 1, Position: pos(150), Lifestate: 2, Name: "Alice", IsPlayer: true, Side: "WEST"}}},
 	}})
-	writeChunk(t, dir, 1, &pbv2.Chunk{StartFrame: 10, Frames: []*pbv2.Frame{
+	writeChunk(t, dir, 1, &pbv2.Chunk{Index: 1, StartFrame: 10, FrameCount: 10, Frames: []*pbv2.Frame{
 		{FrameNum: 10, Soldiers: []*pbv2.SoldierState{{Id: 2}}}, // Bob disconnects
 		{FrameNum: 12, Soldiers: []*pbv2.SoldierState{{Id: 1, Position: pos(170), Lifestate: 0, Name: "Alice", Side: "WEST"}}},
 	}})
-	writeChunk(t, dir, 2, &pbv2.Chunk{StartFrame: 20})
-	m := &Manifest{Version: 2, ChunkSize: 10, ChunkCount: 3, Entities: []EntityDef{
+	writeChunk(t, dir, 2, &pbv2.Chunk{Index: 2, StartFrame: 20, FrameCount: 10})
+	m := &Manifest{Version: 2, EndFrame: 29, ChunkSize: 10, ChunkCount: 3, Entities: []EntityDef{
 		{ID: 1, EndFrame: 30}, {ID: 2, EndFrame: 30}, {ID: 5, EndFrame: 8}, {ID: 6, EndFrame: 30}, {ID: 9, EndFrame: 30}, {ID: 11, EndFrame: 8},
 		{ID: 12, Type: "vehicle", EndFrame: 0}, // deleted at frame 0
 	}}
@@ -125,15 +128,14 @@ func TestReadProtobufFrameStatesV2(t *testing.T) {
 	for _, s := range states {
 		ids = append(ids, s.EntityID)
 	}
-	assert.Equal(t, []uint32{1, 6, 9, 10}, ids, "Bob disconnected, and entity 5 and vehicle 11 ended")
+	assert.Equal(t, []uint32{1, 9, 10}, ids, "Bob disconnected, entity 5 and vehicle 11 ended, and unit 6 and vehicle 13 have no position")
 	assert.Equal(t, FrameState{EntityID: 1, X: 150, Y: 151, Alive: true, Unconscious: true, Name: "Alice", IsPlayer: true, Side: "WEST"}, states[0])
-	assert.Equal(t, FrameState{EntityID: 6, Alive: true, Side: "CIV"}, states[1], "a state without a position stays at the origin")
-	assert.Equal(t, FrameState{EntityID: 9, Vehicle: true, X: 900, Y: 901, Alive: true, Side: "WEST", CrewIDs: []uint32{1}}, states[2])
-	assert.Equal(t, FrameState{EntityID: 10, Vehicle: true, Alive: true}, states[3])
+	assert.Equal(t, FrameState{EntityID: 9, Vehicle: true, X: 900, Y: 901, Alive: true, Side: "WEST", CrewIDs: []uint32{1}}, states[1])
+	assert.Equal(t, FrameState{EntityID: 10, Vehicle: true, X: 1000, Y: 1001, Alive: true}, states[2])
 
 	states, err = ReadProtobufFrameStates(t.Context(), data, "native", m, 3)
 	require.NoError(t, err)
-	assert.Len(t, states, 7, "the second chunk is not read, and vehicle 12 ended at frame 0")
+	assert.Len(t, states, 6, "the second chunk is not read, and vehicle 12 ended at frame 0")
 	assert.Equal(t, "Medic", states[0].Role)
 	states, err = ReadProtobufFrameStates(t.Context(), data, "native", m, 0)
 	require.NoError(t, err)
@@ -145,15 +147,44 @@ func TestReadProtobufFrameStatesV2(t *testing.T) {
 	require.NoError(t, os.Rename(later, later+".gone"))
 	states, err = ReadProtobufFrameStates(t.Context(), data, "native", m, 11)
 	require.NoError(t, err)
-	assert.Len(t, states, 4)
+	assert.Len(t, states, 3)
 	require.NoError(t, os.Rename(later+".gone", later))
 
 	// Without a chunk size, chunks are read until one starts after frame.
 	m.ChunkSize = 0
 	states, err = ReadProtobufFrameStates(t.Context(), data, "native", m, 3)
 	require.NoError(t, err)
-	assert.Len(t, states, 7)
+	assert.Len(t, states, 6)
 	m.ChunkSize = 10
+
+	// With the manifest's digests, a chunk cut short is refused rather than
+	// read as the frames it kept: Alice's frame 12 would carry frame 5.
+	var digests [][]byte
+	for i := range 3 {
+		raw, err := os.ReadFile(filepath.Join(dir, "chunks", fmt.Sprintf("%04d.pb", i)))
+		require.NoError(t, err)
+		sum := sha256.Sum256(raw)
+		digests = append(digests, sum[:])
+	}
+	m.ChunkSHA256 = digests
+	states, err = ReadProtobufFrameStates(t.Context(), data, "native", m, 13)
+	require.NoError(t, err)
+	assert.Equal(t, 170.0, states[0].X)
+	writeChunk(t, dir, 1, &pbv2.Chunk{Index: 1, StartFrame: 10, FrameCount: 10, Frames: []*pbv2.Frame{
+		{FrameNum: 10, Soldiers: []*pbv2.SoldierState{{Id: 2}}},
+	}})
+	_, err = ReadProtobufFrameStates(t.Context(), data, "native", m, 13)
+	require.ErrorIs(t, err, ErrIncompletePlayerPositionData)
+	m.ChunkSHA256 = digests[:2]
+	_, err = ReadProtobufFrameStates(t.Context(), data, "native", m, 3)
+	require.ErrorIs(t, err, ErrIncompletePlayerPositionData, "a digest table that does not match the chunks")
+	m.ChunkSHA256 = nil
+
+	// Without digests, a chunk that is not the one its place declares is
+	// refused as well.
+	writeChunk(t, dir, 1, &pbv2.Chunk{Index: 2, StartFrame: 10, FrameCount: 10})
+	_, err = ReadProtobufFrameStates(t.Context(), data, "native", m, 13)
+	require.ErrorIs(t, err, ErrIncompletePlayerPositionData)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -176,9 +207,9 @@ func TestReadProtobufFrameStatesRejoinedUnit(t *testing.T) {
 		return &pbv2.Frame{FrameNum: frame, Soldiers: []*pbv2.SoldierState{
 			{Id: 1, Position: &pbv2.Position3D{X: x}, Lifestate: 1, Name: "Alice", IsPlayer: true}}}
 	}
-	writeChunk(t, dir, 0, &pbv2.Chunk{Frames: []*pbv2.Frame{sample(0, 10), sample(4, 40)}})
-	writeChunk(t, dir, 1, &pbv2.Chunk{StartFrame: 10, Frames: []*pbv2.Frame{sample(12, 120)}})
-	m := &Manifest{Version: 2, ChunkSize: 10, ChunkCount: 2, Entities: []EntityDef{{ID: 1, EndFrame: 6}}}
+	writeChunk(t, dir, 0, &pbv2.Chunk{FrameCount: 10, Frames: []*pbv2.Frame{sample(0, 10), sample(4, 40)}})
+	writeChunk(t, dir, 1, &pbv2.Chunk{Index: 1, StartFrame: 10, FrameCount: 10, Frames: []*pbv2.Frame{sample(12, 120)}})
+	m := &Manifest{Version: 2, EndFrame: 19, ChunkSize: 10, ChunkCount: 2, Entities: []EntityDef{{ID: 1, EndFrame: 6}}}
 	for frame, x := range map[uint32]float64{2: 10, 6: 40, 12: 120, 19: 120} {
 		states, err := ReadProtobufFrameStates(t.Context(), data, "native", m, frame)
 		require.NoError(t, err)

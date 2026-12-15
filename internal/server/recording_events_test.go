@@ -24,8 +24,8 @@ func (e *eventHub) since(id int64) []recordingEvent { return e.replay(id).Events
 
 func TestEventHubKeepsRecentEvents(t *testing.T) {
 	fixed := time.Date(2026, 12, 1, 12, 0, 0, 0, time.FixedZone("CET", 3600))
-	hub := newEventHub(func() time.Time { return fixed })
-	start := fixed.UnixMilli() * eventIDsPerMilli
+	hub := newEventHub(func() time.Time { return fixed }, 3)
+	start := int64(3 * eventIDsPerRun)
 	assert.Equal(t, start, hub.lastID())
 	assert.Equal(t, []recordingEvent{}, hub.since(0))
 
@@ -64,13 +64,24 @@ func TestEventHubKeepsRecentEvents(t *testing.T) {
 }
 
 // Events do not survive a restart, but a cursor from before it is told so
-// and is not taken for one that is ahead.
+// and is not taken for one that is ahead, also when the clock went back.
 func TestEventCursorsAcrossARestart(t *testing.T) {
+	repo := newTestRepo(t)
+	runs := func() int64 {
+		n, err := repo.NextCounter(t.Context(), eventEpochCounter)
+		require.NoError(t, err)
+		return n
+	}
 	started := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-	old := newEventHub(func() time.Time { return started })
-	cursor := old.publish(eventRecordingAdded, recordingEventTarget{ID: 1}).ID
+	old := newEventHub(func() time.Time { return started }, runs())
+	// Many events in the first run, more than a clock-based numbering left
+	// room for in the second before it.
+	var cursor int64
+	for i := range 5000 {
+		cursor = old.publish(eventRecordingAdded, recordingEventTarget{ID: int64(i)}).ID
+	}
 
-	hub := newEventHub(func() time.Time { return started.Add(time.Second) })
+	hub := newEventHub(func() time.Time { return started.Add(-time.Hour) }, runs())
 	missed := hub.replay(cursor)
 	assert.True(t, missed.Gap)
 	assert.Empty(t, missed.Events)
@@ -79,12 +90,15 @@ func TestEventCursorsAcrossARestart(t *testing.T) {
 	missed = hub.replay(cursor)
 	assert.True(t, missed.Gap)
 	assert.Equal(t, []recordingEvent{next}, missed.Events)
+
+	// A cursor from the old, clock-numbered ids is ahead of every run's.
+	assert.True(t, hub.replay(started.UnixMilli()*1000).Gap)
 }
 
 // Every event is seen exactly once by a client that polls while events are
 // published: the cursor never passes one it did not return.
 func TestEventCursorsWhilePublishing(t *testing.T) {
-	hub := newEventHub(time.Now)
+	hub := newEventHub(time.Now, 1)
 	cursor := hub.lastID()
 	const total = eventReplaySize
 	done := make(chan struct{})
@@ -115,7 +129,7 @@ func TestEventCursorsWhilePublishing(t *testing.T) {
 
 func TestRecordingWatcherPublishesChanges(t *testing.T) {
 	a := newAgentHarness(t, "public")
-	hub := newEventHub(time.Now)
+	hub := newEventHub(time.Now, 1)
 	w := &recordingWatcher{repo: a.repo, hub: hub, links: a.h.eventLinks}
 
 	kept := a.store(Operation{MissionName: "Kept", Filename: "kept", Date: "2026-01-01", ConversionStatus: ConversionStatusCompleted})
@@ -128,8 +142,11 @@ func TestRecordingWatcherPublishesChanges(t *testing.T) {
 	require.NoError(t, a.repo.Delete(t.Context(), gone.ID))
 	uploaded := a.store(Operation{MissionName: "Upload", Filename: "upload", WorldName: "altis", Date: "2026-01-03", ConversionStatus: ConversionStatusPending})
 	streamed := a.store(Operation{MissionName: "Stream", Filename: "stream", Date: "2026-01-03", ConversionStatus: ConversionStatusStreaming})
-	broken := a.store(Operation{MissionName: "Broken", Filename: "broken", Date: "2026-01-03", ConversionStatus: ConversionStatusFailed})
+	broken := a.store(Operation{MissionName: "Broken", Filename: "broken", Date: "2026-01-03", StorageFormat: "protobuf", ConversionStatus: ConversionStatusFailed})
 	done := a.store(Operation{MissionName: "Done", Filename: "done", Date: "2026-01-03", ConversionStatus: ConversionStatusCompleted})
+	// An upload is stored before its row is listed; its conversion failed
+	// before this look. It was saved all the same.
+	unconverted := a.store(Operation{MissionName: "Unconverted", Filename: "unconverted", Date: "2026-01-03", StorageFormat: "json", ConversionStatus: ConversionStatusFailed})
 	require.NoError(t, w.poll(t.Context()))
 
 	type seen struct {
@@ -147,6 +164,7 @@ func TestRecordingWatcherPublishesChanges(t *testing.T) {
 		{eventRecordingAdded, streamed.ID},
 		{eventRecordingAdded, broken.ID}, {eventRecordingFailed, broken.ID},
 		{eventRecordingAdded, done.ID}, {eventRecordingSaved, done.ID}, {eventRecordingCompleted, done.ID},
+		{eventRecordingAdded, unconverted.ID}, {eventRecordingSaved, unconverted.ID}, {eventRecordingFailed, unconverted.ID},
 	}, got)
 	upload := hub.since(0)[2].Recording
 	assert.Equal(t, "Upload", upload.MissionName)
@@ -156,15 +174,23 @@ func TestRecordingWatcherPublishesChanges(t *testing.T) {
 	last := hub.lastID()
 	require.NoError(t, a.repo.UpdateConversionStatus(t.Context(), uploaded.ID, ConversionStatusCompleted))
 	require.NoError(t, a.repo.UpdateConversionStatus(t.Context(), kept.ID, ConversionStatusFailed))
+	// A stream saved as JSON whose conversion failed before the next look
+	// was saved; one that failed as native was not.
+	require.NoError(t, a.repo.UpdateStorageFormat(t.Context(), streamed.ID, "json"))
+	require.NoError(t, a.repo.UpdateConversionStatus(t.Context(), streamed.ID, ConversionStatusFailed))
+	// A retried upload is not saved again.
+	require.NoError(t, a.repo.UpdateConversionStatus(t.Context(), unconverted.ID, ConversionStatusPending))
 	require.NoError(t, w.poll(t.Context()))
 	got = nil
 	for _, evt := range hub.since(last) {
 		got = append(got, seen{evt.Type, evt.Recording.ID})
 	}
-	assert.Equal(t, []seen{{eventRecordingFailed, kept.ID}, {eventRecordingCompleted, uploaded.ID}}, got)
+	assert.Equal(t, []seen{{eventRecordingFailed, kept.ID}, {eventRecordingCompleted, uploaded.ID},
+		{eventRecordingSaved, streamed.ID}, {eventRecordingFailed, streamed.ID}}, got)
 
+	last = hub.lastID()
 	require.NoError(t, w.poll(t.Context()))
-	assert.Equal(t, hub.lastID(), last+2, "nothing changed, nothing published")
+	assert.Equal(t, hub.lastID(), last, "nothing changed, nothing published")
 
 	breakQueries(t, a.repo, `CREATE TEMP VIEW operations AS SELECT 1 AS x`)
 	require.Error(t, w.poll(t.Context()))
@@ -175,14 +201,14 @@ func TestRecordingWatcherPublishesChanges(t *testing.T) {
 func TestRecordingStatesScanFailure(t *testing.T) {
 	repo := newTestRepo(t)
 	breakQueries(t, repo, `CREATE TEMP VIEW operations AS SELECT 'x' AS id, '' AS filename, '' AS mission_name, '' AS world_name,
-		'' AS tag, '' AS date, '' AS conversion_status`)
+		'' AS tag, '' AS date, '' AS conversion_status, '' AS storage_format`)
 	_, err := repo.RecordingStates(t.Context())
 	require.Error(t, err)
 }
 
 func TestRecordingWatcherRunsUntilCancelled(t *testing.T) {
 	a := newAgentHarness(t, "public")
-	hub := newEventHub(time.Now)
+	hub := newEventHub(time.Now, 1)
 	w := &recordingWatcher{repo: a.repo, hub: hub, links: a.h.eventLinks}
 	require.NoError(t, w.poll(t.Context())) // seeded before it runs
 	ctx, cancel := context.WithCancel(t.Context())
@@ -276,6 +302,38 @@ func TestWebhookDelivery(t *testing.T) {
 	require.Error(t, gone.deliver(t.Context(), evt))
 }
 
+// A webhook endpoint that redirects is not followed: the signed payload goes
+// nowhere else, and the redirect is a failed delivery, not a success.
+func TestWebhookDoesNotFollowRedirects(t *testing.T) {
+	var reached atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached.Add(1)
+	}))
+	defer target.Close()
+	for _, status := range []int{http.StatusFound, http.StatusTemporaryRedirect} {
+		redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/same" {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			to := target.URL
+			if r.URL.Query().Has("same") {
+				to = "/same"
+			}
+			http.Redirect(w, r, to, status)
+		}))
+		for _, url := range []string{redirect.URL, redirect.URL + "?same=1"} {
+			sender := newWebhookSender(APIWebhook{URL: url, Secret: "synthetic-hook-secret"}, redirect.Client())
+			sender.wait = func(context.Context, time.Duration) bool { return false }
+			err := sender.deliver(t.Context(), recordingEvent{ID: 1, Type: eventRecordingSaved})
+			require.ErrorContains(t, err, "endpoint answered "+strconv.Itoa(status), url)
+		}
+		redirect.Close()
+	}
+	assert.Zero(t, reached.Load(), "the payload never reached the redirect target")
+	assert.Nil(t, http.DefaultClient.CheckRedirect, "the shared client is not changed")
+}
+
 func TestWebhookQueue(t *testing.T) {
 	sender := newWebhookSender(APIWebhook{URL: "http://hooks.example.test", Events: []string{eventRecordingDeleted}}, http.DefaultClient)
 	sender.enqueue(recordingEvent{ID: 1, Type: eventRecordingSaved})
@@ -358,6 +416,20 @@ func TestStartEvents(t *testing.T) {
 	idle := &Handler{setting: Setting{}}
 	idle.startEvents()
 	assert.NotNil(t, idle.events)
+	assert.Zero(t, idle.events.lastID(), "without a database ids start at 0")
+
+	// Each run numbers its events after the last run's; without the
+	// counter, ids start at 0.
+	c := newAgentHarness(t, "public")
+	first := &Handler{repoOperation: c.repo}
+	first.startEvents()
+	second := &Handler{repoOperation: c.repo}
+	second.startEvents()
+	assert.Equal(t, first.events.lastID()+eventIDsPerRun, second.events.lastID())
+	breakQueries(t, c.repo, `DROP TABLE server_counters`)
+	uncounted := &Handler{repoOperation: c.repo}
+	uncounted.startEvents()
+	assert.Zero(t, uncounted.events.lastID())
 }
 
 func TestEventLinks(t *testing.T) {

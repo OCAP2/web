@@ -261,7 +261,7 @@ func TestAgentAnalyzeRecording(t *testing.T) {
 
 	status, env := a.get("analyze_recording", "?id="+idOf(f.alpha), "")
 	require.Equal(t, http.StatusOK, status)
-	assert.Equal(t, `"Operation Alpha": 1h 02m, 2 players, 3 kills (2 by players, 1 same side), 1 player deaths, 4 disconnects. Server FPS median 42.0, low 5% 20.0.`, env.Summary)
+	assert.Equal(t, `"Operation Alpha": 1h 02m, 2 players, 3 killed (0 vehicles); by players 2 kills, 0 team kills, 0 vehicles; 1 same-side kills, 1 player deaths, 4 disconnects. Server FPS median 42.0, low 5% 20.0.`, env.Summary)
 	full := data[map[string]any](t, env)
 	for _, key := range []string{"recording", "summary", "roster", "combat", "connections", "serverFps", "zeus", "eventCounts", "integrity"} {
 		assert.Contains(t, full, key)
@@ -365,6 +365,22 @@ func TestCachedReadChecksRecoveryAndArtifacts(t *testing.T) {
 	again, err := a.h.analyzeRecording(t.Context(), op)
 	require.NoError(t, err)
 	assert.Equal(t, "native", again.Source)
+
+	// A chunk restored on its own is read again by what reads the chunks,
+	// not by the manifest cache.
+	a.write("mission/chunks/0000.pb", "synthetic chunk")
+	_, err = a.h.analyzeRecording(t.Context(), op)
+	require.NoError(t, err)
+	_, err = a.h.recordingManifest(t.Context(), op)
+	require.NoError(t, err)
+	analyzed, manifests := a.worker.analyzed, a.worker.manifests
+	a.write("mission/chunks/0001.pb", "synthetic restored chunk")
+	_, err = a.h.analyzeRecording(t.Context(), op)
+	require.NoError(t, err)
+	assert.Equal(t, analyzed+1, a.worker.analyzed, "the analysis reads the chunks again")
+	_, err = a.h.recordingManifest(t.Context(), op)
+	require.NoError(t, err)
+	assert.Equal(t, manifests, a.worker.manifests, "the manifest is not read again")
 
 	// A read that is not cached waits for an analysis slot until its caller
 	// gives up.

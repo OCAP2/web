@@ -104,26 +104,34 @@ func TestAgentPlayerTimelineFollowsControlAndSides(t *testing.T) {
 		{ID: 1, Type: "unit", Name: "Takeover", Side: "WEST", IsPlayer: true, PlayerUID: "synthetic-uid"},
 		{ID: 2, Type: "unit", Name: "Victim", Side: "EAST"},
 		{ID: 3, Type: "unit", Name: "Ally", Side: "WEST"},
+		{ID: 4, Type: "unit", Name: "Villager", Side: "CIV"},
+		{ID: 5, Type: "vehicle", Name: "Truck"},
 	}, Events: []storage.Event{
 		{Type: "hit", FrameNum: 2, SourceID: 1, TargetID: 2},
 		{Type: "killed", FrameNum: 3, SourceID: 1, TargetID: 2},
 		{Type: "killed", FrameNum: 10, SourceID: 1, TargetID: 3},
+		{Type: "killed", FrameNum: 12, SourceID: 1, TargetID: 4},
+		{Type: "killed", FrameNum: 14, SourceID: 1, TargetID: 5},
 	}}
 	a := newAgentHarness(t, "public")
 	op := a.store(Operation{MissionName: "Takeover", Filename: "takeover", Date: "2026-01-01", ConversionStatus: ConversionStatusCompleted})
 	a.worker.manifest = m
 	a.worker.resolution = &EventResolution{
 		Control: storage.PlayerControl{1: {{Start: 0, End: 5}, {Start: 6, End: 30, Player: true}}},
-		Sides:   storage.EventSides{10: {1: "EAST", 3: "west"}},
+		Sides:   storage.EventSides{10: {1: "EAST", 3: "west"}, 12: {1: "CIV"}},
 	}
 	status, env := a.call("player_timeline", "", map[string]any{"id": op.ID, "uid": "synthetic-uid"})
 	require.Equal(t, http.StatusOK, status, env.Error)
 	totals, timeline, _ := timelineOf(t, env)
-	assert.Equal(t, 1, totals["kills"])
+	assert.Equal(t, 2, totals["kills"], "the vehicle is not a kill")
+	assert.Equal(t, 1, totals["vehicleKills"])
 	assert.Zero(t, totals["hitsGiven"])
-	assert.Zero(t, totals["teamKills"], "the player was EAST at the kill")
-	require.Len(t, timeline, 1)
+	assert.Equal(t, 1, totals["teamKills"], "a civilian killing a civilian, as in the statistics; the player was EAST when the ally died")
+	require.Len(t, timeline, 3)
 	assert.Equal(t, "WEST", timeline[0].OtherSide)
+	assert.False(t, timeline[0].TeamKill)
+	assert.True(t, timeline[1].TeamKill)
+	assert.Equal(t, "vehicle_kill", timeline[2].Type)
 }
 
 func TestAgentPlayerTimeline(t *testing.T) {
@@ -135,7 +143,7 @@ func TestAgentPlayerTimeline(t *testing.T) {
 	require.Equal(t, http.StatusOK, status, env.Error)
 	assert.Equal(t, `Alice in "Operation Alpha": 3 kills, 2 deaths, 1 hits given, 1 taken.`, env.Summary)
 	totals, timeline, truncated := timelineOf(t, env)
-	assert.Equal(t, map[string]int{"kills": 3, "deaths": 2, "teamKills": 1, "hitsGiven": 1, "hitsTaken": 1, "shots": 2}, totals)
+	assert.Equal(t, map[string]int{"kills": 3, "deaths": 2, "teamKills": 1, "vehicleKills": 0, "hitsGiven": 1, "hitsTaken": 1, "shots": 2}, totals)
 	assert.False(t, truncated)
 	var kinds []string
 	for _, e := range timeline {

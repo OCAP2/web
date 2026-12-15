@@ -192,7 +192,7 @@ func (h *Handler) toolPlayerTimeline(ctx context.Context, call *agentCall) (*age
 	seconds := manifestSeconds(m)
 	playerName := units[0].Name
 	var timeline []timelineEntry
-	totals := map[string]int{"kills": 0, "deaths": 0, "teamKills": 0, "hitsGiven": 0, "hitsTaken": 0, "shots": 0}
+	totals := map[string]int{"kills": 0, "deaths": 0, "teamKills": 0, "vehicleKills": 0, "hitsGiven": 0, "hitsTaken": 0, "shots": 0}
 	mine := map[uint32]storage.EntityDef{}
 	for _, u := range units {
 		mine[u.ID] = u
@@ -226,9 +226,20 @@ func (h *Handler) toolPlayerTimeline(ctx context.Context, call *agentCall) (*age
 				}
 				timeline = append(timeline, entry(e, "death", killer))
 			} else if acted {
+				// As the statistics count them: a vehicle destroyed is a
+				// vehicle kill; a unit of the player's side at the kill,
+				// civilians included, a team kill.
+				target, known := byID[e.TargetID]
+				if known && target.Type != "unit" {
+					totals["vehicleKills"]++
+					timeline = append(timeline, entry(e, "vehicle_kill", e.TargetID))
+					continue
+				}
 				t := entry(e, "kill", e.TargetID)
-				t.TeamKill = t.OtherSide != "" && t.OtherSide == res.SideAt(e.SourceID, e.FrameNum, normSide(source.Side)) && t.OtherSide != "CIV"
-				totals["kills"]++
+				if known {
+					t.TeamKill = t.OtherSide != "" && t.OtherSide == res.SideAt(e.SourceID, e.FrameNum, normSide(source.Side))
+					totals["kills"]++
+				}
 				if t.TeamKill {
 					totals["teamKills"]++
 				}

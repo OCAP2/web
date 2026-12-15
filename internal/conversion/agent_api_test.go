@@ -275,7 +275,7 @@ func TestAgentPositionsFollowPlayback(t *testing.T) {
 			{Id: 1, Position: &pbv2.Position3D{X: x}, Lifestate: 1, Name: "Back", IsPlayer: true}}}
 	}
 	write(filepath.Join(dir, "0000.pb"), &pbv2.Chunk{FrameCount: 10, Frames: []*pbv2.Frame{state(0, 100), state(4, 140)}})
-	write(filepath.Join(dir, "0001.pb"), &pbv2.Chunk{StartFrame: 10, FrameCount: 10, Frames: []*pbv2.Frame{state(12, 300)}})
+	write(filepath.Join(dir, "0001.pb"), &pbv2.Chunk{Index: 1, StartFrame: 10, FrameCount: 10, Frames: []*pbv2.Frame{state(12, 300)}})
 	assert.Equal(t, map[uint32]float64{1: 140}, a.positions(native, 4))
 	assert.Empty(t, a.positions(native, 8), "the gap between the stints")
 	assert.Equal(t, map[uint32]float64{1: 300}, a.positions(native, 15))
@@ -475,26 +475,7 @@ func TestAgentReindexOfAnUnavailableRecordingIsNotASuccess(t *testing.T) {
 		return len(ops) == 1 && ops[0].ID == op.ID
 	}
 	require.True(t, stale(), "a new recording's stats are still to be computed")
-	type jobView struct {
-		Status string         `json:"status"`
-		Error  string         `json:"error"`
-		Result map[string]any `json:"result"`
-	}
-	finish := func(answer agentAnswer) jobView {
-		var started struct {
-			Job struct {
-				ID string `json:"id"`
-			} `json:"job"`
-		}
-		require.NoError(t, json.Unmarshal(answer.Data, &started))
-		var job jobView
-		require.Eventually(t, func() bool {
-			_, answer := a.call("list_jobs", map[string]any{"id": started.Job.ID})
-			require.NoError(t, json.Unmarshal(answer.Data, &job))
-			return job.Status != "running"
-		}, 10*time.Second, 10*time.Millisecond)
-		return job
-	}
+	finish := func(answer agentAnswer) agentJobView { return finishJob(t, a, answer) }
 
 	a.exec(`INSERT INTO upload_swaps (filename, stage) VALUES (?, ?)`, "mission", "upload-synthetic")
 	status, answer := a.call("reindex_recording", map[string]any{"id": op.ID})
@@ -525,11 +506,18 @@ func TestAgentReindexOfAnUnavailableRecordingIsNotASuccess(t *testing.T) {
 	assert.False(t, stale(), "the index is rebuilt once the recording can be read")
 }
 
-// A player who took over an AI unit, then fought on another side than the
-// one the unit spawned with: analyze_recording and player_timeline credit
-// the kills as the statistics do.
-func TestAgentCombatAgreesWithStatisticsAfterTakeoverAndSideChange(t *testing.T) {
-	a := newAgentServer(t)
+// takeoverUIDs are the players of writeTakeover's recording.
+const (
+	takeoverUID = "76561190000000555"
+	civilianUID = "76561190000000556"
+)
+
+// writeTakeover stores a native recording in which a player takes over an
+// AI unit and fights on another side than the one it spawned with, a
+// civilian player kills a civilian, and a vehicle is destroyed. Its 13 frames
+// are two chunks of 10.
+func writeTakeover(t *testing.T, a *agentServer) server.Operation {
+	t.Helper()
 	op := a.store(server.Operation{WorldName: "altis", MissionName: "Takeover", Filename: "takeover", Date: "2026-01-01",
 		StorageFormat: "protobuf", SchemaVersion: 2, ConversionStatus: server.ConversionStatusCompleted})
 	dir := filepath.Join(a.data, "takeover")
@@ -538,10 +526,12 @@ func TestAgentCombatAgreesWithStatisticsAfterTakeoverAndSideChange(t *testing.T)
 	session := ingestion.NewSession()
 	session.SetMission(&core.Mission{MissionName: "Takeover", CaptureDelay: 1}, &core.World{WorldName: "altis"})
 	session.SetChunkFlusher(flusher)
-	const uid = "76561190000000555"
-	session.HandleAddSoldier(core.Soldier{ID: 1, UnitName: "Takeover", Side: "WEST", IsPlayer: true, PlayerUID: uid})
+	session.HandleAddSoldier(core.Soldier{ID: 1, UnitName: "Takeover", Side: "WEST", IsPlayer: true, PlayerUID: takeoverUID})
 	session.HandleAddSoldier(core.Soldier{ID: 2, UnitName: "Victim", Side: "EAST"})
 	session.HandleAddSoldier(core.Soldier{ID: 3, UnitName: "Ally", Side: "WEST"})
+	session.HandleAddSoldier(core.Soldier{ID: 4, UnitName: "Villager", Side: "CIV"})
+	session.HandleAddSoldier(core.Soldier{ID: 5, UnitName: "Farmer", Side: "CIV", IsPlayer: true, PlayerUID: civilianUID})
+	session.HandleAddVehicle(core.Vehicle{ID: 6, ClassName: "Truck", OcapType: "car"})
 	for f := core.Frame(0); f <= 12; f++ {
 		// AI has the unit until frame 5; the player, now on EAST, after.
 		player, side := f > 5, "WEST"
@@ -551,19 +541,66 @@ func TestAgentCombatAgreesWithStatisticsAfterTakeoverAndSideChange(t *testing.T)
 		session.HandleSoldierState(core.SoldierState{CaptureFrame: f, SoldierID: 1, UnitName: "Takeover", Side: side, IsPlayer: player, Lifestate: 1})
 		session.HandleSoldierState(core.SoldierState{CaptureFrame: f, SoldierID: 2, UnitName: "Victim", Side: "EAST", Lifestate: 1})
 		session.HandleSoldierState(core.SoldierState{CaptureFrame: f, SoldierID: 3, UnitName: "Ally", Side: "WEST", Lifestate: 1})
+		session.HandleSoldierState(core.SoldierState{CaptureFrame: f, SoldierID: 4, UnitName: "Villager", Side: "CIV", Lifestate: 1})
+		session.HandleSoldierState(core.SoldierState{CaptureFrame: f, SoldierID: 5, UnitName: "Farmer", Side: "CIV", IsPlayer: true, Lifestate: 1})
+		session.HandleVehicleState(core.VehicleState{CaptureFrame: f, VehicleID: 6, IsAlive: true, Crew: "[]"})
 	}
-	killer, victim, ally := uint(1), uint(2), uint(3)
+	killer, victim, ally, villager, farmer, truck := uint(1), uint(2), uint(3), uint(4), uint(5), uint(6)
 	session.HandleKillEvent(core.KillEvent{CaptureFrame: 3, KillerSoldierID: &killer, VictimSoldierID: &victim, WeaponName: "Rifle", Distance: 50})
 	session.HandleKillEvent(core.KillEvent{CaptureFrame: 10, KillerSoldierID: &killer, VictimSoldierID: &ally, WeaponName: "Rifle", Distance: 30})
+	session.HandleKillEvent(core.KillEvent{CaptureFrame: 11, KillerSoldierID: &farmer, VictimSoldierID: &villager, WeaponName: "Pistol", Distance: 5})
+	session.HandleKillEvent(core.KillEvent{CaptureFrame: 12, KillerSoldierID: &killer, VictimVehicleID: &truck, WeaponName: "Launcher", Distance: 80})
 	session.SetManifestJSON(false)
 	require.NoError(t, session.Finalize(dir))
+	return op
+}
+
+type agentJobView struct {
+	Status string         `json:"status"`
+	Error  string         `json:"error"`
+	Result map[string]any `json:"result"`
+}
+
+// finishJob waits for the job a tool started and returns how it ended.
+func finishJob(t *testing.T, a *agentServer, answer agentAnswer) agentJobView {
+	t.Helper()
+	var started struct {
+		Job struct {
+			ID string `json:"id"`
+		} `json:"job"`
+	}
+	require.NoError(t, json.Unmarshal(answer.Data, &started))
+	var job agentJobView
+	require.Eventually(t, func() bool {
+		_, answer := a.call("list_jobs", map[string]any{"id": started.Job.ID})
+		require.NoError(t, json.Unmarshal(answer.Data, &job))
+		return job.Status != "running"
+	}, 10*time.Second, 10*time.Millisecond)
+	return job
+}
+
+// A player who took over an AI unit, then fought on another side than the
+// one the unit spawned with, a civilian team kill and a vehicle destroyed:
+// analyze_recording and player_timeline count kills, team kills and vehicle
+// kills as the statistics do.
+func TestAgentCombatAgreesWithStatisticsAfterTakeoverAndSideChange(t *testing.T) {
+	a := newAgentServer(t)
+	op := writeTakeover(t, a)
 
 	require.NoError(t, a.worker.IndexPlayersFor(t.Context(), op))
 	report, err := a.repo.MissionStatistics(t.Context(), op.ID)
 	require.NoError(t, err)
-	require.Len(t, report.Players, 1)
-	assert.Equal(t, 1, report.Players[0].Kills, "the statistics credit the kill under player control")
-	assert.Zero(t, report.Players[0].TeamKills)
+	require.Len(t, report.Players, 2)
+	byUID := map[string]server.PlayerMission{}
+	kills, teamKills, vehicleKills := 0, 0, 0
+	for _, p := range report.Players {
+		byUID[p.UID] = p
+		kills, teamKills, vehicleKills = kills+p.Kills, teamKills+p.TeamKills, vehicleKills+p.VehicleKills
+	}
+	assert.Equal(t, 1, byUID[takeoverUID].Kills, "the statistics credit the kill under player control")
+	assert.Equal(t, 1, byUID[takeoverUID].VehicleKills)
+	assert.Zero(t, byUID[takeoverUID].TeamKills)
+	assert.Equal(t, 1, byUID[civilianUID].TeamKills, "a civilian killing a civilian is a team kill")
 
 	status, answer := a.call("analyze_recording", map[string]any{"id": op.ID, "sections": []string{"combat"}})
 	require.Equal(t, http.StatusOK, status, answer.Summary)
@@ -572,20 +609,104 @@ func TestAgentCombatAgreesWithStatisticsAfterTakeoverAndSideChange(t *testing.T)
 	}
 	require.NoError(t, json.Unmarshal(answer.Data, &analysis))
 	assert.Equal(t, server.AttributionEventFrame, analysis.Combat.Attribution)
-	assert.Equal(t, 2, analysis.Combat.Kills)
-	assert.Equal(t, report.Players[0].Kills, analysis.Combat.KillsByPlayers)
-	assert.Zero(t, analysis.Combat.SameSideKills)
+	assert.Equal(t, 4, analysis.Combat.Kills)
+	assert.Equal(t, 1, analysis.Combat.VehicleKills)
+	assert.Equal(t, kills, analysis.Combat.KillsByPlayers)
+	assert.Equal(t, teamKills, analysis.Combat.TeamKillsByPlayers)
+	assert.Equal(t, vehicleKills, analysis.Combat.VehicleKillsByPlayers)
+	assert.Equal(t, 1, analysis.Combat.SameSideKills, "the civilian one")
 
-	status, answer = a.call("player_timeline", map[string]any{"id": op.ID, "uid": uid})
-	require.Equal(t, http.StatusOK, status, answer.Summary)
-	var timeline struct {
-		Attribution string         `json:"attribution"`
-		Totals      map[string]int `json:"totals"`
+	for uid, player := range byUID {
+		status, answer = a.call("player_timeline", map[string]any{"id": op.ID, "uid": uid})
+		require.Equal(t, http.StatusOK, status, answer.Summary)
+		var timeline struct {
+			Attribution string         `json:"attribution"`
+			Totals      map[string]int `json:"totals"`
+		}
+		require.NoError(t, json.Unmarshal(answer.Data, &timeline))
+		assert.Equal(t, server.AttributionEventFrame, timeline.Attribution, uid)
+		assert.Equal(t, player.Kills, timeline.Totals["kills"], uid)
+		assert.Equal(t, player.TeamKills, timeline.Totals["teamKills"], uid)
+		assert.Equal(t, player.VehicleKills, timeline.Totals["vehicleKills"], uid)
 	}
-	require.NoError(t, json.Unmarshal(answer.Data, &timeline))
-	assert.Equal(t, server.AttributionEventFrame, timeline.Attribution)
-	assert.Equal(t, report.Players[0].Kills, timeline.Totals["kills"])
-	assert.Equal(t, report.Players[0].TeamKills, timeline.Totals["teamKills"])
+}
+
+// An analysis read while a chunk was missing is an estimate; restoring only
+// the chunk, which leaves the manifest and the row as they were, brings the
+// event-frame figures back from a warm cache.
+func TestAgentCachesFollowARestoredChunk(t *testing.T) {
+	a := newAgentServer(t)
+	op := writeTakeover(t, a)
+	attribution := func(tool string, args map[string]any) string {
+		status, answer := a.call(tool, args)
+		require.Equal(t, http.StatusOK, status, answer.Summary)
+		var view struct {
+			Attribution string `json:"attribution"`
+			Combat      struct {
+				Attribution string `json:"attribution"`
+			} `json:"combat"`
+		}
+		require.NoError(t, json.Unmarshal(answer.Data, &view))
+		return view.Attribution + view.Combat.Attribution
+	}
+	analyze := map[string]any{"id": op.ID, "sections": []string{"combat"}}
+	timeline := map[string]any{"id": op.ID, "uid": takeoverUID}
+
+	chunk := filepath.Join(a.data, "takeover", "chunks", "0001.pb")
+	require.NoError(t, os.Rename(chunk, chunk+".aside"))
+	assert.Equal(t, server.AttributionEstimate, attribution("analyze_recording", analyze))
+	assert.Equal(t, server.AttributionEstimate, attribution("player_timeline", timeline))
+
+	require.NoError(t, os.Rename(chunk+".aside", chunk))
+	assert.Equal(t, server.AttributionEventFrame, attribution("analyze_recording", analyze))
+	assert.Equal(t, server.AttributionEventFrame, attribution("player_timeline", timeline))
+}
+
+// A previously indexed recording whose declared chunk goes missing is not
+// rebuilt: the reindex reports it incomplete, the archive cleanup does not
+// count it as reindexed, and the stored index stays, marked not ready.
+func TestAgentReindexWithAMissingChunkIsIncomplete(t *testing.T) {
+	a := newAgentServer(t)
+	op := writeTakeover(t, a)
+	require.NoError(t, a.worker.IndexPlayersFor(t.Context(), op))
+	indexed, err := a.repo.MissionStatistics(t.Context(), op.ID)
+	require.NoError(t, err)
+	require.True(t, indexed.IndexReady)
+
+	chunk := filepath.Join(a.data, "takeover", "chunks", "0001.pb")
+	require.NoError(t, os.Rename(chunk, chunk+".aside"))
+	status, answer := a.call("reindex_recording", map[string]any{"id": op.ID})
+	require.Equal(t, http.StatusOK, status, answer.Summary)
+	job := finishJob(t, a, answer)
+	assert.Equal(t, "failed", job.Status)
+	assert.Contains(t, job.Error, server.ErrPlayerIndexIncomplete.Error())
+	assert.Equal(t, map[string]any{"id": float64(op.ID), "reindexed": false, "incomplete": true}, job.Result)
+	during, err := a.repo.MissionStatistics(t.Context(), op.ID)
+	require.NoError(t, err)
+	assert.False(t, during.IndexReady, "the index is marked to be read again")
+	assert.Equal(t, indexed.Players, during.Players, "the stored index is kept")
+
+	status, answer = a.call("cleanup_archive", map[string]any{"actions": []string{"reindexStale"}, "dryRun": false})
+	require.Equal(t, http.StatusOK, status, answer.Summary)
+	var cleanup struct {
+		Outcomes []struct {
+			Job string `json:"job"`
+		} `json:"outcomes"`
+	}
+	require.NoError(t, json.Unmarshal(answer.Data, &cleanup))
+	require.NotEmpty(t, cleanup.Outcomes[0].Job)
+	job = finishJob(t, a, agentAnswer{Data: json.RawMessage(`{"job":{"id":"` + cleanup.Outcomes[0].Job + `"}}`)})
+	assert.Equal(t, "failed", job.Status)
+	assert.EqualValues(t, 0, job.Result["reindexed"])
+	assert.Len(t, job.Result["incomplete"], 1)
+
+	require.NoError(t, os.Rename(chunk+".aside", chunk))
+	status, answer = a.call("reindex_recording", map[string]any{"id": op.ID})
+	require.Equal(t, http.StatusOK, status, answer.Summary)
+	assert.Equal(t, "succeeded", finishJob(t, a, answer).Status)
+	after, err := a.repo.MissionStatistics(t.Context(), op.ID)
+	require.NoError(t, err)
+	assert.True(t, after.IndexReady)
 }
 
 // Without the control and side samples the analysis still answers, marked as

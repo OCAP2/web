@@ -504,9 +504,10 @@ func (h *Handler) toolAnalyzeRecording(ctx context.Context, call *agentCall) (*a
 			data["integrity"] = view.Integrity
 		}
 	}
-	summary := fmt.Sprintf("%q: %s, %d players, %d kills (%d by players, %d same side), %d player deaths, %d disconnects.",
-		view.MissionName, formatDuration(view.DurationSeconds), view.Roster.DistinctPlayers, view.Combat.Kills,
-		view.Combat.KillsByPlayers, view.Combat.SameSideKills, view.Combat.PlayerDeaths, view.Connections.Disconnects)
+	summary := fmt.Sprintf("%q: %s, %d players, %d killed (%d vehicles); by players %d kills, %d team kills, %d vehicles; %d same-side kills, %d player deaths, %d disconnects.",
+		view.MissionName, formatDuration(view.DurationSeconds), view.Roster.DistinctPlayers, view.Combat.Kills, view.Combat.VehicleKills,
+		view.Combat.KillsByPlayers, view.Combat.TeamKillsByPlayers, view.Combat.VehicleKillsByPlayers, view.Combat.SameSideKills,
+		view.Combat.PlayerDeaths, view.Connections.Disconnects)
 	if view.ServerFPS != nil {
 		summary += fmt.Sprintf(" Server FPS median %.1f, low 5%% %.1f.", view.ServerFPS.Median, view.ServerFPS.Low5Percent)
 	}

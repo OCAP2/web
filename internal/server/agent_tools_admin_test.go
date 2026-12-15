@@ -126,6 +126,7 @@ func TestAgentConvertRecording(t *testing.T) {
 	assert.NotNil(t, finished.FinishedAt)
 
 	failed := a.store(Operation{MissionName: "Failed", Filename: "failed", Date: "2026-01-01", ConversionStatus: ConversionStatusFailed})
+	a.write("failed.json.gz", "synthetic upload")
 	a.write("failed/partial.pb", "partial")
 	a.worker.convertErr = errors.New("synthetic conversion failure")
 	status, env = a.call("convert_recording", testAdminKey, map[string]any{"id": failed.ID})
@@ -191,7 +192,7 @@ func TestAgentConvertPending(t *testing.T) {
 	assert.Contains(t, env.Summary, "Converting 2 recordings (0 failed ones reset).")
 	finished := a.finishedJob(startedJob(t, env).ID)
 	assert.Equal(t, jobSucceeded, finished.Status)
-	assert.Equal(t, map[string]any{"converted": 2.0, "skipped": 0.0, "failed": 0.0, "failures": []any{}}, roundTrip(t, finished.Result))
+	assert.Equal(t, map[string]any{"converted": 2.0, "skipped": 0.0, "failed": 0.0, "failures": []any{}, "refused": []any{}}, roundTrip(t, finished.Result))
 	assert.Equal(t, []int64{first.ID, second.ID}, a.worker.converted)
 
 	// A row another converter took since the list was read is skipped.
@@ -213,11 +214,14 @@ func TestAgentConvertPending(t *testing.T) {
 	a.worker.convertErr = errors.New("synthetic conversion failure")
 	status, env = a.call("convert_pending", testAdminKey, map[string]any{"includeFailed": true})
 	require.Equal(t, http.StatusOK, status)
-	assert.Contains(t, env.Summary, "(1 failed ones reset)")
+	assert.Contains(t, env.Summary, "(1 failed ones reset, 1 refused)")
 	finished = a.finishedJob(startedJob(t, env).ID)
 	assert.Equal(t, jobFailed, finished.Status)
 	assert.Equal(t, "3 of 3 conversions failed", finished.Error)
-	assert.EqualValues(t, 3, roundTrip(t, finished.Result).(map[string]any)["failed"])
+	result := roundTrip(t, finished.Result).(map[string]any)
+	assert.EqualValues(t, 3, result["failed"])
+	require.Len(t, result["refused"], 1)
+	assert.EqualValues(t, nativeFailed.ID, result["refused"].([]any)[0].(map[string]any)["id"])
 	assert.Equal(t, ConversionStatusFailed, a.status(failed))
 	assert.Equal(t, ConversionStatusFailed, a.status(nativeFailed), "a native recording is not reset")
 
@@ -249,6 +253,44 @@ func TestAgentConvertPending(t *testing.T) {
 		status, _ = c.call("convert_pending", testAdminKey, args)
 		assert.Equal(t, http.StatusInternalServerError, status, name)
 	}
+
+	// The failed rows are read after the pending ones: an unreadable failed
+	// row fails the call, and nothing is reset.
+	d := newAgentHarness(t, "public")
+	d.store(Operation{MissionName: "Pending", Filename: "pending", Date: "2026-01-01", ConversionStatus: ConversionStatusPending})
+	unreadable := d.store(Operation{MissionName: "Failed", Filename: "failed", Date: "2026-01-01", ConversionStatus: ConversionStatusFailed})
+	_, err := d.repo.db.ExecContext(t.Context(), `UPDATE operations SET chunk_count = 'not a number' WHERE id = ?`, unreadable.ID)
+	require.NoError(t, err)
+	status, env = d.call("convert_pending", testAdminKey, map[string]any{"includeFailed": true})
+	assert.Equal(t, http.StatusInternalServerError, status)
+	assert.Nil(t, env.Data)
+	assert.Empty(t, d.worker.converted)
+}
+
+// The limit chooses the rows before any is reset: a failed row past the
+// limit keeps its status and its partial output.
+func TestAgentConvertPendingResetsOnlyWithinTheLimit(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	older := a.store(Operation{MissionName: "Older", Filename: "older", Date: "2026-01-01", ConversionStatus: ConversionStatusPending})
+	newer := a.store(Operation{MissionName: "Newer", Filename: "newer", Date: "2026-01-02", ConversionStatus: ConversionStatusFailed})
+	a.write("newer.json.gz", "synthetic upload")
+	a.write("newer/partial.pb", "partial")
+
+	status, env := a.call("convert_pending", testAdminKey, map[string]any{"includeFailed": true, "limit": 1})
+	require.Equal(t, http.StatusOK, status, env.Error)
+	assert.Contains(t, env.Summary, "Converting 1 recordings (0 failed ones reset).")
+	a.finishedJob(startedJob(t, env).ID)
+	assert.Equal(t, []int64{older.ID}, a.worker.converted)
+	assert.Equal(t, ConversionStatusFailed, a.status(newer), "the row past the limit is not reset")
+	assert.FileExists(t, filepath.Join(a.data, "newer", "partial.pb"), "nor its output removed")
+
+	// Within the limit it is reset and converted, oldest first.
+	status, env = a.call("convert_pending", testAdminKey, map[string]any{"includeFailed": true, "limit": 2})
+	require.Equal(t, http.StatusOK, status, env.Error)
+	assert.Contains(t, env.Summary, "Converting 2 recordings (1 failed ones reset).")
+	a.finishedJob(startedJob(t, env).ID)
+	assert.Equal(t, []int64{older.ID, older.ID, newer.ID}, a.worker.converted)
+	assert.NoDirExists(t, filepath.Join(a.data, "newer"))
 }
 
 // roundTrip returns v as a JSON client decodes it.
@@ -301,6 +343,14 @@ func TestAgentReindexRecording(t *testing.T) {
 	require.Equal(t, http.StatusOK, status)
 	assert.Equal(t, "synthetic reindex failure", a.finishedJob(startedJob(t, env).ID).Error)
 
+	a.worker.statsErr = errors.Join(ErrPlayerIndexIncomplete, errors.New("movement chunk 2: missing"))
+	status, env = a.call("reindex_recording", testAdminKey, map[string]any{"id": f.alpha.ID})
+	require.Equal(t, http.StatusOK, status)
+	incomplete := a.finishedJob(startedJob(t, env).ID)
+	assert.Equal(t, jobFailed, incomplete.Status)
+	assert.Equal(t, map[string]any{"id": float64(f.alpha.ID), "reindexed": false, "incomplete": true}, roundTrip(t, incomplete.Result))
+	a.worker.statsErr = nil
+
 	status, env = a.call("reindex_recording", testAdminKey, map[string]any{"id": f.live.ID})
 	assert.Equal(t, http.StatusConflict, status)
 	assert.Equal(t, "recording_in_progress", env.Error.Code)
@@ -348,8 +398,11 @@ func TestAgentEditRecording(t *testing.T) {
 // previewed row with a new one; confirming deletes neither it nor its bytes.
 func TestAgentDeleteConfirmationKeepsReplacement(t *testing.T) {
 	a := newAgentHarness(t, "public")
-	a.store(Operation{MissionName: "Original", Filename: "same", Date: "2026-01-01", ConversionStatus: ConversionStatusCompleted})
+	original := a.store(Operation{MissionName: "Original", Filename: "same", Date: "2026-01-01", ConversionStatus: ConversionStatusCompleted})
 	a.write("same.json.gz", "original")
+	// A recording stored under the previewed row's id as its filename.
+	numeric := a.store(Operation{MissionName: "Numeric", Filename: idOf(original), Date: "2026-01-03", ConversionStatus: ConversionStatusCompleted})
+	a.write(idOf(original)+".json.gz", "numeric")
 
 	status, env := a.call("delete_recordings", testAdminKey, map[string]any{"filenames": []string{"same"}})
 	require.Equal(t, http.StatusOK, status, env.Error)
@@ -368,6 +421,15 @@ func TestAgentDeleteConfirmationKeepsReplacement(t *testing.T) {
 	content, err := os.ReadFile(filepath.Join(a.data, "same.json.gz"))
 	require.NoError(t, err)
 	assert.Equal(t, "replacement", string(content), "the replacement bytes survive")
+	got, err = a.repo.GetByID(t.Context(), idOf(numeric))
+	require.NoError(t, err, "the recording whose filename is the retired id survives")
+	assert.Equal(t, "Numeric", got.MissionName)
+	assert.FileExists(t, filepath.Join(a.data, idOf(original)+".json.gz"))
+
+	// A filename given as an id names nothing.
+	status, env = a.call("delete_recordings", testAdminKey, map[string]any{"ids": []string{"same", "-1"}})
+	require.Equal(t, http.StatusOK, status, env.Error)
+	assert.Equal(t, "Dry run: 0 recordings would be deleted, 2 not found.", env.Summary)
 }
 
 func TestAgentDeleteRecordings(t *testing.T) {
@@ -791,6 +853,7 @@ func TestAgentJobsKeepNewestFinished(t *testing.T) {
 func TestAgentJobAdmission(t *testing.T) {
 	a := newAgentHarness(t, "public")
 	failed := a.store(Operation{MissionName: "Failed", Filename: "failed", Date: "2026-01-01", ConversionStatus: ConversionStatusFailed})
+	a.write("failed.json.gz", "synthetic upload")
 	a.write("failed/partial.pb", "partial")
 	release, err := a.h.agentJobs.admit("convert")
 	require.NoError(t, err)

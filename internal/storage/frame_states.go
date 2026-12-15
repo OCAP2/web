@@ -89,6 +89,11 @@ func ignoreFound(err error) error {
 // states are carried forward from the first chunk to the one holding frame,
 // which recordings without seeded chunk boundaries need. No later chunk is
 // read: playback does not need one to draw frame either.
+//
+// Each v2 chunk read is checked as the player index checks it, against the
+// manifest's digest and chunk bounds: a chunk cut short still decodes, and
+// would carry forward a position its lost frames replaced. A state without
+// a position is left out, as a row without coordinates is.
 func ReadProtobufFrameStates(ctx context.Context, dataDir, filename string, manifest *Manifest, frame uint32) ([]FrameState, error) {
 	if manifest.ChunkCount == 0 {
 		return nil, fmt.Errorf("the recording has no position chunks")
@@ -148,6 +153,9 @@ func readV1FrameStates(read func(uint32) ([]byte, error), manifest *Manifest, fr
 }
 
 func readV2FrameStates(ctx context.Context, read func(uint32) ([]byte, error), manifest *Manifest, frame uint32) ([]FrameState, error) {
+	if err := validateNativeChunkDigests(manifest); err != nil {
+		return nil, err
+	}
 	ends := make(map[uint32]uint32, len(manifest.Entities))
 	for _, e := range manifest.Entities {
 		ends[e.ID] = e.EndFrame
@@ -170,9 +178,15 @@ func readV2FrameStates(ctx context.Context, read func(uint32) ([]byte, error), m
 		if err != nil {
 			return nil, err
 		}
+		if err := checkChunkDigest(index, data, manifest); err != nil {
+			return nil, err
+		}
 		var chunk pbv2.Chunk
 		if err := proto.Unmarshal(data, &chunk); err != nil {
 			return nil, fmt.Errorf("decode chunk %d: %w", index, err)
+		}
+		if err := validateMovementChunk(index, data, chunk.Index, chunk.StartFrame, chunk.FrameCount, manifest); err != nil {
+			return nil, err
 		}
 		if chunk.StartFrame > frame {
 			break
@@ -207,25 +221,22 @@ func readV2FrameStates(ctx context.Context, read func(uint32) ([]byte, error), m
 			continue
 		}
 		s := sampled.state
-		state := FrameState{
+		if s.Position == nil {
+			continue
+		}
+		states = append(states, FrameState{
 			EntityID: id, Bearing: s.Bearing, Alive: s.Lifestate > 0, Unconscious: s.Lifestate == 2,
 			InVehicle: s.InVehicle, VehicleID: s.VehicleId, Name: s.Name, IsPlayer: s.IsPlayer,
 			Group: s.GroupName, Side: s.Side, Role: s.Role,
-		}
-		if s.Position != nil {
-			state.X, state.Y, state.Z = float64(s.Position.X), float64(s.Position.Y), float64(s.Position.Z)
-		}
-		states = append(states, state)
+			X: float64(s.Position.X), Y: float64(s.Position.Y), Z: float64(s.Position.Z),
+		})
 	}
 	for id, v := range vehicles {
-		if gone(id) {
+		if gone(id) || v.Position == nil {
 			continue
 		}
-		state := FrameState{EntityID: id, Vehicle: true, Bearing: v.Bearing, Alive: v.Alive, Side: v.Side, CrewIDs: v.CrewIds}
-		if v.Position != nil {
-			state.X, state.Y, state.Z = float64(v.Position.X), float64(v.Position.Y), float64(v.Position.Z)
-		}
-		states = append(states, state)
+		states = append(states, FrameState{EntityID: id, Vehicle: true, Bearing: v.Bearing, Alive: v.Alive, Side: v.Side, CrewIDs: v.CrewIds,
+			X: float64(v.Position.X), Y: float64(v.Position.Y), Z: float64(v.Position.Z)})
 	}
 	sortFrameStates(states)
 	return states, nil

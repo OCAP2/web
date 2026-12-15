@@ -17,6 +17,7 @@ import (
 
 	"github.com/OCAP2/extension/v5/pkg/streaming"
 	"github.com/OCAP2/web/internal/maptool"
+	"github.com/OCAP2/web/internal/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -206,6 +207,10 @@ func TestAgentMapTools(t *testing.T) {
 	assert.NoDirExists(t, world)
 	status, _ = a.call("delete_map", testAdminKey, map[string]any{"name": "../escape"})
 	assert.Equal(t, http.StatusBadRequest, status)
+	require.NoError(t, os.MkdirAll(filepath.Join(world, "tiles"), 0o755))
+	status, _ = a.call("delete_map", testAdminKey, map[string]any{"name": "stratis/tiles"})
+	assert.Equal(t, http.StatusBadRequest, status, "a nested path is not a world")
+	assert.DirExists(t, filepath.Join(world, "tiles"))
 
 	broken := newAgentHarness(t, "public", func(h *Handler) {
 		WithMapTool(maptool.NewJobManager(h.setting.Maps, nil), nil, "invalid\x00path")(h)
@@ -438,7 +443,7 @@ func TestAgentCleanupArchive(t *testing.T) {
 	require.NotEmpty(t, outcomes[3].Job)
 	job := a.finishedJob(outcomes[3].Job)
 	assert.Equal(t, jobSucceeded, job.Status, job.Error)
-	assert.Equal(t, map[string]any{"reindexed": float64(3), "deleted": float64(1), "failed": []any{}}, roundTrip(t, job.Result))
+	assert.Equal(t, map[string]any{"reindexed": float64(3), "deleted": float64(1), "failed": []any{}, "incomplete": []any{}}, roundTrip(t, job.Result))
 	assert.Len(t, a.worker.reindexed, 3, "the deleted listing is not reindexed")
 
 	_, err := a.repo.GetByID(t.Context(), idOf(f.ghost))
@@ -477,6 +482,35 @@ func TestAgentCleanupArchiveFailures(t *testing.T) {
 	assert.Equal(t, "job_running", env.Error.Code)
 	close(a.worker.block)
 
+	// Combined with destructive actions, a refused reindex changes nothing:
+	// the busy job, or one that cannot be recorded.
+	for name, refuse := range map[string]func(*agentHarness) func(){
+		"busy": func(b *agentHarness) func() {
+			release, err := b.h.agentJobs.admit("reindex")
+			require.NoError(t, err)
+			return release
+		},
+		"unrecordable": func(b *agentHarness) func() {
+			breakQueries(t, b.repo, `CREATE TRIGGER refuse_jobs BEFORE INSERT ON agent_jobs BEGIN SELECT RAISE(ABORT, 'refused'); END`)
+			return func() {}
+		},
+	} {
+		b, bf := archiveHarness(t)
+		failed := b.store(Operation{MissionName: "Failed", Filename: "failed", Date: "2026-01-01", ConversionStatus: ConversionStatusFailed})
+		b.write("failed.json.gz", "synthetic")
+		b.write("failed/partial.pb", "partial")
+		release := refuse(b)
+		status, env = b.call("cleanup_archive", testAdminKey, map[string]any{"actions": cleanupActions, "dryRun": false})
+		release()
+		assert.NotEqual(t, http.StatusOK, status, name)
+		assert.Nil(t, env.Data, name)
+		_, err := b.repo.GetByID(t.Context(), idOf(bf.ghost))
+		require.NoError(t, err, "%s: the listing without files is kept", name)
+		assert.DirExists(t, filepath.Join(b.data, "lost"), "%s: the orphan is kept", name)
+		assert.Equal(t, ConversionStatusFailed, b.status(failed), "%s: the failed row is not reset", name)
+		assert.FileExists(t, filepath.Join(b.data, "failed", "partial.pb"), name)
+	}
+
 	without := newAgentHarness(t, "public", WithRecordingWorker(nil))
 	status, env = without.call("cleanup_archive", testAdminKey, map[string]any{"actions": []string{"reindexStale"}, "dryRun": false})
 	assert.Equal(t, http.StatusServiceUnavailable, status)
@@ -487,17 +521,30 @@ func TestAgentCleanupArchiveFailures(t *testing.T) {
 func TestReindexJobFailures(t *testing.T) {
 	a, f := archiveHarness(t)
 	a.worker.statsErr = errors.New("synthetic stats failure")
-	job, err := a.h.startReindexJob([]archiveItem{item(f.alpha), {ID: 9999, Filename: "gone"}}, "test")
+	job, err := a.h.launchReindexJob([]archiveItem{item(f.alpha), {ID: 9999, Filename: "gone"}}, "test", nil)
 	require.NoError(t, err)
 	done := a.finishedJob(job.ID)
 	assert.Equal(t, jobFailed, done.Status)
-	assert.Equal(t, "1 recordings could not be reindexed", done.Error, "a deleted one is not a failure")
+	assert.Equal(t, "1 recordings could not be reindexed (0 incomplete)", done.Error, "a deleted one is not a failure")
+
+	// A recording whose control and position data is incomplete was not
+	// rebuilt: it is not counted as reindexed.
+	a.worker.statsErr = errors.Join(ErrPlayerIndexIncomplete, errors.New("movement chunk 2: missing"))
+	job, err = a.h.launchReindexJob([]archiveItem{item(f.alpha), item(f.bravo)}, "test", nil)
+	require.NoError(t, err)
+	done = a.finishedJob(job.ID)
+	assert.Equal(t, jobFailed, done.Status)
+	assert.Equal(t, "2 recordings could not be reindexed (2 incomplete)", done.Error)
+	result := roundTrip(t, done.Result).(map[string]any)
+	assert.EqualValues(t, 0, result["reindexed"])
+	assert.Len(t, result["incomplete"], 2)
+	assert.Empty(t, result["failed"])
 
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
 	b := newAgentHarness(t, "public", WithBackgroundContext(canceled))
 	bf := b.seedArchive()
-	job, err = b.h.startReindexJob([]archiveItem{item(bf.alpha)}, "test")
+	job, err = b.h.launchReindexJob([]archiveItem{item(bf.alpha)}, "test", nil)
 	require.NoError(t, err)
 	done = b.finishedJob(job.ID)
 	assert.Equal(t, jobFailed, done.Status)
@@ -636,26 +683,46 @@ func TestRecordingArtifactsMissing(t *testing.T) {
 func TestAgentCleanupKeepsPartialRecordings(t *testing.T) {
 	a := newAgentHarness(t, "public")
 	a.h.now = func() time.Time { return time.Now().Add(time.Hour) }
+	// A stream the server stopped during: its row is native and was
+	// streaming, its chunks were flushed, and the manifest never written.
 	interrupted := a.store(Operation{MissionName: "Interrupted", Filename: "interrupted", Date: "2026-01-01",
-		StorageFormat: "protobuf", ConversionStatus: ConversionStatusFailed})
+		StorageFormat: "protobuf", SchemaVersion: uint32(storage.SchemaVersionV2), ConversionStatus: ConversionStatusStreaming})
 	a.write("interrupted/chunks/0000.pb", "synthetic chunk")
+	failed, err := FailInterruptedStreams(t.Context(), a.repo)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, failed)
+	interrupted.ConversionStatus = ConversionStatusFailed
+	// A legacy row whose JSON is gone: the directory is all that is left.
+	sourceless := a.store(Operation{MissionName: "Sourceless", Filename: "sourceless", Date: "2026-01-02",
+		StorageFormat: "json", ConversionStatus: ConversionStatusFailed})
+	a.write("sourceless/chunks/0000.pb", "synthetic partial")
 
 	status, env := a.call("check_archive", testAdminKey, nil)
 	require.Equal(t, http.StatusOK, status, env.Error)
 	report := data[archiveReport](t, env)
 	assert.Empty(t, report.MissingFiles)
-	assert.Equal(t, []archiveItem{item(interrupted)}, report.PartialFiles)
+	assert.Equal(t, []archiveItem{item(interrupted), item(sourceless)}, report.PartialFiles)
 	assert.Empty(t, report.OrphanFiles, "a listed directory is not an orphan either")
 
-	status, env = a.call("cleanup_archive", testAdminKey, map[string]any{"actions": cleanupActions[:2], "dryRun": false})
+	status, env = a.call("cleanup_archive", testAdminKey, map[string]any{"actions": cleanupActions[:3], "dryRun": false})
 	require.Equal(t, http.StatusOK, status, env.Error)
-	assert.Equal(t, "Changed: deleteMissingRows 0, removeOrphanFiles 0.", env.Summary)
-	got, err := a.repo.GetByID(t.Context(), idOf(interrupted))
-	require.NoError(t, err, "the row survives")
-	assert.Equal(t, "Interrupted", got.MissionName)
-	chunk, err := os.ReadFile(filepath.Join(a.data, "interrupted", "chunks", "0000.pb"))
-	require.NoError(t, err, "the chunk survives")
-	assert.Equal(t, "synthetic chunk", string(chunk))
+	assert.Equal(t, "Changed: deleteMissingRows 0, removeOrphanFiles 0, retryFailed 0.", env.Summary)
+	answer := data[struct {
+		Outcomes []cleanupOutcome `json:"outcomes"`
+	}](t, env)
+	require.Len(t, answer.Outcomes, 3)
+	retry := answer.Outcomes[2]
+	require.Len(t, retry.Skipped, 2, "neither row is reset")
+	assert.Contains(t, retry.Skipped[0], "interrupted: native v2 recording cannot be replaced by legacy conversion")
+	assert.Contains(t, retry.Skipped[1], "sourceless: recording has no JSON copy to convert from")
+	for name, op := range map[string]Operation{"synthetic chunk": interrupted, "synthetic partial": sourceless} {
+		got, err := a.repo.GetByID(t.Context(), idOf(op))
+		require.NoError(t, err, "the row survives")
+		assert.Equal(t, ConversionStatusFailed, got.ConversionStatus, "the row is not queued for a conversion it cannot have")
+		chunk, err := os.ReadFile(filepath.Join(a.data, op.Filename, "chunks", "0000.pb"))
+		require.NoError(t, err, "the chunk survives")
+		assert.Equal(t, name, string(chunk))
+	}
 }
 
 func TestAgentCleanupRecheckFailures(t *testing.T) {

@@ -220,6 +220,11 @@ func runApp(d appDeps) error {
 		// Its startup sequence already runs the stats backfill.
 		go worker.Start(ctx)
 	} else {
+		// The agent API still converts on request. A conversion the last
+		// shutdown interrupted goes back to pending before the server
+		// serves, so it can be converted again.
+		worker.RecoverInterrupted(ctx)
+
 		// No conversion, so nothing else would ever fill in the stats: compute
 		// them on upload, and sweep the recordings already stored without them.
 		handlerOpts = append(handlerOpts, server.WithStatsComputer(worker))

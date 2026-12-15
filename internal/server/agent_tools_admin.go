@@ -3,6 +3,7 @@ package server
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -91,9 +92,9 @@ func (h *Handler) adminAgentTools() []*agentTool {
 		},
 		{
 			Name: "delete_recordings", Title: "Delete recordings", Access: roleAdmin, Mutates: true, Destructive: true,
-			Description: "Delete recordings and their data files, by id or by filename with or without extension. dryRun defaults to true and only reports what would be deleted; pass dryRun=false to delete.",
+			Description: "Delete recordings and their data files, by id or by filename with or without extension. dryRun defaults to true and only reports what would be deleted; to delete, follow its next call, which names the previewed recordings by id with dryRun=false.",
 			Params: []agentParam{
-				{Name: "ids", Type: paramArray, Description: "Recording ids"},
+				{Name: "ids", Type: paramArray, Description: "Recording ids, as numbers; a filename is never matched here"},
 				{Name: "filenames", Type: paramArray, Description: "Recording filenames; every stored spelling of each is matched"},
 				{Name: "dryRun", Type: paramBoolean, Default: true, Description: "Report without deleting"},
 			},
@@ -298,45 +299,54 @@ func (h *Handler) toolConvertPending(ctx context.Context, call *agentCall) (*age
 		return nil, err
 	}
 	defer release()
-	var failed []Operation
-	if call.boolean("includeFailed") {
-		if failed, err = h.repoOperation.SelectByStatus(ctx, ConversionStatusFailed); err != nil {
-			return nil, err
-		}
-		failed = failed[:min(len(failed), limit)]
-	}
+	// The worklist is chosen, oldest first and within the limit, before any
+	// failed row is reset: a row the job will not convert is left as it is.
 	pending, err := h.repoOperation.SelectPending(ctx, limit)
 	if err != nil {
 		return nil, err
 	}
-	if len(pending) == 0 && len(failed) == 0 {
+	worklist := pending
+	if call.boolean("includeFailed") {
+		failed, err := h.repoOperation.SelectByStatus(ctx, ConversionStatusFailed)
+		if err != nil {
+			return nil, err
+		}
+		worklist = append(worklist, failed...)
+		slices.SortFunc(worklist, func(a, b Operation) int { return cmp.Compare(a.ID, b.ID) })
+		worklist = worklist[:min(len(worklist), limit)]
+	}
+	if len(worklist) == 0 {
 		return &agentResult{Summary: "No recordings are waiting for conversion.", Data: map[string]any{"queued": 0, "retried": 0}}, nil
 	}
 	// The job is recorded before failed rows are reset and their partial
 	// output removed, so a reset is never left without the job that runs it.
 	retried := 0
+	refused := []map[string]any{}
 	reset := func() error {
-		for _, op := range failed {
-			// A native v2 recording or a pending upload swap is skipped,
-			// as the retry route refuses it.
-			if _, err := h.resetFailedConversion(ctx, op.ID); err == nil {
+		kept := worklist[:0]
+		for _, op := range worklist {
+			if op.ConversionStatus == ConversionStatusFailed {
+				// A native v2 recording, one without a JSON copy or with a
+				// pending upload swap is refused, as the retry route refuses it.
+				if _, err := h.resetFailedConversion(ctx, op.ID); err != nil {
+					refused = append(refused, map[string]any{"id": op.ID, "filename": op.Filename, "error": agentFromFuego(err).Error()})
+					continue
+				}
 				retried++
-				pending = append(pending, op)
 			}
+			kept = append(kept, op)
 		}
-		// Oldest first, as the list of pending rows is.
-		slices.SortFunc(pending, func(a, b Operation) int { return cmp.Compare(a.ID, b.ID) })
-		pending = pending[:min(len(pending), limit)]
+		worklist = kept
 		return nil
 	}
 	job, err := h.agentJobs.launchPrepared("convert", map[string]any{"limit": limit, "includeFailed": call.boolean("includeFailed")}, call.p.subject,
 		reset, func(ctx context.Context, progress func(string)) (any, error) {
 			converted, skipped, failures := 0, 0, []map[string]any{}
-			for i, op := range pending {
+			for i, op := range worklist {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				progress(fmt.Sprintf("%d/%d converting %s", i+1, len(pending), op.Filename))
+				progress(fmt.Sprintf("%d/%d converting %s", i+1, len(worklist), op.Filename))
 				_, did, err := h.convertForJob(ctx, op.ID, op.Filename)
 				switch {
 				case err != nil:
@@ -347,16 +357,20 @@ func (h *Handler) toolConvertPending(ctx context.Context, call *agentCall) (*age
 					skipped++
 				}
 			}
-			result := map[string]any{"converted": converted, "skipped": skipped, "failed": len(failures), "failures": failures}
+			result := map[string]any{"converted": converted, "skipped": skipped, "failed": len(failures), "failures": failures, "refused": refused}
 			if len(failures) > 0 {
-				return result, fmt.Errorf("%d of %d conversions failed", len(failures), len(pending))
+				return result, fmt.Errorf("%d of %d conversions failed", len(failures), len(worklist))
 			}
 			return result, nil
 		})
 	if err != nil {
 		return nil, err
 	}
-	return jobStarted(job, fmt.Sprintf("Converting %d recordings (%d failed ones reset).", len(pending), retried)), nil
+	summary := fmt.Sprintf("Converting %d recordings (%d failed ones reset).", len(worklist), retried)
+	if len(refused) > 0 {
+		summary = fmt.Sprintf("Converting %d recordings (%d failed ones reset, %d refused).", len(worklist), retried, len(refused))
+	}
+	return jobStarted(job, summary), nil
 }
 
 func (h *Handler) toolSetStorageFormat(ctx context.Context, call *agentCall) (*agentResult, error) {
@@ -394,6 +408,10 @@ func (h *Handler) toolReindexRecording(ctx context.Context, call *agentCall) (*a
 	job, err := h.agentJobs.start("reindex", map[string]any{"id": op.ID}, call.p.subject, func(ctx context.Context, progress func(string)) (any, error) {
 		progress("reading " + target.Filename)
 		if err := h.recordingWorker.ComputeStatsFor(ctx, target); err != nil {
+			if errors.Is(err, ErrPlayerIndexIncomplete) {
+				// The stored index is kept and marked to be read again.
+				return map[string]any{"id": target.ID, "reindexed": false, "incomplete": true}, err
+			}
 			return nil, err
 		}
 		return map[string]any{"id": target.ID, "reindexed": true}, nil
@@ -445,15 +463,21 @@ func (h *Handler) toolDeleteRecordings(ctx context.Context, call *agentCall) (*a
 	}
 	matched := map[int64]Operation{}
 	notFound := []string{}
+	// An id is only ever a row id: a filename that happens to be a number
+	// is a filename, so a retired row's id cannot name another recording.
 	for _, id := range ids {
-		op, err := h.findRecording(ctx, id)
-		if err != nil {
-			var aerr *agentError
-			if !errors.As(err, &aerr) {
-				return nil, err
-			}
+		n, err := strconv.ParseInt(id, 10, 64)
+		if err != nil || n <= 0 {
 			notFound = append(notFound, id)
 			continue
+		}
+		op, err := h.repoOperation.GetByID(ctx, strconv.FormatInt(n, 10))
+		if errors.Is(err, sql.ErrNoRows) {
+			notFound = append(notFound, id)
+			continue
+		}
+		if err != nil {
+			return nil, err
 		}
 		matched[op.ID] = *op
 	}

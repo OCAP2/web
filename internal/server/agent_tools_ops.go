@@ -735,52 +735,71 @@ func (h *Handler) toolCleanupArchive(ctx context.Context, call *agentCall) (*age
 		return nil, err
 	}
 	var outcomes []cleanupOutcome
-	for _, action := range cleanupActions {
-		if !slices.Contains(actions, action) {
-			continue
-		}
-		outcome := cleanupOutcome{Action: action, Changed: []string{}}
-		switch action {
-		case "deleteMissingRows":
-			for _, it := range report.MissingFiles {
-				if err := h.deleteMissingRow(ctx, it, dryRun); err != nil {
-					outcome.Skipped = append(outcome.Skipped, fmt.Sprintf("%s: %v", it.Filename, err))
-					continue
-				}
-				outcome.Changed = append(outcome.Changed, it.Filename)
+	apply := func() {
+		for _, action := range cleanupActions {
+			if action == "reindexStale" || !slices.Contains(actions, action) {
+				continue
 			}
-		case "removeOrphanFiles":
-			cutoff := h.clock().Add(-orphanMinAge)
-			for _, orphan := range report.OrphanFiles {
-				if err := h.removeOrphan(ctx, orphan, cutoff, dryRun); err != nil {
-					outcome.Skipped = append(outcome.Skipped, fmt.Sprintf("%s: %v", orphan.Name, err))
-					continue
-				}
-				outcome.Changed = append(outcome.Changed, orphan.Name)
-			}
-		case "retryFailed":
-			for _, it := range report.FailedConversions {
-				if !dryRun {
-					if _, err := h.resetFailedConversion(ctx, it.ID); err != nil {
-						outcome.Skipped = append(outcome.Skipped, fmt.Sprintf("%s: %v", it.Filename, agentFromFuego(err)))
+			outcome := cleanupOutcome{Action: action, Changed: []string{}}
+			switch action {
+			case "deleteMissingRows":
+				for _, it := range report.MissingFiles {
+					if err := h.deleteMissingRow(ctx, it, dryRun); err != nil {
+						outcome.Skipped = append(outcome.Skipped, fmt.Sprintf("%s: %v", it.Filename, err))
 						continue
 					}
+					outcome.Changed = append(outcome.Changed, it.Filename)
 				}
-				outcome.Changed = append(outcome.Changed, it.Filename)
-			}
-		case "reindexStale":
-			for _, it := range report.StaleIndexes {
-				outcome.Changed = append(outcome.Changed, it.Filename)
-			}
-			if !dryRun && len(report.StaleIndexes) > 0 {
-				job, err := h.startReindexJob(report.StaleIndexes, call.p.subject)
-				if err != nil {
-					return nil, err
+			case "removeOrphanFiles":
+				cutoff := h.clock().Add(-orphanMinAge)
+				for _, orphan := range report.OrphanFiles {
+					if err := h.removeOrphan(ctx, orphan, cutoff, dryRun); err != nil {
+						outcome.Skipped = append(outcome.Skipped, fmt.Sprintf("%s: %v", orphan.Name, err))
+						continue
+					}
+					outcome.Changed = append(outcome.Changed, orphan.Name)
 				}
-				outcome.Job = job.ID
+			case "retryFailed":
+				for _, it := range report.FailedConversions {
+					if !dryRun {
+						if _, err := h.resetFailedConversion(ctx, it.ID); err != nil {
+							outcome.Skipped = append(outcome.Skipped, fmt.Sprintf("%s: %v", it.Filename, agentFromFuego(err)))
+							continue
+						}
+					}
+					outcome.Changed = append(outcome.Changed, it.Filename)
+				}
 			}
+			outcomes = append(outcomes, outcome)
 		}
-		outcomes = append(outcomes, outcome)
+	}
+	reindex := cleanupOutcome{Action: "reindexStale", Changed: []string{}}
+	for _, it := range report.StaleIndexes {
+		reindex.Changed = append(reindex.Changed, it.Filename)
+	}
+	if slices.Contains(actions, "reindexStale") && !dryRun && len(report.StaleIndexes) > 0 {
+		// The reindex job is admitted and recorded before anything is
+		// deleted or reset: a busy reindex, or a job that cannot be
+		// recorded, leaves the archive as it was, and an answer always
+		// reports what was changed.
+		release, err := h.agentJobs.admit("reindex")
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		job, err := h.launchReindexJob(report.StaleIndexes, call.p.subject, func() error {
+			apply()
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		reindex.Job = job.ID
+	} else {
+		apply()
+	}
+	if slices.Contains(actions, "reindexStale") {
+		outcomes = append(outcomes, reindex)
 	}
 	verb := "Changed"
 	if dryRun {
@@ -794,14 +813,17 @@ func (h *Handler) toolCleanupArchive(ctx context.Context, call *agentCall) (*age
 		Data: map[string]any{"dryRun": dryRun, "outcomes": outcomes}}, nil
 }
 
-// startReindexJob reindexes recordings one after another in a job.
-func (h *Handler) startReindexJob(items []archiveItem, startedBy string) (agentJob, error) {
+// launchReindexJob records a job that reindexes recordings one after
+// another, runs prepare, and starts it. The caller holds the reindex
+// admission. A recording whose control and position data cannot be read
+// whole is not rebuilt: it is listed as incomplete, not as reindexed.
+func (h *Handler) launchReindexJob(items []archiveItem, startedBy string, prepare func() error) (agentJob, error) {
 	ids := make([]int64, len(items))
 	for i, it := range items {
 		ids[i] = it.ID
 	}
-	return h.agentJobs.start("reindex", map[string]any{"ids": ids}, startedBy, func(ctx context.Context, progress func(string)) (any, error) {
-		failed := []string{}
+	return h.agentJobs.launchPrepared("reindex", map[string]any{"ids": ids}, startedBy, prepare, func(ctx context.Context, progress func(string)) (any, error) {
+		failed, incomplete := []string{}, []string{}
 		gone := 0
 		for i, id := range ids {
 			progress(fmt.Sprintf("%d of %d", i+1, len(ids)))
@@ -813,16 +835,20 @@ func (h *Handler) startReindexJob(items []archiveItem, startedBy string) (agentJ
 			if err == nil {
 				err = h.recordingWorker.ComputeStatsFor(ctx, *op)
 			}
-			if err != nil {
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
+			switch {
+			case err == nil:
+			case ctx.Err() != nil:
+				return nil, ctx.Err()
+			case errors.Is(err, ErrPlayerIndexIncomplete):
+				incomplete = append(incomplete, fmt.Sprintf("%d: %v", id, err))
+			default:
 				failed = append(failed, fmt.Sprintf("%d: %v", id, err))
 			}
 		}
-		result := map[string]any{"reindexed": len(ids) - len(failed) - gone, "deleted": gone, "failed": failed}
-		if len(failed) > 0 {
-			return result, errors.New(strconv.Itoa(len(failed)) + " recordings could not be reindexed")
+		result := map[string]any{"reindexed": len(ids) - len(failed) - len(incomplete) - gone, "deleted": gone,
+			"failed": failed, "incomplete": incomplete}
+		if n := len(failed) + len(incomplete); n > 0 {
+			return result, fmt.Errorf("%d recordings could not be reindexed (%d incomplete)", n, len(incomplete))
 		}
 		return result, nil
 	})

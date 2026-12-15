@@ -2,7 +2,7 @@ import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { render, cleanup, fireEvent, waitFor } from "@solidjs/testing-library";
 import { I18nProvider } from "../../../hooks/useLocale";
 import { ApiKeysPanel, expiresAt, formatWhen, toolAllowed } from "../ApiKeysPanel";
-import type { ApiKeyList, ApiKeyRecord } from "../../../data/apiClient";
+import { ApiError, setAuthToken, type ApiKeyList, type ApiKeyRecord } from "../../../data/apiClient";
 import { forgetNewKey } from "../../../data/newKeySecret";
 
 const { mockGetApiKeys, mockCreateApiKey, mockRevokeApiKey } = vi.hoisted(() => ({
@@ -295,6 +295,44 @@ describe("ApiKeysPanel", () => {
     await waitFor(() => expect(notify).toHaveBeenCalledWith("success", "Created key bot."));
     if (!pending) forgetNewKey();
     expect(screen.queryByText("ocap_session_secret")).toBeNull();
+  });
+
+  it("drops a shown key when the session is refused on returning to the panel", async () => {
+    setAuthToken("synthetic-session-a");
+    mockGetApiKeys.mockResolvedValue(listFixture({ keys: [] }));
+    mockCreateApiKey.mockResolvedValue({ key: key({ name: "bot" }), secret: "ocap_refused_secret" });
+    const first = renderPanel();
+    await first.screen.findByText("No API keys yet.");
+    fireEvent.input(nameInput(first.screen), { target: { value: "bot" } });
+    fireEvent.keyDown(nameInput(first.screen), { key: "Enter" });
+    await first.screen.findByText("ocap_refused_secret");
+    cleanup(); // the admin leaves, and the session expires meanwhile
+
+    mockGetApiKeys.mockRejectedValue(new ApiError("Unauthorized", 401, "Unauthorized"));
+    const second = renderPanel();
+    await waitFor(() => expect(second.notify).toHaveBeenCalledWith("error", "Unauthorized"));
+    expect(second.screen.queryByText("ocap_refused_secret")).toBeNull();
+    setAuthToken(null);
+  });
+
+  it("keeps nothing from a creation whose session is refused while it runs", async () => {
+    setAuthToken("synthetic-session-b");
+    mockGetApiKeys.mockResolvedValue(listFixture());
+    let finish: (value: unknown) => void = () => undefined;
+    mockCreateApiKey.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+    mockRevokeApiKey.mockRejectedValue(new ApiError("Unauthorized", 401, "Unauthorized"));
+    const { screen, notify } = renderPanel();
+    await screen.findByText("stats-bot");
+    fireEvent.input(nameInput(screen), { target: { value: "bot" } });
+    fireEvent.keyDown(nameInput(screen), { key: "Enter" });
+
+    fireEvent.click(screen.getByTitle("Revoke key"));
+    fireEvent.click(screen.getByText("REVOKE"));
+    await waitFor(() => expect(notify).toHaveBeenCalledWith("error", "Unauthorized"));
+    finish({ key: key({ name: "bot" }), secret: "ocap_pending_refused" });
+    await waitFor(() => expect(notify).toHaveBeenCalledWith("success", "Created key bot."));
+    expect(screen.queryByText("ocap_pending_refused")).toBeNull();
+    setAuthToken(null);
   });
 
   it("ignores a second create while one is running and reports a failure", async () => {

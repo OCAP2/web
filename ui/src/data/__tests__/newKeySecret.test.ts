@@ -1,6 +1,15 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { setAuthToken } from "../apiClient";
-import { createdKeys, creatingKey, forgetNewKey, issueKey, newKeySecret } from "../newKeySecret";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ApiError, setAuthToken } from "../apiClient";
+import {
+  createdKeys,
+  creatingKey,
+  dismissKeySecret,
+  forgetNewKey,
+  forgetRejectedSession,
+  issueKey,
+  newKeySecret,
+  tokenExpiry,
+} from "../newKeySecret";
 
 const created = {
   key: {
@@ -38,5 +47,103 @@ describe("newKeySecret", () => {
     await expect(issueKey(() => Promise.reject(new Error("409 Conflict")))).rejects.toThrow("409 Conflict");
     expect(newKeySecret()).toBeNull();
     expect(creatingKey()).toBe(false);
+  });
+});
+
+/** A session token whose exp claim is at expiresAt, in milliseconds. */
+function sessionToken(expiresAt: number): string {
+  const claims = btoa(JSON.stringify({ sub: "synthetic-admin", exp: Math.floor(expiresAt / 1000) }));
+  return `header.${claims.replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_")}.signature`;
+}
+
+describe("newKeySecret session end", () => {
+  afterEach(() => {
+    forgetNewKey();
+    setAuthToken(null);
+    vi.useRealTimers();
+  });
+
+  it("reads the expiry of a session token", () => {
+    expect(tokenExpiry(sessionToken(Date.UTC(2026, 0, 1, 12)))).toBe(Date.UTC(2026, 0, 1, 12));
+    expect(tokenExpiry(null)).toBeNull();
+    expect(tokenExpiry("opaque")).toBeNull();
+    expect(tokenExpiry("header.%%%.signature")).toBeNull();
+    expect(tokenExpiry(`header.${btoa(JSON.stringify({ exp: "soon" }))}.signature`)).toBeNull();
+  });
+
+  it("drops a displayed secret when its session expires", async () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 0, 1) });
+    setAuthToken(sessionToken(Date.now() + 60_000));
+    await issueKey(async () => created);
+    expect(newKeySecret()).toBe("ocap_synthetic_secret");
+    vi.advanceTimersByTime(59_000);
+    expect(newKeySecret()).toBe("ocap_synthetic_secret");
+    vi.advanceTimersByTime(1_000);
+    expect(newKeySecret()).toBeNull();
+  });
+
+  it("drops a creation still running when its session expires", async () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 0, 1) });
+    setAuthToken(sessionToken(Date.now() + 60_000));
+    let finish: (value: typeof created) => void = () => undefined;
+    const pending = issueKey(() => new Promise((resolve) => (finish = resolve)));
+    expect(creatingKey()).toBe(true);
+    vi.advanceTimersByTime(60_000);
+    expect(creatingKey()).toBe(false);
+    finish(created);
+    await pending;
+    expect(newKeySecret()).toBeNull();
+  });
+
+  it("waits out an expiry past the longest timer", async () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 0, 1) });
+    setAuthToken(sessionToken(Date.now() + 2 ** 31 + 60_000));
+    await issueKey(async () => created);
+    vi.advanceTimersByTime(2 ** 31 - 1);
+    expect(newKeySecret()).toBe("ocap_synthetic_secret");
+    vi.advanceTimersByTime(61_000);
+    expect(newKeySecret()).toBeNull();
+  });
+
+  it("keeps nothing created by a session already expired", async () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 0, 1) });
+    setAuthToken(sessionToken(Date.now() - 1_000));
+    await issueKey(async () => created);
+    expect(newKeySecret()).toBeNull();
+  });
+
+  it("drops the secret of a session the server refused, and only that one", async () => {
+    setAuthToken("refused-session");
+    await issueKey(async () => created);
+    forgetRejectedSession(new Error("offline"), "refused-session");
+    forgetRejectedSession(new ApiError("500", 500, "Internal Server Error"), "refused-session");
+    forgetRejectedSession(new ApiError("401", 401, "Unauthorized"), "earlier-session");
+    expect(newKeySecret()).toBe("ocap_synthetic_secret");
+    forgetRejectedSession(new ApiError("401", 401, "Unauthorized"), "refused-session");
+    expect(newKeySecret()).toBeNull();
+
+    // A creation still running for the refused session keeps nothing.
+    let finish: (value: typeof created) => void = () => undefined;
+    const pending = issueKey(() => new Promise((resolve) => (finish = resolve)));
+    forgetRejectedSession(new ApiError("401", 401, "Unauthorized"), "refused-session");
+    expect(creatingKey()).toBe(false);
+    finish(created);
+    await pending;
+    expect(newKeySecret()).toBeNull();
+    forgetRejectedSession(new ApiError("401", 401, "Unauthorized"), "refused-session");
+  });
+
+  it("keeps the expiry watch of a creation that runs past a dismissal", async () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 0, 1) });
+    setAuthToken(sessionToken(Date.now() + 60_000));
+    await issueKey(async () => created);
+    let finish: (value: typeof created) => void = () => undefined;
+    const pending = issueKey(() => new Promise((resolve) => (finish = resolve)));
+    dismissKeySecret();
+    vi.advanceTimersByTime(60_000);
+    expect(creatingKey()).toBe(false);
+    finish(created);
+    await pending;
+    expect(newKeySecret()).toBeNull();
   });
 });

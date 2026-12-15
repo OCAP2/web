@@ -38,9 +38,13 @@ const (
 	// eventReplaySize is how many recent events a reconnecting client or
 	// recent_events can catch up on.
 	eventReplaySize = 200
-	// eventIDsPerMilli is the room each millisecond of start time leaves for
-	// ids, which stay below the 2^53 a JSON number holds exactly.
-	eventIDsPerMilli = 1000
+	// eventIDsPerRun is the room each run of the server leaves for event
+	// ids. A run numbers its events after epoch*eventIDsPerRun, its epoch
+	// counted in the database, so ids stay below the 2^53 a JSON number
+	// holds exactly for 2^23 runs.
+	eventIDsPerRun = 1 << 30
+	// eventEpochCounter names the counter of the server's runs.
+	eventEpochCounter = "event_epoch"
 	// maxEventCursor is the largest id a client can pass back.
 	maxEventCursor = 1<<53 - 1
 	// webhookQueueSize bounds the deliveries waiting per webhook; the oldest
@@ -74,8 +78,10 @@ type recordingEventTarget struct {
 
 // eventHub numbers events, keeps the recent ones, wakes the stream
 // subscribers and feeds the webhooks. Events live in memory only, so ids are
-// numbered from the start time: they keep increasing across restarts, and an
-// id from an earlier run is recognized as one this run cannot replay from.
+// numbered from the run's epoch, counted in the database: they keep
+// increasing across restarts, whatever the clock does, and an id from an
+// earlier run is below this run's and recognized as one it cannot replay
+// from.
 type eventHub struct {
 	now func() time.Time
 
@@ -94,8 +100,8 @@ type eventHub struct {
 	openStreams int
 }
 
-func newEventHub(now func() time.Time) *eventHub {
-	start := now().UnixMilli() * eventIDsPerMilli
+func newEventHub(now func() time.Time, epoch int64) *eventHub {
+	start := epoch * eventIDsPerRun
 	return &eventHub{now: now, seq: start, dropped: start, subscribers: map[int]chan struct{}{}, streams: map[string]int{}}
 }
 
@@ -210,6 +216,21 @@ func (e *eventHub) unsubscribe(id int) {
 // watchedRecording is what the watcher compares between two looks.
 type watchedRecording struct {
 	target recordingEventTarget
+	// format is the storage format: a failed row stored as JSON holds a
+	// saved recording whose conversion failed; a failed native one, a
+	// stream that was never saved.
+	format string
+}
+
+// saved reports whether the recording's data is stored.
+func (r watchedRecording) saved() bool {
+	switch r.target.Status {
+	case ConversionStatusStreaming:
+		return false
+	case ConversionStatusFailed:
+		return r.format == "json"
+	}
+	return true
 }
 
 // recordingWatcher turns changes of the recording list into events.
@@ -234,9 +255,9 @@ func (w *recordingWatcher) poll(ctx context.Context) error {
 		return err
 	}
 	current := make(map[int64]watchedRecording, len(states))
-	for _, target := range states {
-		target.Links = w.links(target.ID, target.Filename)
-		current[target.ID] = watchedRecording{target: target}
+	for _, state := range states {
+		state.target.Links = w.links(state.target.ID, state.target.Filename)
+		current[state.target.ID] = state
 	}
 	if w.seeded {
 		w.publishChanges(current)
@@ -269,8 +290,10 @@ func (w *recordingWatcher) publishChanges(current map[int64]watchedRecording) {
 		if !existed {
 			w.hub.publish(eventRecordingAdded, now.target)
 		}
-		wasStreaming := existed && before.target.Status == ConversionStatusStreaming
-		if status != ConversionStatusStreaming && status != ConversionStatusFailed && (!existed || wasStreaming) {
+		// A recording is saved once: when it is first seen stored, which an
+		// upload already is when its row appears, even when its conversion
+		// failed before this look.
+		if now.saved() && (!existed || !before.saved()) {
 			w.hub.publish(eventRecordingSaved, now.target)
 		}
 		if status == ConversionStatusCompleted && (!existed || before.target.Status != ConversionStatusCompleted) {
@@ -302,9 +325,19 @@ func (w *recordingWatcher) run(ctx context.Context, interval time.Duration) {
 // watcher and the webhook senders. Those run only with a background context
 // and a database: without a context nothing would stop them.
 func (h *Handler) startEvents() {
-	h.events = newEventHub(h.clock)
+	// Without the run's epoch, ids start at 0: a cursor from an earlier run
+	// is then ahead of them, and still told it missed events.
+	var epoch int64
+	if h.repoOperation != nil {
+		n, err := h.repoOperation.NextCounter(context.Background(), eventEpochCounter)
+		if err != nil {
+			slog.Error("recording events: count this run", "error", err)
+		}
+		epoch = n
+	}
+	h.events = newEventHub(h.clock, epoch)
 	for _, hook := range h.setting.API.Webhooks {
-		h.events.webhooks = append(h.events.webhooks, newWebhookSender(hook, &http.Client{}))
+		h.events.webhooks = append(h.events.webhooks, newWebhookSender(hook, nil))
 	}
 	if h.backgroundCtx == nil || h.repoOperation == nil {
 		return
@@ -328,20 +361,21 @@ func (h *Handler) startEvents() {
 }
 
 // RecordingStates lists every recording with what its events report.
-func (r *RepoOperation) RecordingStates(ctx context.Context) ([]recordingEventTarget, error) {
+func (r *RepoOperation) RecordingStates(ctx context.Context) ([]watchedRecording, error) {
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT id, filename, mission_name, world_name, tag, date, conversion_status FROM operations ORDER BY id`)
+		`SELECT id, filename, mission_name, world_name, tag, date, conversion_status, storage_format FROM operations ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var states []recordingEventTarget
+	var states []watchedRecording
 	for rows.Next() {
-		var t recordingEventTarget
-		if err := rows.Scan(&t.ID, &t.Filename, &t.MissionName, &t.WorldName, &t.Tag, &t.Date, &t.Status); err != nil {
+		var w watchedRecording
+		t := &w.target
+		if err := rows.Scan(&t.ID, &t.Filename, &t.MissionName, &t.WorldName, &t.Tag, &t.Date, &t.Status, &w.format); err != nil {
 			return nil, err
 		}
-		states = append(states, t)
+		states = append(states, w)
 	}
 	return states, rows.Err()
 }
@@ -356,9 +390,18 @@ type webhookSender struct {
 	wait func(ctx context.Context, d time.Duration) bool
 }
 
+// newWebhookSender delivers to hook with a copy of client that follows no
+// redirect: a redirect could turn the signed POST into a GET, or carry the
+// payload to another origin, and its final answer would pass for a delivery.
+// The 3xx itself is reported as a failed delivery.
 func newWebhookSender(hook APIWebhook, client *http.Client) *webhookSender {
+	own := &http.Client{}
+	if client != nil {
+		*own = *client
+	}
+	own.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &webhookSender{
-		hook: hook, client: client, userAgent: "OCAP2-Web/" + BuildVersion,
+		hook: hook, client: own, userAgent: "OCAP2-Web/" + BuildVersion,
 		queue: make(chan recordingEvent, webhookQueueSize), wait: sleepContext,
 	}
 }

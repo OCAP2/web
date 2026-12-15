@@ -1597,7 +1597,7 @@ func TestBackfillRepairsMovementAfterTruncatedChunkIsRestored(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, bytes.HasPrefix(goodChunk, data))
 			require.NoError(t, os.WriteFile(chunkPath, data, 0o600))
-			require.NoError(t, worker.IndexPlayersFor(ctx, *op))
+			require.ErrorIs(t, worker.IndexPlayersFor(ctx, *op), server.ErrPlayerIndexIncomplete)
 			assertMovement(t, false)
 
 			require.NoError(t, os.WriteFile(chunkPath, goodChunk, 0o600))

@@ -238,6 +238,8 @@ Large recordings can be automatically converted to chunked binary format for bet
 | `conversion.chunkSize` | `OCAP_CONVERSION_CHUNKSIZE` | Frames per chunk (~5 min at 1 fps) | `300` |
 | `conversion.retryFailed` | `OCAP_CONVERSION_RETRYFAILED` | Retry previously failed conversions | `false` |
 
+A conversion that a restart interrupted is returned to pending at startup, also when automatic conversion is off, so it can be started again from the admin page or the agent API.
+
 ### Streaming
 
 Live mission data can be streamed to the server via WebSocket.
