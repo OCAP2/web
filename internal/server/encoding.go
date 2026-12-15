@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -68,7 +69,7 @@ func acceptsEncoding(accepted map[string]float64, coding string) bool {
 // A sidecar older than the artifact it belongs to is ignored. That makes a
 // stale compressed copy harmless rather than a source of served-wrong-bytes:
 // the request simply falls through to the file that is definitely current.
-func servePrecompressed(w http.ResponseWriter, r *http.Request, absolutePath, contentType string) bool {
+func (files databaseFiles) servePrecompressed(w http.ResponseWriter, r *http.Request, absolutePath, contentType string) bool {
 	accepted := acceptedEncodings(r.Header.Get("Accept-Encoding"))
 	if len(accepted) == 0 {
 		return false
@@ -85,10 +86,16 @@ func servePrecompressed(w http.ResponseWriter, r *http.Request, absolutePath, co
 		}
 
 		sidecar := absolutePath + storage.PrecompressSuffix[coding]
-		sidecarInfo, err := os.Stat(sidecar)
-		if err != nil || sidecarInfo.IsDir() || sidecarInfo.ModTime().Before(info.ModTime()) {
+		f, err := os.Open(sidecar)
+		if err != nil {
 			continue
 		}
+		sidecarInfo, err := f.Stat()
+		if err != nil || sidecarInfo.IsDir() || sidecarInfo.ModTime().Before(info.ModTime()) || files.sameFile(sidecarInfo) {
+			f.Close()
+			continue
+		}
+		defer f.Close()
 
 		// ServeFile would sniff the sidecar's own bytes, so the type of the
 		// payload it decodes to has to be set here.
@@ -96,7 +103,7 @@ func servePrecompressed(w http.ResponseWriter, r *http.Request, absolutePath, co
 			w.Header().Set("Content-Type", contentType)
 		}
 		w.Header().Set("Content-Encoding", coding)
-		http.ServeFile(w, r, sidecar)
+		http.ServeContent(w, r, filepath.Base(sidecar), sidecarInfo.ModTime(), f)
 		return true
 	}
 

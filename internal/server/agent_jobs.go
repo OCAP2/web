@@ -55,8 +55,9 @@ type agentJobs struct {
 	now func() time.Time
 	wg  sync.WaitGroup
 
-	mu      sync.Mutex
-	running map[string]*agentJob
+	mu       sync.Mutex
+	stopping bool
+	running  map[string]*agentJob
 	// admitted are the kinds whose job is being prepared.
 	admitted map[string]bool
 }
@@ -97,6 +98,9 @@ func (j *agentJobs) start(kind string, args map[string]any, startedBy string, wo
 func (j *agentJobs) admit(kind string) (release func(), err error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if j.stopping {
+		return nil, agentErrorf(http.StatusServiceUnavailable, "unavailable", "retry after the server restarts", "the server is shutting down")
+	}
 	for _, job := range j.running {
 		if job.Kind == kind {
 			return nil, agentErrorf(http.StatusConflict, "job_running",
@@ -109,11 +113,31 @@ func (j *agentJobs) admit(kind string) (release func(), err error) {
 			"a %s job is already starting", kind)
 	}
 	j.admitted[kind] = true
+	// An admitted request may still be recording or preparing its job.
+	j.wg.Add(1)
 	return func() {
 		j.mu.Lock()
 		defer j.mu.Unlock()
 		delete(j.admitted, kind)
+		j.wg.Done()
 	}, nil
+}
+
+// StopAgentJobs prevents new jobs from being admitted during shutdown.
+func (h *Handler) StopAgentJobs() {
+	if h.agentJobs != nil {
+		h.agentJobs.mu.Lock()
+		h.agentJobs.stopping = true
+		h.agentJobs.mu.Unlock()
+	}
+}
+
+// WaitForAgentJobs waits for admitted requests and their terminal job writes.
+// Call StopAgentJobs first so new requests cannot extend the wait.
+func (h *Handler) WaitForAgentJobs() {
+	if h.agentJobs != nil {
+		h.agentJobs.wg.Wait()
+	}
 }
 
 // launch records and starts a job of an admitted kind.
@@ -127,8 +151,8 @@ func (j *agentJobs) launch(kind string, args map[string]any, startedBy string, w
 // fails finishes its recorded job as failed and returns the error.
 func (j *agentJobs) launchPrepared(kind string, args map[string]any, startedBy string, prepare func() error, work agentJobRun) (agentJob, error) {
 	job := &agentJob{Kind: kind, Status: jobRunning, Arguments: args, StartedBy: startedBy, StartedAt: j.now().UTC()}
-	// Recorded even while the server stops: the job then fails at once,
-	// and its row says so.
+	// An admitted job may finish preparing during shutdown. Keep its writes
+	// independent of cancellation of the work context.
 	record := context.WithoutCancel(j.ctx)
 	id, err := j.repo.InsertAgentJob(record, *job)
 	if err != nil {

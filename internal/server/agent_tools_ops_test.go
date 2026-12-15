@@ -18,6 +18,7 @@ import (
 	"github.com/OCAP2/extension/v5/pkg/streaming"
 	"github.com/OCAP2/web/internal/maptool"
 	"github.com/OCAP2/web/internal/storage"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -98,6 +99,53 @@ func TestAgentFinalizeEmptySessionByRecordingID(t *testing.T) {
 	breakQueries(t, rh.h.repoOperation, `CREATE TEMP VIEW operations AS SELECT 1 AS x`)
 	_, err = rh.h.toolListLiveSessions(t.Context(), adminCall(nil))
 	require.Error(t, err)
+}
+
+func TestAgentFinalizeRejectsConflictingLiveSessions(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	a.h.setting.Streaming = Streaming{Enabled: true, ResumeGrace: time.Minute}
+	var streams sync.WaitGroup
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		streams.Add(1)
+		defer streams.Done()
+		a.srv.Mux.ServeHTTP(w, r)
+	}))
+	t.Cleanup(streams.Wait)
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { retire(a.h) })
+	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ocap/api/v1/stream?secret=" + testSecret
+	first, _, err := websocket.DefaultDialer.Dial(url, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { first.Close() })
+	second, _, err := websocket.DefaultDialer.Dial(url, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { second.Close() })
+	startResumable(t, first, "Active", "mission-first", "producer-first")
+	startResumable(t, second, "Quiet", "mission-second", "producer-second")
+	rh := &resumeHarness{t: t, h: a.h}
+	firstSeq := sendStates(t, first, 2, 1, 3)
+	rh.waitSeq("mission-first", firstSeq)
+	secondSession := rh.waitSeq("mission-second", 1)
+	before := rh.ops()
+	require.Len(t, before, 2)
+	for _, op := range before {
+		require.Equal(t, ConversionStatusStreaming, op.ConversionStatus)
+	}
+
+	status, env := a.call("finalize_live_session", testAdminKey, map[string]any{"missionId": "mission-first", "id": secondSession.opID})
+	require.Equal(t, http.StatusBadRequest, status)
+	assert.Equal(t, "invalid_argument", env.Error.Code)
+	assert.ElementsMatch(t, before, rh.ops())
+	status, env = a.call("list_live_sessions", testAdminKey, nil)
+	require.Equal(t, http.StatusOK, status, env.Error)
+	live := data[struct{ Sessions []liveSession }](t, env).Sessions
+	require.Len(t, live, 2)
+	for _, session := range live {
+		assert.True(t, session.Connected, session.MissionID)
+	}
+	// Each original connection can still contribute new frames to its session.
+	rh.waitSeq("mission-first", sendStates(t, first, firstSeq+1, 4, 4))
+	rh.waitSeq("mission-second", sendStates(t, second, 2, 1, 1))
 }
 
 func assertAgentError(t *testing.T, err error, status int, code string) {
@@ -439,7 +487,7 @@ func TestAgentCleanupArchive(t *testing.T) {
 		Outcomes []cleanupOutcome `json:"outcomes"`
 	}](t, env).Outcomes
 	assert.Equal(t, []string{"lost: in use", "stray.json: changed in the last 10 minutes"}, outcomes[1].Skipped)
-	assert.Equal(t, []string{"nativefail: native v2 recording cannot be replaced by legacy conversion"}, outcomes[2].Skipped)
+	assert.Equal(t, []string{"nativefail: native v2 recording cannot be replaced by legacy conversion; its files are kept"}, outcomes[2].Skipped)
 	require.NotEmpty(t, outcomes[3].Job)
 	job := a.finishedJob(outcomes[3].Job)
 	assert.Equal(t, jobSucceeded, job.Status, job.Error)

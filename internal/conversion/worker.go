@@ -24,8 +24,10 @@ type OperationRepo interface {
 	SelectPending(ctx context.Context, limit int) ([]server.Operation, error)
 	SelectByStatus(ctx context.Context, status string) ([]server.Operation, error)
 	SelectStatsBackfill(ctx context.Context) ([]server.Operation, error)
-	ResetConversionStatus(ctx context.Context, fromStatus, toStatus string) (int64, error)
+	GetByID(ctx context.Context, id string) (*server.Operation, error)
+	TransitionConversionStatus(ctx context.Context, id int64, fromStatus, toStatus string) error
 	UpdateConversionStatus(ctx context.Context, id int64, status string) error
+	PublishConversion(ctx context.Context, dataDir string, id int64, filename string, write func(string) error) error
 	UpdateStorageFormat(ctx context.Context, id int64, format string) error
 	UpdateMissionDuration(ctx context.Context, id int64, duration float64) error
 	UpdateSchemaVersion(ctx context.Context, id int64, version uint32) error
@@ -89,80 +91,46 @@ func NewWorker(repo OperationRepo, cfg Config) *Worker {
 	}
 }
 
-// cleanupInterrupted resets interrupted conversions and removes partial output files.
-// This should be called once at startup before the background loop.
-//
-// Streaming sessions interrupted by a shutdown are handled by
-// server.FailInterruptedStreams: they have no JSON source to convert.
-func (w *Worker) cleanupInterrupted(ctx context.Context) {
-	w.RecoverInterrupted(ctx)
-
-	// Optionally reset 'failed' status
+// RecoverInterrupted requeues conversions interrupted by a shutdown. Call it
+// before admitting work or starting the background loop. Copies in the output
+// directory stay in place until a converter has built their replacement.
+func (w *Worker) RecoverInterrupted(ctx context.Context) {
+	w.requeueConversions(ctx, server.ConversionStatusConverting)
 	if w.retryFailed {
-		if count, err := w.repo.ResetConversionStatus(ctx, server.ConversionStatusFailed, server.ConversionStatusPending); err != nil {
-			slog.Error("failed to reset failed status", "error", err)
-		} else if count > 0 {
-			slog.Info("reset failed conversions for retry", "count", count)
-		}
+		w.requeueConversions(ctx, server.ConversionStatusFailed)
 	}
 }
 
-// RecoverInterrupted returns the conversions a shutdown interrupted to
-// pending, removing their partial output, so they can be converted again.
-// The conversion loop runs it as it starts; a server without the loop, which
-// still converts on request, runs it before it serves.
-func (w *Worker) RecoverInterrupted(ctx context.Context) {
-	ops, err := w.repo.SelectByStatus(ctx, server.ConversionStatusConverting)
+func (w *Worker) requeueConversions(ctx context.Context, status string) {
+	ops, err := w.repo.SelectByStatus(ctx, status)
 	if err != nil {
-		slog.Error("failed to select converting operations", "error", err)
-	} else {
-		for _, op := range ops {
-			if err := w.withCurrentRecording(ctx, op, func() error {
-				if m, err := w.engine.GetManifest(ctx, op.Filename); err == nil && m.Version >= 2 {
+		slog.Error("failed to select operations for conversion recovery", "status", status, "error", err)
+		return
+	}
+	for _, op := range ops {
+		if err := w.withCurrentRecording(ctx, op, func() error {
+			if status == server.ConversionStatusFailed {
+				current, err := w.repo.GetByID(ctx, strconv.FormatInt(op.ID, 10))
+				if err != nil {
+					return err
+				}
+				if current.ConversionStatus != status {
 					return nil
 				}
-				outputPath := filepath.Join(w.dataDir, op.Filename)
-				removed, err := removeOutputDir(outputPath)
-				if removed && err == nil {
-					slog.Info("removed partial conversion", "path", outputPath)
+				if err := server.CheckLegacyConversionRetry(w.dataDir, *current); err != nil {
+					return err
 				}
-				return err
-			}); err != nil {
-				slog.Warn("failed to remove partial conversion", "filename", op.Filename, "error", err)
 			}
-		}
-		if count, err := w.repo.ResetConversionStatus(ctx, server.ConversionStatusConverting, server.ConversionStatusPending); err != nil {
-			slog.Error("failed to reset converting status", "error", err)
-		} else if count > 0 {
-			slog.Info("reset interrupted conversions", "count", count)
+			return w.repo.TransitionConversionStatus(ctx, op.ID, status, server.ConversionStatusPending)
+		}); err != nil {
+			slog.Warn("failed to requeue conversion", "filename", op.Filename, "error", err)
 		}
 	}
-}
-
-// removeOutputDir removes path only when it is a directory, returning whether
-// a directory existed at path and any error stating or removing it. Missing
-// paths and non-directories (such as a neighboring recording's plain .json
-// file) are left untouched.
-func removeOutputDir(path string) (bool, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return false, nil
-		}
-		return false, err
-	}
-	if !info.IsDir() {
-		return false, nil
-	}
-	return true, os.RemoveAll(path)
 }
 
 // Start begins the background conversion loop
 func (w *Worker) Start(ctx context.Context) {
 	slog.Info("conversion worker started", "interval", w.interval, "batch", w.batchSize)
-
-	// Clean up any interrupted conversions from previous run
-	w.cleanupInterrupted(ctx)
 
 	// Backfill stats for existing completed operations
 	w.BackfillStats(ctx)
@@ -214,9 +182,6 @@ func (w *Worker) processOnce(ctx context.Context) {
 
 		if _, err := w.convertPending(ctx, op); err != nil {
 			slog.Error("conversion failed", "operation_id", op.ID, "filename", op.Filename, "error", err)
-			if err := w.repo.UpdateConversionStatus(ctx, op.ID, server.ConversionStatusFailed); err != nil {
-				slog.Error("failed to update status", "operation_id", op.ID, "error", err)
-			}
 		}
 	}
 }
@@ -242,7 +207,7 @@ func (w *Worker) convertPending(ctx context.Context, op server.Operation) (conve
 			}
 		}
 		converted = true
-		return w.convertCurrentOperation(ctx, op)
+		return w.convertAndRecordFailure(ctx, op)
 	})
 	return converted, err
 }
@@ -255,7 +220,15 @@ func (w *Worker) ConvertPending(ctx context.Context, id int64, filename string) 
 
 // convertOperation converts a single operation from JSON to protobuf format
 func (w *Worker) convertOperation(ctx context.Context, op server.Operation) error {
-	return w.withCurrentRecording(ctx, op, func() error { return w.convertCurrentOperation(ctx, op) })
+	return w.withCurrentRecording(ctx, op, func() error { return w.convertAndRecordFailure(ctx, op) })
+}
+
+func (w *Worker) convertAndRecordFailure(ctx context.Context, op server.Operation) error {
+	err := w.convertCurrentOperation(ctx, op)
+	if err != nil && ctx.Err() == nil {
+		return errors.Join(err, w.repo.TransitionConversionStatus(ctx, op.ID, server.ConversionStatusConverting, server.ConversionStatusFailed))
+	}
+	return err
 }
 
 func (w *Worker) withCurrentRecording(ctx context.Context, op server.Operation, work func() error) error {
@@ -279,7 +252,6 @@ func (w *Worker) convertCurrentOperation(ctx context.Context, op server.Operatio
 
 	// Determine paths
 	jsonPath := filepath.Join(w.dataDir, op.Filename+".json.gz")
-	outputPath := filepath.Join(w.dataDir, op.Filename)
 
 	// Check if JSON file exists
 	if _, err := os.Stat(jsonPath); os.IsNotExist(err) {
@@ -287,7 +259,9 @@ func (w *Worker) convertCurrentOperation(ctx context.Context, op server.Operatio
 	}
 
 	// Run conversion using the storage engine
-	if err := w.engine.Convert(ctx, jsonPath, outputPath); err != nil {
+	if err := w.repo.PublishConversion(ctx, w.dataDir, op.ID, op.Filename, func(outputPath string) error {
+		return w.engine.Convert(ctx, jsonPath, outputPath)
+	}); err != nil {
 		if errors.Is(err, storage.ErrOutputNotDirectory) {
 			return w.keepAsJSON(ctx, op, err)
 		}
@@ -495,55 +469,7 @@ func buildPlayerRoster(manifest *storage.Manifest) playerRoster {
 		return p
 	}
 
-	// Player units, connections and Zeus slots each may carry the Steam UID.
-	// A name seen with a single UID anywhere in the recording takes it, so a
-	// unit or Zeus slot recorded without one still joins its player. A name
-	// two UIDs share stays ambiguous and is kept by name.
-	uids := make(map[string]string)
-	ambiguous := make(map[string]bool)
-	learn := func(name, uid string) {
-		key, uid := server.NameKey(name), strings.TrimSpace(uid)
-		if key == "" || uid == "" {
-			return
-		}
-		if known, ok := uids[key]; ok && known != uid {
-			ambiguous[key] = true
-		}
-		uids[key] = uid
-	}
-	uidOf := func(name, uid string) string {
-		if uid = strings.TrimSpace(uid); uid != "" {
-			return uid
-		}
-		key := server.NameKey(name)
-		if ambiguous[key] {
-			return ""
-		}
-		return uids[key]
-	}
-
-	type zeusSlot struct{ name, uid string }
-	var zeus []zeusSlot
-	for _, ent := range manifest.Entities {
-		if ent.Type == "unit" && ent.IsPlayer {
-			learn(ent.Name, ent.PlayerUID)
-		}
-	}
-	for _, evt := range manifest.Events {
-		switch evt.Type {
-		case "connected", "disconnected":
-			learn(evt.Message, evt.PlayerUID)
-		case "zeusEntity":
-			var payload struct {
-				Name      string `json:"name"`
-				PlayerUID string `json:"playerUid"`
-			}
-			if json.Unmarshal([]byte(evt.Message), &payload) == nil && server.NameKey(payload.Name) != "" {
-				learn(payload.Name, payload.PlayerUID)
-				zeus = append(zeus, zeusSlot{payload.Name, payload.PlayerUID})
-			}
-		}
-	}
+	identities := server.ResolveRecordingPlayerIdentities(manifest)
 
 	owner := make(map[uint32]*server.OperationPlayer) // player unit id -> player
 	unitSide := make(map[uint32]string)
@@ -555,7 +481,7 @@ func buildPlayerRoster(manifest *storage.Manifest) playerRoster {
 		}
 		unitSide[ent.ID] = ent.Side
 		if ent.IsPlayer && server.NameKey(ent.Name) != "" {
-			assigned := player(uidOf(ent.Name, ent.PlayerUID), ent.Name, ent.Side, ent.Role, ent.Group)
+			assigned := player(identities.UID(ent.Name, ent.PlayerUID), ent.Name, ent.Side, ent.Role, ent.Group)
 			owner[ent.ID] = assigned
 			if isCommanderRole(ent.Role) {
 				if assigned.Participation == nil {
@@ -565,15 +491,15 @@ func buildPlayerRoster(manifest *storage.Manifest) playerRoster {
 			}
 		}
 	}
-	for _, slot := range zeus {
-		player(uidOf(slot.name, slot.uid), slot.name, "VIRTUAL", "Zeus", "")
+	for _, slot := range identities.Zeus {
+		player(identities.UID(slot.Name, slot.UID), slot.Name, "VIRTUAL", "Zeus", "")
 	}
 	// A connection can carry another name of a player who took part. It adds
 	// that name, but takes no part on its own: a connection alone is an
 	// observer, or someone who left before taking a slot.
 	for _, evt := range manifest.Events {
 		if evt.Type == "connected" || evt.Type == "disconnected" {
-			if p := byKey[server.PlayerKey(uidOf(evt.Message, evt.PlayerUID), evt.Message)]; p != nil {
+			if p := byKey[identities.Key(evt.Message, evt.PlayerUID)]; p != nil {
 				p.AddName(evt.Message)
 			}
 		}
@@ -1116,9 +1042,6 @@ func (w *Worker) TriggerConversion(id int64, filename string) {
 		ctx := context.Background()
 		if _, err := w.convertPending(ctx, server.Operation{ID: id, Filename: filename}); err != nil {
 			slog.Error("async conversion failed", "operation_id", id, "filename", filename, "error", err)
-			if err := w.repo.UpdateConversionStatus(ctx, id, server.ConversionStatusFailed); err != nil {
-				slog.Error("failed to update status", "operation_id", id, "error", err)
-			}
 		}
 	}()
 }

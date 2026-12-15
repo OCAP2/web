@@ -2,11 +2,14 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
-	"hash/fnv"
+	"hash"
+	"io"
+	"io/fs"
 	"os"
-	"path/filepath"
+	"path"
 	"strings"
 	"sync"
 
@@ -339,46 +342,64 @@ func (h *Handler) recordingManifest(ctx context.Context, op Operation) (*storage
 	return cachedRead(ctx, h, h.manifests, op, false, h.recordingWorker.RecordingManifest)
 }
 
-// artifactFiles are the files a read of filename chooses its copy from: the
-// native or converted manifest before the v1 JSON.
-func artifactFiles(dataDir, filename string) []string {
-	dir := filepath.Join(dataDir, filename)
-	return []string{
-		filepath.Join(dir, "manifest.pb"), filepath.Join(dir, "manifest.pb.zst"), filepath.Join(dir, "manifest.pb.gz"),
-		filepath.Join(dataDir, filename+".json.gz"), filepath.Join(dataDir, filename+".json"),
+// recordingGeneration uses artifact bytes because repairs can preserve both
+// size and timestamps, including when a preferred manifest comes back.
+func recordingGeneration(ctx context.Context, data fs.FS, filename string, chunks bool) (string, bool) {
+	files := []string{
+		path.Join(filename, "manifest.pb"), path.Join(filename, "manifest.pb.zst"), path.Join(filename, "manifest.pb.gz"),
+		filename + ".json.gz", filename + ".json",
 	}
-}
-
-// artifactGeneration fingerprints the files op's read chooses between. The
-// row's counters stay the same when a preferred copy comes back, as a native
-// manifest restored after a read fell back to the JSON; this does not.
-func artifactGeneration(dataDir string, op Operation) string {
-	var b strings.Builder
-	for _, path := range artifactFiles(dataDir, op.Filename) {
-		if info, err := os.Stat(path); err == nil {
-			fmt.Fprintf(&b, "|%d:%d", info.Size(), info.ModTime().UnixNano())
-		} else {
-			b.WriteString("|-")
+	if chunks {
+		dir := path.Join(filename, "chunks")
+		entries, err := fs.ReadDir(data, dir)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return "", false
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if strings.HasSuffix(name, ".pb") || strings.HasSuffix(name, ".pb.zst") || strings.HasSuffix(name, ".pb.gz") {
+				files = append(files, path.Join(dir, name))
+			}
 		}
 	}
-	return b.String()
+	sum := sha256.New()
+	for _, file := range files {
+		if !hashAnalysisArtifact(ctx, data, file, sum) {
+			return "", false
+		}
+	}
+	return fmt.Sprintf("|%x", sum.Sum(nil)), true
 }
 
-// chunkGeneration fingerprints the position chunks of filename: their names,
-// sizes and times. A chunk restored or repaired leaves the manifest and the
-// row as they were; this changes.
-func chunkGeneration(dataDir, filename string) string {
-	entries, err := os.ReadDir(filepath.Join(dataDir, filename, "chunks"))
+func hashAnalysisArtifact(ctx context.Context, data fs.FS, name string, sum hash.Hash) bool {
+	info, err := fs.Stat(data, name)
+	if errors.Is(err, fs.ErrNotExist) {
+		fmt.Fprintf(sum, "%q:-;", name)
+		return true
+	}
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	f, err := data.Open(name)
 	if err != nil {
-		return "|chunks-"
+		return false
 	}
-	sum := fnv.New64a()
-	for _, entry := range entries {
-		if info, err := entry.Info(); err == nil {
-			fmt.Fprintf(sum, "%s:%d:%d;", entry.Name(), info.Size(), info.ModTime().UnixNano())
-		}
+	defer f.Close()
+	fmt.Fprintf(sum, "%q:%d;", name, info.Size())
+	n, err := io.Copy(sum, analysisArtifactReader{ctx: ctx, Reader: f})
+	return err == nil && n == info.Size()
+}
+
+type analysisArtifactReader struct {
+	ctx context.Context
+	io.Reader
+}
+
+func (r analysisArtifactReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
 	}
-	return fmt.Sprintf("|chunks:%d:%x", len(entries), sum.Sum64())
+	return r.Reader.Read(p)
 }
 
 // cachedRead returns the cached value of op's copy or reads it, holding one
@@ -387,6 +408,18 @@ func chunkGeneration(dataDir, filename string) string {
 // value read from the position chunks, as the control and sides are, is
 // read again once they change.
 func cachedRead[T any](ctx context.Context, h *Handler, cache *recentCache[T], op Operation, chunks bool, read func(context.Context, Operation) (T, error)) (T, error) {
+	release, err := takeAnalysisSlot(ctx)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	defer release()
+	return cachedReadInSlot(ctx, h, cache, op, chunks, read)
+}
+
+// cachedReadInSlot lets a frame lookup share one slot across its manifest
+// and position reads, including the content checks on a cache hit.
+func cachedReadInSlot[T any](ctx context.Context, h *Handler, cache *recentCache[T], op Operation, chunks bool, read func(context.Context, Operation) (T, error)) (T, error) {
 	var zero T
 	pending, err := h.repoOperation.uploadSwapPending(ctx, op.Filename)
 	if err != nil {
@@ -395,23 +428,26 @@ func cachedRead[T any](ctx context.Context, h *Handler, cache *recentCache[T], o
 	if pending {
 		return zero, ErrRecordingUnavailable
 	}
-	key := analysisKey(op) + artifactGeneration(h.setting.Data, op)
-	if chunks {
-		key += chunkGeneration(h.setting.Data, op.Filename)
+	data := os.DirFS(h.setting.Data)
+	generation, cacheable := recordingGeneration(ctx, data, op.Filename, chunks)
+	cacheable = cacheable && ctx.Err() == nil
+	key := analysisKey(op) + generation
+	if cacheable {
+		if cached, ok := cache.get(key); ok {
+			return cached, nil
+		}
 	}
-	if cached, ok := cache.get(key); ok {
-		return cached, nil
-	}
-	release, err := takeAnalysisSlot(ctx)
-	if err != nil {
-		return zero, err
-	}
-	defer release()
 	value, err := read(ctx, op)
 	if err != nil {
 		return zero, err
 	}
-	cache.put(key, value)
+	if cacheable {
+		// A publication or repair may have overlapped the read. Cache only
+		// when both observations identify the same artifact bytes.
+		if after, ok := recordingGeneration(ctx, data, op.Filename, chunks); ok && after == generation {
+			cache.put(key, value)
+		}
+	}
 	return value, nil
 }
 

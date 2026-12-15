@@ -85,6 +85,7 @@ type Handler struct {
 	repoMarker        *RepoMarker
 	repoAmmo          *RepoAmmo
 	setting           Setting
+	databaseFiles     databaseFiles
 	jwt               *JWTManager
 	conversionTrigger ConversionTrigger   // optional, nil if conversion disabled
 	statsComputer     StatsComputer       // optional, set when conversion is disabled
@@ -204,8 +205,8 @@ func NewHandler(
 	repoAmmo *RepoAmmo,
 	setting Setting,
 	opts ...HandlerOption,
-) {
-	newHandler(s, repoOperation, repoMarker, repoAmmo, setting, opts...)
+) *Handler {
+	return newHandler(s, repoOperation, repoMarker, repoAmmo, setting, opts...)
 }
 
 // sessionSigningKey is the key login tokens are signed with: the configured
@@ -253,6 +254,10 @@ func newHandler(
 	}
 	if repoOperation != nil {
 		hdlr.apiKeys = newAPIKeyStore(repoOperation)
+		hdlr.databaseFiles = protectedDatabaseFiles(repoOperation.dbPath)
+	}
+	if len(hdlr.databaseFiles) == 0 {
+		hdlr.databaseFiles = protectedDatabaseFiles(setting.DB)
 	}
 
 	hdlr.rejectedAudits = newRejectedAuditBudget()
@@ -358,7 +363,7 @@ func newHandler(
 		// Serve the SPA frontend with fallback to index.html for client-side
 		// routing. Cache headers are set per path inside the handler, because
 		// the hashed bundles and the HTML shell need opposite policies.
-		fuego.Handle(g, "/{path...}", spaFileServer(hdlr.staticFS, prefixURL))
+		fuego.Handle(g, "/{path...}", spaFileServer(hdlr.databaseFiles.guard(hdlr.staticFS), prefixURL))
 	}
 	return hdlr
 }
@@ -743,7 +748,8 @@ func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {
 	// while they decode to it.
 	sidecars := true
 	if file, ok := chatFileAt(relativePath); ok {
-		if !file.checked {
+		if !file.checked || h.databaseFiles.blocks(absolutePath) ||
+			file.encoding != "" && h.databaseFiles.blocks(strings.TrimSuffix(absolutePath, storage.PrecompressSuffix[file.encoding])) {
 			http.NotFound(w, r)
 			return
 		}
@@ -777,6 +783,11 @@ func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer f.Close()
+		info, err := f.Stat()
+		if err != nil || info.IsDir() || h.databaseFiles.sameFile(info) {
+			http.NotFound(w, r)
+			return
+		}
 		var magic [2]byte
 		_, err = io.ReadFull(f, magic[:])
 		if err != nil {
@@ -788,7 +799,7 @@ func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {
 		if magic[0] == 0x1f && magic[1] == 0x8b {
 			w.Header().Set("Content-Encoding", "gzip")
 		}
-		http.ServeFile(w, r, absolutePath)
+		http.ServeContent(w, r, path.Base(relativePath), info.ModTime(), f)
 		return
 	}
 
@@ -801,14 +812,14 @@ func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {
 	// Accept-Encoding, so caches have to key on it whichever one answers.
 	w.Header().Add("Vary", "Accept-Encoding")
 	contentType := dataContentType(relativePath)
-	if sidecars && servePrecompressed(w, r, absolutePath, contentType) {
+	if sidecars && h.databaseFiles.servePrecompressed(w, r, absolutePath, contentType) {
 		return
 	}
 	if contentType != "" {
 		w.Header().Set("Content-Type", contentType)
 	}
 
-	http.ServeFile(w, r, absolutePath)
+	h.databaseFiles.serve(w, r, absolutePath)
 }
 
 func (h *Handler) GetMarker(w http.ResponseWriter, r *http.Request) {
@@ -829,7 +840,7 @@ func (h *Handler) GetMarker(w http.ResponseWriter, r *http.Request) {
 		color = color[:pos]
 	}
 
-	img, ct, err := h.repoMarker.Get(ctx, filepath.Base(name), color)
+	img, ct, err := h.repoMarker.get(ctx, filepath.Base(name), color, h.databaseFiles)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			http.NotFound(w, r)
@@ -873,7 +884,7 @@ func (h *Handler) GetFont(w http.ResponseWriter, r *http.Request) {
 
 	absolutePath := filepath.Join(h.setting.Fonts, fontstack, rangeParam)
 
-	http.ServeFile(w, r, absolutePath)
+	h.databaseFiles.serve(w, r, absolutePath)
 }
 
 func (h *Handler) GetMapTile(w http.ResponseWriter, r *http.Request) {
@@ -885,7 +896,7 @@ func (h *Handler) GetMapTile(w http.ResponseWriter, r *http.Request) {
 
 	absolutePath := filepath.Join(h.setting.Maps, relativePath)
 
-	http.ServeFile(w, r, absolutePath)
+	h.databaseFiles.serve(w, r, absolutePath)
 }
 
 // hashedAssetPrefix is the directory the frontend build emits content-hashed
@@ -1035,7 +1046,7 @@ func (h *Handler) GetAmmo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	http.ServeFile(w, r, upath)
+	h.databaseFiles.serve(w, r, upath)
 }
 
 func paramPathFromRequest(r *http.Request, param string) (string, error) {

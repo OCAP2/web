@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -332,6 +333,45 @@ func TestWebhookDoesNotFollowRedirects(t *testing.T) {
 	}
 	assert.Zero(t, reached.Load(), "the payload never reached the redirect target")
 	assert.Nil(t, http.DefaultClient.CheckRedirect, "the shared client is not changed")
+}
+
+type webhookTestTransport func(*http.Request) (*http.Response, error)
+
+func (transport webhookTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return transport(req)
+}
+
+func TestWebhookLogsOmitDestinationCredentials(t *testing.T) {
+	log := captureLogs(t, slog.LevelWarn)
+	hook := APIWebhook{
+		URL:    "https://synthetic-user:synthetic-url-password@synthetic-host.test/synthetic-path-token?secret=synthetic-query-token",
+		Secret: "synthetic-webhook-signature",
+	}
+	overflow := newWebhookSender(hook, nil)
+	overflow.index = 4
+	for i := range webhookQueueSize + 1 {
+		overflow.enqueue(recordingEvent{ID: int64(i + 1), Type: eventRecordingSaved})
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	transport := webhookTestTransport(func(req *http.Request) (*http.Response, error) {
+		cancel()
+		return nil, errors.New("connection failed: " + req.URL.String() + " signature=" + hook.Secret)
+	})
+	sender := newWebhookSender(hook, &http.Client{Transport: transport})
+	sender.index = overflow.index
+	sender.enqueue(recordingEvent{ID: 42, Type: eventRecordingSaved})
+	sender.run(ctx)
+
+	out := log.String()
+	assert.Contains(t, out, "webhook queue full, dropping event")
+	assert.Contains(t, out, "webhook delivery failed")
+	assert.Contains(t, out, "request failed in transport")
+	assert.Equal(t, 2, strings.Count(out, `"webhookIndex":4`))
+	for _, secret := range []string{"synthetic-user", "synthetic-url-password", "synthetic-host", "synthetic-path-token", "synthetic-query-token", hook.Secret} {
+		assert.NotContains(t, out, secret)
+	}
 }
 
 func TestWebhookQueue(t *testing.T) {

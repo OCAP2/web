@@ -48,6 +48,8 @@ type agentParam struct {
 	Default     any
 	Minimum     *int
 	Maximum     *int
+	// NonBlankItems preserves a supplied restriction by rejecting blank list items.
+	NonBlankItems bool
 }
 
 // agentTool is one operation of the agent API.
@@ -614,7 +616,7 @@ func normalizeArguments(tool *agentTool, raw map[string]any) (map[string]any, *a
 	args := make(map[string]any, len(tool.Params))
 	for _, p := range tool.Params {
 		value, present := raw[p.Name]
-		if !present || value == nil || value == "" {
+		if !present || !p.NonBlankItems && (value == nil || value == "") {
 			if p.Required {
 				return nil, agentErrorf(http.StatusBadRequest, "missing_argument", p.Description,
 					"argument %q is required", p.Name)
@@ -656,7 +658,7 @@ func convertArgument(p agentParam, value any) (any, error) {
 	case paramBoolean:
 		return toBool(value)
 	case paramArray:
-		list, err := toStrings(value)
+		list, err := toStrings(value, p.NonBlankItems)
 		if err != nil {
 			return nil, err
 		}
@@ -730,8 +732,8 @@ func toArgString(value any) (string, error) {
 }
 
 // toStrings reads a list from a JSON array, a repeated query parameter or a
-// comma-separated string, dropping empty items.
-func toStrings(value any) ([]string, error) {
+// comma-separated string. For restrictions, a blank item is an error.
+func toStrings(value any, nonBlankItems bool) ([]string, error) {
 	var items []string
 	switch v := value.(type) {
 	case []string:
@@ -757,6 +759,8 @@ func toStrings(value any) ([]string, error) {
 	for _, item := range items {
 		if item = strings.TrimSpace(item); item != "" {
 			list = append(list, item)
+		} else if nonBlankItems {
+			return nil, fmt.Errorf("must not contain blank items")
 		}
 	}
 	return list, nil

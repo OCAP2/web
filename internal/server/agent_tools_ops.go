@@ -55,7 +55,7 @@ func (h *Handler) opsAgentTools() []*agentTool {
 		},
 		{
 			Name: "finalize_live_session", Title: "Finalize a live session", Access: roleAdmin, Mutates: true,
-			Description: "Save a stuck live recording as partial now, as if its producer had stayed away past the resume grace. A connected producer is disconnected; one that resumes later starts a new recording.",
+			Description: "Save a stuck live recording as partial now, as if its producer had stayed away past the resume grace. Pass exactly one session selector. A connected producer is disconnected; one that resumes later starts a new recording.",
 			Params: []agentParam{
 				{Name: "missionId", Type: paramString, Description: "The session's mission id from list_live_sessions"},
 				{Name: "id", Type: paramInteger, Minimum: intPtr(1), Description: "Or the recording id the session writes"},
@@ -96,7 +96,7 @@ func (h *Handler) opsAgentTools() []*agentTool {
 			Params: []agentParam{
 				{Name: "name", Type: paramString, Required: true, Description: "A unique name, such as the bot or script that uses it"},
 				{Name: "role", Type: paramString, Required: true, Enum: []string{roleViewer, roleAdmin}, Description: "The key's role"},
-				{Name: "tools", Type: paramArray, Description: "Limit the key to these agent tools"},
+				{Name: "tools", Type: paramArray, NonBlankItems: true, Description: "Limit the key to these agent tools. Omit or pass an empty array to grant the full role, including REST access."},
 				{Name: "expiresInDays", Type: paramInteger, Minimum: intPtr(1), Maximum: intPtr(3650), Description: "Days until the key expires; omitted never expires"},
 			},
 			Example: map[string]any{"name": "discord-bot", "role": "viewer", "tools": []string{"recent_events", "get_recording"}},
@@ -224,6 +224,9 @@ func (h *Handler) toolFinalizeLiveSession(ctx context.Context, call *agentCall) 
 	missionID, id := call.str("missionId"), int64(call.integer("id"))
 	if missionID == "" && id == 0 {
 		return nil, agentErrorf(http.StatusBadRequest, "missing_argument", "list_live_sessions shows both", "pass missionId or id")
+	}
+	if missionID != "" && id != 0 {
+		return nil, agentErrorf(http.StatusBadRequest, "invalid_argument", "list_live_sessions shows both", "pass exactly one of missionId or id")
 	}
 	var target *streamSession
 	for _, ss := range h.streamRegistry().all() {

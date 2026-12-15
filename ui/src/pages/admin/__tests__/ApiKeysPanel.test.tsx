@@ -67,6 +67,10 @@ function nameInput(screen: ReturnType<typeof render>): HTMLInputElement {
   return screen.getByPlaceholderText(/What the key is for/) as HTMLInputElement;
 }
 
+function allowUnrestricted(screen: ReturnType<typeof render>): void {
+  fireEvent.click(screen.getByLabelText(/Unrestricted access/));
+}
+
 describe("ApiKeysPanel helpers", () => {
   it("expiresAt is empty for never and an RFC 3339 time otherwise", () => {
     expect(expiresAt(0, 0)).toBe("");
@@ -101,6 +105,27 @@ describe("ApiKeysPanel", () => {
     await waitFor(() => expect(notify).toHaveBeenCalledWith("error", "boom"));
     expect(screen.getByText("No API keys yet.")).toBeTruthy();
     expect(screen.queryByText(/Limit to tools/)).toBeNull();
+  });
+
+  it("requires an explicit scope while tools load and after the catalog fails", async () => {
+    let reject: (error: Error) => void = () => undefined;
+    mockGetApiKeys.mockReturnValue(new Promise((_, fail) => (reject = fail)));
+    mockCreateApiKey.mockResolvedValue({ key: key(), secret: "ocap_explicit_secret" });
+    const { screen, notify } = renderPanel();
+    const create = screen.getByText("CREATE KEY").closest("button")!;
+    fireEvent.input(nameInput(screen), { target: { value: "viewer-bot" } });
+    expect(create.disabled).toBe(true);
+    fireEvent.keyDown(nameInput(screen), { key: "Enter" });
+    expect(mockCreateApiKey).not.toHaveBeenCalled();
+
+    reject(new Error("catalog unavailable"));
+    await waitFor(() => expect(notify).toHaveBeenCalledWith("error", "catalog unavailable"));
+    expect(create.disabled).toBe(true);
+    expect(screen.queryByText(/Limit to tools/)).toBeNull();
+    allowUnrestricted(screen);
+    fireEvent.click(create);
+    await screen.findByText("ocap_explicit_secret");
+    expect(mockCreateApiKey).toHaveBeenCalledWith({ name: "viewer-bot", role: "viewer", tools: [], expiresAt: "" });
   });
 
   it("lists active keys and shows inactive ones on request", async () => {
@@ -200,7 +225,6 @@ describe("ApiKeysPanel", () => {
     // Viewer drops the only tool picked: the empty list would allow the
     // whole viewer role, so Create waits for an explicit choice.
     fireEvent.change(roleSelect, { target: { value: "viewer" } });
-    expect(screen.getByText(/removed every tool you picked/)).toBeTruthy();
     const create = screen.getByText("CREATE KEY").closest("button")!;
     expect(create.disabled).toBe(true);
     fireEvent.keyDown(nameInput(screen), { key: "Enter" });
@@ -208,20 +232,26 @@ describe("ApiKeysPanel", () => {
 
     // Picking a tool answers it.
     fireEvent.click(screen.getByLabelText("search_recordings"));
-    expect(screen.queryByText(/removed every tool you picked/)).toBeNull();
     expect(create.disabled).toBe(false);
-
-    // So does allowing the whole role, which sends no tools.
-    fireEvent.change(roleSelect, { target: { value: "admin" } });
     fireEvent.click(screen.getByLabelText("search_recordings"));
-    fireEvent.click(screen.getByLabelText("delete_recordings"));
-    fireEvent.change(roleSelect, { target: { value: "viewer" } });
     expect(create.disabled).toBe(true);
-    fireEvent.click(screen.getByText("ALLOW EVERY TOOL OF THE ROLE"));
+
+    // The full-role choice is cleared explicitly on a role change.
+    allowUnrestricted(screen);
+    expect(create.disabled).toBe(false);
+    fireEvent.change(roleSelect, { target: { value: "admin" } });
+    expect(create.disabled).toBe(true);
+    fireEvent.click(screen.getByLabelText("delete_recordings"));
+    expect(create.disabled).toBe(false);
+    allowUnrestricted(screen);
+    expect((screen.getByLabelText("delete_recordings") as HTMLInputElement).checked).toBe(false);
+    allowUnrestricted(screen);
+    expect(create.disabled).toBe(true);
+    allowUnrestricted(screen);
     expect(create.disabled).toBe(false);
     fireEvent.click(create);
     await screen.findByText("ocap_scoped_secret");
-    expect(mockCreateApiKey.mock.calls[0][0]).toEqual({ name: "admin-bot", role: "viewer", tools: [], expiresAt: "" });
+    expect(mockCreateApiKey.mock.calls[0][0]).toEqual({ name: "admin-bot", role: "admin", tools: [], expiresAt: "" });
   });
 
   it.each([
@@ -236,6 +266,7 @@ describe("ApiKeysPanel", () => {
     expect(screen.queryByText(/Limit to tools/)).toBeNull();
 
     fireEvent.input(nameInput(screen), { target: { value: "stats-bot" } });
+    allowUnrestricted(screen);
     fireEvent.keyDown(nameInput(screen), { key: "Enter" });
     await screen.findByText("ocap_other_secret");
     expect(mockCreateApiKey.mock.calls[0][0]).toEqual({ name: "stats-bot", role: "viewer", tools: [], expiresAt: "" });
@@ -259,12 +290,14 @@ describe("ApiKeysPanel", () => {
     const first = renderPanel();
     await first.screen.findByText("No API keys yet.");
     fireEvent.input(nameInput(first.screen), { target: { value: "bot" } });
+    allowUnrestricted(first.screen);
     fireEvent.keyDown(nameInput(first.screen), { key: "Enter" });
     cleanup(); // another admin section
 
     const second = renderPanel();
     await second.screen.findByText("No API keys yet.");
     fireEvent.input(nameInput(second.screen), { target: { value: "other" } });
+    allowUnrestricted(second.screen);
     fireEvent.keyDown(nameInput(second.screen), { key: "Enter" });
     expect(mockCreateApiKey).toHaveBeenCalledTimes(1);
 
@@ -288,6 +321,7 @@ describe("ApiKeysPanel", () => {
     const { screen, notify } = renderPanel();
     await screen.findByText("No API keys yet.");
     fireEvent.input(nameInput(screen), { target: { value: "bot" } });
+    allowUnrestricted(screen);
     fireEvent.keyDown(nameInput(screen), { key: "Enter" });
 
     if (pending) forgetNewKey();
@@ -304,6 +338,7 @@ describe("ApiKeysPanel", () => {
     const first = renderPanel();
     await first.screen.findByText("No API keys yet.");
     fireEvent.input(nameInput(first.screen), { target: { value: "bot" } });
+    allowUnrestricted(first.screen);
     fireEvent.keyDown(nameInput(first.screen), { key: "Enter" });
     await first.screen.findByText("ocap_refused_secret");
     cleanup(); // the admin leaves, and the session expires meanwhile
@@ -324,6 +359,7 @@ describe("ApiKeysPanel", () => {
     const { screen, notify } = renderPanel();
     await screen.findByText("stats-bot");
     fireEvent.input(nameInput(screen), { target: { value: "bot" } });
+    allowUnrestricted(screen);
     fireEvent.keyDown(nameInput(screen), { key: "Enter" });
 
     fireEvent.click(screen.getByTitle("Revoke key"));
@@ -343,6 +379,7 @@ describe("ApiKeysPanel", () => {
     await screen.findByText("No API keys yet.");
 
     fireEvent.input(nameInput(screen), { target: { value: "bot" } });
+    allowUnrestricted(screen);
     fireEvent.keyDown(nameInput(screen), { key: "Enter" });
     fireEvent.keyDown(nameInput(screen), { key: "Enter" });
     expect(mockCreateApiKey).toHaveBeenCalledTimes(1);

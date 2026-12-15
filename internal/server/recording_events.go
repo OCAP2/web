@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -336,8 +337,10 @@ func (h *Handler) startEvents() {
 		epoch = n
 	}
 	h.events = newEventHub(h.clock, epoch)
-	for _, hook := range h.setting.API.Webhooks {
-		h.events.webhooks = append(h.events.webhooks, newWebhookSender(hook, nil))
+	for i, hook := range h.setting.API.Webhooks {
+		sender := newWebhookSender(hook, nil)
+		sender.index = i
+		h.events.webhooks = append(h.events.webhooks, sender)
 	}
 	if h.backgroundCtx == nil || h.repoOperation == nil {
 		return
@@ -382,6 +385,7 @@ func (r *RepoOperation) RecordingStates(ctx context.Context) ([]watchedRecording
 
 // webhookSender delivers events to one endpoint, one at a time and in order.
 type webhookSender struct {
+	index     int // position in api.webhooks, for logs
 	hook      APIWebhook
 	client    *http.Client
 	userAgent string
@@ -436,7 +440,7 @@ func (s *webhookSender) enqueue(evt recordingEvent) {
 		}
 		select {
 		case dropped := <-s.queue:
-			slog.Warn("webhook queue full, dropping event", "url", s.hook.URL, "event", dropped.ID)
+			slog.Warn("webhook queue full, dropping event", "webhookIndex", s.index, "event", dropped.ID)
 		default:
 		}
 	}
@@ -450,7 +454,7 @@ func (s *webhookSender) run(ctx context.Context) {
 			return
 		case evt := <-s.queue:
 			if err := s.deliver(ctx, evt); err != nil {
-				slog.Warn("webhook delivery failed", "url", s.hook.URL, "event", evt.ID, "type", evt.Type, "error", err)
+				slog.Warn("webhook delivery failed", "webhookIndex", s.index, "event", evt.ID, "type", evt.Type, "error", err)
 			}
 		}
 	}
@@ -478,7 +482,7 @@ func (s *webhookSender) post(ctx context.Context, evt recordingEvent, body []byt
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.hook.URL, bytes.NewReader(body))
 	if err != nil {
-		return false, err
+		return false, errors.New("could not create request")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", s.userAgent)
@@ -489,14 +493,15 @@ func (s *webhookSender) post(ctx context.Context, evt recordingEvent, body []byt
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return true, err
+		// Transport errors can echo credentials from any part of the destination.
+		return true, errors.New("request failed in transport")
 	}
 	resp.Body.Close()
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return false, nil
 	}
 	retry = resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
-	return retry, fmt.Errorf("endpoint answered %s", resp.Status)
+	return retry, fmt.Errorf("endpoint answered %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
 }
 
 // signWebhook is the X-OCAP-Signature of a body: sha256= and the hex

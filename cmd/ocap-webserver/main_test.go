@@ -200,8 +200,8 @@ func TestRunApp_FullPaths(t *testing.T) {
 }
 
 // With automatic conversion off, a conversion the agent API started and a
-// shutdown interrupted is pending again after the restart, with its partial
-// output removed, so it can be converted again.
+// shutdown interrupted is pending again after the restart and its artifacts
+// stay in place until the retry can replace them.
 func TestRunApp_RecoversInterruptedConversionWithoutTheLoop(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
@@ -226,6 +226,6 @@ func TestRunApp_RecoversInterruptedConversionWithoutTheLoop(t *testing.T) {
 	got, err := reopened.GetByID(context.Background(), "1")
 	require.NoError(t, err)
 	assert.Equal(t, server.ConversionStatusPending, got.ConversionStatus, "the row can be converted again")
-	assert.NoDirExists(t, filepath.Join(setting.Data, "interrupted"), "the partial output is gone")
+	assert.FileExists(t, filepath.Join(setting.Data, "interrupted", "chunks", "0000.pb"))
 	assert.FileExists(t, filepath.Join(setting.Data, "interrupted.json.gz"), "the source is kept")
 }

@@ -71,8 +71,8 @@ type Auth struct {
 	SteamAPIKey   string        `json:"steamApiKey" yaml:"steamApiKey"`
 	Password      string        `json:"password" yaml:"password"`
 	// SessionSecret signs login tokens. Empty: the server generates a key
-	// and keeps it in its database. It must differ from secret, which
-	// recording producers hold, so a producer cannot sign an admin session.
+	// and keeps it in its database. It must differ from the producer
+	// secret, the viewer password, and configured viewer API keys.
 	SessionSecret string `json:"sessionSecret" yaml:"sessionSecret"`
 }
 
@@ -279,11 +279,20 @@ func NewSetting() (setting Setting, err error) {
 	if err = os.MkdirAll(setting.Data, 0755); err != nil {
 		return setting, fmt.Errorf("create data directory: %w", err)
 	}
-	if err = os.MkdirAll(filepath.Dir(setting.DB), 0755); err != nil {
-		return setting, fmt.Errorf("create database directory: %w", err)
+	db, err := sqliteFilePath(setting.DB)
+	if err != nil {
+		return setting, fmt.Errorf("db: %w", err)
+	}
+	if db != "" {
+		if err = os.MkdirAll(filepath.Dir(db), 0755); err != nil {
+			return setting, fmt.Errorf("create database directory: %w", err)
+		}
 	}
 	if err = os.MkdirAll(setting.Maps, 0755); err != nil {
 		return setting, fmt.Errorf("create maps directory: %w", err)
+	}
+	if err = setting.validateDatabaseLocation(db); err != nil {
+		return setting, err
 	}
 
 	// One redirect covers every maptool scratch site: Go temp (os.TempDir()
@@ -306,8 +315,15 @@ func NewSetting() (setting Setting, err error) {
 		return setting, fmt.Errorf("change the `secret` value to your own")
 	}
 
-	if setting.Auth.SessionSecret != "" && setting.Auth.SessionSecret == setting.Secret {
-		return setting, fmt.Errorf("auth.sessionSecret must differ from secret, which recording producers hold")
+	if key := setting.Auth.SessionSecret; key != "" {
+		switch {
+		case key == setting.Secret:
+			return setting, fmt.Errorf("auth.sessionSecret must differ from secret, which recording producers hold")
+		case key == setting.Auth.Password:
+			return setting, fmt.Errorf("auth.sessionSecret must differ from auth.password")
+		case slices.Contains(setting.API.ViewerKeys, key):
+			return setting, fmt.Errorf("auth.sessionSecret must differ from api.viewerKeys")
+		}
 	}
 
 	err = validateAPIConfig(setting.API, setting.Secret)

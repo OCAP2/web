@@ -286,11 +286,10 @@ func TestScopedKeysNeedTheAgentAPI(t *testing.T) {
 	_, _, err := h.createAPIKey(t.Context(), principal{}, newAPIKeyRequest{Name: "bot", Role: roleViewer, Tools: []string{"whoami"}})
 	require.ErrorContains(t, err, "while the agent API is enabled")
 	_, _, err = h.createAPIKey(t.Context(), principal{}, newAPIKeyRequest{Name: "bot", Role: roleViewer, Tools: []string{" "}})
-	require.NoError(t, err, "blank tool names are dropped")
+	require.ErrorContains(t, err, "tool names must not be blank")
 	keys, err := h.apiKeys.list(t.Context())
 	require.NoError(t, err)
-	require.Len(t, keys, 1)
-	assert.Equal(t, []string{}, keys[0].Tools)
+	require.Empty(t, keys)
 }
 
 func TestPrincipals(t *testing.T) {

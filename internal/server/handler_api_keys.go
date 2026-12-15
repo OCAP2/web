@@ -42,9 +42,9 @@ type APIKeyTool struct {
 
 // CreateAPIKeyRequest is the body of a key creation.
 type CreateAPIKeyRequest struct {
-	Name  string   `json:"name"`
-	Role  string   `json:"role"`
-	Tools []string `json:"tools"`
+	Name  string          `json:"name"`
+	Role  string          `json:"role"`
+	Tools json.RawMessage `json:"tools"`
 	// ExpiresAt is an RFC 3339 time; empty never expires.
 	ExpiresAt string `json:"expiresAt"`
 }
@@ -82,8 +82,16 @@ func (h *Handler) ListAPIKeys(c ContextNoBody) (*APIKeyList, error) {
 // stored.
 func (h *Handler) CreateAPIKey(c ContextNoBody) (*CreatedAPIKey, error) {
 	var req CreateAPIKeyRequest
-	if err := json.NewDecoder(io.LimitReader(c.Request().Body, maxAgentBody)).Decode(&req); err != nil {
+	decoder := json.NewDecoder(io.LimitReader(c.Request().Body, maxAgentBody))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil {
 		return nil, fuego.BadRequestError{Err: err, Detail: "send {name, role, tools, expiresAt}"}
+	}
+	var tools []string
+	if req.Tools != nil {
+		if err := json.Unmarshal(req.Tools, &tools); err != nil || tools == nil {
+			return nil, fuego.BadRequestError{Err: err, Detail: "tools must be an array of tool names"}
+		}
 	}
 	var expires *time.Time
 	if req.ExpiresAt != "" {
@@ -94,7 +102,7 @@ func (h *Handler) CreateAPIKey(c ContextNoBody) (*CreatedAPIKey, error) {
 		expires = &t
 	}
 	record, secret, err := h.createAPIKey(c.Context(), h.authorizedPrincipal(c.Request()), newAPIKeyRequest{
-		Name: req.Name, Role: req.Role, Tools: req.Tools, ExpiresAt: expires,
+		Name: req.Name, Role: req.Role, Tools: tools, ExpiresAt: expires,
 	})
 	if err != nil {
 		return nil, err
@@ -158,7 +166,11 @@ func (h *Handler) createAPIKey(ctx context.Context, issuer principal, req newAPI
 	}
 	tools := []string{}
 	for _, name := range req.Tools {
-		if name = strings.TrimSpace(name); name != "" && !slices.Contains(tools, name) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return apiKeyRecord{}, "", fuego.BadRequestError{Detail: "tool names must not be blank"}
+		}
+		if !slices.Contains(tools, name) {
 			tools = append(tools, name)
 		}
 	}

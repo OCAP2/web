@@ -86,7 +86,7 @@ func TestEncoding_ExtraBranches(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set("Accept-Encoding", "zstd")
-	assert.False(t, servePrecompressed(rec, req, filepath.Join(t.TempDir(), "missing.pb"), "application/octet-stream"))
+	assert.False(t, databaseFiles(nil).servePrecompressed(rec, req, filepath.Join(t.TempDir(), "missing.pb"), "application/octet-stream"))
 }
 
 func TestRealIP_RemoteAddrWithoutPort(t *testing.T) {

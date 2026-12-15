@@ -71,7 +71,7 @@ func TestServePrecompressed_PrefersZstd(t *testing.T) {
 	req.Header.Set("Accept-Encoding", "gzip, zstd")
 	rec := httptest.NewRecorder()
 
-	assert.True(t, servePrecompressed(rec, req, path, "application/x-protobuf"))
+	assert.True(t, databaseFiles(nil).servePrecompressed(rec, req, path, "application/x-protobuf"))
 	assert.Equal(t, "zstd", rec.Header().Get("Content-Encoding"))
 	assert.Equal(t, "application/x-protobuf", rec.Header().Get("Content-Type"))
 	assert.Less(t, rec.Body.Len(), len(protoPayload()), "compressed body is served")
@@ -85,7 +85,7 @@ func TestServePrecompressed_FallsBackToGzip(t *testing.T) {
 	req.Header.Set("Accept-Encoding", "gzip")
 	rec := httptest.NewRecorder()
 
-	assert.True(t, servePrecompressed(rec, req, path, "application/x-protobuf"))
+	assert.True(t, databaseFiles(nil).servePrecompressed(rec, req, path, "application/x-protobuf"))
 	assert.Equal(t, "gzip", rec.Header().Get("Content-Encoding"))
 }
 
@@ -96,7 +96,7 @@ func TestServePrecompressed_DeclinesWithoutAcceptEncoding(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/data/x/manifest.pb", nil)
 	rec := httptest.NewRecorder()
 
-	assert.False(t, servePrecompressed(rec, req, path, "application/x-protobuf"))
+	assert.False(t, databaseFiles(nil).servePrecompressed(rec, req, path, "application/x-protobuf"))
 	assert.Empty(t, rec.Header().Get("Content-Encoding"))
 	assert.Zero(t, rec.Body.Len(), "response is left untouched for the caller")
 }
@@ -110,7 +110,7 @@ func TestServePrecompressed_DeclinesWhenNoSidecarExists(t *testing.T) {
 	req.Header.Set("Accept-Encoding", "gzip, zstd")
 	rec := httptest.NewRecorder()
 
-	assert.False(t, servePrecompressed(rec, req, path, "application/x-protobuf"),
+	assert.False(t, databaseFiles(nil).servePrecompressed(rec, req, path, "application/x-protobuf"),
 		"a recording converted before sidecars existed still serves raw")
 }
 
@@ -130,7 +130,7 @@ func TestServePrecompressed_IgnoresStaleSidecar(t *testing.T) {
 	req.Header.Set("Accept-Encoding", "gzip, zstd")
 	rec := httptest.NewRecorder()
 
-	assert.False(t, servePrecompressed(rec, req, path, "application/x-protobuf"))
+	assert.False(t, databaseFiles(nil).servePrecompressed(rec, req, path, "application/x-protobuf"))
 }
 
 func TestServePrecompressed_HonoursRefusal(t *testing.T) {
@@ -141,5 +141,5 @@ func TestServePrecompressed_HonoursRefusal(t *testing.T) {
 	req.Header.Set("Accept-Encoding", "zstd;q=0, gzip;q=0")
 	rec := httptest.NewRecorder()
 
-	assert.False(t, servePrecompressed(rec, req, path, "application/x-protobuf"))
+	assert.False(t, databaseFiles(nil).servePrecompressed(rec, req, path, "application/x-protobuf"))
 }

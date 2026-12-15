@@ -66,7 +66,7 @@ func newAgentServer(t *testing.T) *agentServer {
 	worker := NewWorker(repo, Config{DataDir: data, ChunkSize: 10})
 	app := fuego.NewServer(fuego.WithoutStartupMessages(), fuego.WithoutAutoGroupTags(), fuego.WithSecurity(server.OpenAPISecuritySchemes))
 	server.NewHandler(app, repo, markers, ammo, server.Setting{
-		Secret: "synthetic-test-secret", Data: data,
+		PrefixURL: "/ocap", Secret: "synthetic-test-secret", Data: data,
 		Auth: server.Auth{Mode: "public", SessionTTL: time.Hour},
 		API:  server.APIConfig{Enabled: true, AdminKeys: []string{agentTestKey}},
 	}, server.WithRecordingWorker(worker))
@@ -77,7 +77,7 @@ func (a *agentServer) call(tool string, args map[string]any) (int, agentAnswer) 
 	a.t.Helper()
 	body, err := json.Marshal(args)
 	require.NoError(a.t, err)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/agent/tools/"+tool, strings.NewReader(string(body)))
+	req := httptest.NewRequest(http.MethodPost, "/ocap/api/v1/agent/tools/"+tool, strings.NewReader(string(body)))
 	req.Header.Set("Authorization", "Bearer "+agentTestKey)
 	rec := httptest.NewRecorder()
 	a.mux.ServeHTTP(rec, req)

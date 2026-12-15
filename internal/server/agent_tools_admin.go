@@ -247,8 +247,8 @@ func (h *Handler) toolConvertRecording(ctx context.Context, call *agentCall) (*a
 		return nil, err
 	}
 	defer release()
-	// The job is recorded before a failed row is reset and its partial
-	// output removed, so a reset is never left without the job that runs it.
+	// The job is recorded before a failed row is reset, so the reset has a
+	// durable job record.
 	reset := func() error {
 		if op.ConversionStatus != ConversionStatusFailed {
 			return nil
@@ -270,13 +270,12 @@ func (h *Handler) toolConvertRecording(ctx context.Context, call *agentCall) (*a
 	return jobStarted(job, fmt.Sprintf("Converting %q.", op.MissionName)), nil
 }
 
-// convertForJob converts one recording, marking it failed when conversion
-// fails as the background worker does, and returns its new state and whether
-// this call converted it.
+// convertForJob returns the recording's new state and whether this call
+// converted it. The worker writes conversion status under the reservation.
 func (h *Handler) convertForJob(ctx context.Context, id int64, filename string) (any, bool, error) {
 	converted, err := h.recordingWorker.ConvertPending(ctx, id, filename)
 	if err != nil {
-		return nil, false, errors.Join(err, h.repoOperation.UpdateConversionStatus(ctx, id, ConversionStatusFailed))
+		return nil, false, err
 	}
 	op, err := h.repoOperation.GetByID(ctx, strconv.FormatInt(id, 10))
 	if err != nil {
@@ -299,8 +298,8 @@ func (h *Handler) toolConvertPending(ctx context.Context, call *agentCall) (*age
 		return nil, err
 	}
 	defer release()
-	// The worklist is chosen, oldest first and within the limit, before any
-	// failed row is reset: a row the job will not convert is left as it is.
+	// Read candidates before recording the job. Refused retries do not occupy
+	// a slot, so an older failed row cannot keep newer pending work queued.
 	pending, err := h.repoOperation.SelectPending(ctx, limit)
 	if err != nil {
 		return nil, err
@@ -313,18 +312,18 @@ func (h *Handler) toolConvertPending(ctx context.Context, call *agentCall) (*age
 		}
 		worklist = append(worklist, failed...)
 		slices.SortFunc(worklist, func(a, b Operation) int { return cmp.Compare(a.ID, b.ID) })
-		worklist = worklist[:min(len(worklist), limit)]
 	}
 	if len(worklist) == 0 {
 		return &agentResult{Summary: "No recordings are waiting for conversion.", Data: map[string]any{"queued": 0, "retried": 0}}, nil
 	}
-	// The job is recorded before failed rows are reset and their partial
-	// output removed, so a reset is never left without the job that runs it.
 	retried := 0
 	refused := []map[string]any{}
 	reset := func() error {
 		kept := worklist[:0]
 		for _, op := range worklist {
+			if len(kept) == limit {
+				break
+			}
 			if op.ConversionStatus == ConversionStatusFailed {
 				// A native v2 recording, one without a JSON copy or with a
 				// pending upload swap is refused, as the retry route refuses it.

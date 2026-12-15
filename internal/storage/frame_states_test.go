@@ -58,15 +58,15 @@ func writeChunk(t *testing.T, dir string, index uint32, m proto.Message) {
 func TestReadProtobufFrameStatesV1(t *testing.T) {
 	data := t.TempDir()
 	dir := filepath.Join(data, "op")
-	writeChunk(t, dir, 0, &pbv1.Chunk{Frames: []*pbv1.Frame{{FrameNum: 1, Entities: []*pbv1.EntityState{{EntityId: 9}}}}})
-	writeChunk(t, dir, 1, &pbv1.Chunk{Frames: []*pbv1.Frame{
+	writeChunk(t, dir, 0, &pbv1.Chunk{StartFrame: 1, FrameCount: 1, Frames: []*pbv1.Frame{{FrameNum: 1, Entities: []*pbv1.EntityState{{EntityId: 9}}}}})
+	writeChunk(t, dir, 1, &pbv1.Chunk{Index: 1, StartFrame: 10, FrameCount: 2, Frames: []*pbv1.Frame{
 		{FrameNum: 10, Entities: []*pbv1.EntityState{
 			{EntityId: 4, PosX: 5, PosY: 6, Direction: 10, Alive: 1, CrewIds: []uint32{3}},
 			{EntityId: 3, PosX: 5, PosY: 6, PosZ: 2, Alive: 1, IsInVehicle: true, VehicleId: 4, Name: "Bob", IsPlayer: true, GroupName: "Red", Side: "EAST"},
 		}},
 		{FrameNum: 11, Entities: []*pbv1.EntityState{{EntityId: 3}}},
 	}})
-	m := &Manifest{Version: 1, ChunkSize: 10, ChunkCount: 2, Entities: []EntityDef{{ID: 4, Type: "vehicle"}, {ID: 3, Type: "unit"}}}
+	m := &Manifest{Version: 1, EndFrame: 11, ChunkSize: 10, ChunkCount: 2, Entities: []EntityDef{{ID: 4, Type: "vehicle"}, {ID: 3, Type: "unit"}}}
 
 	states, err := ReadProtobufFrameStates(t.Context(), data, "op", m, 10)
 	require.NoError(t, err)
@@ -239,7 +239,7 @@ func TestFrameStatesKeepCoordinatePresence(t *testing.T) {
 	assert.Equal(t, "Corner", states[0].Name)
 
 	data := t.TempDir()
-	writeChunk(t, filepath.Join(data, "op"), 0, &pbv1.Chunk{Frames: []*pbv1.Frame{{FrameNum: 0, Entities: []*pbv1.EntityState{
+	writeChunk(t, filepath.Join(data, "op"), 0, &pbv1.Chunk{FrameCount: 1, Frames: []*pbv1.Frame{{FrameNum: 0, Entities: []*pbv1.EntityState{
 		{EntityId: 1, Name: "Corner"}, {EntityId: 2, Name: "Nowhere", PositionMissing: true},
 	}}}})
 	states, err = ReadProtobufFrameStates(t.Context(), data, "op", &Manifest{Version: 1, ChunkSize: 10, ChunkCount: 1}, 0)

@@ -100,10 +100,8 @@ recovery and blocks deletion of an overlapping recording. Chat checks also
 wait for recovery, and restored paths are marked for sanitization before they
 can be served. Workers skip jobs queued for a replaced row. At the plain
 `.json` and protobuf paths, the upload moves only a regular file and a
-directory respectively, preserving neighboring recordings. Conversion and
-interrupted-conversion cleanup enforce
-the same directory-only guard on the protobuf output path: if a regular file
-already sits there, conversion refuses rather than replacing it. If the upload's
+directory respectively, preserving neighboring recordings. Conversion also
+preserves a regular file at the protobuf output path. If the upload's
 own JSON reads to the end, the recording stays `json`, its stats and players are
 read from that JSON, and it is marked `completed` so the recording list launches
 it as it does with conversion switched off; only an unreadable copy is marked
@@ -377,6 +375,18 @@ flowchart TD
 Run `go run ./cmd/ocap-testkit run playback-delivery` for the local checks, including equivalent full JSON snapshots and compact protobuf snapshot sidecars. [Testkit](testkit.md#cases)
 
 ## Conversion Flow
+
+Startup requeues interrupted conversions before starting workers or opening the
+HTTP routes. Recovery checks the row and its status under the same reservation
+used by uploads. Recovery and retry leave existing playback files in place.
+When a failed row already has a protobuf directory, retry verifies its
+`.json.gz` source through the end of the recording before resetting the row.
+
+The worker builds the new manifest and chunks in private staging on the same
+filesystem. When replacing an existing directory, it records the swap in
+`upload_swaps` before moving the old directory aside. If publication fails or
+the process exits during the swap, rollback or startup recovery restores the
+previous directory. Neither step moves the source JSON.
 
 ```mermaid
 flowchart TD

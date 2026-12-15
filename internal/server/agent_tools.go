@@ -115,7 +115,7 @@ func (h *Handler) agentTools() []*agentTool {
 		},
 		{
 			Name: "download_recording", Title: "Download a recording", Access: roleViewer,
-			Description: "The download URL of a recording as gzip-compressed OCAP JSON, the format the classic tools read, and whether it can be served. Native v2 recordings are exported on request.",
+			Description: "The download URL of a recording as gzip-compressed OCAP JSON, the format the classic tools read, and whether it can be served. Native v2 recordings are exported on request. On private servers, the URL requires a viewer or admin login token or an API key with unrestricted REST access. A tool-scoped API key needs a separate credential for downloads.",
 			Params:      []agentParam{recordingIDParam},
 			Example:     map[string]any{"id": "42"},
 			Run:         h.toolDownloadRecording,
@@ -602,7 +602,9 @@ func (h *Handler) toolDownloadRecording(ctx context.Context, call *agentCall) (*
 		"files":     files,
 	}
 	if h.setting.Auth.Mode != "public" {
-		data["headers"] = map[string]string{"Authorization": "Bearer <viewer or admin key>"}
+		data["headers"] = map[string]string{"Authorization": "Bearer <viewer or admin login token or unrestricted API key>"}
+		data["requiresUnscopedRESTCredential"] = true
+		data["requiresSeparateCredential"] = call.p.scoped()
 	}
 	switch {
 	case files.JSONGzip:
@@ -620,6 +622,8 @@ func (h *Handler) toolDownloadRecording(ctx context.Context, call *agentCall) (*
 	summary := fmt.Sprintf("Download %q from %s.", op.MissionName, downloadURL)
 	if data["available"] == false {
 		summary = fmt.Sprintf("%q has no downloadable OCAP JSON copy.", op.MissionName)
+	} else if data["requiresSeparateCredential"] == true {
+		summary += " Use a separate viewer or admin login token or unrestricted API key to open the URL."
 	}
 	return &agentResult{Summary: summary, Data: data}, nil
 }

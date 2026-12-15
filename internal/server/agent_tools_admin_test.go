@@ -48,6 +48,11 @@ func (a *agentHarness) status(op Operation) string {
 	return current.ConversionStatus
 }
 
+func (a *agentHarness) writeRetrySource(filename string) {
+	a.t.Helper()
+	a.write(filename+".json.gz", string(gzipBytes(a.t, `{"worldName":"altis","missionName":"Synthetic retry","endFrame":2}`)))
+}
+
 // writeNativeRecording finalizes a native v2 recording under the harness's
 // data directory, whose manifest a legacy conversion must not replace.
 func (a *agentHarness) writeNativeRecording(filename string) {
@@ -126,16 +131,19 @@ func TestAgentConvertRecording(t *testing.T) {
 	assert.NotNil(t, finished.FinishedAt)
 
 	failed := a.store(Operation{MissionName: "Failed", Filename: "failed", Date: "2026-01-01", ConversionStatus: ConversionStatusFailed})
-	a.write("failed.json.gz", "synthetic upload")
+	a.writeRetrySource("failed")
 	a.write("failed/partial.pb", "partial")
 	a.worker.convertErr = errors.New("synthetic conversion failure")
+	a.worker.onConvert = func(id int64) {
+		assert.NoError(t, a.repo.UpdateConversionStatus(t.Context(), id, ConversionStatusFailed))
+	}
 	status, env = a.call("convert_recording", testAdminKey, map[string]any{"id": failed.ID})
 	require.Equal(t, http.StatusOK, status)
 	finished = a.finishedJob(startedJob(t, env).ID)
 	assert.Equal(t, jobFailed, finished.Status)
 	assert.Contains(t, finished.Error, "synthetic conversion failure")
 	assert.Equal(t, ConversionStatusFailed, a.status(failed), "a failed conversion is marked failed again")
-	assert.NoDirExists(t, filepath.Join(a.data, "failed"), "the retry removed the partial output")
+	assert.FileExists(t, filepath.Join(a.data, "failed", "partial.pb"), "the failed retry kept the previous output")
 
 	a.worker.convertErr = nil
 	a.worker.onConvert = func(id int64) { _ = a.repo.Delete(context.Background(), id) }
@@ -212,6 +220,9 @@ func TestAgentConvertPending(t *testing.T) {
 	nativeFailed := a.store(Operation{MissionName: "Native failed", Filename: "native_failed", Date: "2026-01-04", ConversionStatus: ConversionStatusFailed})
 	a.writeNativeRecording("native_failed")
 	a.worker.convertErr = errors.New("synthetic conversion failure")
+	a.worker.onConvert = func(id int64) {
+		assert.NoError(t, a.repo.UpdateConversionStatus(t.Context(), id, ConversionStatusFailed))
+	}
 	status, env = a.call("convert_pending", testAdminKey, map[string]any{"includeFailed": true})
 	require.Equal(t, http.StatusOK, status)
 	assert.Contains(t, env.Summary, "(1 failed ones reset, 1 refused)")
@@ -271,15 +282,19 @@ func TestAgentConvertPending(t *testing.T) {
 // limit keeps its status and its partial output.
 func TestAgentConvertPendingResetsOnlyWithinTheLimit(t *testing.T) {
 	a := newAgentHarness(t, "public")
+	native := a.store(Operation{MissionName: "Oldest native", Filename: "native", Date: "2025-12-31", ConversionStatus: ConversionStatusFailed})
+	a.writeNativeRecording(native.Filename)
 	older := a.store(Operation{MissionName: "Older", Filename: "older", Date: "2026-01-01", ConversionStatus: ConversionStatusPending})
 	newer := a.store(Operation{MissionName: "Newer", Filename: "newer", Date: "2026-01-02", ConversionStatus: ConversionStatusFailed})
-	a.write("newer.json.gz", "synthetic upload")
+	a.writeRetrySource(newer.Filename)
 	a.write("newer/partial.pb", "partial")
 
 	status, env := a.call("convert_pending", testAdminKey, map[string]any{"includeFailed": true, "limit": 1})
 	require.Equal(t, http.StatusOK, status, env.Error)
-	assert.Contains(t, env.Summary, "Converting 1 recordings (0 failed ones reset).")
-	a.finishedJob(startedJob(t, env).ID)
+	assert.Contains(t, env.Summary, "Converting 1 recordings (0 failed ones reset, 1 refused).")
+	result := roundTrip(t, a.finishedJob(startedJob(t, env).ID).Result).(map[string]any)
+	assert.EqualValues(t, native.ID, result["refused"].([]any)[0].(map[string]any)["id"])
+	assert.Equal(t, ConversionStatusFailed, a.status(native))
 	assert.Equal(t, []int64{older.ID}, a.worker.converted)
 	assert.Equal(t, ConversionStatusFailed, a.status(newer), "the row past the limit is not reset")
 	assert.FileExists(t, filepath.Join(a.data, "newer", "partial.pb"), "nor its output removed")
@@ -287,10 +302,10 @@ func TestAgentConvertPendingResetsOnlyWithinTheLimit(t *testing.T) {
 	// Within the limit it is reset and converted, oldest first.
 	status, env = a.call("convert_pending", testAdminKey, map[string]any{"includeFailed": true, "limit": 2})
 	require.Equal(t, http.StatusOK, status, env.Error)
-	assert.Contains(t, env.Summary, "Converting 2 recordings (1 failed ones reset).")
+	assert.Contains(t, env.Summary, "Converting 2 recordings (1 failed ones reset, 1 refused).")
 	a.finishedJob(startedJob(t, env).ID)
 	assert.Equal(t, []int64{older.ID, older.ID, newer.ID}, a.worker.converted)
-	assert.NoDirExists(t, filepath.Join(a.data, "newer"))
+	assert.FileExists(t, filepath.Join(a.data, "newer", "partial.pb"), "only publication replaces existing output")
 }
 
 // roundTrip returns v as a JSON client decodes it.
@@ -853,7 +868,7 @@ func TestAgentJobsKeepNewestFinished(t *testing.T) {
 func TestAgentJobAdmission(t *testing.T) {
 	a := newAgentHarness(t, "public")
 	failed := a.store(Operation{MissionName: "Failed", Filename: "failed", Date: "2026-01-01", ConversionStatus: ConversionStatusFailed})
-	a.write("failed.json.gz", "synthetic upload")
+	a.writeRetrySource("failed")
 	a.write("failed/partial.pb", "partial")
 	release, err := a.h.agentJobs.admit("convert")
 	require.NoError(t, err)

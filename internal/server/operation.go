@@ -39,7 +39,7 @@ func foldText(text string) string {
 
 // Conversion status constants for operations.
 const (
-	ConversionStatusStreaming   = "streaming"
+	ConversionStatusStreaming  = "streaming"
 	ConversionStatusPending    = "pending"
 	ConversionStatusConverting = "converting"
 	ConversionStatusCompleted  = "completed"
@@ -190,8 +190,9 @@ func decodeCursor(encoded string) (pageCursor, error) {
 var escapeLike = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace
 
 type RepoOperation struct {
-	db                *sql.DB
-	dataDir           string
+	db               *sql.DB
+	dbPath           string
+	dataDir          string
 	publicationLocks [64]sync.Mutex
 }
 
@@ -260,6 +261,7 @@ func NewRepoOperationWithDataDir(pathDB, dataDir string) (*RepoOperation, error)
 
 	r := &RepoOperation{
 		db:      db,
+		dbPath:  pathDB,
 		dataDir: dataDir,
 	}
 
@@ -839,9 +841,9 @@ func (r *RepoOperation) migrateDecodeFilenames(version int) error {
 	}
 
 	type rename struct {
-		id       int64
-		oldName  string
-		newName  string
+		id      int64
+		oldName string
+		newName string
 	}
 	var renames []rename
 	for rows.Next() {
@@ -1234,7 +1236,7 @@ func (*RepoOperation) scan(ctx context.Context, rows *sql.Rows) ([]Operation, er
 // GetByID retrieves a single operation by its ID
 func (r *RepoOperation) GetByID(ctx context.Context, id string) (*Operation, error) {
 	row := r.db.QueryRowContext(ctx,
-		`SELECT ` + operationColumns + `
+		`SELECT `+operationColumns+`
 		 FROM operations WHERE id = ?`, id)
 
 	var op Operation
@@ -1253,7 +1255,7 @@ func (r *RepoOperation) GetByID(ctx context.Context, id string) (*Operation, err
 // GetByFilename retrieves a single operation by its filename
 func (r *RepoOperation) GetByFilename(ctx context.Context, filename string) (*Operation, error) {
 	row := r.db.QueryRowContext(ctx,
-		`SELECT ` + operationColumns + `
+		`SELECT `+operationColumns+`
 		 FROM operations WHERE filename = ?`, filename)
 
 	var op Operation
@@ -1272,7 +1274,7 @@ func (r *RepoOperation) GetByFilename(ctx context.Context, filename string) (*Op
 // SelectPending returns operations with pending conversion status
 func (r *RepoOperation) SelectPending(ctx context.Context, limit int) ([]Operation, error) {
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT ` + operationColumns + `
+		`SELECT `+operationColumns+`
 		 FROM operations
 		 WHERE conversion_status = 'pending'
 		 ORDER BY id ASC
@@ -1288,7 +1290,7 @@ func (r *RepoOperation) SelectPending(ctx context.Context, limit int) ([]Operati
 // SelectAll returns all operations for conversion
 func (r *RepoOperation) SelectAll(ctx context.Context) ([]Operation, error) {
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT ` + operationColumns + `
+		`SELECT `+operationColumns+`
 		 FROM operations
 		 ORDER BY id ASC`)
 	if err != nil {
@@ -1302,7 +1304,7 @@ func (r *RepoOperation) SelectAll(ctx context.Context) ([]Operation, error) {
 // SelectByStatus returns operations with a specific conversion status
 func (r *RepoOperation) SelectByStatus(ctx context.Context, status string) ([]Operation, error) {
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT ` + operationColumns + `
+		`SELECT `+operationColumns+`
 		 FROM operations
 		 WHERE conversion_status = ?
 		 ORDER BY id ASC`, status)
@@ -1366,6 +1368,13 @@ func (r *RepoOperation) UpdateOperation(ctx context.Context, id int64, missionNa
 func (r *RepoOperation) UpdateConversionStatus(ctx context.Context, id int64, status string) error {
 	_, err := r.db.ExecContext(ctx,
 		`UPDATE operations SET conversion_status = ? WHERE id = ?`, status, id)
+	return err
+}
+
+// TransitionConversionStatus changes the state only if it still matches the
+// state the caller observed.
+func (r *RepoOperation) TransitionConversionStatus(ctx context.Context, id int64, fromStatus, toStatus string) error {
+	_, err := r.db.ExecContext(ctx, `UPDATE operations SET conversion_status = ? WHERE id = ? AND conversion_status = ?`, toStatus, id, fromStatus)
 	return err
 }
 
@@ -1517,7 +1526,7 @@ func (r *RepoOperation) SaveFinalizedStream(ctx context.Context, op *Operation, 
 // a player_count (they would otherwise keep the pre-VIRTUAL composition forever).
 func (r *RepoOperation) SelectStatsBackfill(ctx context.Context) ([]Operation, error) {
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT ` + operationColumns + `
+		`SELECT `+operationColumns+`
 		 FROM operations
 		 WHERE conversion_status = 'completed' AND stats_revision < ?
 		 ORDER BY id ASC`, CurrentStatsRevision)
@@ -1528,4 +1537,3 @@ func (r *RepoOperation) SelectStatsBackfill(ctx context.Context) ([]Operation, e
 
 	return r.scan(ctx, rows)
 }
-

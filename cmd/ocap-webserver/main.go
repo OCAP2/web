@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"log"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -46,6 +47,7 @@ type appDeps struct {
 	subFS           func(fsys fs.FS, dir string) (fs.FS, error)
 	detectTools     func() maptool.ToolSet
 	buildPipeline   func(maptool.ToolSet) func() *maptool.Pipeline
+	precompress     server.PrecompressFunc
 	notifySignal    func(c chan<- os.Signal, sig ...os.Signal)
 	runServer       func(s *fuego.Server) error
 }
@@ -62,6 +64,7 @@ func defaultAppDeps() appDeps {
 		buildPipeline: func(tools maptool.ToolSet) func() *maptool.Pipeline {
 			return func() *maptool.Pipeline { return maptool.BuildGradMehPipeline(tools) }
 		},
+		precompress:  precompresscli.Backfill,
 		notifySignal: signal.Notify,
 		runServer:    func(s *fuego.Server) error { return s.Run() },
 	}
@@ -158,6 +161,9 @@ func runApp(d appDeps) error {
 	// Create conversion worker if enabled (before handler so we can pass it)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// Cancel long-lived HTTP requests, including event subscriptions, before
+	// waiting for the server to drain.
+	s.Server.BaseContext = func(net.Listener) context.Context { return ctx }
 
 	if n, err := d.failInterrupted(ctx, operation); err != nil {
 		slog.Error("failed to mark interrupted streaming sessions", "error", err)
@@ -196,9 +202,12 @@ func runApp(d appDeps) error {
 			Interval:    interval,
 			BatchSize:   setting.Conversion.BatchSize,
 			ChunkSize:   setting.Conversion.ChunkSize,
-			RetryFailed: setting.Conversion.RetryFailed,
+			RetryFailed: setting.Conversion.Enabled && setting.Conversion.RetryFailed,
 		},
 	)
+	// Uploads and the agent API can both start conversions as soon as the
+	// server serves requests, including when automatic conversion is off.
+	worker.RecoverInterrupted(ctx)
 
 	// Streamed recordings reach player search through the indexer; uploads
 	// through conversion or the stats computer below.
@@ -208,7 +217,7 @@ func runApp(d appDeps) error {
 	// and precompress commands through the same worker and backfill.
 	handlerOpts = append(handlerOpts,
 		server.WithRecordingWorker(worker),
-		server.WithPrecompress(precompresscli.Backfill),
+		server.WithPrecompress(d.precompress),
 		server.WithBackgroundContext(ctx),
 	)
 
@@ -220,11 +229,6 @@ func runApp(d appDeps) error {
 		// Its startup sequence already runs the stats backfill.
 		go worker.Start(ctx)
 	} else {
-		// The agent API still converts on request. A conversion the last
-		// shutdown interrupted goes back to pending before the server
-		// serves, so it can be converted again.
-		worker.RecoverInterrupted(ctx)
-
 		// No conversion, so nothing else would ever fill in the stats: compute
 		// them on upload, and sweep the recordings already stored without them.
 		handlerOpts = append(handlerOpts, server.WithStatsComputer(worker))
@@ -259,15 +263,29 @@ func runApp(d appDeps) error {
 	handlerOpts = append(handlerOpts, server.WithChatRedactor(chatRedactor))
 	go chatRedactor.Backfill(ctx)
 
-	server.NewHandler(s, operation, marker, ammo, setting, handlerOpts...)
+	handler := server.NewHandler(s, operation, marker, ammo, setting, handlerOpts...)
 
-	// Handle graceful shutdown
+	quit := make(chan os.Signal, 1)
+	d.notifySignal(quit, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(quit)
+	shutdown := make(chan struct{})
 	go func() {
-		quit := make(chan os.Signal, 1)
-		d.notifySignal(quit, syscall.SIGINT, syscall.SIGTERM)
-		<-quit
+		defer close(shutdown)
+		select {
+		case <-quit:
+			handler.StopAgentJobs()
+			cancel()
+			s.Shutdown(context.Background())
+		case <-ctx.Done():
+		}
+	}()
+	defer func() {
+		// Run may return while Shutdown is still draining HTTP handlers. Both
+		// the handlers and admitted jobs must finish before SQLite closes.
+		handler.StopAgentJobs()
 		cancel()
-		s.Shutdown(context.Background())
+		<-shutdown
+		handler.WaitForAgentJobs()
 	}()
 
 	return d.runServer(s)

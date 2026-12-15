@@ -1,0 +1,75 @@
+package server
+
+import (
+	"context"
+	"io/fs"
+	"testing"
+	"testing/fstest"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// unavailableAnalysisFile simulates an artifact that becomes unreadable after
+// its metadata was read.
+type unavailableAnalysisFile struct{ fstest.MapFS }
+
+func (unavailableAnalysisFile) Open(string) (fs.File, error) { return nil, fs.ErrPermission }
+
+func TestRecordingGenerationRequiresReadableArtifacts(t *testing.T) {
+	ctx := t.Context()
+	base := fstest.MapFS{"mission.json": {Data: []byte("source")}}
+	invalid := []struct {
+		name string
+		data fs.FS
+	}{
+		{"chunks path is a file", fstest.MapFS{"mission/chunks": {}}},
+		{"artifact is a directory", fstest.MapFS{"mission.json": {Mode: fs.ModeDir}}},
+		{"artifact cannot be opened", unavailableAnalysisFile{base}},
+	}
+	for _, test := range invalid {
+		t.Run(test.name, func(t *testing.T) {
+			generation, ok := recordingGeneration(ctx, test.data, "mission", true)
+			assert.Empty(t, generation)
+			assert.False(t, ok)
+		})
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, ok := recordingGeneration(canceled, base, "mission", false)
+	assert.False(t, ok)
+}
+
+func TestRecordingGenerationIncludesCompressedChunks(t *testing.T) {
+	data := fstest.MapFS{"mission/chunks/0000.pb.zst": {Data: []byte("one")}, "mission/chunks/0001.pb.gz": {Data: []byte("two")}}
+	before, ok := recordingGeneration(t.Context(), data, "mission", true)
+	require.True(t, ok)
+	data["mission/chunks/0000.pb.zst"].Data = []byte("new")
+	second, ok := recordingGeneration(t.Context(), data, "mission", true)
+	require.True(t, ok)
+	assert.NotEqual(t, before, second)
+	data["mission/chunks/0001.pb.gz"].Data = []byte("new")
+	after, ok := recordingGeneration(t.Context(), data, "mission", true)
+	require.True(t, ok)
+	assert.NotEqual(t, second, after)
+}
+
+func TestCachedReadDoesNotSaveResultIfArtifactsChangeDuringRead(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	op := Operation{ID: 1, Filename: "mission"}
+	ctx := t.Context()
+	cache := newRecentCache[string](1)
+	a.write("mission.json", "before")
+	value, err := cachedRead(ctx, a.h, cache, op, false, func(context.Context, Operation) (string, error) {
+		a.write("mission.json", "during")
+		return "during", nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "during", value)
+	a.write("mission.json", "before")
+	value, err = cachedRead(ctx, a.h, cache, op, false, func(context.Context, Operation) (string, error) {
+		return "before", nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "before", value)
+}

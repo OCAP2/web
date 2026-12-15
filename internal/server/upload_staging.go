@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -28,11 +27,18 @@ const (
 	uploadStagedGzip = "recording.json.gz"
 )
 
-// makeUploadStage creates a directory of its own for one upload in the
-// staging area, named at random so no other request can find or share it.
 func makeUploadStage(dataDir string) (string, error) {
-	dir := filepath.Join(dataDir, uploadStagingDir, "upload-"+rand.Text())
-	return dir, os.MkdirAll(dir, 0o700)
+	return makeRecordingStage(dataDir, "upload-")
+}
+
+// makeRecordingStage creates a directory of its own in the staging area,
+// named at random so no other request can find or share it.
+func makeRecordingStage(dataDir, prefix string) (string, error) {
+	staging := filepath.Join(dataDir, uploadStagingDir)
+	if err := os.MkdirAll(staging, 0o700); err != nil {
+		return "", err
+	}
+	return os.MkdirTemp(staging, prefix)
 }
 
 // Match Windows aliases as well as exact names. On a case-sensitive filesystem
@@ -218,7 +224,11 @@ func (r *RepoOperation) recoverUploadSwaps(ctx context.Context) error {
 		return err
 	}
 	for _, swap := range pending {
-		if err := r.restoreUploadSwap(ctx, r.dataDir, swap.filename, swap.stage); err != nil {
+		restore := r.restoreUploadSwap
+		if strings.HasPrefix(swap.stage, conversionStagePrefix) {
+			restore = r.restoreConversionSwap
+		}
+		if err := restore(ctx, r.dataDir, swap.filename, swap.stage); err != nil {
 			return fmt.Errorf("%q: %w", swap.filename, err)
 		}
 		cleanUploadStage(filepath.Join(r.dataDir, uploadStagingDir, swap.stage))

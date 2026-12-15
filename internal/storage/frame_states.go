@@ -90,10 +90,10 @@ func ignoreFound(err error) error {
 // which recordings without seeded chunk boundaries need. No later chunk is
 // read: playback does not need one to draw frame either.
 //
-// Each v2 chunk read is checked as the player index checks it, against the
-// manifest's digest and chunk bounds: a chunk cut short still decodes, and
-// would carry forward a position its lost frames replaced. A state without
-// a position is left out, as a row without coordinates is.
+// Chunks are checked as the player index checks them. A v1 chunk cut short
+// can decode without the requested frame. A truncated v2 chunk would carry
+// forward a position its lost frames replaced. A state without coordinates
+// is left out.
 func ReadProtobufFrameStates(ctx context.Context, dataDir, filename string, manifest *Manifest, frame uint32) ([]FrameState, error) {
 	if manifest.ChunkCount == 0 {
 		return nil, fmt.Errorf("the recording has no position chunks")
@@ -124,6 +124,9 @@ func readV1FrameStates(read func(uint32) ([]byte, error), manifest *Manifest, fr
 	var chunk pbv1.Chunk
 	if err := proto.Unmarshal(data, &chunk); err != nil {
 		return nil, fmt.Errorf("decode chunk %d: %w", index, err)
+	}
+	if err := validateV1ChunkLayout(index, data, &chunk, manifest); err != nil {
+		return nil, err
 	}
 	vehicles := map[uint32]bool{}
 	for _, e := range manifest.Entities {

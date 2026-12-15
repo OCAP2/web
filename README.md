@@ -121,7 +121,7 @@ The configuration file is called `setting.json`. All settings can also be set vi
 |---------|---------|-------------|---------|
 | `listen` | `OCAP_LISTEN` | Server address | `127.0.0.1:5000` |
 | `prefixURL` | `OCAP_PREFIXURL` | URL prefix for all routes | `""` |
-| `secret` | `OCAP_SECRET` | Shared secret — authenticates record uploads and signs admin session JWTs | *required* |
+| `secret` | `OCAP_SECRET` | Authenticates recording producers for uploads and streaming | *required* |
 | `logger` | `OCAP_LOGGER` | Also write logs to `ocap.log` (they always go to STDOUT) | `false` |
 | `logLevel` | `OCAP_LOGLEVEL` | Minimum log level: `debug`, `info`, `warn`, `error`. Healthcheck requests are logged at `debug` | `info` |
 
@@ -129,7 +129,7 @@ The configuration file is called `setting.json`. All settings can also be set vi
 
 | Setting | Env Var | Description | Default |
 |---------|---------|-------------|---------|
-| `db` | `OCAP_DB` | Path to SQLite database | `data.db` |
+| `db` | `OCAP_DB` | Path to the private SQLite database. Keep it outside directories served over HTTP, including `data` and `maps` | `data.db` |
 | `data` | `OCAP_DATA` | Path to recording storage | `data` |
 | `maps` | `OCAP_MAPS` | Path to map tiles | `maps` |
 | `markers` | `OCAP_MARKERS` | Path to marker icons | `assets/markers` |
@@ -146,7 +146,7 @@ Admin access uses Steam OpenID — no passwords. Admins authenticate via their S
 | Setting | Env Var | Description | Default |
 |---------|---------|-------------|---------|
 | `auth.sessionTTL` | `OCAP_AUTH_SESSIONTTL` | How long admin sessions last | `24h` |
-| `auth.sessionSecret` | `OCAP_AUTH_SESSIONSECRET` | Signs login tokens; must differ from `secret`. Empty: the server generates a key and keeps it in its database | `""` |
+| `auth.sessionSecret` | `OCAP_AUTH_SESSIONSECRET` | Signs login tokens. Use a dedicated secret distinct from producer and viewer credentials. When empty, the server generates a key and stores it in SQLite | `""` |
 | `auth.adminSteamIds` | `OCAP_AUTH_ADMINSTEAMIDS` | Steam64 IDs authorized for admin access (comma-separated, no brackets, in env var) | `[]` |
 | `auth.steamApiKey` | `OCAP_AUTH_STEAMAPIKEY` | Steam Web API key for fetching display names and avatars ([get one here](https://steamcommunity.com/dev/apikey)) | `""` |
 
@@ -168,7 +168,7 @@ The Steam API key is optional. Without it, the admin badge shows the raw Steam64
 | `api.eventInterval` | `OCAP_API_EVENTINTERVAL` | How often the recording list is checked for events, at least `1s` | `10s` |
 | `api.auditRetention` | `OCAP_API_AUDITRETENTION` | How long the audit log keeps an entry; `0` keeps every entry | `2160h` |
 
-Send a key in the `X-API-Key` header or as `Authorization: Bearer <key>`. Keys also authorize the UI's REST routes with the same role. Each key must be at least 16 characters, contain no whitespace, and differ from `secret`, which stays the recording producers' credential.
+Send a key in the `X-API-Key` header or as `Authorization: Bearer <key>`. Configured keys and unrestricted managed keys also authorize the UI's REST routes with the same role. Each key must be at least 16 characters, contain no whitespace, and differ from `secret`, which stays the recording producers' credential.
 
 Admins can also create keys on the admin page under **API keys**, with an optional expiry and a list of the agent tools a key is limited to. Those keys take effect at once, without a restart, and can be revoked there. The **Audit log** page lists every state-changing call made by an admin session or a key.
 
@@ -238,7 +238,7 @@ Large recordings can be automatically converted to chunked binary format for bet
 | `conversion.chunkSize` | `OCAP_CONVERSION_CHUNKSIZE` | Frames per chunk (~5 min at 1 fps) | `300` |
 | `conversion.retryFailed` | `OCAP_CONVERSION_RETRYFAILED` | Retry previously failed conversions | `false` |
 
-A conversion that a restart interrupted is returned to pending at startup, also when automatic conversion is off, so it can be started again from the admin page or the agent API.
+Startup returns interrupted conversions to pending before accepting requests, even when automatic conversion is off. You can then restart them from the admin page or the agent API. A retry keeps existing protobuf files until the server has built a replacement. If a retry is refused because the source is missing or unreadable, restore the original `.json.gz` before retrying.
 
 ### Streaming
 

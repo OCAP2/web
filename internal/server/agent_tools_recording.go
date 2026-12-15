@@ -52,8 +52,8 @@ func (h *Handler) recordingDataTools() []*agentTool {
 			Description: "What happened to one player in a recording, in order: kills, deaths, hits given and taken, connects and disconnects, with times, opponents and weapons, plus totals and the units they played.",
 			Params: []agentParam{
 				recordingIDParam,
-				{Name: "uid", Type: paramString, Description: "The player's Steam UID; matched before name"},
-				{Name: "name", Type: paramString, Description: "The player's in-game name, any case"},
+				{Name: "uid", Type: paramString, Description: "The player's Steam UID, used when supplied"},
+				{Name: "name", Type: paramString, Description: "The player's in-game name, any case. Use uid when players share a name"},
 				{Name: "limit", Type: paramInteger, Minimum: intPtr(1), Maximum: intPtr(maxTimelineItems), Default: defaultTimelineItems, Description: "Timeline entries to return"},
 			},
 			Example: map[string]any{"id": "42", "name": "Viper"},
@@ -171,7 +171,17 @@ func (h *Handler) toolPlayerTimeline(ctx context.Context, call *agentCall) (*age
 	if err != nil {
 		return nil, readFailure(op, err)
 	}
-	units := playerUnits(m, uid, name)
+	identities := ResolveRecordingPlayerIdentities(m)
+	key, err := timelinePlayerKey(m, identities, uid, name)
+	if err != nil {
+		return nil, err
+	}
+	var units []storage.EntityDef
+	for _, e := range m.Entities {
+		if e.Type == "unit" && e.IsPlayer && NameKey(e.Name) != "" && identities.Key(e.Name, e.PlayerUID) == key {
+			units = append(units, e)
+		}
+	}
 	if len(units) == 0 {
 		return nil, agentErrorf(http.StatusNotFound, "not_found", "analyze_recording with sections=[\"roster\"] lists the players",
 			"no player unit matches in %q", op.MissionName)
@@ -254,7 +264,7 @@ func (h *Handler) toolPlayerTimeline(ctx context.Context, call *agentCall) (*age
 				timeline = append(timeline, entry(e, "hit_given", e.TargetID))
 			}
 		case "connected", "disconnected":
-			if (uid != "" && e.PlayerUID == uid) || strings.EqualFold(e.Message, playerName) {
+			if identities.Key(e.Message, e.PlayerUID) == key {
 				timeline = append(timeline, entry(e, e.Type, noOther))
 			}
 		}
@@ -274,7 +284,7 @@ func (h *Handler) toolPlayerTimeline(ctx context.Context, call *agentCall) (*age
 		Summary: fmt.Sprintf("%s in %q: %d kills, %d deaths, %d hits given, %d taken.", playerName, op.MissionName,
 			totals["kills"], totals["deaths"], totals["hitsGiven"], totals["hitsTaken"]),
 		Data: map[string]any{
-			"recording": h.recordingView(call.r, *op), "player": map[string]any{"name": playerName, "uid": units[0].PlayerUID},
+			"recording": h.recordingView(call.r, *op), "player": map[string]any{"name": playerName, "uid": identities.UID(playerName, units[0].PlayerUID)},
 			"totals": totals, "attribution": attribution, "units": unitViews, "firstSeen": formatClock(seconds(first)), "lastSeen": formatClock(seconds(last)),
 			"timeline": nonNil(timeline), "truncated": truncated,
 		},
@@ -283,24 +293,23 @@ func (h *Handler) toolPlayerTimeline(ctx context.Context, call *agentCall) (*age
 	}, nil
 }
 
-// playerUnits are the player units matching uid, or failing that name.
-func playerUnits(m *storage.Manifest, uid, name string) []storage.EntityDef {
-	var units []storage.EntityDef
+func timelinePlayerKey(m *storage.Manifest, identities RecordingPlayerIdentities, uid, name string) (string, error) {
 	if uid != "" {
-		for _, e := range m.Entities {
-			if e.Type == "unit" && e.PlayerUID == uid {
-				units = append(units, e)
-			}
-		}
+		return PlayerKey(uid, ""), nil
 	}
-	if len(units) == 0 && name != "" {
-		for _, e := range m.Entities {
-			if e.Type == "unit" && e.IsPlayer && strings.EqualFold(strings.TrimSpace(e.Name), name) {
-				units = append(units, e)
-			}
+	var key string
+	name = NameKey(name)
+	for _, e := range m.Entities {
+		if e.Type != "unit" || !e.IsPlayer || NameKey(e.Name) != name {
+			continue
 		}
+		match := identities.Key(e.Name, e.PlayerUID)
+		if key != "" && key != match {
+			return "", agentErrorf(http.StatusBadRequest, "ambiguous_player", "pass the player's uid", "multiple players use that name")
+		}
+		key = match
 	}
-	return units
+	return key, nil
 }
 
 func firstFrame(timeline []timelineEntry, fallback uint32) uint32 {
@@ -478,7 +487,12 @@ func (h *Handler) toolPositionsAt(ctx context.Context, call *agentCall) (*agentR
 	if err != nil {
 		return nil, err
 	}
-	m, err := h.recordingManifest(ctx, *op)
+	release, err := takeAnalysisSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	m, err := cachedReadInSlot(ctx, h, h.manifests, *op, false, h.recordingWorker.RecordingManifest)
 	if err != nil {
 		return nil, readFailure(op, err)
 	}
@@ -487,12 +501,7 @@ func (h *Handler) toolPositionsAt(ctx context.Context, call *agentCall) (*agentR
 		frame = uint32(math.Round(float64(call.integer("time")) * 1000 / float64(m.CaptureDelayMs)))
 	}
 	frame = min(frame, m.EndFrame)
-	release, err := takeAnalysisSlot(ctx)
-	if err != nil {
-		return nil, err
-	}
 	states, err := h.recordingWorker.FrameStates(ctx, *op, frame)
-	release()
 	if err != nil {
 		return nil, readFailure(op, err)
 	}

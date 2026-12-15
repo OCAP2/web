@@ -73,9 +73,11 @@ A credential is one of the following:
 - A managed API key made on the admin page or with `create_api_key`, sent the same way.
 - An admin session token from the web login, as `Authorization: Bearer <token>`.
 
-API keys also authorize the REST routes of the web UI with the same roles, so a script can use `/api/v1/operations` or the admin routes with a key instead of a session.
+Configured API keys and unrestricted managed keys also authorize the REST routes of the web UI with the same roles. A managed key limited to tools cannot authorize a private REST request, including a download under `/data/`.
 
 Outside `public` mode, recording files are served with `Cache-Control: private, no-store`, so a shared cache cannot answer for the server's authorization.
+
+On a private server, `download_recording` reports `requiresUnscopedRESTCredential: true`. If the caller has a tool-scoped key, `requiresSeparateCredential: true` means the file may be available but the caller must use a separate login token or unrestricted key to fetch it.
 
 | Setting | Env Var | Description | Default |
 |---------|---------|-------------|---------|
@@ -92,7 +94,7 @@ Admins create managed keys on the admin page under **API keys**, or with the `cr
 - A unique name, which the audit log and the rate limiter identify it by, as `key:<name>`.
 - A role, viewer or admin.
 - An optional expiry. An expired key is refused like an unknown one.
-- An optional list of agent tools. A key limited to tools can call only those tools, and no REST route. It reads the events stream only when `recent_events` is in its list. A viewer key cannot be limited to admin tools.
+- An optional list of agent tools. A key limited to tools can call only those tools. It reads the events stream only when `recent_events` is in its list. A viewer key cannot be limited to admin tools. Blank tool names are rejected. Omitting `tools` or sending `[]` grants the full role, including REST access. On the admin page, select at least one tool or explicitly grant unrestricted access for the role.
 
 A key cannot give the keys it creates more than it has: an admin key limited to tools cannot create keys, even with `create_api_key` in its list, and a key made by an expiring key expires no later than its issuer.
 
@@ -113,7 +115,7 @@ Viewer tools:
 | `lookup_recordings` | Resolve filenames to recordings and report their publication state |
 | `analyze_recording` | How a mission went: roster, kills and friendly fire, player deaths, connections and mass disconnects, server FPS, Zeus activity and data integrity |
 | `recording_statistics` | Per-player, weapon and asset results of one recording from the player index |
-| `download_recording` | The gzip JSON download URL. Native recordings are exported on request |
+| `download_recording` | The gzip JSON download URL. Native recordings are exported on request. Outside public mode, fetching the URL requires a viewer or admin session or a key with REST access |
 | `search_players` | Find players by name or Steam UID |
 | `player_profile` | A player's record across all recordings |
 | `player_leaderboard` | Rank players, optionally within mission tags |
@@ -143,7 +145,7 @@ Admin tools:
 | `check_archive` | | Listed recordings without files, recordings with only partial files (chunks without a manifest, which cleanup never deletes), files no recording lists, failed conversions, and stale stats or player indexes |
 | `cleanup_archive` | | Fix what `check_archive` finds, by action. `dryRun` defaults to `true` |
 | `list_live_sessions` | | Recordings being streamed now, and recordings marked streaming that no session feeds |
-| `finalize_live_session` | | Save a stuck live recording as partial now |
+| `finalize_live_session` | | Save a stuck live recording as partial now. Pass exactly one of `missionId` and recording `id`. Supplying both returns HTTP 400 and leaves both sessions untouched |
 | `import_map` | | Import a grad_meh export from a path on the server |
 | `restyle_maps` | | Rebuild the style of every installed map |
 | `cancel_map_job` | | Cancel a running or queued map tool job |
@@ -153,15 +155,19 @@ Admin tools:
 | `revoke_api_key` | | Revoke a managed key |
 | `audit_log` | | Who called which state-changing tool or admin route, and how it ended |
 
-`convert_recording`, `convert_pending`, `reindex_recording`, `precompress` and `cleanup_archive` with `dryRun: false` start a background job and return its id. `list_jobs` reports its progress and result. Only one job of each kind runs at a time. Jobs are stored in the database, so their results survive a restart. A job that was running when the server stopped is marked `interrupted`. The server keeps the newest 500 jobs.
+`convert_recording`, `convert_pending`, `reindex_recording`, `precompress` and `cleanup_archive` with `dryRun: false` start a background job and return its id. `list_jobs` reports its progress and result. Only one job of each kind runs at a time. During graceful shutdown the server stops accepting jobs, cancels running work and waits for job outcomes to reach SQLite before closing the database. On restart, jobs still marked as running are marked `interrupted`. The server keeps the newest 500 jobs.
 
-`positions_at` leaves out a unit or vehicle that has no recorded position at that moment.
+`positions_at` leaves out a unit or vehicle that has no recorded position at that moment. For converted v1 recordings, a chunk missing a declared frame is unreadable. Historical chunks that use an exclusive end bound remain supported.
+
+`player_timeline` uses the same identity rules as Statistics. A legacy unit without a UID can join a player's timeline when its name identifies a single UID. An explicit UID on a connection event takes precedence over a matching display name. If a name matches multiple players, the tool returns `ambiguous_player`. Repeat the request with `uid`.
+
+Analysis caches check file contents so a repair can refresh results even when the file size and modification time stay the same.
 
 `analyze_recording`, `player_timeline`, `recording_events`, `positions_at` and `mission_history` read the same copy of a recording the player index is built from. They run at most two whole-recording reads at once and cache recent results until the recording changes. A cached result is not served while a failed upload of the recording waits to be rolled back, and is read again once the files it chose between change, including a native recording's chunks, so restoring one chunk refreshes the figures built from them. For a protobuf recording, `positions_at` reads only the chunk that holds the requested moment, and for a native one the chunks before it. A native chunk whose digest does not match the manifest is refused rather than read in part. `analyze_recording` and `player_timeline` credit kills and judge friendly fire as the statistics do: by who controlled the unit and the sides at the event. Like the statistics, a destroyed vehicle is a vehicle kill, not a kill, and a kill of the killer's own side is a team kill, civilians included. The combat section's `killsByPlayers`, `teamKillsByPlayers` and `vehicleKillsByPlayers` add up the players' statistics; `kills`, `vehicleKills` and `sameSideKills` count every unit, AI included. The timeline lists a destroyed vehicle as `vehicle_kill` and counts it in `vehicleKills`. When those samples cannot be read, `attribution` is `estimate` and the figures come from the units' spawn definitions. Server FPS comes from the recording's `serverFps` events, or when it has none, from a native recording's telemetry, as replay shows it.
 
 `cleanup_archive` takes `actions` from `deleteMissingRows`, `removeOrphanFiles`, `retryFailed` and `reindexStale`. `deleteMissingRows` skips recordings that are being streamed, and `removeOrphanFiles` skips hidden files and the upload staging directory. Both check each recording or file again, while it is reserved against uploads, before removing it, and leave one that is waiting for upload recovery. `retryFailed` leaves a native recording, and a recording that has no JSON copy to convert from, as they are: their chunks may be all that is left of them. With `reindexStale`, the reindex job is recorded before any other action changes anything, so a cleanup refused with `job_running` changes nothing.
 
-`convert_recording` and `convert_pending` change no recording when their job is refused with `job_running`. A job result counts a recording that was converted by something else in the meantime as skipped. `convert_pending` applies `limit` to pending and failed recordings together, oldest first, before it resets any failed one, and lists the failed recordings it cannot retry as `refused`. The REST retry and both tools refuse with `409` to convert a native recording, or a failed one with chunks but no JSON copy, and keep its files.
+`convert_recording` and `convert_pending` change no recording when their job is refused with `job_running`. A job result counts a recording that was converted by something else in the meantime as skipped. With `includeFailed`, `convert_pending` considers pending and failed recordings together, oldest first. A failed recording that cannot be retried appears in `refused` and leaves its slot available for the next eligible recording. The `limit` bounds the total recordings queued, including failed recordings reset for retry. The REST retry and `convert_recording` return `409` for failed native recordings and failed recordings with a protobuf directory but no readable `.json.gz` source.
 
 `reindex_recording` answers `incomplete: true` and an error when a native recording's control or position data cannot be read: the player index is then kept as it was and marked incomplete. A cleanup job counts such a recording under `incomplete`, not as reindexed.
 
@@ -204,7 +210,7 @@ Events come from comparing snapshots of the recording list, so a change undone b
 
 `recent_events` returns the same events to a client that polls. Pass the answer's `lastId` as the next `sinceId`. `gap: true` means events were missed.
 
-Each entry of `api.webhooks` receives events as JSON POSTs:
+Each entry of `api.webhooks` receives events as JSON POSTs. Queue and delivery warnings identify the endpoint by `webhookIndex`, its zero-based position in this list. The logs omit the destination URL and raw transport errors because they can contain credentials.
 
 ```json
 {

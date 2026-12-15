@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"strconv"
 
-	"github.com/OCAP2/web/internal/storage"
 	"github.com/go-fuego/fuego"
 )
 
@@ -158,7 +157,7 @@ type RetryResponse struct {
 	Status string `json:"status"`
 }
 
-// RetryConversion resets a failed operation to pending and removes partial output.
+// RetryConversion resets a failed operation to pending.
 func (h *Handler) RetryConversion(c ContextNoBody) (RetryResponse, error) {
 	id, err := strconv.ParseInt(c.PathParam("id"), 10, 64)
 	if err != nil {
@@ -178,9 +177,8 @@ func (h *Handler) RetryConversion(c ContextNoBody) (RetryResponse, error) {
 	return RetryResponse{Status: ConversionStatusPending}, nil
 }
 
-// resetFailedConversion resets a failed operation to pending, removing its
-// partial output, and returns its filename. The agent API's convert tools
-// share it with RetryConversion.
+// resetFailedConversion resets a failed operation to pending and returns its
+// filename. The agent API's convert tools share it with RetryConversion.
 func (h *Handler) resetFailedConversion(ctx context.Context, id int64) (string, error) {
 	idText := strconv.FormatInt(id, 10)
 	op, err := h.repoOperation.GetByID(ctx, idText)
@@ -188,10 +186,8 @@ func (h *Handler) resetFailedConversion(ctx context.Context, id int64) (string, 
 		return "", fuego.NotFoundError{Err: err, Detail: "recording not found"}
 	}
 
-	// Hold the same publication and recording locks as DELETE across ownership,
-	// upload-swap journal, native-manifest check, directory removal, and status
-	// reset so a concurrent or rolled-back upload cannot hide a native manifest
-	// or have its restored directory deleted.
+	// Hold the same locks as DELETE across ownership, journal, source checks,
+	// and status reset, so the retry is queued for the row we examined.
 	var filename string
 	retryErr := func() error {
 		defer h.repoOperation.holdPublication(op.Filename)()
@@ -212,30 +208,17 @@ func (h *Handler) resetFailedConversion(ctx context.Context, id int64) (string, 
 			}
 			return err
 		}
+		if current.Filename != op.Filename {
+			return fuego.ConflictError{Detail: "recording changed while retry was being prepared"}
+		}
 		if current.ConversionStatus != ConversionStatusFailed {
 			return fuego.ConflictError{Detail: "operation is not in failed state"}
 		}
-		if m, err := storage.NewProtobufEngine(h.setting.Data).GetManifest(ctx, current.Filename); err == nil && m.Version >= 2 {
-			return fuego.ConflictError{Detail: "native v2 recording cannot be replaced by legacy conversion"}
-		}
-		// A native row without a readable manifest is a stream that ended
-		// before finalization: its chunks are the recording, not partial
-		// conversion output.
-		if current.StorageFormat == "protobuf" && current.SchemaVersion >= uint32(storage.SchemaVersionV2) {
-			return fuego.ConflictError{Detail: "native v2 recording cannot be replaced by legacy conversion; its files are kept"}
-		}
-		// Legacy conversion reads the .json.gz. Without it the directory is
-		// all that is left of the recording.
-		pbDir := filepath.Join(h.setting.Data, current.Filename)
-		if !isRegularFile(filepath.Join(h.setting.Data, current.Filename+".json.gz")) && recordingDirPresent(pbDir) {
-			return fuego.ConflictError{Detail: "recording has no JSON copy to convert from; its files are kept"}
+		if err := CheckLegacyConversionRetry(h.setting.Data, *current); err != nil {
+			return fuego.ConflictError{Detail: err.Error()}
 		}
 
-		// Remove partial protobuf output
-		_ = removeRecordingDir(pbDir)
-
-		// Reset to pending so the conversion worker picks it up
-		if err := h.repoOperation.UpdateConversionStatus(ctx, id, ConversionStatusPending); err != nil {
+		if err := h.repoOperation.TransitionConversionStatus(ctx, id, ConversionStatusFailed, ConversionStatusPending); err != nil {
 			return err
 		}
 		filename = current.Filename

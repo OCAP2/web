@@ -352,11 +352,8 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 		if err := proto.Unmarshal(data, &chunk); err != nil {
 			return PlayerTelemetry{}, fmt.Errorf("decode movement chunk %d: %w", index, err)
 		}
-		if err := validateMovementChunk(index, data, chunk.Index, chunk.StartFrame, chunk.FrameCount, manifest); err != nil {
+		if err := validateV1ChunkLayout(index, data, &chunk, manifest); err != nil {
 			return PlayerTelemetry{}, err
-		}
-		if !denseV1Frames(&chunk) {
-			return PlayerTelemetry{}, fmt.Errorf("movement chunk %d: %w", index, ErrIncompletePlayerPositionData)
 		}
 		for _, frame := range chunk.Frames {
 			for _, state := range frame.Entities {
@@ -471,6 +468,16 @@ func checkChunkDigest(index uint32, data []byte, manifest *Manifest) error {
 	digest := sha256.Sum256(data)
 	if !bytes.Equal(digest[:], manifest.ChunkSHA256[index]) {
 		return fmt.Errorf("movement chunk %d: digest mismatch: %w", index, ErrIncompletePlayerPositionData)
+	}
+	return nil
+}
+
+func validateV1ChunkLayout(index uint32, data []byte, chunk *pbv1.Chunk, manifest *Manifest) error {
+	if err := validateMovementChunk(index, data, chunk.Index, chunk.StartFrame, chunk.FrameCount, manifest); err != nil {
+		return err
+	}
+	if !denseV1Frames(chunk) {
+		return fmt.Errorf("movement chunk %d: %w", index, ErrIncompletePlayerPositionData)
 	}
 	return nil
 }

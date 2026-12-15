@@ -465,7 +465,9 @@ func TestAgentDownloadRecording(t *testing.T) {
 	assert.Equal(t, true, stored["available"])
 	assert.EqualValues(t, len("synthetic gzip bytes"), stored["sizeBytes"])
 	assert.Equal(t, "http://example.com/ocap/data/alpha.json.gz", stored["url"])
-	assert.Equal(t, map[string]any{"Authorization": "Bearer <viewer or admin key>"}, stored["headers"])
+	assert.Equal(t, map[string]any{"Authorization": "Bearer <viewer or admin login token or unrestricted API key>"}, stored["headers"])
+	assert.Equal(t, true, stored["requiresUnscopedRESTCredential"])
+	assert.Equal(t, false, stored["requiresSeparateCredential"])
 	assert.Equal(t, "Download \"Operation Alpha\" from http://example.com/ocap/data/alpha.json.gz.", env.Summary)
 
 	status, env = a.get("download_recording", "?id="+idOf(f.native), testViewerKey)
