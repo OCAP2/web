@@ -558,12 +558,11 @@ Notes:
 - It reads each `.pb` and writes sidecars beside it. **The artifacts themselves are never rewritten.**
 - `.json.gz` recordings are skipped. Their compression is inside the file already and the server
   serves them with `Content-Encoding: gzip`, so there is nothing to add.
-- It is idempotent — a second run reports everything as current. A sidecar older than its artifact
-  is treated as stale and rebuilt.
-- Safe to run against a live server, and no restart is needed afterwards: the server looks for
-  sidecars per request. A manifest's sidecar is served only while it decodes to the manifest, so
-  one written from bytes the server has since changed, such as a manifest it masked a `#login`
-  password in during the run, is not served; `--force` writes it again.
+- A second run skips current sidecars. It rebuilds any sidecar older than its artifact
+  or whose decoded bytes differ from the source, even if a repair preserved the source timestamp.
+- You can run it on a live server without restarting. Before serving a compressed manifest
+  or chunk, the server compares its decoded bytes with the current file. If a repair or
+  password redaction changed the file, the server skips stale sidecars until the next backfill.
 - It compresses every artifact at a high level, so it is CPU- and I/O-heavy on a large library.
   Use `--dry-run` first to see the scale, and prefer off-peak.
 

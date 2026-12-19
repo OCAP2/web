@@ -146,6 +146,38 @@ describe("PlayersPage", () => {
     expect(within(card).queryByText("Longest kill")).toBeNull();
   });
 
+  it("keeps the leaderboard usable when both summaries fail", async () => {
+    mockServer({ route: (url) => url.pathname.endsWith("/summary") ? Promise.resolve(json({}, 503)) : undefined });
+    renderPage();
+    expect(await screen.findByTestId("leaderboard-player-Nosey")).toBeDefined();
+    expect(screen.queryByTestId("player-tag-COOP")).toBeNull();
+    expect(requests("/api/v1/players/summary")).toHaveLength(1);
+    expect(requests("/api/v1/operations/summary")).toHaveLength(1);
+  });
+
+  it("reloads the last remaining page when the leaderboard shrinks", async () => {
+    const offsets: number[] = [];
+    mockServer({
+      route(url) {
+        if (url.pathname !== "/api/v1/players/leaderboard") return;
+        const offset = Number(url.searchParams.get("offset"));
+        offsets.push(offset);
+        return Promise.resolve(json({
+          players: offset ? [] : leaderboardPlayers.slice(0, 1),
+          total: offsets.includes(50) ? 1 : 51,
+          recordings: 1,
+          indexedRecordings: 1,
+        }));
+      },
+    });
+    renderPage();
+    await screen.findByTestId("leaderboard-player-Nosey");
+    await vi.waitFor(() => expect(screen.getByTestId("player-leaderboard").getAttribute("aria-busy")).toBe("false"));
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+    await vi.waitFor(() => expect(offsets.slice(-3)).toEqual([0, 50, 0]));
+    expect(await screen.findByTestId("leaderboard-player-Nosey")).toBeDefined();
+  });
+
   it("lists the most active players before a search", async () => {
     renderPage();
     expect(screen.getByText("Most active players")).toBeDefined();

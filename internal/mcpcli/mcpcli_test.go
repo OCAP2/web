@@ -353,6 +353,8 @@ func TestRunServesStdio(t *testing.T) {
 	assert.Equal(t, 0, <-done)
 	assert.Contains(t, stdout.String(), "This request acts as viewer.")
 	assert.Contains(t, stderr.String(), "serving the OCAP2 Web agent API over MCP")
+	assert.NotContains(t, stdout.String(), viewerKey)
+	assert.NotContains(t, stderr.String(), viewerKey)
 	for _, line := range strings.Split(strings.TrimSpace(stdout.String()), "\n") {
 		assert.True(t, json.Valid([]byte(line)), "stdout holds only MCP messages: %s", line)
 	}
@@ -376,6 +378,41 @@ func TestRunFlags(t *testing.T) {
 	stderr.Reset()
 	assert.Equal(t, 1, run(t.Context(), []string{"--url", ts.URL, "--key", "k", "--timeout", "1s"}, strings.NewReader(""), io.Discard, &stderr, noEnv))
 	assert.Contains(t, stderr.String(), "ocap-webserver mcp: reach")
+}
+
+func TestRunRejectsCredentialBearingBaseURL(t *testing.T) {
+	const username = "synthetic-proxy-user"
+	const secret = "synthetic-proxy-password"
+	for _, base := range []string{
+		"https://" + username + ":" + secret + "@ocap.example.test/ocap",
+		"https://" + username + "@ocap.example.test/ocap",
+		"https://ocap.example.test/ocap?token=" + secret,
+		"https://ocap.example.test/ocap#" + secret,
+		"https://" + username + ":" + secret + "@[invalid",
+	} {
+		env := func(key string) string {
+			if key == "OCAP_URL" {
+				return base
+			}
+			return secret
+		}
+		var stdout, stderr bytes.Buffer
+		assert.Equal(t, 0, run(t.Context(), []string{"--help"}, strings.NewReader(""), &stdout, &stderr, env))
+		assert.Contains(t, stderr.String(), "$OCAP_URL")
+		assert.NotContains(t, stderr.String(), base)
+		assert.NotContains(t, stderr.String(), secret)
+		assert.NotContains(t, stderr.String(), username)
+
+		for _, args := range [][]string{nil, {"--url", base}} {
+			stderr.Reset()
+			assert.Equal(t, 2, run(t.Context(), args, strings.NewReader(""), &stdout, &stderr, env))
+			assert.Contains(t, stderr.String(), "--url must")
+			assert.NotContains(t, stderr.String(), base)
+			assert.NotContains(t, stderr.String(), secret)
+			assert.NotContains(t, stderr.String(), username)
+			assert.Empty(t, stdout.String(), "invalid configuration cannot initialize an MCP session")
+		}
+	}
 }
 
 func TestRunReportsTransportFailures(t *testing.T) {

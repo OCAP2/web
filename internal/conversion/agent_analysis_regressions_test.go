@@ -2,17 +2,101 @@ package conversion
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/OCAP2/web/internal/server"
+	"github.com/OCAP2/web/internal/storage"
 	pbv1 "github.com/OCAP2/web/pkg/schemas/protobuf/v1"
+	pbv2 "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestAgentFPSMatchesReplayAcrossFormats(t *testing.T) {
+	a := newAgentServer(t)
+	const mission = "Synthetic FPS replay"
+	// Match serverFpsStats.test.ts, including both recorder conventions for
+	// the initial frame. Keep the first sample, 26, and the later sample 80.
+	expected := server.AnalysisFPS{Samples: 2, Average: 53, Median: 53, Low5Percent: 26, Min: 26, Max: 80}
+	check := func(filename, format string, schema uint32, source string) {
+		t.Helper()
+		op := a.store(server.Operation{Filename: filename, WorldName: "altis", MissionName: mission, Date: "2026-01-01",
+			StorageFormat: format, SchemaVersion: schema, ConversionStatus: server.ConversionStatusCompleted})
+		status, answer := a.call("analyze_recording", map[string]any{"id": op.ID, "sections": []string{"summary", "fps"}})
+		require.Equal(t, http.StatusOK, status, answer.Error)
+		var got struct {
+			ServerFPS server.AnalysisFPS
+			Summary   struct{ Source string }
+		}
+		require.NoError(t, json.Unmarshal(answer.Data, &got))
+		assert.Equal(t, source, got.Summary.Source)
+		assert.Equal(t, expected, got.ServerFPS)
+	}
+	for _, early := range []int{-1, 0} {
+		recording := fmt.Sprintf(`{"worldName":"altis","missionName":%q,"endFrame":10,"captureDelay":1,"entities":[],
+			"events":[[%d,"serverFps",{"fps":26}],[0,"serverFps",{"fps":27}],[10,"serverFps",{"fps":80}]]}`, mission, early)
+		filename := fmt.Sprintf("legacy-%d", early)
+		path := filepath.Join(a.data, filename+".json")
+		require.NoError(t, os.WriteFile(path, []byte(recording), 0o644))
+		check(filename, "json", 1, "json")
+
+		converted := fmt.Sprintf("converted-%d", early)
+		require.NoError(t, storage.NewConverter(300).Convert(t.Context(), path, filepath.Join(a.data, converted)))
+		check(converted, "protobuf", 1, "protobuf")
+	}
+	for _, telemetry := range []bool{false, true} {
+		filename := "native-general"
+		if telemetry {
+			filename = "native-telemetry"
+		}
+		dir := filepath.Join(a.data, filename)
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "chunks"), 0o755))
+		write := func(name string, message proto.Message) {
+			t.Helper()
+			data, err := proto.Marshal(message)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name), data, 0o644))
+		}
+		manifest := &pbv2.Manifest{Version: 2, FrameCount: 11, ChunkSize: 300, ChunkCount: 1, CaptureDelayMs: 1000,
+			World: &pbv2.WorldMeta{WorldName: "altis"}, Mission: &pbv2.MissionMeta{MissionName: mission}}
+		for i, fps := range []int{26, 27, 80} {
+			frame := []uint32{0, 0, 10}[i]
+			event := &pbv2.Event{FrameNum: frame}
+			if telemetry {
+				event.Event = &pbv2.Event_Telemetry{Telemetry: &pbv2.TelemetryEvent{FpsAverage: float32(fps)}}
+			} else {
+				event.Event = &pbv2.Event_General{General: &pbv2.GeneralEvent{Name: "serverFps", Message: fmt.Sprintf(`{"fps":%d}`, fps)}}
+			}
+			manifest.Events = append(manifest.Events, event)
+		}
+		write("manifest.pb", manifest)
+		chunk := &pbv2.Chunk{FrameCount: 11}
+		for i := uint32(0); i < chunk.FrameCount; i++ {
+			chunk.Frames = append(chunk.Frames, &pbv2.Frame{FrameNum: i})
+		}
+		write("chunks/0000.pb", chunk)
+		check(filename, "protobuf", 2, "native")
+	}
+
+	status, answer := a.call("mission_history", map[string]any{"missionName": mission})
+	require.Equal(t, http.StatusOK, status, answer.Error)
+	var history struct {
+		Runs    []struct{ ServerFPS *float64 }
+		Summary struct{ AverageServerFPS float64 }
+	}
+	require.NoError(t, json.Unmarshal(answer.Data, &history))
+	require.Len(t, history.Runs, 6)
+	for _, run := range history.Runs {
+		require.NotNil(t, run.ServerFPS)
+		assert.Equal(t, expected.Average, *run.ServerFPS)
+	}
+	assert.Equal(t, expected.Average, history.Summary.AverageServerFPS)
+}
 
 // checkSameMetadataRepair stores damaged and repaired bytes without touching
 // the operation row or changing the artifact's size and modification time.

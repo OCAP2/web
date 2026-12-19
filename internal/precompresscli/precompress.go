@@ -177,9 +177,9 @@ func isDirectRecordingArtifact(rel string) bool {
 }
 
 // needsSidecars reports whether path is missing an up-to-date sidecar for any
-// coding. A sidecar older than the artifact is treated as missing; a sidecar
-// sharing the artifact's exact timestamp is verified against the artifact's
-// bytes so an equal-mtime repair never leaves a stale compressed copy.
+// coding. A sidecar older than the artifact is treated as missing; every
+// candidate is verified against the artifact's bytes, since a repair can
+// restore the original mtime and leave stale sidecars newer than it.
 func needsSidecars(path string, info os.FileInfo) bool {
 	for _, coding := range storage.PrecompressEncodings {
 		sidecarPath := path + storage.PrecompressSuffix[coding]
@@ -187,7 +187,7 @@ func needsSidecars(path string, info os.FileInfo) bool {
 		if err != nil || sidecar.ModTime().Before(info.ModTime()) {
 			return true
 		}
-		if sidecar.ModTime().Equal(info.ModTime()) && !sidecarMatchesArtifact(coding, sidecarPath, path) {
+		if !sidecarMatchesArtifact(coding, sidecarPath, path) {
 			return true
 		}
 	}

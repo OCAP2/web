@@ -130,8 +130,14 @@ func uploadArtifacts(dataDir, stageDir, filename string) []uploadArtifact {
 }
 
 func clearUploadSwap(ctx context.Context, ex execer, filename, stage string) error {
-	_, err := ex.ExecContext(ctx, `DELETE FROM upload_swaps WHERE filename = ? AND stage = ?`, filename, stage)
-	return err
+	result, err := ex.ExecContext(ctx, `DELETE FROM upload_swaps WHERE filename = ? AND stage = ?`, filename, stage)
+	if err != nil {
+		return err
+	}
+	if rows, err := result.RowsAffected(); err != nil || rows != 1 {
+		return fmt.Errorf("swap journal entry was not cleared for %q", filename)
+	}
+	return nil
 }
 
 func (r *RepoOperation) uploadSwapPending(ctx context.Context, filename string) (bool, error) {
@@ -145,21 +151,25 @@ func (r *RepoOperation) uploadSwapPending(ctx context.Context, filename string) 
 // files overlap the restored paths, then releases the journal reservation in
 // the same transaction. The restored files will be checked before serving.
 func (r *RepoOperation) finishUploadSwapRecovery(ctx context.Context, filename, stage string) error {
-	paths := publicationPaths(filename)
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	_, err = tx.ExecContext(ctx, `UPDATE operations SET chat_redaction_revision = 0
-		WHERE `+overlappingRecordingPaths, paths[0], paths[1], paths[2])
-	if err != nil {
+	if err := invalidateUploadSwapRedaction(ctx, tx, filename); err != nil {
 		return err
 	}
 	if err := clearUploadSwap(ctx, tx, filename, stage); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func invalidateUploadSwapRedaction(ctx context.Context, ex execer, filename string) error {
+	paths := publicationPaths(filename)
+	_, err := ex.ExecContext(ctx, `UPDATE operations SET chat_redaction_revision = 0
+		WHERE `+overlappingRecordingPaths, paths[0], paths[1], paths[2])
+	return err
 }
 
 // restoreUploadSwap is repeatable after an interruption during recovery. The

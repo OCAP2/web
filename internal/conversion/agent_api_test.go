@@ -3,12 +3,14 @@ package conversion
 // The agent API's recording tools against the real worker and database.
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -281,7 +283,7 @@ func TestAgentPositionsFollowPlayback(t *testing.T) {
 	check()
 	// The converted v1 copy reads the same. The manifest cache is keyed by
 	// the stored format, so the tools read it anew.
-	converted, err := a.worker.ConvertPending(t.Context(), op.ID, op.Filename)
+	converted, err := a.worker.ConvertPending(t.Context(), op.ID, op.Filename, false)
 	require.NoError(t, err)
 	require.True(t, converted)
 	require.NoError(t, os.Remove(filepath.Join(a.data, "mission.json.gz")))
@@ -441,7 +443,7 @@ func TestAgentConversionsAreAdmittedAndClaimed(t *testing.T) {
 	assert.NoFileExists(t, filepath.Join(a.data, "pending", "manifest.pb"))
 	assert.Equal(t, server.ConversionStatusCompleted, a.status(pending))
 
-	converted, err := a.worker.ConvertPending(t.Context(), pending.ID, pending.Filename)
+	converted, err := a.worker.ConvertPending(t.Context(), pending.ID, pending.Filename, false)
 	require.NoError(t, err)
 	assert.False(t, converted, "a completed row is not converted again")
 }
@@ -457,37 +459,138 @@ func TestBackgroundConversionClaimsItsRow(t *testing.T) {
 	assert.FileExists(t, filepath.Join(a.data, "pending", "manifest.pb"))
 }
 
+func TestAgentConvertsCompletedJSONUpload(t *testing.T) {
+	a := newAgentServer(t)
+	// No automatic conversion callback is installed on this handler.
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	for key, value := range map[string]string{
+		"secret": "synthetic-test-secret", "filename": "uploaded.json", "worldName": "altis",
+		"missionName": "Manual conversion", "missionDuration": "4",
+	} {
+		require.NoError(t, form.WriteField(key, value))
+	}
+	part, err := form.CreateFormFile("file", "uploaded.json")
+	require.NoError(t, err)
+	_, err = part.Write([]byte(`{"worldName":"altis","missionName":"Manual conversion","captureDelay":1,"endFrame":3,"entities":[],"events":[]}`))
+	require.NoError(t, err)
+	require.NoError(t, form.Close())
+	req := httptest.NewRequest(http.MethodPost, "/ocap/api/v1/operations/add", &body)
+	req.Header.Set("Content-Type", form.FormDataContentType())
+	res := httptest.NewRecorder()
+	a.mux.ServeHTTP(res, req)
+	require.Equal(t, http.StatusOK, res.Code, res.Body.String())
+	uploaded, err := a.repo.SelectAll(t.Context())
+	require.NoError(t, err)
+	require.Len(t, uploaded, 1)
+	op := uploaded[0]
+	require.Equal(t, "json", op.StorageFormat)
+	require.Equal(t, server.ConversionStatusCompleted, op.ConversionStatus)
+	a.worker.processOnce(t.Context())
+	assert.NoDirExists(t, filepath.Join(a.data, op.Filename), "the background worker leaves it as JSON")
+
+	status, answer := a.call("convert_recording", map[string]any{"id": op.ID})
+	require.Equal(t, http.StatusOK, status, answer.Summary)
+	var started struct {
+		Job struct {
+			ID string `json:"id"`
+		} `json:"job"`
+	}
+	require.NoError(t, json.Unmarshal(answer.Data, &started))
+	var job struct {
+		Status string `json:"status"`
+		Result struct {
+			ID            int64  `json:"id"`
+			Status        string `json:"status"`
+			StorageFormat string `json:"storageFormat"`
+		} `json:"result"`
+	}
+	require.Eventually(t, func() bool {
+		_, answer := a.call("list_jobs", map[string]any{"id": started.Job.ID})
+		require.NoError(t, json.Unmarshal(answer.Data, &job))
+		return job.Status != "running"
+	}, 10*time.Second, 10*time.Millisecond)
+	require.Equal(t, "succeeded", job.Status)
+	assert.Equal(t, op.ID, job.Result.ID)
+	assert.Equal(t, server.ConversionStatusCompleted, job.Result.Status)
+	assert.Equal(t, "protobuf", job.Result.StorageFormat)
+	current, err := a.repo.GetByFilename(t.Context(), op.Filename)
+	require.NoError(t, err)
+	assert.Equal(t, op.ID, current.ID)
+	assert.Equal(t, "protobuf", current.StorageFormat)
+	assert.Equal(t, uint32(1), current.SchemaVersion)
+	assert.Equal(t, 4.0, current.MissionDuration)
+	assert.Equal(t, 1, current.ChunkCount)
+	for _, artifact := range []string{"manifest.pb", "chunks/0000.pb"} {
+		res := httptest.NewRecorder()
+		a.mux.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/ocap/data/"+op.Filename+"/"+artifact, nil))
+		require.Equal(t, http.StatusOK, res.Code, res.Body.String())
+		raw, err := os.ReadFile(filepath.Join(a.data, op.Filename, artifact))
+		require.NoError(t, err)
+		assert.Equal(t, raw, res.Body.Bytes())
+	}
+	converted, err := a.worker.ConvertPending(t.Context(), op.ID, op.Filename, true)
+	require.NoError(t, err)
+	assert.False(t, converted, "a completed protobuf recording cannot be claimed again")
+	status, _ = a.call("convert_recording", map[string]any{"id": op.ID})
+	assert.Equal(t, http.StatusConflict, status)
+}
+
+func TestManualConversionRefusesNativeManifestOnCompletedJSONRow(t *testing.T) {
+	a := newAgentServer(t)
+	op := a.store(server.Operation{Filename: "native", WorldName: "altis", MissionName: "Native",
+		StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted})
+	a.writeJSON(op.Filename)
+	path := filepath.Join(a.data, op.Filename, "manifest.pb")
+	require.NoError(t, os.Mkdir(filepath.Dir(path), 0o755))
+	raw, err := proto.Marshal(&pbv2.Manifest{Version: 2, FrameCount: 4, ChunkCount: 1, ChunkSize: 10})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, raw, 0o644))
+	status, _ := a.call("convert_recording", map[string]any{"id": op.ID})
+	assert.Equal(t, http.StatusConflict, status)
+	converted, err := a.worker.ConvertPending(t.Context(), op.ID, op.Filename, true)
+	require.ErrorContains(t, err, "native v2 recording")
+	assert.False(t, converted)
+	assert.Equal(t, server.ConversionStatusCompleted, a.status(op))
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, raw, after)
+}
+
 // Of two converters that reach a pending row, one claims it.
 func TestConversionClaim(t *testing.T) {
 	a := newAgentServer(t)
 	op := a.store(server.Operation{MissionName: "Pending", Filename: "pending", Date: "2026-01-01",
 		StorageFormat: "json", ConversionStatus: server.ConversionStatusPending})
-	claimed, err := a.repo.ClaimConversion(t.Context(), op.ID)
+	claimed, err := a.repo.ClaimConversion(t.Context(), op.ID, false)
 	require.NoError(t, err)
 	assert.True(t, claimed)
 	assert.Equal(t, server.ConversionStatusConverting, a.status(op))
-	claimed, err = a.repo.ClaimConversion(t.Context(), op.ID)
+	claimed, err = a.repo.ClaimConversion(t.Context(), op.ID, false)
 	require.NoError(t, err)
 	assert.False(t, claimed)
 
 	require.NoError(t, a.repo.Close())
-	_, err = a.repo.ClaimConversion(t.Context(), op.ID)
+	_, err = a.repo.ClaimConversion(t.Context(), op.ID, false)
 	require.Error(t, err)
-	_, err = a.worker.ConvertPending(t.Context(), op.ID, op.Filename)
+	_, err = a.worker.ConvertPending(t.Context(), op.ID, op.Filename, false)
 	require.Error(t, err)
 }
 
 // unclaimableRepo fails to claim a row.
 type unclaimableRepo struct{ *mockRepo }
 
-func (unclaimableRepo) ClaimConversion(context.Context, int64) (bool, error) {
+func (unclaimableRepo) ClaimConversion(context.Context, int64, bool) (bool, error) {
 	return false, errors.New("synthetic claim failure")
 }
 
 func TestConversionClaimFailureConvertsNothing(t *testing.T) {
 	w := NewWorker(unclaimableRepo{newMockRepo()}, Config{DataDir: t.TempDir()})
-	converted, err := w.ConvertPending(t.Context(), 1, "pending")
+	converted, err := w.ConvertPending(t.Context(), 1, "pending", false)
 	assert.ErrorContains(t, err, "claim conversion: synthetic claim failure")
+	assert.False(t, converted)
+	converted, err = w.ConvertPending(t.Context(), 1, "pending", true)
+	assert.ErrorIs(t, err, sql.ErrNoRows)
 	assert.False(t, converted)
 }
 

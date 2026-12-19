@@ -171,6 +171,41 @@ func TestRun_RebuildsStaleSidecars(t *testing.T) {
 	}
 }
 
+func TestRun_RebuildsNewerSidecarsAfterRepair(t *testing.T) {
+	root := t.TempDir()
+	chunk := filepath.Join(root, "rec", "chunks", "0000.pb")
+	require.NoError(t, os.MkdirAll(filepath.Dir(chunk), 0o755))
+	stamp := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	oldBytes := bytes.Repeat([]byte("OLD!"), 512)
+	newBytes := bytes.Repeat([]byte("NEW!"), 512)
+
+	require.NoError(t, os.WriteFile(chunk, oldBytes, 0o644))
+	require.NoError(t, os.Chtimes(chunk, stamp, stamp))
+	require.NoError(t, storage.WriteSidecars(chunk, oldBytes))
+	for _, coding := range storage.PrecompressEncodings {
+		info, err := os.Stat(chunk + storage.PrecompressSuffix[coding])
+		require.NoError(t, err)
+		require.True(t, info.ModTime().After(stamp))
+	}
+
+	// A normal backfill skips the ordinary writer's current sidecars.
+	code, stdout, stderr := run1(t, "--data", root)
+	require.Equal(t, 0, code, stderr)
+	assert.Contains(t, stdout, "already current   : 1")
+	require.NoError(t, os.WriteFile(chunk, newBytes, 0o644))
+	require.NoError(t, os.Chtimes(chunk, stamp, stamp))
+
+	code, stdout, stderr = run1(t, "--data", root)
+	require.Equal(t, 0, code, stderr)
+	assert.Contains(t, stdout, "sidecars written  : 1")
+	for _, coding := range storage.PrecompressEncodings {
+		assert.True(t, sidecarMatchesArtifact(coding, chunk+storage.PrecompressSuffix[coding], chunk))
+	}
+	raw, err := os.ReadFile(chunk)
+	require.NoError(t, err)
+	assert.Equal(t, newBytes, raw)
+}
+
 // Sidecars must not themselves be treated as artifacts, or a second run would
 // produce manifest.pb.zst.zst.
 func TestRun_DoesNotRecurseIntoSidecars(t *testing.T) {

@@ -395,6 +395,7 @@ func fpsEvents(m *storage.Manifest) []storage.Event {
 
 func analyzeFPS(events []storage.Event) *server.AnalysisFPS {
 	var samples []float64
+	seenFrames := make(map[uint32]struct{})
 	for _, e := range events {
 		if e.Type != "serverFps" {
 			continue
@@ -406,6 +407,12 @@ func analyzeFPS(events []storage.Event) *server.AnalysisFPS {
 			*payload.FPS < 0 || math.IsInf(*payload.FPS, 0) {
 			continue
 		}
+		// Replay keeps the first valid sample per frame. The JSON parser
+		// already normalizes a pre-start FPS frame to zero.
+		if _, seen := seenFrames[e.FrameNum]; seen {
+			continue
+		}
+		seenFrames[e.FrameNum] = struct{}{}
 		samples = append(samples, *payload.FPS)
 	}
 	if len(samples) == 0 {

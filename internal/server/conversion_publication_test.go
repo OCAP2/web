@@ -72,6 +72,44 @@ func TestConversionPublicationRecoversSwapAfterReopen(t *testing.T) {
 	}
 }
 
+func TestFirstConversionPublicationRecoversSwapAfterReopen(t *testing.T) {
+	for _, installed := range []bool{false, true} {
+		t.Run(fmt.Sprint(installed), func(t *testing.T) {
+			dir := t.TempDir()
+			dbPath := filepath.Join(dir, "operations.db")
+			repo, err := NewRepoOperationWithDataDir(dbPath, dir)
+			require.NoError(t, err)
+			ctx := t.Context()
+			op := Operation{Filename: "mission", WorldName: "altis", MissionName: "Original", StorageFormat: "json", ConversionStatus: ConversionStatusConverting}
+			require.NoError(t, repo.Store(ctx, &op))
+			stageName := newConversionStagePrefix + "interrupted"
+			stageDir := filepath.Join(dir, uploadStagingDir, stageName)
+			converted := filepath.Join(stageDir, stagedConversion)
+			writeConvertedPublicationFixture(t, dir, converted, "Replacement", 5)
+			_, err = repo.db.ExecContext(ctx, `INSERT INTO upload_swaps (filename, stage) VALUES (?, ?)`, op.Filename, stageName)
+			require.NoError(t, err)
+			output := filepath.Join(dir, op.Filename)
+			if installed {
+				require.NoError(t, os.Rename(converted, output))
+			}
+			require.NoError(t, repo.Close())
+			reopened, err := NewRepoOperationWithDataDir(dbPath, dir)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, reopened.Close()) })
+			current, err := reopened.GetByFilename(ctx, op.Filename)
+			require.NoError(t, err)
+			assert.Equal(t, op.ID, current.ID)
+			assert.Equal(t, "json", current.StorageFormat)
+			assert.Equal(t, ConversionStatusConverting, current.ConversionStatus)
+			assert.NoDirExists(t, output)
+			assert.NoDirExists(t, stageDir)
+			pending, err := reopened.uploadSwapPending(ctx, op.Filename)
+			require.NoError(t, err)
+			assert.False(t, pending)
+		})
+	}
+}
+
 func TestConversionPublicationRetainsPreviousCopyOnFailedInstall(t *testing.T) {
 	dir := t.TempDir()
 	repo, err := NewRepoOperationWithDataDir(filepath.Join(dir, "operations.db"), dir)
@@ -145,7 +183,7 @@ func TestConversionPublicationRejectsUnsafeTargets(t *testing.T) {
 }
 
 func TestConversionPublicationRetainsPreviousCopyOnFailure(t *testing.T) {
-	for _, failure := range []string{"convert", "manifest", "canceled", "reserve", "move previous", "finish swap"} {
+	for _, failure := range []string{"convert", "manifest", "canceled", "reserve", "move previous", "cancel after install", "ignore metadata", "redaction", "finish swap", "ignore delete", "commit"} {
 		t.Run(failure, func(t *testing.T) {
 			dir := t.TempDir()
 			repo, err := NewRepoOperationWithDataDir(filepath.Join(dir, "operations.db"), dir)
@@ -158,6 +196,8 @@ func TestConversionPublicationRetainsPreviousCopyOnFailure(t *testing.T) {
 			output := filepath.Join(dir, op.Filename)
 			writeConvertedPublicationFixture(t, dir, output, "Original", 2)
 			before, err := os.ReadFile(filepath.Join(output, "manifest.pb"))
+			require.NoError(t, err)
+			beforeChunk, err := os.ReadFile(filepath.Join(output, "chunks", "0000.pb"))
 			require.NoError(t, err)
 			want := "conversion interrupted"
 			switch failure {
@@ -180,10 +220,45 @@ func TestConversionPublicationRetainsPreviousCopyOnFailure(t *testing.T) {
 					}
 					return rename(old, new)
 				}
+			case "cancel after install":
+				want = context.Canceled.Error()
+				rename := renameUploadArtifact
+				t.Cleanup(func() { renameUploadArtifact = rename })
+				renameUploadArtifact = func(old, new string) error {
+					err := rename(old, new)
+					if new == output && filepath.Base(old) == stagedConversion {
+						cancel()
+					}
+					return err
+				}
+			case "ignore metadata":
+				want = ErrNotFound.Error()
+				_, err := repo.db.ExecContext(ctx, `CREATE TRIGGER ignore_metadata BEFORE UPDATE OF storage_format ON operations
+					BEGIN SELECT RAISE(IGNORE); END`)
+				require.NoError(t, err)
+			case "redaction":
+				want = "redaction invalidation blocked"
+				_, err := repo.db.ExecContext(ctx, `CREATE TRIGGER reject_conversion_redaction BEFORE UPDATE OF chat_redaction_revision ON operations
+					WHEN OLD.conversion_status = 'completed' BEGIN SELECT RAISE(FAIL, 'redaction invalidation blocked'); END`)
+				require.NoError(t, err)
+			case "ignore delete":
+				want = "swap journal entry was not cleared"
+				_, err := repo.db.ExecContext(ctx, `CREATE TRIGGER reject_conversion_swap BEFORE DELETE ON upload_swaps
+					BEGIN SELECT RAISE(IGNORE); END`)
+				require.NoError(t, err)
 			case "finish swap":
 				want = "journal delete blocked"
 				_, err := repo.db.ExecContext(ctx, `CREATE TRIGGER reject_conversion_swap BEFORE DELETE ON upload_swaps
 					BEGIN SELECT RAISE(FAIL, 'journal delete blocked'); END`)
+				require.NoError(t, err)
+			case "commit":
+				want = "FOREIGN KEY constraint failed"
+				repo.db.SetMaxOpenConns(1)
+				_, err := repo.db.ExecContext(ctx, `PRAGMA foreign_keys = ON;
+					CREATE TABLE conversion_parent(id INTEGER PRIMARY KEY);
+					CREATE TABLE conversion_child(pid INTEGER REFERENCES conversion_parent(id) DEFERRABLE INITIALLY DEFERRED);
+					CREATE TRIGGER reject_conversion_commit AFTER UPDATE OF storage_format ON operations
+					BEGIN INSERT INTO conversion_child(pid) VALUES (1); END`)
 				require.NoError(t, err)
 			}
 			err = repo.WithCurrentRecording(ctx, op.ID, op.Filename, func() error {
@@ -202,7 +277,7 @@ func TestConversionPublicationRetainsPreviousCopyOnFailure(t *testing.T) {
 				})
 			})
 			require.ErrorContains(t, err, want)
-			if failure == "finish swap" {
+			if failure == "finish swap" || failure == "ignore delete" {
 				var joined interface{ Unwrap() []error }
 				require.ErrorAs(t, err, &joined)
 				require.Len(t, joined.Unwrap(), 2)
@@ -216,6 +291,9 @@ func TestConversionPublicationRetainsPreviousCopyOnFailure(t *testing.T) {
 			after, err := os.ReadFile(filepath.Join(output, "manifest.pb"))
 			require.NoError(t, err)
 			assert.Equal(t, before, after)
+			afterChunk, err := os.ReadFile(filepath.Join(output, "chunks", "0000.pb"))
+			require.NoError(t, err)
+			assert.Equal(t, beforeChunk, afterChunk)
 			stages, err := os.ReadDir(filepath.Join(dir, uploadStagingDir))
 			require.NoError(t, err)
 			assert.Empty(t, stages)

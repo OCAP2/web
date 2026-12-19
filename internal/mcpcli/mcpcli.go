@@ -49,7 +49,7 @@ func Run(args []string) int {
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(string) string) int {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	baseURL := fs.String("url", getenv("OCAP_URL"), "Base URL of the OCAP2 Web server, with its prefix (default $OCAP_URL)")
+	baseURL := fs.String("url", "", "Base URL of the OCAP2 Web server, with its prefix (default $OCAP_URL)")
 	key := fs.String("key", "", "API key (default $OCAP_API_KEY; prefer the variable, which other users cannot see)")
 	timeout := fs.Duration("timeout", defaultTimeout, "Timeout of one request to the server")
 	fs.Usage = func() {
@@ -72,6 +72,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 	if *key == "" {
 		*key = getenv("OCAP_API_KEY")
+	}
+	if *baseURL == "" {
+		*baseURL = getenv("OCAP_URL")
 	}
 	client, err := newAPIClient(*baseURL, *key, &http.Client{Timeout: *timeout})
 	if err != nil {
@@ -108,6 +111,11 @@ func newAPIClient(base, key string, client *http.Client) (*apiClient, error) {
 	u, err := url.Parse(strings.TrimSpace(base))
 	if base == "" || err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, errors.New("--url must be the server's http or https address, such as https://ocap.example.com")
+	}
+	// The base URL is reported to clients in the initialization instructions
+	// and to operators in logs and errors. Accept only the origin and prefix.
+	if u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("--url must not contain credentials, a query, or a fragment")
 	}
 	// The key goes only to the configured origin: a redirect to another
 	// scheme, host or port, which Go's default policy follows with the

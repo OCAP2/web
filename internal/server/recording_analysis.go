@@ -28,9 +28,10 @@ type RecordingWorker interface {
 	// AnalyzeRecording reads a recording's manifest into a report of its
 	// roster, combat, connections, server FPS and Zeus activity.
 	AnalyzeRecording(ctx context.Context, op Operation) (*RecordingAnalysis, error)
-	// ConvertPending converts one recording that is waiting for conversion,
-	// and reports false when it no longer was.
-	ConvertPending(ctx context.Context, id int64, filename string) (bool, error)
+	// ConvertPending converts one recording waiting for conversion or an
+	// explicitly selected completed JSON recording, and reports false when
+	// another converter has already taken it.
+	ConvertPending(ctx context.Context, id int64, filename string, allowCompletedJSON bool) (bool, error)
 	// ComputeStatsFor rebuilds a recording's dashboard stats and player index.
 	ComputeStatsFor(ctx context.Context, op Operation) error
 	// RecordingManifest reads a recording's entities and events.

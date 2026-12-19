@@ -49,7 +49,7 @@ func (h *Handler) adminAgentTools() []*agentTool {
 		},
 		{
 			Name: "convert_recording", Title: "Convert a recording", Access: roleAdmin, Mutates: true,
-			Description: "Like `ocap-webserver convert --input`: convert one pending recording to protobuf storage, or retry a failed one. Runs as a background job; follow it with list_jobs.",
+			Description: "Like `ocap-webserver convert --input`: convert a pending or completed JSON recording to protobuf storage, or retry a failed one. Runs as a background job; follow it with list_jobs.",
 			Params:      []agentParam{recordingIDParam},
 			Example:     map[string]any{"id": "42"},
 			Run:         h.toolConvertRecording,
@@ -221,13 +221,16 @@ func (h *Handler) requireWorker() error {
 }
 
 // convertible returns why op cannot be converted now, or nil.
-func convertible(op *Operation) error {
+func convertible(dataDir string, op *Operation) error {
 	switch op.ConversionStatus {
 	case ConversionStatusStreaming:
 		return agentErrorf(http.StatusConflict, "recording_in_progress", "convert it once the mission has ended", "%q is still being recorded", op.MissionName)
 	case ConversionStatusConverting:
 		return agentErrorf(http.StatusConflict, "conflict", "list_jobs and conversion_status show its progress", "%q is already being converted", op.MissionName)
 	case ConversionStatusCompleted:
+		if op.StorageFormat == "json" && !nativeConversionOutput(dataDir, *op) {
+			return nil
+		}
 		return agentErrorf(http.StatusConflict, "conflict", "reindex_recording rebuilds its stats and player index", "%q is already converted", op.MissionName)
 	}
 	return nil
@@ -241,7 +244,7 @@ func (h *Handler) toolConvertRecording(ctx context.Context, call *agentCall) (*a
 	if err != nil {
 		return nil, err
 	}
-	if err := convertible(op); err != nil {
+	if err := convertible(h.setting.Data, op); err != nil {
 		return nil, err
 	}
 	release, err := h.agentJobs.admit("convert")
@@ -263,7 +266,7 @@ func (h *Handler) toolConvertRecording(ctx context.Context, call *agentCall) (*a
 	id, filename := op.ID, op.Filename
 	job, err := h.agentJobs.launchPrepared("convert", map[string]any{"id": id}, call.p.subject, reset, func(ctx context.Context, progress func(string)) (any, error) {
 		progress("converting " + filename)
-		result, _, err := h.convertForJob(ctx, id, filename)
+		result, _, err := h.convertForJob(ctx, id, filename, op.ConversionStatus == ConversionStatusCompleted)
 		return result, err
 	})
 	if err != nil {
@@ -274,8 +277,8 @@ func (h *Handler) toolConvertRecording(ctx context.Context, call *agentCall) (*a
 
 // convertForJob returns the recording's new state and whether this call
 // converted it. The worker writes conversion status under the reservation.
-func (h *Handler) convertForJob(ctx context.Context, id int64, filename string) (any, bool, error) {
-	converted, err := h.recordingWorker.ConvertPending(ctx, id, filename)
+func (h *Handler) convertForJob(ctx context.Context, id int64, filename string, allowCompletedJSON bool) (any, bool, error) {
+	converted, err := h.recordingWorker.ConvertPending(ctx, id, filename, allowCompletedJSON)
 	if err != nil {
 		return nil, false, err
 	}
@@ -370,7 +373,7 @@ func (h *Handler) toolConvertPending(ctx context.Context, call *agentCall) (*age
 					return nil, ctx.Err()
 				}
 				progress(fmt.Sprintf("%d/%d converting %s", i+1, len(worklist), op.Filename))
-				_, did, err := h.convertForJob(ctx, op.ID, op.Filename)
+				_, did, err := h.convertForJob(ctx, op.ID, op.Filename, false)
 				switch {
 				case err != nil:
 					failures = append(failures, map[string]any{"id": op.ID, "filename": op.Filename, "error": err.Error()})

@@ -133,6 +133,52 @@ func TestServePrecompressed_IgnoresStaleSidecar(t *testing.T) {
 	assert.False(t, databaseFiles(nil).servePrecompressed(rec, req, path, "application/x-protobuf"))
 }
 
+func TestNegotiatedPlaybackAfterOrdinarySidecarRepair(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	a.store(Operation{Filename: "repaired", ConversionStatus: ConversionStatusCompleted})
+	chunk := filepath.Join(a.data, "repaired", "chunks", "0000.pb")
+	require.NoError(t, os.MkdirAll(filepath.Dir(chunk), 0o755))
+	stamp := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	oldBytes := bytes.Repeat([]byte("OLD!"), 512)
+	newBytes := bytes.Repeat([]byte("NEW!"), 512)
+
+	require.NoError(t, os.WriteFile(chunk, oldBytes, 0o644))
+	require.NoError(t, os.Chtimes(chunk, stamp, stamp))
+	// The ordinary conversion writer dates the sidecars when it writes them.
+	require.NoError(t, storage.WriteSidecars(chunk, oldBytes))
+	for _, coding := range storage.PrecompressEncodings {
+		info, err := os.Stat(chunk + storage.PrecompressSuffix[coding])
+		require.NoError(t, err)
+		require.True(t, info.ModTime().After(stamp))
+	}
+
+	request := func(encoding string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/ocap/data/repaired/chunks/0000.pb", nil)
+		req.Header.Set("Accept-Encoding", encoding)
+		rec := httptest.NewRecorder()
+		a.srv.Mux.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+		return rec
+	}
+	before := request("gzip")
+	require.Equal(t, "gzip", before.Header().Get("Content-Encoding"))
+	assert.Equal(t, oldBytes, decodeGzip(t, before.Body.Bytes()))
+
+	require.NoError(t, os.WriteFile(chunk, newBytes, 0o644))
+	require.NoError(t, os.Chtimes(chunk, stamp, stamp))
+	for _, encoding := range []string{"", "gzip", "zstd", "gzip, zstd"} {
+		after := request(encoding)
+		assert.Empty(t, after.Header().Get("Content-Encoding"), encoding)
+		assert.Equal(t, newBytes, after.Body.Bytes(), encoding)
+	}
+
+	// Fresh sidecars for the repaired chunk are usable again.
+	require.NoError(t, storage.WriteSidecars(chunk, newBytes))
+	after := request("gzip")
+	require.Equal(t, "gzip", after.Header().Get("Content-Encoding"))
+	assert.Equal(t, newBytes, decodeGzip(t, after.Body.Bytes()))
+}
+
 func TestServePrecompressed_HonoursRefusal(t *testing.T) {
 	dir := t.TempDir()
 	path := writeArtifactWithSidecars(t, dir, "manifest.pb", protoPayload())

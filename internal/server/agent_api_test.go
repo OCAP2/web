@@ -93,7 +93,7 @@ func (f *fakeRecordingWorker) AnalyzeRecording(ctx context.Context, op Operation
 	return f.analysis, f.analyzeErr
 }
 
-func (f *fakeRecordingWorker) ConvertPending(ctx context.Context, id int64, filename string) (bool, error) {
+func (f *fakeRecordingWorker) ConvertPending(ctx context.Context, id int64, filename string, allowCompletedJSON bool) (bool, error) {
 	if f.block != nil {
 		<-f.block
 	}

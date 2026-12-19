@@ -180,25 +180,38 @@ func (w *Worker) processOnce(ctx context.Context) {
 		default:
 		}
 
-		if _, err := w.convertPending(ctx, op); err != nil {
+		if _, err := w.convertPending(ctx, op, false); err != nil {
 			slog.Error("conversion failed", "operation_id", op.ID, "filename", op.Filename, "error", err)
 		}
 	}
 }
 
-// conversionClaimer takes a pending recording for one converter.
+// conversionClaimer takes a recording for one converter.
 type conversionClaimer interface {
-	ClaimConversion(ctx context.Context, id int64) (bool, error)
+	ClaimConversion(ctx context.Context, id int64, allowCompletedJSON bool) (bool, error)
 }
 
 // convertPending converts op if it is still waiting for conversion, and
 // reports whether it did: the background loop, an upload and the agent API
 // can all reach the same row. The claim and the conversion share the
 // publication reservation.
-func (w *Worker) convertPending(ctx context.Context, op server.Operation) (converted bool, err error) {
+func (w *Worker) convertPending(ctx context.Context, op server.Operation, allowCompletedJSON bool) (converted bool, err error) {
 	err = w.withCurrentRecording(ctx, op, func() error {
+		if allowCompletedJSON {
+			current, err := w.repo.GetByID(ctx, strconv.FormatInt(op.ID, 10))
+			if err != nil {
+				return err
+			}
+			if current.ConversionStatus == server.ConversionStatusCompleted && current.StorageFormat == "json" {
+				// Recheck the native and source safeguards while holding the
+				// reservation before changing a completed recording's state.
+				if err := server.CheckLegacyConversionRetry(w.dataDir, *current); err != nil {
+					return err
+				}
+			}
+		}
 		if repo, ok := w.repo.(conversionClaimer); ok {
-			claimed, err := repo.ClaimConversion(ctx, op.ID)
+			claimed, err := repo.ClaimConversion(ctx, op.ID, allowCompletedJSON)
 			if err != nil {
 				return fmt.Errorf("claim conversion: %w", err)
 			}
@@ -213,9 +226,10 @@ func (w *Worker) convertPending(ctx context.Context, op server.Operation) (conve
 }
 
 // ConvertPending converts one recording for the agent API, unless it stopped
-// waiting for conversion since the call was accepted.
-func (w *Worker) ConvertPending(ctx context.Context, id int64, filename string) (bool, error) {
-	return w.convertPending(ctx, server.Operation{ID: id, Filename: filename})
+// waiting for conversion since the call was accepted. An individually selected
+// completed JSON recording can also be claimed.
+func (w *Worker) ConvertPending(ctx context.Context, id int64, filename string, allowCompletedJSON bool) (bool, error) {
+	return w.convertPending(ctx, server.Operation{ID: id, Filename: filename}, allowCompletedJSON)
 }
 
 // convertOperation converts a single operation from JSON to protobuf format
@@ -268,21 +282,16 @@ func (w *Worker) convertCurrentOperation(ctx context.Context, op server.Operatio
 		return fmt.Errorf("conversion failed: %w", err)
 	}
 
-	// Read manifest to get duration info and compute stats
+	// Playback metadata committed with the publication. Derived stats and the
+	// player index can be rebuilt separately if a write fails.
 	manifest, err := w.engine.GetManifest(ctx, op.Filename)
 	if err != nil {
-		slog.Warn("failed to read manifest for duration", "error", err)
+		slog.Warn("failed to read manifest for stats", "error", err)
 	} else {
-		// Calculate duration: (endFrame + 1) * captureDelayMs / 1000 (to seconds)
-		durationSeconds := recordingDuration(manifest)
-		if err := w.repo.UpdateMissionDuration(ctx, op.ID, durationSeconds); err != nil {
-			slog.Warn("failed to update mission duration", "error", err)
-		} else {
-			op.MissionDuration = durationSeconds
-		}
-		if err := w.repo.UpdateChunkCount(ctx, op.ID, int(manifest.ChunkCount)); err != nil {
-			slog.Warn("failed to update chunk count", "error", err)
-		}
+		op.MissionDuration = recordingDuration(manifest)
+		op.ChunkCount = int(manifest.ChunkCount)
+		op.SchemaVersion = manifest.Version
+		op.StorageFormat = "protobuf"
 
 		// Compute and store operation stats
 		playerCount, killCount, playerKillCount, sides := computeStats(manifest)
@@ -294,14 +303,6 @@ func (w *Worker) convertCurrentOperation(ctx context.Context, op server.Operatio
 		if err := w.indexCurrentPlayers(ctx, op); err != nil {
 			slog.Warn("failed to index operation players", "error", err)
 		}
-	}
-
-	// Update database format
-	if err := w.repo.UpdateStorageFormat(ctx, op.ID, "protobuf"); err != nil {
-		return fmt.Errorf("update storage format: %w", err)
-	}
-	if err := w.repo.UpdateConversionStatus(ctx, op.ID, server.ConversionStatusCompleted); err != nil {
-		return fmt.Errorf("update status to completed: %w", err)
 	}
 
 	slog.Info("conversion completed", "operation_id", op.ID, "filename", op.Filename)
@@ -1047,7 +1048,7 @@ func (w *Worker) backfillStats(ctx context.Context) {
 func (w *Worker) TriggerConversion(id int64, filename string) {
 	go func() {
 		ctx := context.Background()
-		if _, err := w.convertPending(ctx, server.Operation{ID: id, Filename: filename}); err != nil {
+		if _, err := w.convertPending(ctx, server.Operation{ID: id, Filename: filename}, false); err != nil {
 			slog.Error("async conversion failed", "operation_id", id, "filename", filename, "error", err)
 		}
 	}()

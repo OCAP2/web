@@ -76,8 +76,8 @@ type JobManager struct {
 	mu          sync.RWMutex
 	jobs        map[string]*Job
 	queue       chan *Job
+	queueSpace  *sync.Cond
 	cancel      context.CancelFunc
-	stopCh      chan struct{}
 	stopped     bool
 	onProgress  func(Progress)
 	hub         *eventHub
@@ -88,14 +88,15 @@ type JobManager struct {
 
 // NewJobManager creates a job manager.
 func NewJobManager(mapsDir string, newPipeline func() *Pipeline) *JobManager {
-	return &JobManager{
+	jm := &JobManager{
 		mapsDir:     mapsDir,
 		newPipeline: newPipeline,
 		jobs:        make(map[string]*Job),
 		queue:       make(chan *Job, 100),
-		stopCh:      make(chan struct{}),
 		hub:         newEventHub(),
 	}
+	jm.queueSpace = sync.NewCond(&jm.mu)
+	return jm
 }
 
 // OnProgress sets a callback for job progress updates (used by standalone CLI).
@@ -118,7 +119,12 @@ func (jm *JobManager) Unsubscribe(id uint64) {
 // Start begins processing queued jobs. Blocks until context is cancelled.
 func (jm *JobManager) Start(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	jm.mu.Lock()
+	if jm.stopped {
+		jm.mu.Unlock()
+		return
+	}
 	jm.cancel = cancel
 	jm.mu.Unlock()
 	defer jm.Stop()
@@ -128,46 +134,68 @@ func (jm *JobManager) Start(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case job := <-jm.queue:
+			jm.mu.Lock()
+			jm.queueSpace.Signal()
+			jm.mu.Unlock()
 			jm.processJob(ctx, job)
 		}
 	}
 }
 
-// Stop cancels the job manager and unblocks any submission waiting on a full
-// queue.
+// Stop closes admission, cancels the active job and removes the staging of
+// jobs that have been accepted but have not started.
 func (jm *JobManager) Stop() {
 	jm.mu.Lock()
-	cancel := jm.cancel
-	if !jm.stopped {
-		jm.stopped = true
-		close(jm.stopCh)
+	defer jm.mu.Unlock()
+	if jm.stopped {
+		return
 	}
-	jm.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	jm.stopped = true
+	jm.queueSpace.Broadcast()
+	if jm.cancel != nil {
+		jm.cancel()
+	}
+
+	// A worker may already have taken a job off the queue without starting
+	// it. Check ownership under the same job lock as processJob.
+	for _, job := range jm.jobs {
+		job.mu.Lock()
+		queued := job.Status == StatusPending && job.cancelFunc == nil
+		if queued {
+			job.Status = StatusCancelled
+			job.Error = ErrShuttingDown.Error()
+			job.removeStaging()
+		}
+		job.mu.Unlock()
+		if queued {
+			jm.broadcastStatus(job)
+		}
+	}
+	for {
+		select {
+		case <-jm.queue:
+		default:
+			return
+		}
 	}
 }
 
 func (jm *JobManager) enqueue(job *Job) (JobInfo, error) {
 	jm.mu.Lock()
+	defer jm.mu.Unlock()
+	for !jm.stopped && len(jm.queue) == cap(jm.queue) {
+		jm.queueSpace.Wait()
+	}
 	if jm.stopped {
-		jm.mu.Unlock()
 		return JobInfo{}, ErrShuttingDown
 	}
+	// Transfer staging ownership and admit the job atomically with respect
+	// to Stop. The caller still owns staging while waiting for queue space.
 	jm.jobs[job.ID] = job
-	stop := jm.stopCh
-	jm.mu.Unlock()
-
 	snap := job.Snapshot()
 	jm.broadcastStatus(job)
-	select {
-	case jm.queue <- job:
-		return snap, nil
-	case <-stop:
-		job.setStatus(StatusCancelled, ErrShuttingDown.Error())
-		jm.broadcastStatus(job)
-		return JobInfo{}, ErrShuttingDown
-	}
+	jm.queue <- job
+	return snap, nil
 }
 
 // NewID returns a job id that no other job of this manager has: prefix, the
@@ -254,6 +282,7 @@ func (jm *JobManager) CancelJob(id string) error {
 	queued := status == StatusPending && cancelFn == nil
 	if queued {
 		job.Status = StatusCancelled
+		job.removeStaging()
 	}
 	job.mu.Unlock()
 
@@ -261,7 +290,6 @@ func (jm *JobManager) CancelJob(id string) error {
 		return fmt.Errorf("job %q is not running (status: %s)", id, status)
 	}
 	if queued {
-		job.removeStaging()
 		jm.broadcastStatus(job)
 		return nil
 	}
@@ -290,6 +318,14 @@ func (jm *JobManager) processJob(ctx context.Context, job *Job) {
 	job.mu.Lock()
 	if job.Status == StatusCancelled { // cancelled while queued
 		job.mu.Unlock()
+		return
+	}
+	if jobCtx.Err() != nil {
+		job.Status = StatusCancelled
+		job.Error = ErrShuttingDown.Error()
+		job.removeStaging()
+		job.mu.Unlock()
+		jm.broadcastStatus(job)
 		return
 	}
 	job.cancelFunc = jobCancel

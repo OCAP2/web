@@ -278,6 +278,11 @@ func (h *Handler) Logout(c ContextNoBody) (any, error) {
 // it requires a valid JWT with any role (viewer or admin) or an API key.
 func (h *Handler) requireViewer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h.setting.Auth.Mode != "public" {
+			// X-API-Key does not prevent shared caches from storing responses
+			// the way Authorization does.
+			w.Header().Set("Cache-Control", "private, no-store")
+		}
 		p := h.restPrincipal(r)
 		if p.role == roleNone {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
@@ -291,6 +296,7 @@ func (h *Handler) requireViewer(next http.Handler) http.Handler {
 // admin role, or an admin API key.
 func (h *Handler) requireAdmin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "private, no-store")
 		p := h.restPrincipal(r)
 		if p.role != roleAdmin {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)

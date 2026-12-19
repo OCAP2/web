@@ -47,12 +47,62 @@ func TestAPIKeysOpenRESTRoutesByRole(t *testing.T) {
 			rec := httptest.NewRecorder()
 			a.srv.Mux.ServeHTTP(rec, req)
 			assert.Equal(t, test.status, rec.Code)
+			assert.Equal(t, "private, no-store", rec.Header().Get("Cache-Control"))
 		})
 	}
 	_, err := a.repo.GetByID(t.Context(), idOf(f.ghost))
 	assert.Error(t, err, "only the admin key's request deleted the recording")
 	_, err = a.repo.GetByID(t.Context(), idOf(f.alpha))
 	assert.NoError(t, err)
+}
+
+func TestProtectedRESTCacheControl(t *testing.T) {
+	for _, mode := range []string{"password", "public"} {
+		t.Run(mode, func(t *testing.T) {
+			a := newAgentHarness(t, mode)
+			for _, credential := range []struct {
+				name, header, viewer, admin string
+			}{
+				{"api-key", apiKeyHeader, testViewerKey, testAdminKey},
+				{"bearer", "Authorization", "Bearer " + testViewerKey, "Bearer " + testAdminKey},
+			} {
+				t.Run(credential.name, func(t *testing.T) {
+					request := func(method, path, key, body string) *httptest.ResponseRecorder {
+						req := httptest.NewRequest(method, "/ocap/api/v1/"+path, strings.NewReader(body))
+						req.Header.Set("Content-Type", "application/json")
+						if key != "" {
+							req.Header.Set(credential.header, key)
+						}
+						rec := httptest.NewRecorder()
+						a.srv.Mux.ServeHTTP(rec, req)
+						return rec
+					}
+
+					list := request(http.MethodGet, "operations", credential.viewer, "")
+					require.Equal(t, http.StatusOK, list.Code)
+					if mode == "public" {
+						assert.Empty(t, list.Header().Get("Cache-Control"))
+					} else {
+						assert.Equal(t, "private, no-store", list.Header().Get("Cache-Control"))
+					}
+
+					for _, path := range []string{"admin/api-keys", "admin/audit"} {
+						authorized := request(http.MethodGet, path, credential.admin, "")
+						require.Equal(t, http.StatusOK, authorized.Code)
+						assert.Equal(t, "private, no-store", authorized.Header().Get("Cache-Control"))
+						denied := request(http.MethodGet, path, credential.viewer, "")
+						require.Equal(t, http.StatusUnauthorized, denied.Code)
+						assert.Equal(t, "private, no-store", denied.Header().Get("Cache-Control"))
+					}
+
+					created := request(http.MethodPost, "admin/api-keys", credential.admin,
+						`{"name":"new-`+credential.name+`","role":"viewer"}`)
+					require.Equal(t, http.StatusCreated, created.Code, created.Body.String())
+					assert.Equal(t, "private, no-store", created.Header().Get("Cache-Control"))
+				})
+			}
+		})
+	}
 }
 
 func TestRequestRole(t *testing.T) {

@@ -26,7 +26,12 @@ const operationsDriver = "sqlite3_ocap"
 func init() {
 	sql.Register(operationsDriver, &sqlite3.SQLiteDriver{
 		ConnectHook: func(conn *sqlite3.SQLiteConn) error {
-			return conn.RegisterFunc("ocap_fold", foldText, true)
+			return errors.Join(
+				conn.RegisterFunc("ocap_fold", foldText, true),
+				conn.RegisterFunc("ocap_name_equals", func(stored, name string) bool {
+					return strings.EqualFold(strings.TrimSpace(stored), name)
+				}, true),
+			)
 		},
 	})
 }
@@ -112,6 +117,9 @@ type Filter struct {
 	// names live in the maps directory, not the database, so the handler
 	// resolves them.
 	queryWorlds []string
+	// nameExact matches a whole mission name by Unicode simple case folding,
+	// before paging, for the mission history tool.
+	nameExact *string
 }
 
 // operationSort is how one Filter.Sort value orders recordings, by an
@@ -1145,6 +1153,11 @@ func (f Filter) where() (string, []any) {
 	}
 	args := []any{f.Name, older, newer, f.Tag}
 
+	if f.nameExact != nil {
+		clauses = append(clauses, `ocap_name_equals(mission_name, ?)`)
+		args = append(args, *f.nameExact)
+	}
+
 	if f.Query != "" {
 		match := `instr(ocap_fold(mission_name), ?) > 0 OR instr(ocap_fold(world_name), ?) > 0 OR instr(ocap_fold(mission_author), ?) > 0`
 		q := foldText(f.Query)
@@ -1383,13 +1396,14 @@ func (r *RepoOperation) TransitionConversionStatus(ctx context.Context, id int64
 	return err
 }
 
-// ClaimConversion marks a pending recording as being converted. It reports
-// false when the row is not pending, so a recording converted or claimed
-// since it was selected is not converted twice.
-func (r *RepoOperation) ClaimConversion(ctx context.Context, id int64) (bool, error) {
+// ClaimConversion marks a pending recording as being converted, or a completed
+// JSON recording explicitly selected for manual conversion. It reports false
+// when another converter has already claimed or converted the row.
+func (r *RepoOperation) ClaimConversion(ctx context.Context, id int64, allowCompletedJSON bool) (bool, error) {
 	res, err := r.db.ExecContext(ctx,
-		`UPDATE operations SET conversion_status = ? WHERE id = ? AND conversion_status IN (?, '')`,
-		ConversionStatusConverting, id, ConversionStatusPending)
+		`UPDATE operations SET conversion_status = ? WHERE id = ?
+		 AND (conversion_status IN (?, '') OR (? AND conversion_status = ? AND storage_format = 'json'))`,
+		ConversionStatusConverting, id, ConversionStatusPending, allowCompletedJSON, ConversionStatusCompleted)
 	if err != nil {
 		return false, err
 	}

@@ -150,8 +150,31 @@ func (m *mockRepo) TransitionConversionStatus(ctx context.Context, id int64, fro
 	return nil
 }
 
-func (*mockRepo) PublishConversion(_ context.Context, dataDir string, _ int64, filename string, write func(string) error) error {
-	return write(filepath.Join(dataDir, filename))
+func (m *mockRepo) PublishConversion(ctx context.Context, dataDir string, id int64, filename string, write func(string) error) error {
+	return publishMockConversion(ctx, m, dataDir, id, filename, write)
+}
+
+func publishMockConversion(ctx context.Context, repo OperationRepo, dataDir string, id int64, filename string, write func(string) error) error {
+	if err := write(filepath.Join(dataDir, filename)); err != nil {
+		return err
+	}
+	manifest, err := storage.NewProtobufEngine(dataDir).GetManifest(ctx, filename)
+	if err != nil {
+		return err
+	}
+	if err := repo.UpdateMissionDuration(ctx, id, recordingDuration(manifest)); err != nil {
+		return err
+	}
+	if err := repo.UpdateChunkCount(ctx, id, int(manifest.ChunkCount)); err != nil {
+		return err
+	}
+	if err := repo.UpdateSchemaVersion(ctx, id, manifest.Version); err != nil {
+		return err
+	}
+	if err := repo.UpdateStorageFormat(ctx, id, "protobuf"); err != nil {
+		return err
+	}
+	return repo.UpdateConversionStatus(ctx, id, server.ConversionStatusCompleted)
 }
 
 func TestWorker_ConvertOne(t *testing.T) {
@@ -592,8 +615,8 @@ func (m *errorMockRepo) TransitionConversionStatus(ctx context.Context, id int64
 	return m.UpdateConversionStatus(ctx, id, toStatus)
 }
 
-func (*errorMockRepo) PublishConversion(_ context.Context, dataDir string, _ int64, filename string, write func(string) error) error {
-	return write(filepath.Join(dataDir, filename))
+func (m *errorMockRepo) PublishConversion(ctx context.Context, dataDir string, id int64, filename string, write func(string) error) error {
+	return publishMockConversion(ctx, m, dataDir, id, filename, write)
 }
 
 func TestProcessOnce_SelectPendingError(t *testing.T) {
@@ -689,7 +712,7 @@ func TestConvertOperation_UpdateStorageFormatError(t *testing.T) {
 	err = worker.ConvertOne(ctx, 1, "test")
 
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "update storage format")
+	assert.Contains(t, err.Error(), "cannot update format")
 }
 
 func TestConvertOperation_UpdateCompletedStatusError(t *testing.T) {
@@ -718,7 +741,7 @@ func TestConvertOperation_UpdateCompletedStatusError(t *testing.T) {
 	err = worker.ConvertOne(ctx, 1, "test")
 
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "update status to completed")
+	assert.Contains(t, err.Error(), "cannot update to completed")
 }
 
 func TestConvertOperation_UpdateDurationError(t *testing.T) {
@@ -743,11 +766,11 @@ func TestConvertOperation_UpdateDurationError(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	// Should complete successfully despite duration update failure (it's just a warning)
+	// Duration is part of the playback metadata committed during publication.
 	err = worker.ConvertOne(ctx, 1, "test")
 
-	assert.NoError(t, err)
-	assert.Equal(t, "completed", repo.status[1])
+	assert.ErrorContains(t, err, "cannot update duration")
+	assert.Equal(t, "failed", repo.status[1])
 }
 
 func TestConvertOperation_JSONFileNotFound(t *testing.T) {
@@ -1448,14 +1471,21 @@ func TestWorker_ConvertOperation_ErrorsAndWarnings(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, server.ConversionStatusCompleted, repo2.status[2])
 
-	// 3. UpdateChunkCount and UpdateOperationStats warnings
+	// 3. Chunk count is required publication metadata.
 	repo3 := newErrorMockRepo()
 	repo3.updateChunkCountErr = fmt.Errorf("chunk count boom")
-	repo3.updateOperationStatsErr = fmt.Errorf("stats boom")
 	w3 := NewWorker(repo3, Config{DataDir: dir})
 	err = w3.convertOperation(context.Background(), server.Operation{ID: 3, Filename: "m1"})
+	assert.ErrorContains(t, err, "chunk count boom")
+	assert.Equal(t, server.ConversionStatusFailed, repo3.status[3])
+
+	// 4. Stats are rebuilt separately from publication.
+	repo4 := newErrorMockRepo()
+	repo4.updateOperationStatsErr = fmt.Errorf("stats boom")
+	w4 := NewWorker(repo4, Config{DataDir: dir})
+	err = w4.convertOperation(context.Background(), server.Operation{ID: 4, Filename: "m1"})
 	assert.NoError(t, err)
-	assert.Equal(t, server.ConversionStatusCompleted, repo3.status[3])
+	assert.Equal(t, server.ConversionStatusCompleted, repo4.status[4])
 }
 
 func TestWorker_BackfillStats_CancelledContext(t *testing.T) {

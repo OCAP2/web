@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/OCAP2/web/internal/server"
@@ -66,7 +67,7 @@ func TestRecoveryDoesNotRequeueACompletedConversion(t *testing.T) {
 	a.worker.engine = pausedConverter{Engine: a.worker.engine, started: started, resume: resume}
 	conversion := make(chan error, 1)
 	go func() {
-		_, err := a.worker.ConvertPending(ctx, op.ID, op.Filename)
+		_, err := a.worker.ConvertPending(ctx, op.ID, op.Filename, false)
 		conversion <- err
 	}()
 	<-started
@@ -147,7 +148,7 @@ func TestRecoveryRequeuesCanceledConversion(t *testing.T) {
 	a.worker.engine = pausedConverter{Engine: engine, started: started}
 	result := make(chan error, 1)
 	go func() {
-		_, err := a.worker.ConvertPending(ctx, op.ID, op.Filename)
+		_, err := a.worker.ConvertPending(ctx, op.ID, op.Filename, false)
 		result <- err
 	}()
 	select {
@@ -161,7 +162,7 @@ func TestRecoveryRequeuesCanceledConversion(t *testing.T) {
 	a.worker.engine = engine
 	a.worker.RecoverInterrupted(t.Context())
 	assert.Equal(t, server.ConversionStatusPending, a.status(op))
-	converted, err := a.worker.ConvertPending(t.Context(), op.ID, op.Filename)
+	converted, err := a.worker.ConvertPending(t.Context(), op.ID, op.Filename, false)
 	require.NoError(t, err)
 	assert.True(t, converted)
 	assert.Equal(t, server.ConversionStatusCompleted, a.status(op))
@@ -216,7 +217,7 @@ func TestRetryAndRecoveryPreserveConvertedV1WithoutAUsableSource(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, op.ID, current.ID)
 			assert.Equal(t, server.ConversionStatusPending, current.ConversionStatus)
-			_, err = worker.ConvertPending(ctx, op.ID, op.Filename)
+			_, err = worker.ConvertPending(ctx, op.ID, op.Filename, false)
 			require.Error(t, err)
 			for _, artifact := range artifacts {
 				bytes, err := os.ReadFile(filepath.Join(a.data, op.Filename, artifact))
@@ -224,5 +225,62 @@ func TestRetryAndRecoveryPreserveConvertedV1WithoutAUsableSource(t *testing.T) {
 				assert.Equal(t, before[artifact], bytes)
 			}
 		})
+	}
+}
+
+func TestConversionFinalSQLFailurePreservesRecordingAfterReopen(t *testing.T) {
+	for _, previous := range []bool{false, true} {
+		for _, column := range []string{"storage_format", "conversion_status"} {
+			name := "first publication"
+			if previous {
+				name = "replace previous"
+			}
+			t.Run(name+"/"+column, func(t *testing.T) {
+				a := newAgentServer(t)
+				ctx := t.Context()
+				op := a.store(server.Operation{Filename: "archive", WorldName: "altis", MissionName: "Synthetic",
+					StorageFormat: "json", ConversionStatus: server.ConversionStatusPending})
+				artifacts := []string{"manifest.pb", "chunks/0000.pb"}
+				snapshot := make(map[string][]byte)
+				if previous {
+					a.writeJSON(op.Filename)
+					require.NoError(t, a.worker.ConvertOne(ctx, op.ID, op.Filename))
+					for _, artifact := range artifacts {
+						raw, err := os.ReadFile(filepath.Join(a.data, op.Filename, artifact))
+						require.NoError(t, err)
+						snapshot[artifact] = raw
+					}
+					require.NoError(t, a.repo.UpdateConversionStatus(ctx, op.ID, server.ConversionStatusPending))
+				}
+				before, err := a.repo.GetByID(ctx, strconv.FormatInt(op.ID, 10))
+				require.NoError(t, err)
+				writeRecording(t, a.data, op.Filename, `{"worldName":"altis","missionName":"Replacement","captureDelay":2,"endFrame":5,"entities":[],"events":[]}`)
+				a.exec(`CREATE TRIGGER reject_conversion BEFORE UPDATE OF ` + column + ` ON operations
+					WHEN NEW.conversion_status = 'completed' BEGIN SELECT RAISE(FAIL, 'final write failed'); END`)
+				converted, err := a.worker.ConvertPending(ctx, op.ID, op.Filename, false)
+				require.ErrorContains(t, err, "final write failed")
+				require.True(t, converted)
+				require.NoError(t, a.repo.Close())
+				reopened, err := server.NewRepoOperationWithDataDir(a.db, a.data)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, reopened.Close()) })
+				current, err := reopened.GetByFilename(ctx, op.Filename)
+				require.NoError(t, err)
+				before.ConversionStatus = server.ConversionStatusFailed
+				assert.Equal(t, before, current, "the failed status is the only recording metadata change")
+				if previous {
+					for _, artifact := range artifacts {
+						raw, err := os.ReadFile(filepath.Join(a.data, op.Filename, artifact))
+						require.NoError(t, err)
+						assert.Equal(t, snapshot[artifact], raw)
+					}
+				} else {
+					assert.NoDirExists(t, filepath.Join(a.data, op.Filename))
+				}
+				stages, err := os.ReadDir(filepath.Join(a.data, ".upload-staging"))
+				require.NoError(t, err)
+				assert.Empty(t, stages)
+			})
+		}
 	}
 }

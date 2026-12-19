@@ -31,9 +31,6 @@ const (
 	maxPositions         = 1000
 	defaultHistoryRuns   = 10
 	maxHistoryRuns       = 25
-	// historyCandidates bounds the recordings a mission name is matched
-	// against.
-	historyCandidates = 500
 )
 
 // eventTypeFilters are the event kinds recording_events selects; zeus stands
@@ -609,15 +606,12 @@ type historyRun struct {
 
 func (h *Handler) toolMissionHistory(ctx context.Context, call *agentCall) (*agentResult, error) {
 	name := call.str("missionName")
-	candidates, err := h.repoOperation.Select(ctx, Filter{Name: name, Sort: "date", Dir: "desc", Limit: historyCandidates})
+	candidates, err := h.repoOperation.Select(ctx, Filter{nameExact: &name, Sort: "date", Dir: "desc", Limit: call.integer("limit")})
 	if err != nil {
 		return nil, err
 	}
 	var runs []historyRun
 	for _, op := range candidates {
-		if !strings.EqualFold(strings.TrimSpace(op.MissionName), name) || len(runs) == call.integer("limit") {
-			continue
-		}
 		view := h.recordingView(call.r, op)
 		run := historyRun{ID: op.ID, Date: op.Date, Tag: op.Tag, WorldName: op.WorldName, DurationSeconds: op.MissionDuration,
 			Players: op.PlayerCount, Kills: op.KillCount, PlayerKills: op.PlayerKillCount, Links: view.Links}

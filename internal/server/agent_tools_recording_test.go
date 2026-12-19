@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -385,6 +386,48 @@ func TestAgentPositionsAt(t *testing.T) {
 		args: map[string]any{"id": idOf(f.alpha), "time": 1, "includeAI": true, "includeVehicles": true, "limit": 10}}
 	_, err := a.h.toolPositionsAt(ctx, call)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestAgentMissionHistoryMatchesWholeUnicodeNameBeforePaging(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	store := func(name, filename, date string) Operation {
+		return a.store(Operation{MissionName: name, Filename: filename, WorldName: "altis", Date: date,
+			ConversionStatus: ConversionStatusCompleted})
+	}
+	older := store("Opération Été Σ", "older", "2026-01-01")
+	newer := store("\u2003opération été σ\u00a0", "newer", "2026-01-02")
+	store("opération été σ extra", "similar", "2026-01-03")
+	type history struct {
+		Runs []historyRun `json:"runs"`
+	}
+	status, env := a.call("mission_history", "", map[string]any{"missionName": "opération été ς", "analyze": false})
+	require.Equal(t, http.StatusOK, status, env.Error)
+	runs := data[history](t, env).Runs
+	require.Len(t, runs, 2)
+	assert.Equal(t, newer.ID, runs[0].ID)
+	assert.Equal(t, older.ID, runs[1].ID)
+	status, env = a.call("mission_history", "", map[string]any{"missionName": "OPÉRATION ÉTÉ Σ", "analyze": false, "limit": 1})
+	require.Equal(t, http.StatusOK, status, env.Error)
+	runs = data[history](t, env).Runs
+	require.Len(t, runs, 1)
+	assert.Equal(t, newer.ID, runs[0].ID)
+
+	exact := store("Training", "exact", "2026-01-01")
+	for i := range 501 {
+		store("Training practice", fmt.Sprintf("practice-%d", i), "2026-02-01")
+	}
+	status, env = a.call("mission_history", "", map[string]any{"missionName": "training", "analyze": false, "limit": 1})
+	require.Equal(t, http.StatusOK, status, env.Error)
+	runs = data[history](t, env).Runs
+	require.Len(t, runs, 1)
+	assert.Equal(t, exact.ID, runs[0].ID)
+
+	blank := store(" ", "blank", "2026-01-01")
+	status, env = a.call("mission_history", "", map[string]any{"missionName": " ", "analyze": false})
+	require.Equal(t, http.StatusOK, status, env.Error)
+	runs = data[history](t, env).Runs
+	require.Len(t, runs, 1)
+	assert.Equal(t, blank.ID, runs[0].ID)
 }
 
 func TestAgentMissionHistory(t *testing.T) {

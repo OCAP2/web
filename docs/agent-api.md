@@ -75,7 +75,7 @@ A credential is one of the following:
 
 Configured API keys and unrestricted managed keys also authorize the REST routes of the web UI with the same roles. A managed key limited to tools cannot authorize a private REST request, including a download under `/data/`.
 
-Outside `public` mode, recording files are served with `Cache-Control: private, no-store`, so a shared cache cannot answer for the server's authorization.
+Admin REST responses, including newly issued keys, carry `Cache-Control: private, no-store`. Outside `public` mode the same rule applies to viewer REST responses and recording files. This prevents a shared cache from serving a previous caller's response when clients authenticate with either credential header.
 
 On a private server, `download_recording` reports `requiresUnscopedRESTCredential: true`. If the caller has a tool-scoped key, `requiresSeparateCredential: true` means the file may be available but the caller must use a separate login token or unrestricted key to fetch it.
 
@@ -124,7 +124,7 @@ Viewer tools:
 | `player_timeline` | What happened to one player in a recording, in order: kills, deaths, hits, connects and disconnects, with totals and the units they played |
 | `recording_events` | The event log of a recording: chat, mission messages, sector captures, kills, hits, connections and Zeus actions, filtered by type, time and text. `#login` passwords are masked |
 | `positions_at` | Where every unit and vehicle was at one moment, with grid references, life state and crew, filtered by side, group or name |
-| `mission_history` | Every recorded run of one mission, compared: attendance and its trend, duration, outcome, server FPS and friendly fire |
+| `mission_history` | Compare attendance, duration, outcome, server FPS and friendly fire for the latest runs of one mission. The whole name matches case-insensitively across Unicode before the run limit applies. As in replay, only the first valid FPS sample per frame counts. |
 | `recent_events` | Recently added, saved, completed, failed and deleted recordings, after a `sinceId` |
 
 Admin tools:
@@ -133,13 +133,13 @@ Admin tools:
 |------|----------------|---------|
 | `server_status` | | Version, uptime, memory, streams, jobs, conversion states and configuration without secrets |
 | `conversion_status` | `convert --status` | Recordings by conversion state and storage format |
-| `convert_recording` | `convert --input` | Convert one recording or retry a failed one |
+| `convert_recording` | `convert --input` | Convert one recording, including a completed JSON upload or stream saved with automatic conversion disabled, or retry a failed conversion |
 | `convert_pending` | `convert --all` | Convert pending recordings, optionally retrying failed ones |
 | `set_storage_format` | `convert --set-format` | Record a recording's storage format |
 | `reindex_recording` | | Rebuild one recording's stats and player index |
 | `edit_recording` | | Change mission name, tag or date |
 | `delete_recordings` | | Delete recordings and their files. `dryRun` defaults to `true`. Confirm with the dry run's `next` call, which names the previewed recordings by id, so a recording uploaded under the same name meanwhile is not deleted |
-| `precompress` | `precompress` | Write missing compressed sidecars |
+| `precompress` | `precompress` | Write missing compressed sidecars and rebuild stale ones |
 | `maptool_status` | `maptool tools` | Map toolchain, installed maps and import jobs |
 | `list_jobs` | | Background jobs started by admin tools |
 | `check_archive` | | Listed recordings without files, recordings with only partial files (chunks without a manifest, which cleanup never deletes), files no recording lists, failed conversions, and stale stats or player indexes |
@@ -236,7 +236,7 @@ OCAP_API_KEY=ocap_... ocap-webserver mcp --url https://ocap.example.com/aar
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--url` | `$OCAP_URL` | The server's base URL, with its prefix |
+| `--url` | `$OCAP_URL` | The server's HTTP or HTTPS base URL with its prefix. Omit user credentials, query strings and fragments. |
 | `--key` | `$OCAP_API_KEY` | API key. Prefer the variable, which other users on the computer cannot see |
 | `--timeout` | `5m` | Timeout of one request to the server |
 

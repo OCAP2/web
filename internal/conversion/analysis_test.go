@@ -331,7 +331,7 @@ func TestAnalysisFPSFallsBackToTelemetry(t *testing.T) {
 	sample := func(frame uint32, fps string) storage.Event {
 		return storage.Event{FrameNum: frame, Type: "serverFps", Message: `{"fps":` + fps + `}`}
 	}
-	telemetryOnly := buildRecordingAnalysis(&storage.Manifest{TelemetryFPS: []storage.Event{sample(1, "40"), sample(2, "50")}}, &server.EventResolution{})
+	telemetryOnly := buildRecordingAnalysis(&storage.Manifest{TelemetryFPS: []storage.Event{sample(1, "40"), sample(1, "12"), sample(2, "50")}}, &server.EventResolution{})
 	require.NotNil(t, telemetryOnly.ServerFPS)
 	assert.Equal(t, 2, telemetryOnly.ServerFPS.Samples)
 	assert.Equal(t, 45.0, telemetryOnly.ServerFPS.Average)
@@ -344,4 +344,16 @@ func TestAnalysisFPSFallsBackToTelemetry(t *testing.T) {
 	require.NotNil(t, mixed.ServerFPS)
 	assert.Equal(t, 1, mixed.ServerFPS.Samples, "the recording's own samples only")
 	assert.Equal(t, 20.0, mixed.ServerFPS.Average)
+}
+
+func TestAnalysisFPSKeepsFirstValidSampleAtEachFrame(t *testing.T) {
+	got := analyzeFPS([]storage.Event{
+		fps(0, `{"fps":-1}`),
+		fps(0, `{"fps":60}`),
+		fps(0, `{"fps":12}`),
+		fps(10, `{"fps":60}`),
+		fps(10, `{"fps":20}`),
+	})
+	require.NotNil(t, got)
+	assert.Equal(t, server.AnalysisFPS{Samples: 2, Average: 60, Median: 60, Low5Percent: 60, Min: 60, Max: 60}, *got)
 }

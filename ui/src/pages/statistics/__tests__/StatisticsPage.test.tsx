@@ -282,6 +282,20 @@ describe("StatisticsPage", () => {
     expect(roles.getAllByRole("listitem")).toHaveLength(10);
   });
 
+  it("scrolls to the mission weapons heading for a weapons link", async () => {
+    const original = HTMLElement.prototype.scrollIntoView;
+    const scroll = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scroll;
+    try {
+      renderPage("/statistics?mission=7&view=weapons");
+      await vi.waitFor(() => expect(scroll).toHaveBeenCalled());
+      expect(scroll.mock.contexts).toContain(document.getElementById("mission-weapons-title"));
+    } finally {
+      if (original) HTMLElement.prototype.scrollIntoView = original;
+      else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+    }
+  });
+
   it("opens the replay event log from a historical event link", async () => {
     renderPage("/statistics?mission=7&view=events");
     expect(await screen.findByTestId("replay-route")).toBeDefined();
