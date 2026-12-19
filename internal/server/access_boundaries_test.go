@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -200,6 +201,20 @@ func TestSQLiteMissingRelativePathResolution(t *testing.T) {
 	absolute, err := filepath.Abs("store.db")
 	require.NoError(t, err)
 	assert.Equal(t, []string{absolute}, paths)
+}
+
+func TestSQLitePathAliasesReturnsAbsolutePathError(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "store.db")
+	want := errors.New("absolute path unavailable")
+	original := settingAbs
+	t.Cleanup(func() { settingAbs = original })
+	settingAbs = func(path string) (string, error) {
+		assert.Equal(t, name, path)
+		return "", want
+	}
+	paths, err := pathAliases(name)
+	assert.ErrorIs(t, err, want)
+	assert.Nil(t, paths)
 }
 
 func TestSQLiteRelativeLocationWithoutWorkingDirectory(t *testing.T) {

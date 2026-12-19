@@ -514,6 +514,48 @@ func TestAgentDeleteRecordings(t *testing.T) {
 	}
 }
 
+func TestAgentDeleteRecordingAliasFailures(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	op := a.store(Operation{Filename: "debrief", Date: "2026-12-01"})
+	a.write("debrief.json.gz", "synthetic replay")
+
+	status, env := a.call("delete_recordings", testAdminKey, map[string]any{"filenames": []string{".json.gz"}})
+	require.Equal(t, http.StatusOK, status)
+	assert.Equal(t, []any{".json.gz"}, roundTrip(t, env.Data).(map[string]any)["notFound"])
+	assert.Empty(t, env.Next)
+
+	// An exact lookup finds no row, but the alias lookup encounters an
+	// unreadable stored row. Abort the entire request before any deletion.
+	breakQueries(t, a.repo, `CREATE TEMP VIEW operations AS SELECT `+
+		`id, NULL AS world_name, mission_name, mission_duration, filename, date, tag, storage_format, conversion_status, `+
+		`schema_version, chunk_count, player_count, kill_count, side_composition, player_kill_count, focus_start, focus_end, mission_author, stats_revision `+
+		`FROM main.operations`)
+	status, _ = a.call("delete_recordings", testAdminKey, map[string]any{"filenames": []string{"debrief.json.gz"}, "dryRun": false})
+	assert.Equal(t, http.StatusInternalServerError, status)
+	breakQueries(t, a.repo, `DROP VIEW temp.operations`)
+	kept, err := a.repo.GetByID(t.Context(), idOf(op))
+	require.NoError(t, err)
+	assert.Equal(t, op.Filename, kept.Filename)
+	assert.FileExists(t, filepath.Join(a.data, "debrief.json.gz"))
+}
+
+func TestCheckPrecompressArtifactsMissingAndUnprotected(t *testing.T) {
+	dir := t.TempDir()
+	protectedPath := filepath.Join(t.TempDir(), "archive.db")
+	require.NoError(t, os.WriteFile(protectedPath, []byte("synthetic database"), 0o600))
+	protected := protectedDatabaseFiles(protectedPath)
+	artifact := filepath.Join(dir, "manifest.pb")
+	require.NoError(t, os.Link(protectedPath, artifact))
+	// Without a configured database, no paths are protected.
+	require.NoError(t, checkPrecompressArtifacts(dir, nil))
+	require.Error(t, checkPrecompressArtifacts(dir, protected))
+	// The artifact can disappear between enumeration and validation.
+	paths := recordingArtifactPaths(dir)
+	require.Equal(t, []string{artifact}, paths)
+	require.NoError(t, os.Remove(artifact))
+	require.NoError(t, checkPrecompressArtifact(paths[0], protected))
+}
+
 func TestAgentPrecompress(t *testing.T) {
 	a := newAgentHarness(t, "public")
 	status, env := a.call("precompress", testAdminKey, nil)

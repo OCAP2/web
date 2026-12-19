@@ -488,7 +488,12 @@ func TestServer_SmallHelpers100(t *testing.T) {
 
 	origAbs := settingAbs
 	defer func() { settingAbs = origAbs }()
-	settingAbs = func(string) (string, error) { return "", errors.New("abs fail") }
+	settingAbs = func(path string) (string, error) {
+		if path == "reltmp" {
+			return "", errors.New("abs fail")
+		}
+		return origAbs(path)
+	}
 	t.Setenv("OCAP_SECRET", "s")
 	t.Setenv("OCAP_DATA", t.TempDir())
 	t.Setenv("OCAP_DB", filepath.Join(t.TempDir(), "x.db"))

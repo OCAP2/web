@@ -681,20 +681,27 @@ func checkPrecompressArtifacts(dir string, protected databaseFiles) error {
 	if len(protected) == 0 {
 		return nil
 	}
-	for _, rel := range recordingArtifactPaths(dir) {
-		info, err := os.Lstat(rel)
-		if err != nil {
-			continue
+	for _, artifact := range recordingArtifactPaths(dir) {
+		if err := checkPrecompressArtifact(artifact, protected); err != nil {
+			return err
 		}
-		if info.Mode()&fs.ModeSymlink != 0 {
-			if target, statErr := os.Stat(rel); statErr == nil && protected.sameFile(target) {
-				return errors.New("recording artifact links to a protected database file")
-			}
-			continue
+	}
+	return nil
+}
+
+func checkPrecompressArtifact(artifact string, protected databaseFiles) error {
+	info, err := os.Lstat(artifact)
+	if err != nil {
+		return nil
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		if target, statErr := os.Stat(artifact); statErr == nil && protected.sameFile(target) {
+			return errors.New("recording artifact links to a protected database file")
 		}
-		if protected.sameFile(info) {
-			return errors.New("recording artifact aliases a protected database file")
-		}
+		return nil
+	}
+	if protected.sameFile(info) {
+		return errors.New("recording artifact aliases a protected database file")
 	}
 	return nil
 }

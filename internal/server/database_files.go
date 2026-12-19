@@ -63,7 +63,7 @@ func pathAliases(name string) ([]string, error) {
 		paths = append(paths, resolved)
 	}
 	for i, path := range paths {
-		paths[i], err = filepath.Abs(path)
+		paths[i], err = settingAbs(path)
 		if err != nil {
 			return nil, err
 		}

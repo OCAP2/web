@@ -25,6 +25,7 @@ func TestRecordingGenerationRequiresReadableArtifacts(t *testing.T) {
 	}{
 		{"chunks path is a file", fstest.MapFS{"mission/chunks": {}}},
 		{"artifact is a directory", fstest.MapFS{"mission.json": {Mode: fs.ModeDir}}},
+		{"chunk is a directory", fstest.MapFS{"mission/chunks/0000.pb": {Mode: fs.ModeDir}}},
 		{"artifact cannot be opened", unavailableAnalysisFile{base}},
 	}
 	for _, test := range invalid {
@@ -100,4 +101,24 @@ func TestCachedReadDoesNotSaveResultIfArtifactsChangeDuringRead(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "before", value)
+}
+
+func TestCachedReadReturnsCurrentRecordingQueryFailure(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	op := a.store(Operation{Filename: "mission"})
+	cache := newRecentCache[string](1)
+	breakQueries(t, a.repo, `CREATE TEMP VIEW operations AS SELECT 1 AS x`)
+	value, err := cachedRead(t.Context(), a.h, cache, op, false, func(context.Context, Operation) (string, error) {
+		t.Fatal("read must not run when the current recording query failed")
+		return "", nil
+	})
+	assert.Error(t, err)
+	assert.NotErrorIs(t, err, ErrRecordingUnavailable)
+	assert.Empty(t, value)
+	breakQueries(t, a.repo, `DROP VIEW temp.operations`)
+	value, err = cachedRead(t.Context(), a.h, cache, op, false, func(context.Context, Operation) (string, error) {
+		return "recovered", nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "recovered", value)
 }
