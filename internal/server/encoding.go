@@ -2,10 +2,11 @@ package server
 
 import (
 	"io"
+	"io/fs"
+	"log/slog"
 	"net/http"
 	"os"
 	"path"
-	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -62,66 +63,75 @@ func acceptsEncoding(accepted map[string]float64, coding string) bool {
 	return false
 }
 
-// servePrecompressed serves the precompressed sidecar written next to path at
-// conversion time, when the client accepts one. It reports whether it wrote a
-// response; a false return leaves the response untouched for the caller to
-// serve the raw file.
-//
-// A sidecar older than its artifact is ignored. Every candidate must decode
-// to the current raw bytes, since a repair can restore the artifact's original
-// mtime and leave stale sidecars newer than it. A protected source file is
-// never served through a generated sidecar either.
-func (files databaseFiles) servePrecompressed(w http.ResponseWriter, r *http.Request, absolutePath, contentType string) bool {
-	accepted := acceptedEncodings(r.Header.Get("Accept-Encoding"))
-	if len(accepted) == 0 {
-		return false
-	}
-
-	raw, err := os.Open(absolutePath)
-	if err != nil {
-		return false
-	}
-	defer raw.Close()
-	info, err := raw.Stat()
-	if err != nil || info.IsDir() || files.sameFile(info) {
-		return false
-	}
-
+// sidecarOf splits the path of a precompressed sidecar of a protobuf artifact
+// into the artifact's path and the sidecar's coding. Any other path is
+// returned as it is, with no coding.
+func sidecarOf(path string) (artifact, coding string) {
 	for _, coding := range storage.PrecompressEncodings {
-		if !acceptsEncoding(accepted, coding) {
-			continue
+		if artifact, ok := strings.CutSuffix(path, storage.PrecompressSuffix[coding]); ok && strings.HasSuffix(artifact, ".pb") {
+			return artifact, coding
 		}
+	}
+	return path, ""
+}
 
-		sidecar := absolutePath + storage.PrecompressSuffix[coding]
-		f, err := os.Open(sidecar)
-		if err != nil {
-			continue
+// serveArtifact serves an open recording file, or a precompressed sidecar of
+// it: the one coding names, asked for by name, or else the best one
+// Accept-Encoding takes. A sidecar is served only while it decodes to the
+// file. One written from other bytes, as a precompress run that read a
+// manifest before the chat check masked it can write after, would bring a
+// password back, and a repair that keeps the file's time leaves sidecars
+// that look current. Each file is served through the handle it was compared
+// through, so neither can be swapped in between.
+func (h *Handler) serveArtifact(w http.ResponseWriter, r *http.Request, artifact *os.File, info fs.FileInfo, path, coding string) {
+	// Either branch varies on Accept-Encoding, so caches have to key on it
+	// whichever one answers.
+	w.Header().Add("Vary", "Accept-Encoding")
+	if coding != "" {
+		sidecar, sidecarInfo := h.openSidecar(path, coding, artifact, info)
+		if sidecar == nil {
+			dataNotFound(w, r)
+			return
 		}
-		sidecarInfo, err := f.Stat()
-		if err != nil || sidecarInfo.IsDir() || sidecarInfo.ModTime().Before(info.ModTime()) || files.sameFile(sidecarInfo) {
-			f.Close()
-			continue
-		}
-		match, decErr := storage.DecodesTo(coding,
-			io.NewSectionReader(f, 0, sidecarInfo.Size()),
-			io.NewSectionReader(raw, 0, info.Size()))
-		if decErr != nil || !match {
-			f.Close()
-			continue
-		}
-		defer f.Close()
-
-		// ServeFile would sniff the sidecar's own bytes, so the type of the
-		// payload it decodes to has to be set here.
-		if contentType != "" {
-			w.Header().Set("Content-Type", contentType)
-		}
-		w.Header().Set("Content-Encoding", coding)
-		http.ServeContent(w, r, filepath.Base(sidecar), sidecarInfo.ModTime(), f)
-		return true
+		defer sidecar.Close()
+		serveDataContent(w, r, sidecarInfo.Name(), sidecar, sidecarInfo)
+		return
 	}
 
-	return false
+	// Only protobuf artifacts have sidecars.
+	if contentType := dataContentType(path); contentType != "" {
+		w.Header().Set("Content-Type", contentType)
+		accepted := acceptedEncodings(r.Header.Get("Accept-Encoding"))
+		for _, coding := range storage.PrecompressEncodings {
+			if !acceptsEncoding(accepted, coding) {
+				continue
+			}
+			if sidecar, sidecarInfo := h.openSidecar(path, coding, artifact, info); sidecar != nil {
+				defer sidecar.Close()
+				w.Header().Set("Content-Encoding", coding)
+				serveDataContent(w, r, info.Name(), sidecar, sidecarInfo)
+				return
+			}
+		}
+	}
+	serveDataContent(w, r, info.Name(), artifact, info)
+}
+
+// openSidecar opens the sidecar in the given coding of an open artifact at
+// path, if it decodes to exactly the artifact's bytes. Otherwise it returns
+// nil. Nothing cheaper tells: a repair can keep size and time.
+func (h *Handler) openSidecar(path, coding string, artifact *os.File, info fs.FileInfo) (*os.File, fs.FileInfo) {
+	opened := openFile(path + storage.PrecompressSuffix[coding])
+	if opened.err == nil && opened.info.Mode().IsRegular() && !h.databaseFiles.sameFile(opened.info) {
+		match, err := storage.DecodesTo(coding,
+			io.NewSectionReader(opened.file, 0, opened.info.Size()), io.NewSectionReader(artifact, 0, info.Size()))
+		if match {
+			return opened.file, opened.info
+		}
+		slog.Debug("not serving a precompressed copy that does not decode to its artifact", "path", path, "coding", coding, "error", err)
+	}
+	opened.file.Close()
+	return nil, nil
 }
 
 // dataContentType returns the type to serve a /data file as.

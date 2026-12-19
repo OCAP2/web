@@ -193,6 +193,18 @@ func TestRecordingWatcherPublishesChanges(t *testing.T) {
 	require.NoError(t, w.poll(t.Context()))
 	assert.Equal(t, hub.lastID(), last, "nothing changed, nothing published")
 
+	// A recording that could be played as JSON stays completed while it is
+	// converted. That it has been is still an event, once.
+	ready := a.store(Operation{MissionName: "Ready", Filename: "ready", Date: "2026-01-04", StorageFormat: "json", ConversionStatus: ConversionStatusCompleted})
+	require.NoError(t, w.poll(t.Context()))
+	last = hub.lastID()
+	require.NoError(t, a.repo.UpdateStorageFormat(t.Context(), ready.ID, "protobuf"))
+	require.NoError(t, w.poll(t.Context()))
+	require.NoError(t, w.poll(t.Context()))
+	converted := hub.since(last)
+	require.Len(t, converted, 1)
+	assert.Equal(t, seen{eventRecordingCompleted, ready.ID}, seen{converted[0].Type, converted[0].Recording.ID})
+
 	breakQueries(t, a.repo, `CREATE TEMP VIEW operations AS SELECT 1 AS x`)
 	require.Error(t, w.poll(t.Context()))
 	_, err := a.repo.RecordingStates(t.Context())

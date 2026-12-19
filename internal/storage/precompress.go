@@ -230,8 +230,8 @@ func WriteSidecars(path string, data []byte) error {
 // WriteSidecarsAsOf is WriteSidecars for data read from an artifact that may
 // be replaced meanwhile. asOf is the artifact's modification time from before
 // the read. Each sidecar carries it from the moment it appears, so one made
-// from replaced bytes is older than the artifact and is not served. A zero asOf
-// leaves the time of writing.
+// from replaced bytes is older than the artifact and the next precompress run
+// writes it again. A zero asOf leaves the time of writing.
 func WriteSidecarsAsOf(path string, data []byte, asOf time.Time) error {
 	if len(data) < precompressMinSize {
 		return removeSidecars(path)

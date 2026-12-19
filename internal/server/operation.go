@@ -198,33 +198,58 @@ func decodeCursor(encoded string) (pageCursor, error) {
 var escapeLike = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace
 
 type RepoOperation struct {
-	db               *sql.DB
-	dbPath           string
-	dataDir          string
-	publicationLocks [64]sync.Mutex
+	db      *sql.DB
+	dbPath  string
+	dataDir string
+	// publicationLocks are held by work that needs a recording to stay the
+	// one it started on, for as long as a conversion takes. artifactLocks are
+	// held only while files are moved, rewritten or removed, so a replay is
+	// never kept waiting for a conversion. Whoever needs both takes the
+	// publication lock first.
+	publicationLocks pathLocks
+	artifactLocks    pathLocks
 }
 
-func (r *RepoOperation) publicationStripe(path string) int {
+// pathLocks guards the paths recordings store their files at. Recordings share
+// a fixed set of locks, so the names requests ask for cannot grow it.
+type pathLocks [64]sync.Mutex
+
+func (l *pathLocks) stripe(path string) int {
 	hash := fnv.New32a()
 	hash.Write([]byte(path))
-	return int(hash.Sum32() % uint32(len(r.publicationLocks)))
+	return int(hash.Sum32() % uint32(len(l)))
 }
 
-func (r *RepoOperation) holdPublication(filename string) func() {
+// hold takes the locks of every path the recording's files can be at and
+// returns their release.
+func (l *pathLocks) hold(filename string) func() {
 	paths := publicationPaths(filename)
-	stripes := []int{r.publicationStripe(paths[0]), r.publicationStripe(paths[1]), r.publicationStripe(paths[2])}
+	stripes := []int{l.stripe(paths[0]), l.stripe(paths[1]), l.stripe(paths[2])}
 	// An upload's JSON path can be another recording's native output path.
 	// Acquire each shared stripe once, in the same order for every recording.
 	slices.Sort(stripes)
 	stripes = slices.Compact(stripes)
 	for _, stripe := range stripes {
-		r.publicationLocks[stripe].Lock()
+		l[stripe].Lock()
 	}
 	return func() {
 		for _, stripe := range stripes {
-			r.publicationLocks[stripe].Unlock()
+			l[stripe].Unlock()
 		}
 	}
+}
+
+// holdPublication reserves a recording for work that reads or replaces it.
+func (r *RepoOperation) holdPublication(filename string) func() {
+	return r.publicationLocks.hold(filename)
+}
+
+// holdArtifacts keeps a recording's files where and as they are. A chat check
+// holds it from reading a file to renaming its masked copy into place, so
+// whatever replaces, rewrites or removes the files holds it too: otherwise
+// that copy of the old file could land on top of the new one.
+func (r *RepoOperation) holdArtifacts(filename string) func() {
+	return r.artifactLocks.hold(filename)
 }
 
 // WithCurrentRecording runs work while the recording's artifact paths are
@@ -1396,19 +1421,31 @@ func (r *RepoOperation) TransitionConversionStatus(ctx context.Context, id int64
 	return err
 }
 
-// ClaimConversion marks a pending recording as being converted, or a completed
-// JSON recording explicitly selected for manual conversion. It reports false
-// when another converter has already claimed or converted the row.
+// ClaimConversion marks a pending recording as being converted. With
+// allowCompletedJSON it also lets a completed JSON recording through, whose
+// status it leaves alone: the recording stays ready to play from that copy
+// until the conversion commits, and after one that fails or is interrupted. The
+// publication reservation the caller holds keeps a second converter out. It
+// reports false when another converter has claimed or converted the row.
 func (r *RepoOperation) ClaimConversion(ctx context.Context, id int64, allowCompletedJSON bool) (bool, error) {
 	res, err := r.db.ExecContext(ctx,
-		`UPDATE operations SET conversion_status = ? WHERE id = ?
-		 AND (conversion_status IN (?, '') OR (? AND conversion_status = ? AND storage_format = 'json'))`,
-		ConversionStatusConverting, id, ConversionStatusPending, allowCompletedJSON, ConversionStatusCompleted)
+		`UPDATE operations SET conversion_status = CASE conversion_status WHEN ?1 THEN ?1 ELSE ?2 END WHERE id = ?3
+		 AND (conversion_status IN (?4, '') OR (?5 AND conversion_status = ?1 AND storage_format = 'json'))`,
+		ConversionStatusCompleted, ConversionStatusConverting, id, ConversionStatusPending, allowCompletedJSON)
 	if err != nil {
 		return false, err
 	}
 	n, err := res.RowsAffected()
 	return n == 1, err
+}
+
+// MarkConverting marks a recording as being converted unless it is ready to
+// play or still being recorded: a conversion of one that is ready is optional
+// and does not take it out of the recording list, whatever becomes of it.
+func (r *RepoOperation) MarkConverting(ctx context.Context, id int64) error {
+	_, err := r.db.ExecContext(ctx, `UPDATE operations SET conversion_status = ? WHERE id = ? AND conversion_status NOT IN (?, ?)`,
+		ConversionStatusConverting, id, ConversionStatusCompleted, ConversionStatusStreaming)
+	return err
 }
 
 // UpdateStorageFormat updates the storage format for an operation

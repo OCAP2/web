@@ -76,26 +76,100 @@ func timelineOf(t *testing.T, env envelope) (map[string]int, []timelineEntry, bo
 	return d.Totals, d.Timeline, d.Truncated
 }
 
-// Without the control and side samples the timeline is an estimate from the
-// spawn definitions and says so; a recording being recovered is unavailable.
+// Without the position samples the timeline is an estimate from the unit
+// definitions and says so; a recording being recovered is unavailable.
 func TestAgentPlayerTimelineResolution(t *testing.T) {
 	a := newAgentHarness(t, "public")
 	f := a.seedArchive()
 	a.worker.manifest = sampleManifest()
-	a.worker.resolutionErr = errors.New("synthetic telemetry failure")
+	a.worker.unsampled = true
 	status, env := a.call("player_timeline", "", map[string]any{"id": f.alpha.ID, "uid": aliceUID})
 	require.Equal(t, http.StatusOK, status, env.Error)
-	assert.Equal(t, AttributionEstimate, data[map[string]any](t, env)["attribution"])
+	estimate := data[map[string]any](t, env)
+	assert.Equal(t, AttributionEstimate, estimate["attribution"])
+	assert.Equal(t, PresenceRecorded, estimate["presence"])
 	totals, _, _ := timelineOf(t, env)
 	assert.Equal(t, 3, totals["kills"])
 
 	b := newAgentHarness(t, "public")
 	g := b.seedArchive()
-	b.worker.manifest = sampleManifest()
-	b.worker.resolutionErr = ErrRecordingUnavailable
+	b.worker.manifestErr = ErrRecordingUnavailable
 	status, env = b.call("player_timeline", "", map[string]any{"id": g.alpha.ID, "uid": aliceUID})
 	assert.Equal(t, http.StatusConflict, status)
 	assert.Equal(t, "recording_unavailable", env.Error.Code)
+}
+
+// When a player was seen comes from their positions. The bounds stored with a
+// unit stand in for one without, unless they contradict each other.
+func TestAgentPlayerTimelinePresence(t *testing.T) {
+	unit := func(id, start, end uint32) storage.EntityDef {
+		return storage.EntityDef{ID: id, Type: "unit", Name: "Ridge", Side: "WEST", IsPlayer: true, StartFrame: start, EndFrame: end}
+	}
+	type unitPresence struct {
+		From, To *string
+		Presence string
+	}
+	type presence struct {
+		FirstSeen, LastSeen *string
+		Presence            string
+		Units               []unitPresence
+	}
+	at := func(clock string) *string { return &clock }
+	for _, test := range []struct {
+		name       string
+		units      []storage.EntityDef
+		resolution *EventResolution
+		want       presence
+		next       any
+	}{
+		{
+			name: "seen in both stints of a reconnect stored with its end before its start", units: []storage.EntityDef{unit(1, 4, 1)},
+			resolution: &EventResolution{Sightings: storage.PlayerSightings{1: {First: 0, Last: 4}}},
+			want: presence{FirstSeen: at("0:00"), LastSeen: at("0:04"), Presence: PresenceObserved,
+				Units: []unitPresence{{From: at("0:00"), To: at("0:04"), Presence: PresenceObserved}}},
+			next: float64(0),
+		},
+		{
+			name: "seen in one unit only", units: []storage.EntityDef{unit(1, 0, 90), unit(2, 4, 1), unit(3, 10, 70)},
+			resolution: &EventResolution{Sightings: storage.PlayerSightings{3: {First: 20, Last: 65}}},
+			want: presence{FirstSeen: at("0:20"), LastSeen: at("1:05"), Presence: PresenceObserved,
+				Units: []unitPresence{{From: at("0:00"), To: at("1:30"), Presence: PresenceRecorded}, {Presence: PresenceUnknown},
+					{From: at("0:20"), To: at("1:05"), Presence: PresenceObserved}}},
+			next: float64(20),
+		},
+		{
+			name: "only stored bounds", units: []storage.EntityDef{unit(1, 30, 60), unit(2, 5, 40)},
+			want: presence{FirstSeen: at("0:05"), LastSeen: at("1:00"), Presence: PresenceRecorded,
+				Units: []unitPresence{{From: at("0:30"), To: at("1:00"), Presence: PresenceRecorded}, {From: at("0:05"), To: at("0:40"), Presence: PresenceRecorded}}},
+			next: float64(5),
+		},
+		{
+			name: "one unit with contradictory bounds", units: []storage.EntityDef{unit(1, 30, 60), unit(2, 4, 1)},
+			want: presence{Presence: PresenceUnknown,
+				Units: []unitPresence{{From: at("0:30"), To: at("1:00"), Presence: PresenceRecorded}, {Presence: PresenceUnknown}}},
+		},
+		{
+			name: "AI had the unit throughout", units: []storage.EntityDef{unit(1, 0, 60)},
+			resolution: &EventResolution{Control: storage.PlayerControl{1: {{Start: 0, End: 60}}}},
+			want:       presence{Presence: PresenceUnknown, Units: []unitPresence{{Presence: PresenceUnknown}}},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			a := newAgentHarness(t, "public")
+			op := a.store(Operation{Filename: "presence", ConversionStatus: ConversionStatusCompleted})
+			a.worker.manifest = &storage.Manifest{CaptureDelayMs: 1000, EndFrame: 100, Entities: test.units}
+			a.worker.resolution = test.resolution
+			status, env := a.call("player_timeline", "", map[string]any{"id": op.ID, "name": "ridge"})
+			require.Equal(t, http.StatusOK, status, env.Error)
+			assert.Equal(t, test.want, data[presence](t, env))
+			if test.next == nil {
+				assert.Empty(t, env.Next, "no moment to point at")
+				return
+			}
+			require.Len(t, env.Next, 1)
+			assert.Equal(t, test.next, env.Next[0].Arguments["frame"])
+		})
+	}
 }
 
 // A kill or hit while AI had the player's unit is not the player's, and a
@@ -162,6 +236,7 @@ func TestAgentPlayerTimeline(t *testing.T) {
 	assert.Equal(t, AttributionEventFrame, whole["attribution"])
 	assert.Equal(t, "0:00", whole["firstSeen"])
 	assert.Equal(t, "2:00", whole["lastSeen"])
+	assert.Equal(t, PresenceRecorded, whole["presence"])
 	assert.Len(t, whole["units"], 2)
 	require.Len(t, env.Next, 1)
 	assert.Equal(t, "positions_at", env.Next[0].Tool)
@@ -174,7 +249,7 @@ func TestAgentPlayerTimeline(t *testing.T) {
 	assert.True(t, truncated)
 	assert.Len(t, timeline, 2)
 	assert.Equal(t, 1, totals["kills"])
-	assert.Equal(t, 1, a.worker.manifests, "the manifest is read once")
+	assert.Equal(t, 1, a.worker.manifests, "the recording is read once")
 
 	// A player without events still gets the units.
 	status, env = a.call("player_timeline", "", map[string]any{"id": f.alpha.ID, "name": "carol"})
@@ -185,7 +260,7 @@ func TestAgentPlayerTimeline(t *testing.T) {
 
 	quiet := sampleManifest()
 	quiet.Events = nil
-	a.h.manifests = newRecentCache[*storage.Manifest](manifestCacheSize)
+	a.h.timelines = newRecentCache[*RecordingTimeline](manifestCacheSize)
 	a.worker.manifest = quiet
 	status, env = a.call("player_timeline", "", map[string]any{"id": f.alpha.ID, "name": "Bob"})
 	require.Equal(t, http.StatusOK, status)
@@ -351,6 +426,12 @@ func TestAgentPositionsAt(t *testing.T) {
 	require.Equal(t, http.StatusOK, status)
 	assert.Equal(t, uint32(120), data[positions](t, env).Frame, "a time past the end reads the last frame")
 	assert.Equal(t, []uint32{30, 30, 30, 30, 30, 30, 120}, a.worker.frameCalls)
+	// At ten frames a second this time is frame 2^32 + 4.
+	a.worker.manifest.CaptureDelayMs = 100
+	status, env = a.call("positions_at", "", map[string]any{"id": f.alpha.ID, "time": 429496730})
+	require.Equal(t, http.StatusOK, status)
+	assert.Equal(t, uint32(120), data[positions](t, env).Frame, "a frame number past 32 bits does not wrap around")
+	a.worker.manifest.CaptureDelayMs = 1000
 
 	status, env = a.call("positions_at", "", map[string]any{"id": f.alpha.ID})
 	assert.Equal(t, http.StatusBadRequest, status)
@@ -363,15 +444,7 @@ func TestAgentPositionsAt(t *testing.T) {
 	assert.Equal(t, "unreadable_recording", env.Error.Code)
 	a.worker.framesErr = nil
 
-	a.h.manifests = newRecentCache[*storage.Manifest](manifestCacheSize)
-	a.worker.manifestErr = errors.New("synthetic read failure")
-	status, _ = a.call("positions_at", "", map[string]any{"id": f.alpha.ID, "time": 1})
-	assert.Equal(t, http.StatusUnprocessableEntity, status)
-	a.worker.manifestErr = nil
-
-	// The frame read waits for a free slot, until the caller gives up.
-	status, _ = a.call("positions_at", "", map[string]any{"id": f.alpha.ID, "time": 1})
-	require.Equal(t, http.StatusOK, status, "the manifest is cached")
+	// The read waits for a free slot, until the caller gives up.
 	for range cap(analysisSlots) {
 		analysisSlots <- struct{}{}
 	}

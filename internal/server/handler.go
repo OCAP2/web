@@ -91,7 +91,6 @@ type Handler struct {
 	statsComputer     StatsComputer       // optional, set when conversion is disabled
 	playerIndexer     PlayerIndexer       // optional, nil leaves streamed recordings to the backfill
 	chatRedactor      *ChatRedactor       // masks #login passwords in stored files before serving them
-	manifestSidecars  manifestSidecars    // which manifest sidecars decode to their manifest
 	staticFS          fs.FS               // optional, nil disables static file serving
 	maptoolMgr        *maptool.JobManager // optional, nil if maptool disabled
 	maptoolCfg        *maptoolConfig      // optional, nil if maptool disabled
@@ -107,20 +106,20 @@ type Handler struct {
 	streamsOnce sync.Once
 	streams     *streamRegistry // resumable streaming sessions
 
-	backgroundCtx   context.Context                 // ends with the server; jobs run in it
-	recordingWorker RecordingWorker                 // optional, nil disables analysis and admin recording jobs
-	precompress     PrecompressFunc                 // optional, nil disables the precompress job
-	agentToolSet    *agentToolSet                   // the agent API's tools, nil while api.enabled is off
-	agentJobs       *agentJobs                      // background jobs the admin tools started
-	analyses        *analysisCache                  // recent recording analyses
-	manifests       *recentCache[*storage.Manifest] // recent recording manifests
-	resolutions     *recentCache[*EventResolution]  // recent event resolutions
-	apiKeys         *apiKeyStore                    // managed API keys, nil without a database
-	auditWrites     atomic.Int64                    // audit rows written, to prune every so often
-	rejectedAudits  *rate.Limiter                   // audit rows refused calls may still write
-	rateLimiter     *rateLimiter                    // per-caller agent API limits, nil when off
-	events          *eventHub                       // recording changes for the event stream and webhooks
-	now             func() time.Time                // clock override for tests; nil uses time.Now
+	backgroundCtx   context.Context                  // ends with the server; jobs run in it
+	recordingWorker RecordingWorker                  // optional, nil disables analysis and admin recording jobs
+	precompress     PrecompressFunc                  // optional, nil disables the precompress job
+	agentToolSet    *agentToolSet                    // the agent API's tools, nil while api.enabled is off
+	agentJobs       *agentJobs                       // background jobs the admin tools started
+	analyses        *analysisCache                   // recent recording analyses
+	manifests       *recentCache[*storage.Manifest]  // recent recording manifests
+	timelines       *recentCache[*RecordingTimeline] // recent manifests with their event resolution
+	apiKeys         *apiKeyStore                     // managed API keys, nil without a database
+	auditWrites     atomic.Int64                     // audit rows written, to prune every so often
+	rejectedAudits  *rate.Limiter                    // audit rows refused calls may still write
+	rateLimiter     *rateLimiter                     // per-caller agent API limits, nil when off
+	events          *eventHub                        // recording changes for the event stream and webhooks
+	now             func() time.Time                 // clock override for tests; nil uses time.Now
 }
 
 // HandlerOption configures the Handler
@@ -745,7 +744,7 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {
 	relativePath, err := paramPathFromRequest(r, "path")
 	if err != nil {
-		http.NotFound(w, r)
+		dataNotFound(w, r)
 		return
 	}
 	// An upload waits in the staging area until it is checked, a file being
@@ -754,17 +753,18 @@ func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {
 	// that go by name.
 	if inUploadStaging(h.setting.Data, relativePath) || isTemporaryFile(path.Base(relativePath)) ||
 		!namedAsStored(h.setting.Data, relativePath) {
-		http.NotFound(w, r)
+		dataNotFound(w, r)
 		return
 	}
 	absolutePath := filepath.Join(h.setting.Data, relativePath)
-	// An explicitly requested compressed protobuf sidecar must not bypass the
-	// protected-source check used by negotiated delivery.
-	for _, coding := range storage.PrecompressEncodings {
-		if source, ok := strings.CutSuffix(absolutePath, ".pb"+storage.PrecompressSuffix[coding]); ok && h.databaseFiles.blocks(source+".pb") {
-			http.NotFound(w, r)
-			return
-		}
+	// A precompressed sidecar asked for by name is served only while it
+	// decodes to its artifact, so the artifact is what is opened and checked.
+	// It must not bypass the protection of its source either.
+	artifact, coding := sidecarOf(absolutePath)
+	chat, holdsChat := chatFileAt(relativePath)
+	if holdsChat && !chat.checked || h.databaseFiles.blocks(absolutePath) || coding != "" && h.databaseFiles.blocks(artifact) {
+		dataNotFound(w, r)
+		return
 	}
 
 	// A recording stored before chat was masked may still hold a #login
@@ -772,82 +772,53 @@ func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {
 	// can hold chat is served once the check of its part has read it and found
 	// it clean: neither a file of no recording nor one no check reads is
 	// served, and a part that cannot be checked keeps only itself from being
-	// served. Only the manifest's own sidecars may stand in for it, and only
-	// while they decode to it.
-	sidecars := true
-	if file, ok := chatFileAt(relativePath); ok {
-		if !file.checked || h.databaseFiles.blocks(absolutePath) ||
-			file.encoding != "" && h.databaseFiles.blocks(strings.TrimSuffix(absolutePath, storage.PrecompressSuffix[file.encoding])) {
-			http.NotFound(w, r)
-			return
-		}
-		if h.chatRedactor != nil {
-			if err := h.chatRedactor.Ensure(r.Context(), file.recording, file.part); errors.Is(err, ErrNotFound) {
-				http.NotFound(w, r)
-				return
-			} else if err != nil {
-				slog.Error("not serving a recording file that could not be checked for #login passwords", "filename", file.recording, "error", err)
-				http.Error(w, "recording temporarily unavailable", http.StatusServiceUnavailable)
-				return
-			}
-		}
-		if file.part == ingestion.ChatManifest {
-			h.serveManifest(w, r, absolutePath, file.encoding)
-			return
-		}
-		sidecars = false
+	// served.
+	recording, _, _ := strings.Cut(strings.TrimPrefix(relativePath, "/"), "/")
+	var part *ingestion.ChatPart
+	if holdsChat {
+		recording, part = chat.recording, &chat.part
 	}
+	f, info, err := h.openPublished(r.Context(), recording, artifact, part)
+	if errors.Is(err, fs.ErrNotExist) && coding != "" && !holdsChat {
+		// Some archives keep only the compressed copy of a chunk.
+		artifact, coding = absolutePath, ""
+		f, info, err = h.openPublished(r.Context(), recording, artifact, part)
+	}
+	if errors.Is(err, errNoDataFile) && chat.part == ingestion.ChatJSONGzip && holdsChat && h.serveV2AsV1Download(w, r, relativePath) {
+		return
+	}
+	if errors.Is(err, errNoDataFile) || errors.Is(err, ErrNotFound) {
+		dataNotFound(w, r)
+		return
+	}
+	if err != nil {
+		dataUnavailable(w, recording, err)
+		return
+	}
+	defer f.Close()
 
-	// For .json.gz files, check if the content is actually gzipped
-	// before setting Content-Encoding. Legacy uploads may have stored
-	// raw JSON with a .json.gz extension.
-	if strings.HasSuffix(relativePath, ".json.gz") {
-		f, err := os.Open(absolutePath)
-		if err != nil {
-			if os.IsNotExist(err) && h.serveV2AsV1Download(w, r, relativePath) {
-				return
-			}
-			http.NotFound(w, r)
-			return
-		}
-		defer f.Close()
-		info, err := f.Stat()
-		if err != nil || info.IsDir() || h.databaseFiles.sameFile(info) {
-			http.NotFound(w, r)
-			return
-		}
+	switch {
+	case h.databaseFiles.sameFile(info), holdsChat && info.IsDir():
+		dataNotFound(w, r)
+	case info.IsDir():
+		h.databaseFiles.serve(w, withoutDates(r), absolutePath)
+	case strings.HasSuffix(relativePath, ".json.gz"):
+		// Check if the content is actually gzipped before setting
+		// Content-Encoding. Legacy uploads may have stored raw JSON with a
+		// .json.gz extension.
 		var magic [2]byte
-		_, err = io.ReadFull(f, magic[:])
-		if err != nil {
-			http.NotFound(w, r)
+		if _, err := f.ReadAt(magic[:], 0); err != nil {
+			dataNotFound(w, r)
 			return
 		}
-
 		w.Header().Set("Content-Type", "application/json")
 		if magic[0] == 0x1f && magic[1] == 0x8b {
 			w.Header().Set("Content-Encoding", "gzip")
 		}
-		http.ServeContent(w, r, path.Base(relativePath), info.ModTime(), f)
-		return
+		serveDataContent(w, r, path.Base(relativePath), f, info)
+	default:
+		h.serveArtifact(w, r, f, info, artifact, coding)
 	}
-
-	if _, err := os.Stat(absolutePath); err != nil {
-		http.NotFound(w, r)
-		return
-	}
-
-	// Converted artifacts carry precompressed sidecars. Either branch varies on
-	// Accept-Encoding, so caches have to key on it whichever one answers.
-	w.Header().Add("Vary", "Accept-Encoding")
-	contentType := dataContentType(relativePath)
-	if sidecars && h.databaseFiles.servePrecompressed(w, r, absolutePath, contentType) {
-		return
-	}
-	if contentType != "" {
-		w.Header().Set("Content-Type", contentType)
-	}
-
-	h.databaseFiles.serve(w, r, absolutePath)
 }
 
 func (h *Handler) GetMarker(w http.ResponseWriter, r *http.Request) {
@@ -973,6 +944,11 @@ func buildETags(fsys fs.FS) map[string]string {
 // etagFor returns a strong, quoted ETag for a body.
 func etagFor(data []byte) string {
 	sum := sha256.Sum256(data)
+	return quoteETag(sum[:])
+}
+
+// quoteETag returns the strong, quoted ETag of a body's SHA-256 sum.
+func quoteETag(sum []byte) string {
 	return `"` + hex.EncodeToString(sum[:16]) + `"`
 }
 

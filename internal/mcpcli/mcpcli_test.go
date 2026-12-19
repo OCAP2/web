@@ -426,3 +426,29 @@ func TestRunReportsTransportFailures(t *testing.T) {
 func TestRunHelp(t *testing.T) {
 	assert.Equal(t, 0, Run([]string{"-h"}))
 }
+
+func TestToolRedirectPreservesArguments(t *testing.T) {
+	for _, code := range []int{301, 302, 303, 307, 308} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/start") {
+					http.Redirect(w, r, "/end", code)
+					return
+				}
+				assert.Equal(t, http.MethodPost, r.Method)
+				_, _ = io.Copy(w, r.Body)
+			}))
+			defer origin.Close()
+			client, err := newAPIClient(origin.URL, adminKey, http.DefaultClient)
+			require.NoError(t, err)
+			args := []byte(`{"side":"WEST"}`)
+			_, body, err := client.do(t.Context(), http.MethodPost, "/start", args)
+			if code <= 303 {
+				require.ErrorContains(t, err, "changes method")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, args, body)
+		})
+	}
+}

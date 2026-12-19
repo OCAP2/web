@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, setAuthToken } from "../apiClient";
+import { ApiClient, ApiError, setAuthToken } from "../apiClient";
 import {
   createdKeys,
   creatingKey,
@@ -144,6 +144,44 @@ describe("newKeySecret session end", () => {
     expect(creatingKey()).toBe(false);
     finish(created);
     await pending;
+    expect(newKeySecret()).toBeNull();
+  });
+});
+
+describe("admin panel session rejection", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    forgetNewKey();
+    setAuthToken(null);
+  });
+
+  it("clears a displayed key when an admin upload rejects the session", async () => {
+    setAuthToken("upload-session");
+    await issueKey(async () => created);
+    vi.stubGlobal("XMLHttpRequest", class {
+      open = vi.fn();
+      setRequestHeader = vi.fn();
+      status = 401;
+      statusText = "Unauthorized";
+      responseText = "{}";
+      onload!: () => void;
+      send() { this.onload(); }
+    });
+    const upload = new ApiClient().importMapToolZip(new File(["sample"], "test.zip"));
+    await expect(upload).rejects.toMatchObject({ status: 401 });
+    expect(newKeySecret()).toBeNull();
+  });
+
+  it.each(["getAuditLog", "getAllowlist"] as const)("discards a late key after %s refuses the session", async (method) => {
+    setAuthToken("issuing-session");
+    const client = new ApiClient("/synthetic");
+    let finish!: (value: typeof created) => void;
+    const issued = issueKey(() => new Promise((resolve) => (finish = resolve)));
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("", { status: 401 })));
+    await expect(client[method]()).rejects.toMatchObject({ status: 401 });
+    expect(creatingKey()).toBe(false);
+    finish(created);
+    await issued;
     expect(newKeySecret()).toBeNull();
   });
 });

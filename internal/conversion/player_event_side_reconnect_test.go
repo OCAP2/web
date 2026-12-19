@@ -17,7 +17,8 @@ import (
 
 func TestNativeCombatUsesEventSideAfterHistoricalReconnect(t *testing.T) {
 	ctx := t.Context()
-	dir := t.TempDir()
+	a := newAgentServer(t)
+	dir := a.data
 	const filename = "reconnected-side"
 	output := filepath.Join(dir, filename)
 	flusher, err := ingestion.NewChunkFlusher(output, 10)
@@ -65,9 +66,7 @@ func TestNativeCombatUsesEventSideAfterHistoricalReconnect(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(manifestPath, manifestData, 0o600))
 
-	repo, err := server.NewRepoOperation(filepath.Join(dir, "operations.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, repo.Close()) })
+	repo := a.repo
 	op := &server.Operation{
 		WorldName: "altis", MissionName: "Reconnect side", Filename: filename, Date: "2026-03-01",
 		StorageFormat: "protobuf", SchemaVersion: uint32(storage.SchemaVersionV2), ConversionStatus: server.ConversionStatusCompleted,
@@ -75,6 +74,10 @@ func TestNativeCombatUsesEventSideAfterHistoricalReconnect(t *testing.T) {
 	require.NoError(t, repo.Store(ctx, op))
 	require.NoError(t, NewWorker(repo, Config{DataDir: dir}).IndexPlayersFor(ctx, *op))
 
+	timeline := a.identityTimeline(*op, map[string]any{"name": "Shooter"})
+	require.Equal(t, "observed", timeline.Presence)
+	require.Equal(t, "0:00", timeline.FirstSeen)
+	require.Equal(t, "0:29", timeline.LastSeen)
 	report, err := repo.MissionStatistics(ctx, op.ID)
 	require.NoError(t, err)
 	require.True(t, report.IndexReady)

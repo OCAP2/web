@@ -82,11 +82,6 @@ func TestBlacklist_ScanError(t *testing.T) {
 func TestEncoding_ExtraBranches(t *testing.T) {
 	got := acceptedEncodings(", ;q=1, zstd")
 	assert.Equal(t, map[string]float64{"zstd": 1}, got)
-
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("Accept-Encoding", "zstd")
-	assert.False(t, databaseFiles(nil).servePrecompressed(rec, req, filepath.Join(t.TempDir(), "missing.pb"), "application/octet-stream"))
 }
 
 func TestRealIP_RemoteAddrWithoutPort(t *testing.T) {

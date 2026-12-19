@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -54,9 +55,11 @@ type fakeRecordingWorker struct {
 	frames      map[uint32][]storage.FrameState
 	framesErr   error
 	frameCalls  []uint32
+	onFrame     func(reads int) // runs while a frame is read
 
-	resolution    *EventResolution
-	resolutionErr error
+	resolution *EventResolution
+	// unsampled makes the position samples unreadable.
+	unsampled bool
 }
 
 func (f *fakeRecordingWorker) RecordingManifest(ctx context.Context, op Operation) (*storage.Manifest, error) {
@@ -70,20 +73,32 @@ func (f *fakeRecordingWorker) NativeManifestAvailable(context.Context, Operation
 	return (f.manifest != nil && f.manifest.Version >= 2) || (f.analysis != nil && f.analysis.Source == "native")
 }
 
-func (f *fakeRecordingWorker) FrameStates(ctx context.Context, op Operation, frame uint32) ([]storage.FrameState, error) {
+func (f *fakeRecordingWorker) FrameStates(ctx context.Context, op Operation, pick func(*storage.Manifest) uint32) (*RecordingFrame, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := errors.Join(f.manifestErr, f.framesErr); err != nil {
+		return nil, err
+	}
+	frame := pick(f.manifest)
 	f.frameCalls = append(f.frameCalls, frame)
-	return f.frames[frame], f.framesErr
+	if f.onFrame != nil {
+		f.onFrame(len(f.frameCalls))
+	}
+	return &RecordingFrame{Manifest: f.manifest, Frame: frame, States: f.frames[frame]}, nil
 }
 
-func (f *fakeRecordingWorker) EventResolution(ctx context.Context, op Operation) (*EventResolution, error) {
+func (f *fakeRecordingWorker) RecordingTimeline(ctx context.Context, op Operation) (*RecordingTimeline, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.resolution == nil {
-		return &EventResolution{}, f.resolutionErr
+	f.manifests++
+	if f.manifestErr != nil {
+		return nil, f.manifestErr
 	}
-	return f.resolution, f.resolutionErr
+	timeline := &RecordingTimeline{Manifest: f.manifest, Resolution: f.resolution}
+	if timeline.Resolution == nil && !f.unsampled {
+		timeline.Resolution = &EventResolution{}
+	}
+	return timeline, nil
 }
 
 func (f *fakeRecordingWorker) AnalyzeRecording(ctx context.Context, op Operation) (*RecordingAnalysis, error) {

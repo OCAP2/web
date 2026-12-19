@@ -174,6 +174,30 @@ func everyPart(filename string) []string {
 	return calls
 }
 
+// ensure checks a part of a recording. A part is opened exactly when it may
+// be served, under the lock that keeps the recording's files as checked.
+func ensure(t *testing.T, c *ChatRedactor, filename string, part ingestion.ChatPart) error {
+	t.Helper()
+	opened := false
+	err := c.Ensure(t.Context(), filename, part, func() {
+		opened = true
+		assert.True(t, artifactsHeld(c.repo, filename))
+	})
+	assert.Equal(t, err == nil, opened)
+	assert.False(t, artifactsHeld(c.repo, filename))
+	return err
+}
+
+// artifactsHeld reports whether somebody holds a recording's files.
+func artifactsHeld(repo *RepoOperation, filename string) bool {
+	l := &repo.artifactLocks[repo.artifactLocks.stripe(publicationPaths(filename)[0])]
+	if l.TryLock() {
+		l.Unlock()
+		return false
+	}
+	return true
+}
+
 func TestChatRedactorEnsure(t *testing.T) {
 	ctx := t.Context()
 
@@ -181,8 +205,8 @@ func TestChatRedactorEnsure(t *testing.T) {
 		repo := newPlayersRepo(t)
 		storePlayerOp(t, repo, "rec", "Rec", "altis", "2026-01-01")
 		c, calls := recordingRedactor(t, repo, true, nil)
-		require.NoError(t, c.Ensure(ctx, "rec", ingestion.ChatManifest))
-		require.NoError(t, c.Ensure(ctx, "rec", ingestion.ChatJSONGzip))
+		require.NoError(t, ensure(t, c, "rec", ingestion.ChatManifest))
+		require.NoError(t, ensure(t, c, "rec", ingestion.ChatJSONGzip))
 		assert.Equal(t, everyPart("rec"), *calls, "every part is checked once")
 	})
 
@@ -197,9 +221,9 @@ func TestChatRedactorEnsure(t *testing.T) {
 			}
 			return part == ingestion.ChatManifest, nil
 		}
-		assert.NoError(t, c.Ensure(ctx, "rec", ingestion.ChatManifest))
-		assert.NoError(t, c.Ensure(ctx, "rec", ingestion.ChatJSON))
-		assert.ErrorContains(t, c.Ensure(ctx, "rec", ingestion.ChatJSONGzip), "truncated copy")
+		assert.NoError(t, ensure(t, c, "rec", ingestion.ChatManifest))
+		assert.NoError(t, ensure(t, c, "rec", ingestion.ChatJSON))
+		assert.ErrorContains(t, ensure(t, c, "rec", ingestion.ChatJSONGzip), "truncated copy")
 		assert.Len(t, *calls, 3*int(ingestion.NumChatParts), "a recording not marked is checked again")
 		revision, _, err := repo.ChatRedactionRevision(ctx, "rec")
 		require.NoError(t, err)
@@ -210,26 +234,26 @@ func TestChatRedactorEnsure(t *testing.T) {
 		repo := newPlayersRepo(t)
 		storePlayerOp(t, repo, "rec", "Rec", "altis", "2026-01-01")
 		c, calls := recordingRedactor(t, repo, false, nil)
-		assert.ErrorIs(t, c.Ensure(ctx, "orphan", ingestion.ChatManifest), ErrNotFound)
-		assert.ErrorIs(t, c.Ensure(ctx, "REC", ingestion.ChatJSON), ErrNotFound, "another spelling of a recording is none")
+		assert.ErrorIs(t, ensure(t, c, "orphan", ingestion.ChatManifest), ErrNotFound)
+		assert.ErrorIs(t, ensure(t, c, "REC", ingestion.ChatJSON), ErrNotFound, "another spelling of a recording is none")
 		assert.Empty(t, *calls)
 	})
 
 	t.Run("recordings share a fixed set of locks", func(t *testing.T) {
-		c, _ := recordingRedactor(t, newPlayersRepo(t), false, nil)
-		assert.Same(t, c.lock("rec"), c.lock("rec"))
-		seen := map[*sync.Mutex]bool{}
+		var locks pathLocks
+		assert.Equal(t, locks.stripe("rec"), locks.stripe("rec"))
+		seen := map[int]bool{}
 		for i := range 1000 {
-			seen[c.lock(fmt.Sprintf("name-%d", i))] = true
+			seen[locks.stripe(fmt.Sprintf("name-%d", i))] = true
 		}
-		assert.LessOrEqual(t, len(seen), len(c.locks))
+		assert.LessOrEqual(t, len(seen), len(locks))
 	})
 
 	t.Run("a failed mask is not marked", func(t *testing.T) {
 		repo := newPlayersRepo(t)
 		storePlayerOp(t, repo, "rec", "Rec", "altis", "2026-01-01")
 		c, _ := recordingRedactor(t, repo, false, errors.New("disk failed"))
-		assert.ErrorContains(t, c.Ensure(ctx, "rec", ingestion.ChatManifest), "disk failed")
+		assert.ErrorContains(t, ensure(t, c, "rec", ingestion.ChatManifest), "disk failed")
 		revision, _, err := repo.ChatRedactionRevision(ctx, "rec")
 		require.NoError(t, err)
 		assert.Zero(t, revision)
@@ -239,7 +263,7 @@ func TestChatRedactorEnsure(t *testing.T) {
 		repo := newPlayersRepo(t)
 		c, calls := recordingRedactor(t, repo, false, nil)
 		require.NoError(t, repo.Close())
-		assert.Error(t, c.Ensure(ctx, "rec", ingestion.ChatManifest))
+		assert.Error(t, ensure(t, c, "rec", ingestion.ChatManifest))
 		assert.Empty(t, *calls, "nothing is masked or served on a guess")
 	})
 }
@@ -353,6 +377,11 @@ func newRedactionServer(t *testing.T) *redactionServer {
 
 func newRedactionServerAt(t *testing.T, dir string) *redactionServer {
 	t.Helper()
+	return newRecordingServer(t, dir, "password")
+}
+
+func newRecordingServer(t *testing.T, dir, authMode string) *redactionServer {
+	t.Helper()
 	dataDir := filepath.Join(dir, "data")
 	require.NoError(t, os.MkdirAll(dataDir, 0o755))
 	repo, err := NewRepoOperationWithDataDir(filepath.Join(dir, "operations.db"), dataDir)
@@ -368,7 +397,7 @@ func newRedactionServerAt(t *testing.T, dir string) *redactionServer {
 	require.NoError(t, err)
 	setting := Setting{
 		PrefixURL: "/ocap", Secret: redactionSecret, Data: dataDir,
-		Auth: Auth{Mode: "password", SessionTTL: time.Hour, SessionSecret: testSessionSecret},
+		Auth: Auth{Mode: authMode, SessionTTL: time.Hour, SessionSecret: testSessionSecret},
 	}
 	redactor := NewChatRedactor(repo, dataDir)
 	srv := fuego.NewServer(fuego.WithoutStartupMessages(), fuego.WithoutAutoGroupTags(), fuego.WithSecurity(OpenAPISecuritySchemes))
@@ -1195,14 +1224,7 @@ func TestUploadIsPublishedAfterACheckRewritingTheRecordingItReplaces(t *testing.
 // the recording holds while it rewrites them.
 func TestRecordingFilesChangeOnlyUnderTheCheckLock(t *testing.T) {
 	s := newRedactionServer(t)
-	held := func(filename string) bool {
-		l := s.redactor.lock(filename)
-		if l.TryLock() {
-			l.Unlock()
-			return false
-		}
-		return true
-	}
+	held := func(filename string) bool { return artifactsHeld(s.repo, filename) }
 	removal := func(t *testing.T, filename string) *bool {
 		t.Helper()
 		locked := new(bool)
@@ -1220,6 +1242,25 @@ func TestRecordingFilesChangeOnlyUnderTheCheckLock(t *testing.T) {
 			return orig(from, to)
 		}
 		require.Equal(t, http.StatusOK, s.upload(t, "pinned", []byte(leakyJSON)).Code)
+		assert.True(t, locked)
+		assert.False(t, held("pinned"), "and lets it go")
+	})
+
+	t.Run("publishing a conversion", func(t *testing.T) {
+		op, err := s.repo.GetByFilename(t.Context(), "pinned")
+		require.NoError(t, err)
+		orig := renameUploadArtifact
+		t.Cleanup(func() { renameUploadArtifact = orig })
+		locked := false
+		renameUploadArtifact = func(from, to string) error {
+			locked = held("pinned")
+			return orig(from, to)
+		}
+		require.NoError(t, s.repo.PublishConversion(t.Context(), s.dataDir, op.ID, op.Filename, func(output string) error {
+			assert.False(t, held("pinned"), "the recording is read while its replacement is written")
+			writeConvertedPublicationFixture(t, t.TempDir(), output, "Converted", 2)
+			return nil
+		}))
 		assert.True(t, locked)
 		assert.False(t, held("pinned"), "and lets it go")
 	})
@@ -1767,8 +1808,8 @@ func TestUploadRollbackReservesNeighborConversionOutput(t *testing.T) {
 			output := filepath.Join(s.dataDir, neighbor.Filename)
 			source := output + ".json.gz"
 			require.NoError(t, os.WriteFile(source, gzipBytes(t, `{"worldName":"altis","missionName":"Neighbor","endFrame":1,"captureDelay":1,"entities":[],"events":[]}`), 0o600))
-			pathStripe := s.repo.publicationStripe(publicationPaths(neighbor.Filename)[0])
-			require.NotEqual(t, s.repo.publicationStripe(publicationPaths(filename)[0]), pathStripe,
+			pathStripe := s.repo.publicationLocks.stripe(publicationPaths(neighbor.Filename)[0])
+			require.NotEqual(t, s.repo.publicationLocks.stripe(publicationPaths(filename)[0]), pathStripe,
 				"the distinct filenames cannot rely on a filename-lock collision")
 
 			originalRename := renameUploadFile

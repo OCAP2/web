@@ -402,7 +402,7 @@ func TestCachedReadChecksRecoveryAndArtifacts(t *testing.T) {
 	_, err = a.h.recordingManifest(t.Context(), op)
 	require.ErrorIs(t, err, ErrRecordingUnavailable)
 
-	breakQueries(t, a.repo, `CREATE TEMP VIEW upload_swaps AS SELECT 1 AS x`)
+	breakQueries(t, a.repo, `DROP TABLE upload_swaps`)
 	_, err = a.h.analyzeRecording(t.Context(), op)
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, ErrRecordingUnavailable)
@@ -608,4 +608,19 @@ func TestAgentListWorlds(t *testing.T) {
 	broken := newAgentHarness(t, "public", func(h *Handler) { h.setting.Maps = "invalid\x00path" })
 	status, _ = broken.get("list_worlds", "", "")
 	assert.Equal(t, http.StatusInternalServerError, status)
+}
+
+func TestLookupLegacyStorageKeys(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	a.store(Operation{Filename: "debrief.json", Date: "2026-01-01", WorldName: "altis", MissionName: "Legacy", StorageFormat: "json", ConversionStatus: ConversionStatusCompleted})
+	a.store(Operation{Filename: "missing.json", Date: "2026-01-01", WorldName: "altis", MissionName: "Legacy", StorageFormat: "json", ConversionStatus: ConversionStatusCompleted})
+	a.write("debrief.json.json.gz", "sample")
+	a.write("missing.json.gz", "unrelated")
+	status, env := a.call("lookup_recordings", "", map[string]any{"filenames": []string{"debrief.json", "missing.json"}})
+	require.Equal(t, http.StatusOK, status)
+	got := data[struct{ Results []lookupResult }](t, env).Results
+	require.Len(t, got, 2)
+	assert.Equal(t, "published", got[0].State)
+	assert.Equal(t, int64(6), got[0].Files.JSONGzipBytes)
+	assert.Equal(t, "missing_files", got[1].State)
 }

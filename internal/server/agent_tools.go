@@ -383,10 +383,25 @@ func (h *Handler) lookupRecording(ctx context.Context, r *http.Request, input st
 	if err != nil {
 		return result, err
 	}
+	// A legacy row can name the file itself or use a suffixed storage
+	// key. Only count files belonging to a matching row when one exists.
+	baseFiles := h.recordingFiles(base)
+	var files recordingFiles
+	if len(ops) == 0 {
+		files = baseFiles
+	}
 	for _, op := range ops {
 		result.Recordings = append(result.Recordings, h.recordingView(r, op))
+		matched := h.recordingFiles(op.Filename)
+		if !matched.JSONGzip && op.Filename == base+".json.gz" && baseFiles.JSONGzip {
+			matched.JSONGzip, matched.JSONGzipBytes = true, baseFiles.JSONGzipBytes
+		}
+		if matched.JSONGzip && !files.JSONGzip {
+			files.JSONGzip, files.JSONGzipBytes = true, matched.JSONGzipBytes
+		}
+		files.JSON = files.JSON || matched.JSON || (op.Filename == base+".json" && baseFiles.JSON)
+		files.Protobuf = files.Protobuf || matched.Protobuf
 	}
-	files := h.recordingFiles(base)
 	result.Files = &files
 	listed, stored := len(ops) > 0, files.JSONGzip || files.JSON || files.Protobuf
 	switch {

@@ -1,3 +1,4 @@
+import { rejectKeySession } from "./newKeySecret";
 import type {
   ArchiveStatistics,
   MissionStatistics,
@@ -899,6 +900,7 @@ export class ApiClient {
         if (xhr.status >= 200 && xhr.status < 300) {
           resolve(JSON.parse(xhr.responseText) as JobInfo);
         } else {
+          if (xhr.status === 401) rejectKeySession(token);
           let msg = `${xhr.status} ${xhr.statusText}`;
           try {
             const body = JSON.parse(xhr.responseText) as { detail?: string; error?: string };
@@ -952,7 +954,11 @@ export class ApiClient {
   private async request(url: string, init?: RequestInit): Promise<Response> {
     const initHeaders = (init?.headers ?? {}) as Record<string, string>;
     const headers: Record<string, string> = { ...authHeaders(), ...initHeaders };
+    const session = getAuthToken();
     const response = await fetch(url, { ...init, headers });
+    // Clear pending issuance before reading the error body, even if the
+    // admin switched panels while the request was in flight.
+    if (response.status === 401) rejectKeySession(session);
     if (!response.ok) {
       const method = init?.method ?? "GET";
       throw await apiErrorFromResponse(response, `${method} ${url} failed`);

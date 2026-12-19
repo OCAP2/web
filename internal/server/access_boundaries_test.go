@@ -351,18 +351,23 @@ func TestDatabaseFilesUnavailableThroughRegisteredRoutes(t *testing.T) {
 }
 
 func TestDatabaseFilesUnavailableAsManifestSidecars(t *testing.T) {
-	manifest := writeManifest(t, manifestBytes)
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "rec"), 0o755))
+	manifest := writeArtifactWithSidecars(t, dir, "rec/manifest.pb", protoPayload())
 	// Use the very same gzip bytes as a protected file so the comparison
 	// would accept them without checking the file identity.
 	protected := filepath.Join(t.TempDir(), "store.db-wal")
 	require.NoError(t, os.Link(manifest+".gz", protected))
-	h := &Handler{databaseFiles: protectedDatabaseFiles(strings.TrimSuffix(protected, "-wal"))}
-	negotiated := getManifest(h, manifest, "", storage.EncodingGzip)
+	h := &Handler{setting: Setting{Data: dir}, databaseFiles: protectedDatabaseFiles(strings.TrimSuffix(protected, "-wal"))}
+	negotiated := getData(h, "rec/manifest.pb", storage.EncodingGzip)
 	require.Equal(t, http.StatusOK, negotiated.Code)
 	assert.Empty(t, negotiated.Header().Get("Content-Encoding"))
-	assert.Equal(t, manifestBytes, negotiated.Body.Bytes())
-	assert.Equal(t, http.StatusNotFound, getManifest(h, manifest, storage.EncodingGzip, "").Code)
-	assert.Equal(t, http.StatusNotFound, getManifest(&Handler{databaseFiles: databaseFiles{manifest}}, manifest, "", "").Code)
+	assert.Equal(t, protoPayload(), negotiated.Body.Bytes())
+	assert.Equal(t, http.StatusNotFound, getData(h, "rec/manifest.pb.gz", "").Code)
+	h = &Handler{setting: Setting{Data: dir}, databaseFiles: databaseFiles{manifest}}
+	for _, name := range []string{"rec/manifest.pb", "rec/manifest.pb.gz", "rec/manifest.pb.zst"} {
+		assert.Equal(t, http.StatusNotFound, getData(h, name, "").Code, name)
+	}
 }
 
 func TestDatabaseFilesGuardsConfiguredPathWithoutRepository(t *testing.T) {

@@ -98,7 +98,8 @@ func TestBuildRecordingAnalysis(t *testing.T) {
 	assert.Equal(t, []server.AnalysisCount{{Name: "B_Truck", Count: 1}}, r.VehicleClasses)
 	require.Len(t, r.Players, 4)
 	assert.Equal(t, []string{"Alice", "Alice", "Bob", "Farmer"}, []string{r.Players[0].Name, r.Players[1].Name, r.Players[2].Name, r.Players[3].Name})
-	assert.Equal(t, uint32(0), r.Players[0].StartFrame, "same names sort by start frame")
+	require.NotNil(t, r.Players[0].StartFrame)
+	assert.Equal(t, uint32(0), *r.Players[0].StartFrame, "same names sort by start frame")
 	assert.Equal(t, 3, r.Players[0].Shots)
 
 	c := a.Combat
@@ -260,15 +261,15 @@ func TestWorkerManifestAndFrameStatesFromJSON(t *testing.T) {
 	m, err := worker.RecordingManifest(t.Context(), op)
 	require.NoError(t, err)
 	assert.Equal(t, "Synthetic Positions", m.MissionName)
-	states, err := worker.FrameStates(t.Context(), op, 1)
+	frame, err := worker.FrameStates(t.Context(), op, func(*storage.Manifest) uint32 { return 1 })
 	require.NoError(t, err)
-	require.Len(t, states, 1)
-	assert.Equal(t, 105.0, states[0].X)
-	assert.Equal(t, uint32(50), states[0].Bearing)
+	require.Len(t, frame.States, 1)
+	assert.Equal(t, 105.0, frame.States[0].X)
+	assert.Equal(t, uint32(50), frame.States[0].Bearing)
 
 	_, err = worker.RecordingManifest(t.Context(), server.Operation{ID: 2, Filename: "missing"})
 	assert.ErrorContains(t, err, "read manifest")
-	_, err = worker.FrameStates(t.Context(), server.Operation{ID: 2, Filename: "missing"}, 1)
+	_, err = worker.FrameStates(t.Context(), server.Operation{ID: 2, Filename: "missing"}, func(*storage.Manifest) uint32 { return 1 })
 	assert.ErrorContains(t, err, "read manifest")
 }
 
@@ -286,11 +287,11 @@ func TestWorkerFrameStatesFromNativeRecording(t *testing.T) {
 	require.NoError(t, session.Finalize(output))
 
 	worker := NewWorker(newMockRepo(), Config{DataDir: dir})
-	states, err := worker.FrameStates(t.Context(), server.Operation{ID: 1, Filename: "native"}, 0)
+	frame, err := worker.FrameStates(t.Context(), server.Operation{ID: 1, Filename: "native"}, func(*storage.Manifest) uint32 { return 0 })
 	require.NoError(t, err)
-	require.Len(t, states, 1)
-	assert.Equal(t, uint32(1), states[0].EntityID)
-	assert.Equal(t, "Player", states[0].Name)
+	require.Len(t, frame.States, 1)
+	assert.Equal(t, uint32(1), frame.States[0].EntityID)
+	assert.Equal(t, "Player", frame.States[0].Name)
 }
 
 // Combat is credited as the statistics credit it: a kill while AI had the
@@ -356,4 +357,10 @@ func TestAnalysisFPSKeepsFirstValidSampleAtEachFrame(t *testing.T) {
 	})
 	require.NotNil(t, got)
 	assert.Equal(t, server.AnalysisFPS{Samples: 2, Average: 60, Median: 60, Low5Percent: 60, Min: 60, Max: 60}, *got)
+}
+
+func TestUnnamedDisconnectDoesNotIdentifyAPlayer(t *testing.T) {
+	a := buildRecordingAnalysis(&storage.Manifest{Events: []storage.Event{{Type: "disconnected"}}}, nil)
+	assert.Equal(t, 1, a.Connections.Disconnects)
+	assert.Empty(t, a.Connections.LeftEarly)
 }

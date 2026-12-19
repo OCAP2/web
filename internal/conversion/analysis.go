@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -54,15 +55,9 @@ func (w *Worker) AnalyzeRecording(ctx context.Context, op server.Operation) (*se
 		if err != nil {
 			return fmt.Errorf("read manifest for analysis: %w", err)
 		}
-		// Without the control and side samples the combat figures are
-		// estimates from the spawn definitions, and say so.
-		res, err := w.readEventResolution(ctx, op, src)
+		res, err := w.eventResolution(ctx, op, src)
 		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			slog.Debug("analysis without event resolution", "operation_id", op.ID, "error", err)
-			res = nil
+			return err
 		}
 		analysis = buildRecordingAnalysis(src.manifest.WithChat(), res)
 		analysis.Source = analysisSource(src.source)
@@ -84,9 +79,8 @@ func analysisSource(source server.PlayerIndexSource) string {
 
 // analysisEntity is what the analysis needs to know about an entity.
 type analysisEntity struct {
-	name     string
-	side     string
-	isPlayer bool
+	name string
+	side string
 	// vehicle is anything but a unit, as the statistics tell kills of
 	// vehicles from kills.
 	vehicle bool
@@ -94,6 +88,9 @@ type analysisEntity struct {
 
 // buildRecordingAnalysis summarizes a manifest. It reads entities and events
 // only; positions live in the chunks.
+//
+// Units and connections belong to the players the statistics assign them to:
+// one who returned without a UID, or under another name, is the same player.
 //
 // res is the event resolution the statistics credit kills by; nil leaves
 // the combat figures as estimates from the spawn definitions.
@@ -111,10 +108,16 @@ func buildRecordingAnalysis(m *storage.Manifest, res *server.EventResolution) *s
 		DurationSeconds:     recordingDuration(m),
 	}
 
+	attribution := server.AttributionEventFrame
+	if res == nil {
+		attribution, res = server.AttributionEstimate, &server.EventResolution{}
+	}
+	players := buildPlayerRoster(m)
 	entities := make(map[uint32]analysisEntity, len(m.Entities))
-	a.Roster, a.Integrity = analyzeEntities(m, entities)
-	a.Combat = analyzeCombat(m, entities, seconds, res)
-	a.Connections = analyzeConnections(m.Events, seconds)
+	a.Roster, a.Integrity = analyzeEntities(m, entities, players, res)
+	a.Combat = analyzeCombat(m, entities, players, seconds, res)
+	a.Combat.Attribution = attribution
+	a.Connections = analyzeConnections(m.Events, players, seconds)
 	a.ServerFPS = analyzeFPS(fpsEvents(m))
 	a.Zeus = analyzeZeus(m.Events)
 
@@ -151,11 +154,10 @@ func buildRecordingAnalysis(m *storage.Manifest, res *server.EventResolution) *s
 	return a
 }
 
-func analyzeEntities(m *storage.Manifest, entities map[uint32]analysisEntity) (server.AnalysisRoster, server.AnalysisIntegrity) {
+func analyzeEntities(m *storage.Manifest, entities map[uint32]analysisEntity, players playerRoster, res *server.EventResolution) (server.AnalysisRoster, server.AnalysisIntegrity) {
 	roster := server.AnalysisRoster{Players: []server.AnalysisPlayer{}}
 	integrity := server.AnalysisIntegrity{DuplicateEntityIDs: []uint32{}, Issues: []string{}}
 	sides, playerSides, groups, roles, classes := map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}
-	unitsPerPlayer := map[string]int{}
 	for _, ent := range m.Entities {
 		roster.Entities++
 		if _, dup := entities[ent.ID]; dup {
@@ -163,7 +165,7 @@ func analyzeEntities(m *storage.Manifest, entities map[uint32]analysisEntity) (s
 				integrity.DuplicateEntityIDs = append(integrity.DuplicateEntityIDs, ent.ID)
 			}
 		} else {
-			entities[ent.ID] = analysisEntity{name: ent.Name, side: normalizedSide(ent.Side), isPlayer: ent.IsPlayer && ent.Type == "unit", vehicle: ent.Type != "unit"}
+			entities[ent.ID] = analysisEntity{name: strings.TrimSpace(ent.Name), side: normalizedSide(ent.Side), vehicle: ent.Type != "unit"}
 		}
 		if ent.Type == "vehicle" {
 			roster.Vehicles++
@@ -180,67 +182,58 @@ func analyzeEntities(m *storage.Manifest, entities map[uint32]analysisEntity) (s
 		playerSides[normalizedSide(ent.Side)]++
 		groups[ent.Group]++
 		roles[ent.Role]++
-		key := server.PlayerKey(ent.PlayerUID, ent.Name)
-		unitsPerPlayer[key]++
 		if len(roster.Players) < analysisMaxPlayers {
+			presence := res.Presence(ent)
+			first, last := presence.Frames()
 			roster.Players = append(roster.Players, server.AnalysisPlayer{
-				EntityID: ent.ID, Name: ent.Name, UID: ent.PlayerUID, Side: normalizedSide(ent.Side),
-				Group: ent.Group, Role: ent.Role, StartFrame: ent.StartFrame, EndFrame: ent.EndFrame,
+				EntityID: ent.ID, Name: ent.Name, UID: players.identities.UID(ent.Name, ent.PlayerUID), Side: normalizedSide(ent.Side),
+				Group: ent.Group, Role: ent.Role, StartFrame: first, EndFrame: last, Presence: presence.Source,
 				Shots: len(ent.FramesFired),
 			})
 		}
 	}
-	roster.DistinctPlayers = len(unitsPerPlayer)
+	roster.DistinctPlayers = len(players.units)
 	roster.Sides = rankCounts(sides, 0)
 	roster.PlayerSides = rankCounts(playerSides, 0)
 	roster.PlayerGroups = rankCounts(groups, analysisTopItems)
 	roster.PlayerRoles = rankCounts(roles, analysisTopItems)
 	roster.VehicleClasses = rankCounts(classes, analysisTopItems)
+	// An unknown start sorts after the known ones.
+	start := func(p server.AnalysisPlayer) uint64 {
+		if p.StartFrame == nil {
+			return math.MaxUint64
+		}
+		return uint64(*p.StartFrame)
+	}
 	slices.SortStableFunc(roster.Players, func(x, y server.AnalysisPlayer) int {
-		return cmp.Or(strings.Compare(strings.ToLower(x.Name), strings.ToLower(y.Name)), cmp.Compare(x.StartFrame, y.StartFrame))
+		return cmp.Or(strings.Compare(strings.ToLower(x.Name), strings.ToLower(y.Name)), cmp.Compare(start(x), start(y)))
 	})
 
-	multiple := map[string]int{}
-	names := map[string]string{}
-	for _, ent := range m.Entities {
-		if ent.Type == "unit" && ent.IsPlayer {
-			names[server.PlayerKey(ent.PlayerUID, ent.Name)] = ent.Name
-		}
-	}
-	for key, n := range unitsPerPlayer {
-		if n > 1 {
-			multiple[names[key]] = n
-		}
-	}
-	integrity.PlayersWithMultipleUnits = rankCounts(multiple, analysisMaxNames)
+	multiple := maps.Clone(players.units)
+	maps.DeleteFunc(multiple, func(_ *server.OperationPlayer, units int) bool { return units < 2 })
+	integrity.PlayersWithMultipleUnits = rankPlayers(multiple, analysisMaxNames)
 	if n := len(integrity.DuplicateEntityIDs); n > 0 {
 		integrity.Issues = append(integrity.Issues, fmt.Sprintf("%d entity ids are used by more than one entity", n))
 	}
 	return roster, integrity
 }
 
-func analyzeCombat(m *storage.Manifest, entities map[uint32]analysisEntity, seconds func(uint32) float64, res *server.EventResolution) server.AnalysisCombat {
-	combat := server.AnalysisCombat{Attribution: server.AttributionEventFrame,
-		TopKillers: []server.AnalysisCount{}, TopVictims: []server.AnalysisCount{}, TopWeapons: []server.AnalysisCount{},
-		SameSideKillList: []server.AnalysisKill{}, PlayerDeathTimeline: []server.AnalysisKill{},
-	}
-	if res == nil {
-		combat.Attribution, res = server.AttributionEstimate, &server.EventResolution{}
-	}
+func analyzeCombat(m *storage.Manifest, entities map[uint32]analysisEntity, players playerRoster, seconds func(uint32) float64, res *server.EventResolution) server.AnalysisCombat {
+	combat := server.AnalysisCombat{SameSideKillList: []server.AnalysisKill{}, PlayerDeathTimeline: []server.AnalysisKill{}}
 	for _, ent := range m.Entities {
 		combat.Shots += len(ent.FramesFired)
 	}
-	label := func(id uint32) (string, string, bool) {
+	label := func(id uint32) (name, side string) {
 		ent, ok := entities[id]
 		if !ok {
-			return fmt.Sprintf("unknown entity %d", id), "", false
+			return fmt.Sprintf("unknown entity %d", id), ""
 		}
 		if ent.name == "" {
-			return fmt.Sprintf("entity %d", id), ent.side, ent.isPlayer
+			return fmt.Sprintf("entity %d", id), ent.side
 		}
-		return ent.name, ent.side, ent.isPlayer
+		return ent.name, ent.side
 	}
-	killers, victims, weapons := map[string]int{}, map[string]int{}, map[string]int{}
+	killers, victims, weapons := map[*server.OperationPlayer]int{}, map[*server.OperationPlayer]int{}, map[string]int{}
 	for _, e := range m.Events {
 		switch e.Type {
 		case "hit":
@@ -255,18 +248,20 @@ func analyzeCombat(m *storage.Manifest, entities map[uint32]analysisEntity, seco
 		if validDistance(float64(e.Distance)) {
 			kill.Distance = math.Round(float64(e.Distance)*10) / 10
 		}
-		kill.Victim, kill.VictimSide, kill.VictimIsPlayer = label(e.TargetID)
+		kill.Victim, kill.VictimSide = label(e.TargetID)
 		kill.VictimSide = res.SideAt(e.TargetID, e.FrameNum, kill.VictimSide)
+		dead := players.owners[e.TargetID]
+		kill.VictimIsPlayer = dead != nil
 		// A killer that is the victim, or no entity at all, is a suicide,
 		// a fall, a crash or the mission itself.
 		_, killerKnown := entities[e.SourceID]
 		selfOrEnvironment := !killerKnown || e.SourceID == e.TargetID
 		if !selfOrEnvironment {
-			kill.Killer, kill.KillerSide, kill.KillerIsPlayer = label(e.SourceID)
+			kill.Killer, kill.KillerSide = label(e.SourceID)
 			// The side at the kill, and no player's kill while AI had the
 			// unit: as the statistics credit it.
 			kill.KillerSide = res.SideAt(e.SourceID, e.FrameNum, kill.KillerSide)
-			kill.KillerIsPlayer = kill.KillerIsPlayer && !res.ControlledByAI(e.SourceID, e.ActorFrame())
+			kill.KillerIsPlayer = players.owners[e.SourceID] != nil && !res.ControlledByAI(e.SourceID, e.ActorFrame())
 		}
 		if e.Weapon != "" {
 			weapons[e.Weapon]++
@@ -281,7 +276,7 @@ func analyzeCombat(m *storage.Manifest, entities map[uint32]analysisEntity, seco
 		}
 		if kill.VictimIsPlayer {
 			combat.PlayerDeaths++
-			victims[kill.Victim]++
+			victims[dead]++
 			if len(combat.PlayerDeathTimeline) < analysisMaxTimeline {
 				combat.PlayerDeathTimeline = append(combat.PlayerDeathTimeline, kill)
 			}
@@ -296,7 +291,7 @@ func analyzeCombat(m *storage.Manifest, entities map[uint32]analysisEntity, seco
 		unitKill := victimKnown && !victim.vehicle
 		sameSide := unitKill && !entities[e.SourceID].vehicle && kill.KillerSide != "" && kill.KillerSide == kill.VictimSide
 		if kill.KillerIsPlayer {
-			killers[kill.Killer]++
+			killers[players.owners[e.SourceID]]++
 			switch {
 			case victimKnown && victim.vehicle:
 				combat.VehicleKillsByPlayers++
@@ -318,13 +313,13 @@ func analyzeCombat(m *storage.Manifest, entities map[uint32]analysisEntity, seco
 			combat.LongestKill = &longest
 		}
 	}
-	combat.TopKillers = rankCounts(killers, analysisTopItems)
-	combat.TopVictims = rankCounts(victims, analysisTopItems)
+	combat.TopKillers = rankPlayers(killers, analysisTopItems)
+	combat.TopVictims = rankPlayers(victims, analysisTopItems)
 	combat.TopWeapons = rankCounts(weapons, analysisTopItems)
 	return combat
 }
 
-func analyzeConnections(events []storage.Event, seconds func(uint32) float64) server.AnalysisConnections {
+func analyzeConnections(events []storage.Event, players playerRoster, seconds func(uint32) float64) server.AnalysisConnections {
 	conn := server.AnalysisConnections{Reconnected: []string{}, LeftEarly: []string{}, MassDisconnects: []server.AnalysisMassDisconnect{}}
 	last := map[string]string{}
 	names := map[string]string{}
@@ -336,18 +331,26 @@ func analyzeConnections(events []storage.Event, seconds func(uint32) float64) se
 		if e.Type != "connected" && e.Type != "disconnected" {
 			continue
 		}
-		key := server.PlayerKey(e.PlayerUID, e.Message)
-		names[key] = e.Message
 		if e.Type == "connected" {
 			conn.Connects++
-			if disconnectedOnce[key] {
-				reconnected[key] = true
-			}
 		} else {
 			conn.Disconnects++
-			disconnectedOnce[key] = true
 			disconnectTimes = append(disconnectTimes, seconds(e.FrameNum))
 			disconnectFrames = append(disconnectFrames, e.FrameNum)
+		}
+		key := players.identities.Key(e.Message, e.PlayerUID)
+		if key == "" {
+			continue // without a name or UID it is nobody's
+		}
+		names[key] = cmp.Or(strings.TrimSpace(e.Message), strings.TrimSpace(e.PlayerUID))
+		if player := players.byKey[key]; player != nil {
+			names[key] = player.Name // as their unit, whatever they connected as
+		}
+		switch {
+		case e.Type == "disconnected":
+			disconnectedOnce[key] = true
+		case disconnectedOnce[key]:
+			reconnected[key] = true
 		}
 		last[key] = e.Type
 	}
@@ -475,11 +478,22 @@ func analyzeZeus(events []storage.Event) server.AnalysisZeus {
 func rankCounts(counts map[string]int, limit int) []server.AnalysisCount {
 	ranked := make([]server.AnalysisCount, 0, len(counts))
 	for name, count := range counts {
-		if name == "" {
-			name = "(none)"
-		}
-		ranked = append(ranked, server.AnalysisCount{Name: name, Count: count})
+		ranked = append(ranked, server.AnalysisCount{Name: cmp.Or(name, "(none)"), Count: count})
 	}
+	return topCounts(ranked, limit)
+}
+
+// rankPlayers is rankCounts for players: two who share a name keep their own
+// counts.
+func rankPlayers(counts map[*server.OperationPlayer]int, limit int) []server.AnalysisCount {
+	ranked := make([]server.AnalysisCount, 0, len(counts))
+	for player, count := range counts {
+		ranked = append(ranked, server.AnalysisCount{Name: player.Name, Count: count})
+	}
+	return topCounts(ranked, limit)
+}
+
+func topCounts(ranked []server.AnalysisCount, limit int) []server.AnalysisCount {
 	slices.SortFunc(ranked, func(x, y server.AnalysisCount) int {
 		return cmp.Or(cmp.Compare(y.Count, x.Count), strings.Compare(x.Name, y.Name))
 	})
@@ -489,40 +503,49 @@ func rankCounts(counts map[string]int, limit int) []server.AnalysisCount {
 	return ranked
 }
 
-// EventResolution reads who controlled each player unit, and the side of each
-// unit in a hit or kill, at the frames of op's events: what the statistics
-// credit kills and team kills by.
-func (w *Worker) EventResolution(ctx context.Context, op server.Operation) (*server.EventResolution, error) {
-	var res *server.EventResolution
+// RecordingTimeline reads op's manifest and, from the same copy, who
+// controlled each player unit and when, and the side of each unit in a hit or
+// kill: what the statistics credit kills and team kills by.
+func (w *Worker) RecordingTimeline(ctx context.Context, op server.Operation) (*server.RecordingTimeline, error) {
+	var timeline *server.RecordingTimeline
 	err := w.readCurrentRecording(ctx, op, func() error {
 		src, err := w.readManifest(ctx, op)
 		if err != nil {
 			return fmt.Errorf("read manifest: %w", err)
 		}
-		res, err = w.readEventResolution(ctx, op, src)
-		return err
+		res, err := w.eventResolution(ctx, op, src)
+		if err != nil {
+			return err
+		}
+		timeline = &server.RecordingTimeline{Manifest: src.manifest.WithChat(), Resolution: res}
+		return nil
 	})
-	return res, err
+	return timeline, err
 }
 
-// readEventResolution reads the resolution from the copy src came from, as
-// the player index does.
-func (w *Worker) readEventResolution(ctx context.Context, op server.Operation, src recordingCopy) (*server.EventResolution, error) {
+// eventResolution reads the resolution from the copy src came from, as the
+// player index does. It is nil when the samples cannot be read: what they
+// decide is then estimated from the spawn definitions, and says so. Only the
+// end of ctx is an error.
+func (w *Worker) eventResolution(ctx context.Context, op server.Operation, src recordingCopy) (*server.EventResolution, error) {
 	roster := buildPlayerRoster(src.manifest)
 	owners := make(map[uint32]string, len(roster.owners))
 	for id, player := range roster.owners {
 		owners[id] = server.PlayerKey(player.UID, player.Name)
 	}
 	telemetry, err := readPlayerTelemetry(ctx, w.dataDir, op, src, owners)
-	if err != nil {
-		return nil, fmt.Errorf("read control and sides: %w", err)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
-	return &server.EventResolution{Control: telemetry.Control, Sides: telemetry.EventSides}, nil
+	if err != nil {
+		slog.Warn("recording read without its control and side samples", "operation_id", op.ID, "error", err)
+		return nil, nil
+	}
+	return &server.EventResolution{Control: telemetry.Control, Sides: telemetry.EventSides, Sightings: telemetry.Sightings}, nil
 }
 
 // RecordingManifest reads op's manifest, from the same copy the player index
-// is built from: its entities and events, for the agent API's timeline and
-// event tools.
+// is built from: its entities and events, for the agent API's event tool.
 func (w *Worker) RecordingManifest(ctx context.Context, op server.Operation) (*storage.Manifest, error) {
 	var manifest *storage.Manifest
 	err := w.readCurrentRecording(ctx, op, func() error {
@@ -536,28 +559,34 @@ func (w *Worker) RecordingManifest(ctx context.Context, op server.Operation) (*s
 	return manifest, err
 }
 
-// FrameStates reads the state of every entity at frame from op's stored
-// copy: its protobuf chunks, or its JSON when that is what the manifest was
-// read from.
-func (w *Worker) FrameStates(ctx context.Context, op server.Operation, frame uint32) ([]storage.FrameState, error) {
-	var states []storage.FrameState
+// FrameStates reads the state of every entity at the frame pick chooses, from
+// the copy of op its manifest was read from: the protobuf chunks, or the JSON.
+func (w *Worker) FrameStates(ctx context.Context, op server.Operation, pick func(*storage.Manifest) uint32) (*server.RecordingFrame, error) {
+	var recorded *server.RecordingFrame
 	err := w.readCurrentRecording(ctx, op, func() error {
 		src, err := w.readManifest(ctx, op)
 		if err != nil {
 			return fmt.Errorf("read manifest: %w", err)
 		}
+		frame := pick(src.manifest)
+		var states []storage.FrameState
 		if src.jsonPath != "" {
 			states, err = storage.ReadJSONFrameStates(ctx, src.jsonPath, frame)
 		} else {
 			states, err = storage.ReadProtobufFrameStates(ctx, w.dataDir, op.Filename, src.manifest, frame)
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		recorded = &server.RecordingFrame{Manifest: src.manifest, Frame: frame, States: states}
+		return nil
 	})
-	return states, err
+	return recorded, err
 }
 
-// readPlayerTelemetry reads the control and side samples from the copy src
-// came from. Tests replace it to fail the read on its own.
+// readPlayerTelemetry reads the position samples of the copy src came from.
+// Tests replace it to fail the read on its own, or to act between the manifest
+// and the samples.
 var readPlayerTelemetry = func(ctx context.Context, dataDir string, op server.Operation, src recordingCopy, owners map[uint32]string) (storage.PlayerTelemetry, error) {
 	if src.jsonPath != "" {
 		return storage.ReadJSONPlayerTelemetry(ctx, src.jsonPath, src.manifest, owners)

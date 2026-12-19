@@ -8,7 +8,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -36,7 +35,10 @@ func (h *Handler) serveV2AsV1Download(w http.ResponseWriter, r *http.Request, ur
 	}
 
 	recordingDir := filepath.Join(h.setting.Data, filename)
-	if _, err := os.Stat(filepath.Join(recordingDir, "manifest.pb")); err != nil {
+	manifest := filepath.Join(recordingDir, manifestName)
+	source := openFile(manifest)
+	source.file.Close()
+	if source.err != nil {
 		return false
 	}
 	if r.Method == http.MethodHead {
@@ -56,13 +58,20 @@ func (h *Handler) serveV2AsV1Download(w http.ResponseWriter, r *http.Request, ur
 	}
 	compressed, err := exportV2AsV1Gzip(r, recordingDir)
 	<-v2DownloadSlots
+	// The export reads the recording file by file. Of one replaced meanwhile it
+	// can hold parts of both, or of a copy that was withdrawn.
+	if _, stateErr := h.settledPublication(r.Context(), filename); stateErr != nil || !stillNames(manifest, source.info) {
+		dataUnavailable(w, filename, errors.Join(errReplacedWhileRead, stateErr, err))
+		return true
+	}
 	if err != nil {
 		slog.Warn("cannot generate recording download", "recording", filename, "error", err)
-		http.Error(w, "recording download unavailable", http.StatusInternalServerError)
+		dataFailed(w, "recording download unavailable", http.StatusInternalServerError)
 		return true
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Content-Encoding", "gzip")
+	w.Header().Set("Etag", etagFor(compressed))
 	http.ServeContent(w, r, filename+".json.gz", time.Time{}, bytes.NewReader(compressed))
 	return true
 }

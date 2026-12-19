@@ -85,13 +85,32 @@ func (c PlayerControl) At(entityID, frame uint32) (controlled, known bool) {
 	return false, false
 }
 
+// FrameSpan is the first and the last of a set of frames.
+type FrameSpan struct {
+	First, Last uint32
+}
+
+// PlayerSightings maps a player unit to when its player was seen in it: the
+// first and last frame with a position of the unit, as positions are drawn,
+// other than those whose control flag says AI had it.
+type PlayerSightings map[uint32]FrameSpan
+
+func (s PlayerSightings) add(entityID, frame uint32) {
+	span, seen := s[entityID]
+	if !seen {
+		span.First = frame
+	}
+	s[entityID] = FrameSpan{First: min(span.First, frame), Last: max(span.Last, frame)}
+}
+
 // PlayerTelemetry holds player movement/control statistics, the frames each
-// player unit was under player control, and event-frame unit sides sampled
-// together in a single streaming pass over the recording.
+// player unit was under player control and seen in, and event-frame unit
+// sides sampled together in a single streaming pass over the recording.
 type PlayerTelemetry struct {
 	Movement   map[string]PlayerPositionStatistics
 	EventSides EventSides
 	Control    PlayerControl
+	Sightings  PlayerSightings
 }
 
 // ReadPlayerPositionSamples reads only the roughly five-second position samples
@@ -130,6 +149,7 @@ func readJSONPlayerTelemetry(ctx context.Context, paths []string, manifest *Mani
 	hasPlayerStates := make(map[string]bool)
 	eventSides := make(EventSides)
 	control := make(PlayerControl)
+	sightings := make(PlayerSightings)
 	var firstErr error
 	for _, path := range paths {
 		positions = positions[:0]
@@ -137,6 +157,7 @@ func readJSONPlayerTelemetry(ctx context.Context, paths []string, manifest *Mani
 		clear(hasPlayerStates)
 		clear(eventSides)
 		clear(control)
+		clear(sightings)
 		reader, err := OpenStreamingJSONReader(path)
 		if err != nil {
 			if firstErr == nil {
@@ -191,6 +212,9 @@ func readJSONPlayerTelemetry(ctx context.Context, paths []string, manifest *Mani
 					// the capture interval that movement needs.
 					if isOwned && pos.HasPlayerFlag {
 						control.add(id, pos.FrameNum, pos.IsPlayer)
+					}
+					if isOwned && pos.hasCoordinates && (pos.IsPlayer || !pos.HasPlayerFlag) {
+						sightings.add(id, pos.FrameNum)
 					}
 					if !wantMovement || !isOwned {
 						return nil
@@ -250,7 +274,7 @@ func readJSONPlayerTelemetry(ctx context.Context, paths []string, manifest *Mani
 			if wantMovement {
 				movement = movementStatistics(manifest, entityOwners, positions, activeFrames, hasPlayerStates)
 			}
-			return PlayerTelemetry{Movement: movement, EventSides: eventSides, Control: control}, nil
+			return PlayerTelemetry{Movement: movement, EventSides: eventSides, Control: control, Sightings: sightings}, nil
 		}
 		if firstErr == nil {
 			firstErr = err
@@ -307,6 +331,7 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 	hasPlayerStates := make(map[string]bool)
 	eventSides := make(EventSides)
 	control := make(PlayerControl)
+	sightings := make(PlayerSightings)
 	v2States := make(map[uint32]*pbv2.SoldierState)
 	units := playerMovementUnits(manifest, entityOwners)
 	trackedUnits := trackedTelemetryUnits(manifest, units, wantedByEntity)
@@ -345,7 +370,7 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 			if err := validateMovementChunk(index, data, chunk.Index, chunk.StartFrame, chunk.FrameCount, manifest); err != nil {
 				return PlayerTelemetry{}, err
 			}
-			positions = collectV2TelemetrySamples(&chunk, manifest, units, trackedUnits, entityOwners, wantedByFrame, v2States, stints, positions, activeFrames, hasPlayerStates, eventSides, control)
+			positions = collectV2TelemetrySamples(&chunk, manifest, units, trackedUnits, entityOwners, wantedByFrame, v2States, stints, positions, activeFrames, hasPlayerStates, eventSides, control, sightings)
 			continue
 		}
 		var chunk pbv1.Chunk
@@ -362,11 +387,16 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 				}
 				unit, ok := units[state.EntityId]
 				owner := entityOwners[state.EntityId]
+				// A row without the flag records no control, as in JSON.
+				hasControl := state.IsPlayer || (unit.PlayerControlRecorded && !state.PlayerFlagMissing)
+				// The stored bounds can be wrong, so sightings do not use them.
+				if ok && !state.PositionMissing && frame.FrameNum <= manifest.EndFrame && (state.IsPlayer || !hasControl) {
+					sightings.add(state.EntityId, frame.FrameNum)
+				}
 				if !ok || frame.FrameNum < unit.StartFrame || frame.FrameNum > unit.EndFrame {
 					continue
 				}
-				// A row without the flag records no control, as in JSON.
-				if state.IsPlayer || (unit.PlayerControlRecorded && !state.PlayerFlagMissing) {
+				if hasControl {
 					control.add(state.EntityId, frame.FrameNum, state.IsPlayer)
 				}
 				if !wantMovement {
@@ -400,7 +430,7 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 							X: float64(state.PosX), Y: float64(state.PosY),
 						})
 					}
-				} else if unit.PlayerControlRecorded && !state.PlayerFlagMissing {
+				} else if hasControl {
 					// The row carried the flag: AI controlled the unit.
 					hasPlayerStates[owner] = true
 					fallback := v1FallbackStints[state.EntityId]
@@ -439,7 +469,7 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 	if wantMovement {
 		movement = movementStatistics(manifest, entityOwners, positions, activeFrames, hasPlayerStates)
 	}
-	return PlayerTelemetry{Movement: movement, EventSides: eventSides, Control: control}, nil
+	return PlayerTelemetry{Movement: movement, EventSides: eventSides, Control: control, Sightings: sightings}, nil
 }
 
 func validateNativeChunkDigests(manifest *Manifest) error {
@@ -526,7 +556,7 @@ func validateMovementChunk(index uint32, data []byte, chunkIndex, startFrame, fr
 // across its timeline. Chunks contain sparse updates and a seed at each
 // boundary, so the latest soldier state applies until the next update or a
 // disconnect break.
-func collectV2TelemetrySamples(chunk *pbv2.Chunk, manifest *Manifest, units, trackedUnits map[uint32]EntityDef, entityOwners map[uint32]string, wantedByFrame map[uint32]map[uint32]struct{}, states map[uint32]*pbv2.SoldierState, stints map[uint32]playerControlStint, positions []PlayerPosition, activeFrames map[string]map[uint32]struct{}, hasPlayerStates map[string]bool, eventSides EventSides, control PlayerControl) []PlayerPosition {
+func collectV2TelemetrySamples(chunk *pbv2.Chunk, manifest *Manifest, units, trackedUnits map[uint32]EntityDef, entityOwners map[uint32]string, wantedByFrame map[uint32]map[uint32]struct{}, states map[uint32]*pbv2.SoldierState, stints map[uint32]playerControlStint, positions []PlayerPosition, activeFrames map[string]map[uint32]struct{}, hasPlayerStates map[string]bool, eventSides EventSides, control PlayerControl, sightings PlayerSightings) []PlayerPosition {
 	updates := make(map[uint32][]*pbv2.SoldierState)
 	for _, frame := range chunk.Frames {
 		updates[frame.FrameNum] = append(updates[frame.FrameNum], frame.Soldiers...)
@@ -576,6 +606,9 @@ func collectV2TelemetrySamples(chunk *pbv2.Chunk, manifest *Manifest, units, tra
 				continue
 			}
 			control.add(id, frameNum, state.IsPlayer)
+			if state.IsPlayer && state.Position != nil {
+				sightings.add(id, frameNum)
+			}
 			if !wantMovement {
 				continue
 			}

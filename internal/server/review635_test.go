@@ -421,7 +421,7 @@ func TestReview635_AdditionalEdgeCoverage(t *testing.T) {
 	assert.Equal(t, float64(only.ID), preview[0].(map[string]any)["recording"].(map[string]any)["id"])
 
 	// cachedRead returns ErrRecordingUnavailable when the row no longer exists.
-	_, err = cachedRead(t.Context(), a.h, newRecentCache[string](1), Operation{ID: 9999, Filename: "gone"}, false, func(context.Context, Operation) (string, error) {
+	_, err = cachedRead(t.Context(), a.h, newRecentCache[string](1), Operation{ID: 9999, Filename: "gone"}, chunksUnread, func(context.Context, Operation) (string, error) {
 		return "should-not-run", nil
 	})
 	assert.ErrorIs(t, err, ErrRecordingUnavailable)
@@ -430,10 +430,10 @@ func TestReview635_AdditionalEdgeCoverage(t *testing.T) {
 	// and hashes JSON fallback for non-protobuf recordings when manifest.pb exists.
 	a.write("pb_with_fallback/manifest.pb", "pb-manifest")
 	a.write("pb_with_fallback.json.gz", "json-fallback")
-	g1, ok := recordingGeneration(t.Context(), os.DirFS(a.data), "pb_with_fallback", true, false)
-	require.True(t, ok)
-	g2, ok := recordingGeneration(t.Context(), os.DirFS(a.data), "pb_with_fallback", false, false)
-	require.True(t, ok)
+	g1, err := recordingGeneration(t.Context(), os.DirFS(a.data), "pb_with_fallback", true, chunksUnread)
+	require.NoError(t, err)
+	g2, err := recordingGeneration(t.Context(), os.DirFS(a.data), "pb_with_fallback", false, chunksUnread)
+	require.NoError(t, err)
 	assert.NotEqual(t, g1, g2)
 
 	// toolConvertPending propagates uploadSwapPending errors cleanly.

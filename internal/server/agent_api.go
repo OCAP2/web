@@ -245,7 +245,7 @@ func (h *Handler) registerAgentAPI(g *fuego.Server) {
 	h.agentJobs.interruptStale()
 	h.analyses = newAnalysisCache()
 	h.manifests = newRecentCache[*storage.Manifest](manifestCacheSize)
-	h.resolutions = newRecentCache[*EventResolution](manifestCacheSize)
+	h.timelines = newRecentCache[*RecordingTimeline](manifestCacheSize)
 	if limits := h.setting.API.RateLimit; limits.PerMinute > 0 || limits.ExpensivePerMinute > 0 {
 		h.rateLimiter = newRateLimiter(limits, h.clock)
 	}

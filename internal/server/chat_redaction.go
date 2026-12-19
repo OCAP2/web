@@ -4,11 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"hash/fnv"
 	"log/slog"
 	"path"
 	"strings"
-	"sync"
 
 	"github.com/OCAP2/web/internal/ingestion"
 	"github.com/OCAP2/web/internal/storage"
@@ -29,8 +27,6 @@ type ChatRedactor struct {
 	repo    *RepoOperation
 	dataDir string
 	redact  func(dataDir, filename string, part ingestion.ChatPart) (bool, error)
-
-	locks [64]sync.Mutex
 }
 
 // NewChatRedactor returns a redactor for the recordings in dataDir.
@@ -46,59 +42,46 @@ func WithChatRedactor(redactor *ChatRedactor) HandlerOption {
 	}
 }
 
-// lock returns the lock of one recording, so concurrent requests mask its
-// files once and none is served while that happens. Recordings share a fixed
-// set of locks, so the names requests ask for cannot grow it.
-func (c *ChatRedactor) lock(filename string) *sync.Mutex {
-	hash := fnv.New32a()
-	hash.Write([]byte(filename))
-	return &c.locks[hash.Sum32()%uint32(len(c.locks))]
-}
-
-// hold takes the lock of one recording and returns its release. A check
-// holds it from reading a file to renaming its masked copy into place, so
-// whatever replaces or removes the recording's files holds it too: otherwise
-// that copy of the old file could land on top of the new one.
-func (c *ChatRedactor) hold(filename string) func() {
-	l := c.lock(filename)
-	l.Lock()
-	return l.Unlock
-}
-
-// holdRecording takes the lock the chat check holds on a recording's files,
-// and returns its release; see ChatRedactor.hold.
+// holdRecording takes the lock a chat check holds on a recording's files, and
+// returns its release; see RepoOperation.holdArtifacts.
 func (h *Handler) holdRecording(filename string) func() {
-	if h.chatRedactor == nil {
+	if h.repoOperation == nil {
 		return func() {}
 	}
-	return h.chatRedactor.hold(filename)
+	return h.repoOperation.holdArtifacts(filename)
 }
 
 // Ensure masks the #login passwords in a recording's files unless it is
-// marked as done, and returns nil when the given part of it is clean and can
-// be served. Every part is checked, and the recording marked once all are
-// clean; a part that cannot be checked keeps only itself from being served.
-// A name no recording has is ErrNotFound, and nothing is read or written by
-// it: on a disk that ignores case it may be another spelling of a stored
-// recording, which a rewrite by that name would rename.
-func (c *ChatRedactor) Ensure(ctx context.Context, filename string, part ingestion.ChatPart) error {
+// marked as done, and calls open once the given part of it is clean and can
+// be served. Nothing replaces or rewrites the files before open returns, so
+// what it opens is what was checked, and concurrent requests mask them once.
+// Every part is checked, and the recording marked once all are clean; a part
+// that cannot be checked keeps only itself from being served. A name no
+// recording has is ErrNotFound, and nothing is read or written by it: on a
+// disk that ignores case it may be another spelling of a stored recording,
+// which a rewrite by that name would rename.
+func (c *ChatRedactor) Ensure(ctx context.Context, filename string, part ingestion.ChatPart, open func()) error {
+	defer c.repo.holdArtifacts(filename)()
 	failed, err := c.check(ctx, filename)
 	if err != nil {
 		return err
 	}
-	return failed[part]
+	if failed[part] != nil {
+		return failed[part]
+	}
+	open()
+	return nil
 }
 
 // check masks the passwords in every part of a recording not marked as done,
 // and marks it once all are clean. It returns the error of each part that is
-// not.
+// not. The caller holds the recording's artifacts; see
+// RepoOperation.holdArtifacts.
 func (c *ChatRedactor) check(ctx context.Context, filename string) ([ingestion.NumChatParts]error, error) {
 	var failed [ingestion.NumChatParts]error
-	// Use the same path reservation as upload publication. A failed rollback
-	// keeps its journal after releasing the in-process locks, so also check the
-	// journal while holding the reservation before trusting or writing a mark.
-	defer c.repo.holdPublication(filename)()
-	defer c.hold(filename)()
+	// A replacement that another process is making, or that could not be
+	// rolled back, holds no lock here. Its journal entry says not to trust or
+	// write a mark.
 	pending, err := c.repo.uploadSwapPending(ctx, filename)
 	if err != nil {
 		return failed, err
@@ -144,7 +127,9 @@ func (c *ChatRedactor) Backfill(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		release := c.repo.holdArtifacts(op.Filename)
 		failed, err := c.check(ctx, op.Filename)
+		release()
 		if err = errors.Join(err, errors.Join(failed[:]...)); err != nil {
 			slog.Warn("failed to mask #login passwords in a stored recording", "filename", op.Filename, "error", err)
 		}

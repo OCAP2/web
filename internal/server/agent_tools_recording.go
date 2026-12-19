@@ -4,9 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"log/slog"
 	"maps"
 	"math"
 	"net/http"
@@ -164,10 +162,11 @@ func (h *Handler) toolPlayerTimeline(ctx context.Context, call *agentCall) (*age
 	if err != nil {
 		return nil, err
 	}
-	m, err := h.recordingManifest(ctx, *op)
+	recording, err := h.recordingTimeline(ctx, *op)
 	if err != nil {
 		return nil, readFailure(op, err)
 	}
+	m := recording.Manifest
 	identities := ResolveRecordingPlayerIdentities(m)
 	key, err := timelinePlayerKey(m, identities, uid, name)
 	if err != nil {
@@ -186,13 +185,8 @@ func (h *Handler) toolPlayerTimeline(ctx context.Context, call *agentCall) (*age
 	// Kills and team kills are told as the statistics tell them: by the
 	// unit's control and the sides at the event. Without those samples the
 	// spawn definitions are used, and the answer says it is an estimate.
-	attribution := AttributionEventFrame
-	res, err := h.eventResolution(ctx, *op)
-	if errors.Is(err, ErrRecordingUnavailable) || ctx.Err() != nil {
-		return nil, readFailure(op, errors.Join(err, ctx.Err()))
-	}
-	if err != nil {
-		slog.Warn("agent player timeline: control and sides unavailable", "operation_id", op.ID, "error", err)
+	attribution, res := AttributionEventFrame, recording.Resolution
+	if res == nil {
 		attribution, res = AttributionEstimate, &EventResolution{}
 	}
 	byID := entityLabels(m)
@@ -281,24 +275,60 @@ func (h *Handler) toolPlayerTimeline(ctx context.Context, call *agentCall) (*age
 	limit := call.integer("limit")
 	truncated := len(timeline) > limit
 	timeline = timeline[:min(len(timeline), limit)]
+	// clock is null for a frame that is not known.
+	clock := func(frame *uint32) any {
+		if frame == nil {
+			return nil
+		}
+		return formatClock(seconds(*frame))
+	}
 	unitViews := make([]map[string]any, len(units))
-	first, last := units[0].StartFrame, units[0].EndFrame
 	for i, u := range units {
-		first, last = min(first, u.StartFrame), larger(last, u.EndFrame)
+		presence := res.Presence(u)
+		from, to := presence.Frames()
 		unitViews[i] = map[string]any{"id": u.ID, "name": u.Name, "side": normSide(u.Side), "group": u.Group, "role": u.Role,
-			"from": formatClock(seconds(u.StartFrame)), "to": formatClock(seconds(u.EndFrame))}
+			"from": clock(from), "to": clock(to), "presence": presence.Source}
+	}
+	presence := playerPresence(res, units)
+	firstSeen, lastSeen := presence.Frames()
+	var next []agentNext
+	if moment := firstMoment(timeline, firstSeen); moment != nil {
+		next = []agentNext{{Tool: "positions_at", Arguments: map[string]any{"id": strconv.FormatInt(op.ID, 10), "player": playerName, "frame": *moment},
+			Reason: "where the player was at the first event, or when first seen"}}
 	}
 	return &agentResult{
 		Summary: fmt.Sprintf("%s in %q: %d kills, %d deaths, %d hits given, %d taken.", playerName, op.MissionName,
 			totals["kills"], totals["deaths"], totals["hitsGiven"], totals["hitsTaken"]),
 		Data: map[string]any{
 			"recording": h.recordingView(call.r, *op), "player": map[string]any{"name": playerName, "uid": identities.UID(playerName, units[0].PlayerUID)},
-			"totals": totals, "attribution": attribution, "units": unitViews, "firstSeen": formatClock(seconds(first)), "lastSeen": formatClock(seconds(last)),
+			"totals": totals, "attribution": attribution, "units": unitViews,
+			"firstSeen": clock(firstSeen), "lastSeen": clock(lastSeen), "presence": presence.Source,
 			"timeline": nonNil(timeline), "truncated": truncated,
 		},
-		Next: []agentNext{{Tool: "positions_at", Arguments: map[string]any{"id": strconv.FormatInt(op.ID, 10), "player": playerName, "frame": firstFrame(timeline, first)},
-			Reason: "where the player was at the first event"}},
+		Next: next,
 	}, nil
+}
+
+// playerPresence joins when a player was seen in each of their units. The
+// units they were seen in tell it. Without any, the stored bounds do, if
+// those of every unit can be used.
+func playerPresence(res *EventResolution, units []storage.EntityDef) PlayerPresence {
+	bySource := map[string]storage.FrameSpan{}
+	for _, u := range units {
+		p := res.Presence(u)
+		span, known := bySource[p.Source]
+		if !known {
+			span = p.FrameSpan
+		}
+		bySource[p.Source] = storage.FrameSpan{First: min(span.First, p.First), Last: larger(span.Last, p.Last)}
+	}
+	source := PresenceRecorded
+	if _, seen := bySource[PresenceObserved]; seen {
+		source = PresenceObserved
+	} else if _, unknown := bySource[PresenceUnknown]; unknown {
+		source = PresenceUnknown
+	}
+	return PlayerPresence{FrameSpan: bySource[source], Source: source}
 }
 
 func timelinePlayerKey(m *storage.Manifest, identities RecordingPlayerIdentities, uid, name string) (string, error) {
@@ -320,11 +350,12 @@ func timelinePlayerKey(m *storage.Manifest, identities RecordingPlayerIdentities
 	return key, nil
 }
 
-func firstFrame(timeline []timelineEntry, fallback uint32) uint32 {
+// firstMoment is the frame of the first entry, or firstSeen without one.
+func firstMoment(timeline []timelineEntry, firstSeen *uint32) *uint32 {
 	if len(timeline) > 0 {
-		return timeline[0].Frame
+		return &timeline[0].Frame
 	}
-	return fallback
+	return firstSeen
 }
 
 func nonNil[T any](items []T) []T {
@@ -495,24 +526,17 @@ func (h *Handler) toolPositionsAt(ctx context.Context, call *agentCall) (*agentR
 	if err != nil {
 		return nil, err
 	}
-	release, err := takeAnalysisSlot(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	m, err := cachedReadInSlot(ctx, h, h.manifests, *op, false, h.recordingWorker.RecordingManifest)
-	if err != nil {
-		return nil, readFailure(op, err)
-	}
-	frame := uint32(call.integer("frame"))
-	if !call.has("frame") && m.CaptureDelayMs > 0 {
-		frame = uint32(math.Round(float64(call.integer("time")) * 1000 / float64(m.CaptureDelayMs)))
-	}
-	frame = min(frame, m.EndFrame)
-	states, err := h.recordingWorker.FrameStates(ctx, *op, frame)
+	recorded, err := h.recordingFrame(ctx, *op, func(m *storage.Manifest) uint32 {
+		frame := float64(call.integer("frame"))
+		if !call.has("frame") && m.CaptureDelayMs > 0 {
+			frame = math.Round(float64(call.integer("time")) * 1000 / float64(m.CaptureDelayMs))
+		}
+		return uint32(min(frame, float64(m.EndFrame)))
+	})
 	if err != nil {
 		return nil, readFailure(op, err)
 	}
+	m, frame := recorded.Manifest, recorded.Frame
 	byID := entityLabels(m)
 	names := func(ids []uint32) []string {
 		var out []string
@@ -524,7 +548,7 @@ func (h *Handler) toolPositionsAt(ctx context.Context, call *agentCall) (*agentR
 	side, group, player := call.str("side"), strings.ToLower(call.str("group")), strings.ToLower(call.str("player"))
 	units, vehicles := []positionView{}, []positionView{}
 	sides := map[string]map[string]int{}
-	for _, s := range states {
+	for _, s := range recorded.States {
 		def := byID[s.EntityID]
 		view := positionView{ID: s.EntityID, Name: firstNonEmpty(s.Name, def.Name), Side: normSide(firstNonEmpty(s.Side, def.Side)),
 			Alive: s.Alive, Unconscious: s.Unconscious, X: math.Round(s.X), Y: math.Round(s.Y), Grid: gridRef(s.X, s.Y), Bearing: s.Bearing}

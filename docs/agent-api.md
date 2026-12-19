@@ -155,11 +155,15 @@ Admin tools:
 | `revoke_api_key` | | Revoke a managed key |
 | `audit_log` | | Who called which state-changing tool or admin route, and how it ended |
 
-`convert_recording`, `convert_pending`, `reindex_recording`, `precompress` and `cleanup_archive` with `dryRun: false` start a background job and return its id. `list_jobs` reports its progress and result. Only one job of each kind runs at a time. During graceful shutdown the server stops accepting jobs, cancels running work and waits for job outcomes to reach SQLite before closing the database. On restart, jobs still marked as running are marked `interrupted`. The server keeps the newest 500 jobs.
+`convert_recording`, `convert_pending`, `reindex_recording`, `precompress` and `cleanup_archive` with `dryRun: false` start a background job and return its id. `list_jobs` reports its progress and result. Only one job of each kind runs at a time. During graceful shutdown the server stops accepting jobs, cancels running work and waits for job outcomes to reach SQLite before closing the database. On restart, jobs still marked as running are marked `interrupted`. The server keeps the newest 500 jobs. During optional conversion of a completed JSON recording, the original stays playable until publication commits. Check the job for failure or interruption even when the recording still shows as completed.
 
 `positions_at` leaves out a unit or vehicle that has no recorded position at that moment. For converted v1 recordings, a chunk missing a declared frame is unreadable. Historical chunks that use an exclusive end bound remain supported.
 
-`player_timeline` uses the same identity rules as Statistics. A legacy unit without a UID can join a player's timeline when its name identifies a single UID. An explicit UID on a connection event takes precedence over a matching display name. If a name matches multiple players, the tool returns `ambiguous_player`. Repeat the request with `uid`.
+`positions_at` selects a frame using the capture interval of the copy it reads. If the recording changes during a read, the server retries with the new copy.
+
+`player_timeline` reports `firstSeen` and `lastSeen` with a `presence` field. The value is `observed` for player samples across stints, `recorded` for usable unit bounds without samples, or `unknown` with null times when neither is reliable.
+
+`player_timeline` and the roster and connections in `analyze_recording` use the same identity rules as Statistics. A legacy unit without a UID can join a player's timeline when its name identifies a single UID. An explicit UID on a connection event takes precedence over a matching display name. If a name matches multiple players, the tool returns `ambiguous_player`. Repeat the request with `uid`.
 
 Analysis caches check file contents so a repair can refresh results even when the file size and modification time stay the same.
 
@@ -240,7 +244,7 @@ OCAP_API_KEY=ocap_... ocap-webserver mcp --url https://ocap.example.com/aar
 | `--key` | `$OCAP_API_KEY` | API key. Prefer the variable, which other users on the computer cannot see |
 | `--timeout` | `5m` | Timeout of one request to the server |
 
-The adapter is built on the official Go SDK and negotiates MCP versions from `2024-11-05` to `2026-07-28`. At start it reads `/api/v1/agent` and `/api/v1/agent/tools?format=mcp`, so the client sees only the tools the key may call, and it fails when there are none. It serves tools only. A tool result has the envelope as `structuredContent`, the summary or error with its hint as the first text block, and the envelope as JSON in a second text block for clients that ignore structured content. A failed call sets `isError`. It writes MCP messages only to stdout and logs to stderr. It sends the key only to the scheme, host and port of `--url`: a redirect anywhere else ends the request.
+The adapter is built on the official Go SDK and negotiates MCP versions from `2024-11-05` to `2026-07-28`. At start it reads `/api/v1/agent` and `/api/v1/agent/tools?format=mcp`, so the client sees only the tools the key may call, and it fails when there are none. It serves tools only. A tool result has the envelope as `structuredContent`, the summary or error with its hint as the first text block, and the envelope as JSON in a second text block for clients that ignore structured content. A failed call sets `isError`. It writes MCP messages only to stdout and logs to stderr. It sends the key only to the scheme, host and port of `--url`: a redirect anywhere else ends the request. The adapter also rejects redirects that would change the HTTP method and discard tool arguments.
 
 A client configuration, such as an assistant's `mcpServers` entry:
 

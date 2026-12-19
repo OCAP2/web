@@ -388,6 +388,13 @@ filesystem. When replacing an existing directory, it records the swap in
 the process exits during the swap, rollback or startup recovery restores the
 previous directory. Neither step moves the source JSON.
 
+A manual conversion of a completed JSON recording leaves its status completed
+until the replacement commits. A failed or interrupted job leaves the original
+playable. During a pending swap, replay requests return HTTP 503 with
+`Retry-After` and `no-store`. Successful responses use the opened file for
+the entire transfer. Repairs can preserve modification times, so HTTP
+revalidation uses content ETags where available and ignores date validators.
+
 ```mermaid
 flowchart TD
     A[New JSON.gz uploaded] --> B[Stored in database]

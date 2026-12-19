@@ -8,10 +8,8 @@ import (
 	"hash"
 	"io"
 	"io/fs"
-	"maps"
 	"os"
 	"path"
-	"slices"
 	"strings"
 	"sync"
 
@@ -40,20 +38,38 @@ type RecordingWorker interface {
 	// manifest instead of a JSON copy, without opening the JSON recording.
 	// The caller holds the recording's publication reservation.
 	NativeManifestAvailable(ctx context.Context, op Operation) bool
-	// FrameStates reads every entity's state at one frame.
-	FrameStates(ctx context.Context, op Operation, frame uint32) ([]storage.FrameState, error)
-	// EventResolution reads who controlled each player unit, and the side of
-	// each unit in a hit or kill, at the frames of the recording's events.
-	EventResolution(ctx context.Context, op Operation) (*EventResolution, error)
+	// RecordingTimeline reads a recording's manifest and, from the same copy,
+	// what its position samples tell about the players' units.
+	RecordingTimeline(ctx context.Context, op Operation) (*RecordingTimeline, error)
+	// FrameStates reads every entity's state at the frame pick chooses, given
+	// the manifest of the copy the states are then read from.
+	FrameStates(ctx context.Context, op Operation, pick func(*storage.Manifest) uint32) (*RecordingFrame, error)
 }
 
-// EventResolution is what the statistics credit kills and team kills by: a
-// player unit's control and a unit's side at the frame of each event, which
-// an AI takeover or a reconnect on another side changes from what the unit
-// spawned with.
+// RecordingTimeline is a recording's manifest with what the position samples
+// of the same copy add to it. Resolution is nil when they could not be read.
+type RecordingTimeline struct {
+	Manifest   *storage.Manifest
+	Resolution *EventResolution
+}
+
+// RecordingFrame is the state of every entity at one frame, with the manifest
+// of the copy it was read from: another copy can number its frames otherwise.
+type RecordingFrame struct {
+	Manifest *storage.Manifest
+	Frame    uint32
+	States   []storage.FrameState
+}
+
+// EventResolution is what a recording's position samples tell beyond the
+// units' definitions. The statistics credit kills and team kills by a player
+// unit's control and a unit's side at the frame of each event, which an AI
+// takeover or a reconnect on another side changes from what the unit spawned
+// with. Sightings are when each player was seen in their units.
 type EventResolution struct {
-	Control storage.PlayerControl
-	Sides   storage.EventSides
+	Control   storage.PlayerControl
+	Sides     storage.EventSides
+	Sightings storage.PlayerSightings
 }
 
 // ControlledByAI reports whether the recording shows no player controlled
@@ -71,6 +87,46 @@ func (r *EventResolution) SideAt(entityID, frame uint32, fallback string) string
 		return side
 	}
 	return knownSide(fallback)
+}
+
+// Presence values: how it was told when a player was in a recording.
+const (
+	// PresenceObserved is from the positions recorded while the player had
+	// the unit.
+	PresenceObserved = "observed"
+	// PresenceRecorded is from the bounds in the unit's definition, when its
+	// positions tell nothing.
+	PresenceRecorded = "recorded"
+	// PresenceUnknown has no first and last frame.
+	PresenceUnknown = "unknown"
+)
+
+// PlayerPresence is when a player was in a recording, and how that was told.
+type PlayerPresence struct {
+	storage.FrameSpan
+	Source string
+}
+
+// Frames returns the first and the last frame, nil when they are unknown.
+func (p PlayerPresence) Frames() (first, last *uint32) {
+	if p.Source == PresenceUnknown {
+		return nil, nil
+	}
+	return &p.First, &p.Last
+}
+
+// Presence is when the player was seen in unit. The positions decide: AI can
+// have had the unit before or after the player, and older recordings store a
+// later start or an earlier end for a unit that reconnected. Those bounds
+// stand in for a unit without positions, unless they contradict each other.
+func (r *EventResolution) Presence(unit storage.EntityDef) PlayerPresence {
+	if span, seen := r.Sightings[unit.ID]; seen {
+		return PlayerPresence{FrameSpan: span, Source: PresenceObserved}
+	}
+	if len(r.Control[unit.ID]) > 0 || unit.StartFrame > unit.EndFrame {
+		return PlayerPresence{Source: PresenceUnknown}
+	}
+	return PlayerPresence{FrameSpan: storage.FrameSpan{First: unit.StartFrame, Last: unit.EndFrame}, Source: PresenceRecorded}
 }
 
 func knownSide(side string) string {
@@ -150,7 +206,9 @@ type AnalysisEndMission struct {
 }
 
 // AnalysisRoster counts the recording's entities. A player who reconnected or
-// respawned has several units, so DistinctPlayers can be below PlayerUnits.
+// respawned has several units, so DistinctPlayers can be below PlayerUnits. It
+// counts the players of the statistics who had a unit: one without a name is
+// nobody's, and a game master without one is in AnalysisZeus.
 type AnalysisRoster struct {
 	Entities        int              `json:"entities"`
 	Units           int              `json:"units"`
@@ -166,17 +224,19 @@ type AnalysisRoster struct {
 	Players         []AnalysisPlayer `json:"players"`
 }
 
-// AnalysisPlayer is one player unit.
+// AnalysisPlayer is one player unit. StartFrame and EndFrame are when the
+// player was seen in it, null when unknown, and Presence how that was told.
 type AnalysisPlayer struct {
-	EntityID   uint32 `json:"entityId"`
-	Name       string `json:"name"`
-	UID        string `json:"uid,omitempty"`
-	Side       string `json:"side"`
-	Group      string `json:"group,omitempty"`
-	Role       string `json:"role,omitempty"`
-	StartFrame uint32 `json:"startFrame"`
-	EndFrame   uint32 `json:"endFrame,omitempty"`
-	Shots      int    `json:"shots"`
+	EntityID   uint32  `json:"entityId"`
+	Name       string  `json:"name"`
+	UID        string  `json:"uid,omitempty"`
+	Side       string  `json:"side"`
+	Group      string  `json:"group,omitempty"`
+	Role       string  `json:"role,omitempty"`
+	StartFrame *uint32 `json:"startFrame"`
+	EndFrame   *uint32 `json:"endFrame"`
+	Presence   string  `json:"presence"`
+	Shots      int     `json:"shots"`
 }
 
 // AnalysisKill is one killed event.
@@ -281,13 +341,18 @@ const analysisCacheSize = 16
 // whole manifest in memory each.
 var analysisSlots = make(chan struct{}, 2)
 
-// manifestCacheSize is how many recent manifests the timeline, event and
-// history tools keep. A manifest holds every event of a mission, so fewer
-// are kept than analyses.
+// manifestCacheSize is how many recent manifests the event tool keeps, and
+// the timeline tool with the samples it adds to them. A manifest holds every
+// event of a mission, so fewer are kept than analyses.
 const manifestCacheSize = 4
 
+// readAttempts is how often a read is started on a recording whose files keep
+// changing while it runs.
+const readAttempts = 3
+
 // recentCache keeps the most recent values keyed by what identifies a stored
-// copy: a reconverted, reindexed or replaced recording changes the key.
+// copy: a reconverted, reindexed or replaced recording changes the key. A nil
+// cache keeps nothing.
 type recentCache[T any] struct {
 	size    int
 	mu      sync.Mutex
@@ -312,6 +377,10 @@ func analysisKey(op Operation) string {
 }
 
 func (c *recentCache[T]) get(key string) (T, bool) {
+	if c == nil {
+		var zero T
+		return zero, false
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	v, ok := c.entries[key]
@@ -319,6 +388,9 @@ func (c *recentCache[T]) get(key string) (T, bool) {
 }
 
 func (c *recentCache[T]) put(key string, value T) {
+	if c == nil {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, ok := c.entries[key]; !ok {
@@ -334,116 +406,145 @@ func (c *recentCache[T]) put(key string, value T) {
 // analyzeRecording returns the analysis of op, from the cache when the same
 // copy was analyzed recently.
 func (h *Handler) analyzeRecording(ctx context.Context, op Operation) (*RecordingAnalysis, error) {
-	return cachedRead(ctx, h, h.analyses, op, true, h.recordingWorker.AnalyzeRecording)
+	return cachedRead(ctx, h, h.analyses, op, chunksHashed, h.recordingWorker.AnalyzeRecording)
 }
 
-// eventResolution returns op's event resolution, from the cache when the
-// same copy was read recently.
-func (h *Handler) eventResolution(ctx context.Context, op Operation) (*EventResolution, error) {
-	return cachedRead(ctx, h, h.resolutions, op, true, h.recordingWorker.EventResolution)
+// recordingTimeline returns op's manifest and event resolution, from the
+// cache when the same copy was read recently.
+func (h *Handler) recordingTimeline(ctx context.Context, op Operation) (*RecordingTimeline, error) {
+	return cachedRead(ctx, h, h.timelines, op, chunksHashed, h.recordingWorker.RecordingTimeline)
 }
 
 // recordingManifest returns op's manifest, from the cache when the same copy
 // was read recently.
 func (h *Handler) recordingManifest(ctx context.Context, op Operation) (*storage.Manifest, error) {
-	return cachedRead(ctx, h, h.manifests, op, false, h.recordingWorker.RecordingManifest)
+	return cachedRead(ctx, h, h.manifests, op, chunksUnread, h.recordingWorker.RecordingManifest)
 }
 
-// recordingGeneration identifies the active artifact bytes of op without
-// reading unused fallback copies or redundant sidecar encodings. Repairs can
-// preserve both size and timestamps, so the active source files are hashed,
-// while alternate candidate paths are tracked by presence via stat.
-func recordingGeneration(ctx context.Context, data fs.FS, filename string, nativeManifest, chunks bool) (string, bool) {
+// recordingFrame returns the state of every entity at the frame pick chooses.
+func (h *Handler) recordingFrame(ctx context.Context, op Operation, pick func(*storage.Manifest) uint32) (*RecordingFrame, error) {
+	return cachedRead(ctx, h, nil, op, chunksListed, func(ctx context.Context, op Operation) (*RecordingFrame, error) {
+		return h.recordingWorker.FrameStates(ctx, op, pick)
+	})
+}
+
+// chunkCheck is what a recording's generation tells about its position chunks.
+type chunkCheck int
+
+const (
+	// chunksUnread leaves them out of a value that does not depend on them.
+	chunksUnread chunkCheck = iota
+	// chunksListed has their sizes and times: enough to notice a change
+	// during one read, without reading every chunk for a single frame.
+	chunksListed
+	// chunksHashed has their contents too. A value that is kept needs them, as
+	// a repair can preserve both size and time.
+	chunksHashed
+)
+
+// generation identifies the bytes a recording is read from.
+type generation struct {
+	hash string
+	// whole is false when a file could not be read. Its repair still changes
+	// the generation, but what the worker got from it is not known, so no value
+	// is kept.
+	whole bool
+}
+
+// recordingGeneration identifies the files the worker reads a recording from:
+// the native manifest, else the JSON copies, else the converted manifest, and
+// beside either manifest the position chunks. Both JSON copies count, as the
+// plain one is read when the other is damaged. What the worker passes over,
+// another copy or the sidecar of a file that is there, does not: writing it
+// changes no answer. It fails only when ctx ends.
+func recordingGeneration(ctx context.Context, data fs.FS, filename string, nativeManifest bool, chunks chunkCheck) (generation, error) {
 	sum := sha256.New()
-	manifestCandidates := []string{
-		path.Join(filename, "manifest.pb"),
-		path.Join(filename, "manifest.pb.zst"),
-		path.Join(filename, "manifest.pb.gz"),
-		filename + ".json.gz",
-		filename + ".json",
+	fmt.Fprintf(sum, "native:%t;", nativeManifest)
+	var files []string
+	if !nativeManifest {
+		for _, name := range []string{filename + ".json.gz", filename + ".json"} {
+			// A directory there is the native copy of a recording by that name.
+			if info, err := fs.Stat(data, name); err == nil && info.Mode().IsRegular() {
+				files = append(files, name)
+			}
+		}
 	}
-	usesJSON := false
-	for _, candidate := range manifestCandidates {
-		info, err := fs.Stat(data, candidate)
-		if errors.Is(err, fs.ErrNotExist) {
-			fmt.Fprintf(sum, "p:%q:-;", candidate)
+	whole := true
+	if len(files) == 0 {
+		files = append(files, path.Join(filename, "manifest.pb"))
+		if chunks != chunksUnread {
+			names, err := chunkFiles(data, path.Join(filename, "chunks"))
+			whole = err == nil
+			for _, name := range names {
+				info, err := fs.Stat(data, name)
+				if err != nil {
+					whole = false
+					continue
+				}
+				fmt.Fprintf(sum, "%q:%d:%d;", name, info.Size(), info.ModTime().UnixNano())
+				if chunks == chunksHashed {
+					files = append(files, name)
+				}
+			}
+		}
+	}
+	for _, name := range files {
+		read, err := hashArtifact(ctx, data, name, sum)
+		if err != nil {
+			return generation{}, err
+		}
+		whole = whole && read
+	}
+	return generation{hash: fmt.Sprintf("|%x", sum.Sum(nil)), whole: whole}, nil
+}
+
+// chunkFiles lists the files a recording's position chunks are read from: the
+// raw chunk, or in its absence the best sidecar of it.
+func chunkFiles(data fs.FS, dir string) ([]string, error) {
+	entries, err := fs.ReadDir(data, dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	present := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		present[entry.Name()] = true
+	}
+	var names []string
+	for _, entry := range entries {
+		chunk := strings.TrimSuffix(strings.TrimSuffix(entry.Name(), ".gz"), ".zst")
+		if !strings.HasSuffix(chunk, ".pb") {
 			continue
 		}
-		if err != nil || !info.Mode().IsRegular() {
-			return "", false
-		}
-		fmt.Fprintf(sum, "p:%q:%d:%d;", candidate, info.Size(), info.ModTime().UnixNano())
-		// The worker reads the raw protobuf manifest. When it cannot use a
-		// complete native manifest it can read either JSON copy, including
-		// plain JSON when gzip is damaged. Track both in that case.
-		jsonCandidate := !nativeManifest && (candidate == filename+".json.gz" || candidate == filename+".json")
-		usesJSON = usesJSON || jsonCandidate
-		if candidate == manifestCandidates[0] || jsonCandidate {
-			if !hashAnalysisArtifact(ctx, data, candidate, sum) {
-				return "", false
+		used := chunk
+		for _, encoding := range storage.PrecompressEncodings {
+			if !present[used] {
+				used = chunk + storage.PrecompressSuffix[encoding]
 			}
+		}
+		if entry.Name() == used {
+			names = append(names, path.Join(dir, used))
 		}
 	}
-	if chunks && !usesJSON {
-		dir := path.Join(filename, "chunks")
-		entries, err := fs.ReadDir(data, dir)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return "", false
-		}
-		byStem := map[string]map[string]string{}
-		for _, entry := range entries {
-			name := entry.Name()
-			var stem, ext string
-			switch {
-			case strings.HasSuffix(name, ".pb"):
-				stem, ext = strings.TrimSuffix(name, ".pb"), ".pb"
-			case strings.HasSuffix(name, ".pb.zst"):
-				stem, ext = strings.TrimSuffix(name, ".pb.zst"), ".pb.zst"
-			case strings.HasSuffix(name, ".pb.gz"):
-				stem, ext = strings.TrimSuffix(name, ".pb.gz"), ".pb.gz"
-			default:
-				continue
-			}
-			if byStem[stem] == nil {
-				byStem[stem] = map[string]string{}
-			}
-			byStem[stem][ext] = path.Join(dir, name)
-		}
-		stems := slices.Sorted(maps.Keys(byStem))
-		for _, stem := range stems {
-			encodings := byStem[stem]
-			// Track presence of all encodings, hash only the active one.
-			for _, ext := range []string{".pb", ".pb.zst", ".pb.gz"} {
-				if p, ok := encodings[ext]; ok {
-					fmt.Fprintf(sum, "c:%q:+;", p)
-				}
-			}
-			for _, ext := range []string{".pb", ".pb.zst", ".pb.gz"} {
-				if p, ok := encodings[ext]; ok {
-					if !hashAnalysisArtifact(ctx, data, p, sum) {
-						return "", false
-					}
-					break
-				}
-			}
-		}
-	}
-	return fmt.Sprintf("|%x", sum.Sum(nil)), true
+	return names, nil
 }
 
-func hashAnalysisArtifact(ctx context.Context, data fs.FS, name string, sum hash.Hash) bool {
-	info, err := fs.Stat(data, name)
-	if err != nil || !info.Mode().IsRegular() {
-		return false
-	}
+// hashArtifact adds the named file to sum and reports whether it was read
+// whole. Its only error is that ctx ended.
+func hashArtifact(ctx context.Context, data fs.FS, name string, sum hash.Hash) (bool, error) {
+	var size int64
 	f, err := data.Open(name)
-	if err != nil {
-		return false
+	if err == nil {
+		size, err = io.Copy(sum, analysisArtifactReader{ctx: ctx, Reader: f})
+		_ = f.Close()
 	}
-	defer f.Close()
-	fmt.Fprintf(sum, "%q:%d;", name, info.Size())
-	n, err := io.Copy(sum, analysisArtifactReader{ctx: ctx, Reader: f})
-	return err == nil && n == info.Size()
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	fmt.Fprintf(sum, "%q:%d:%t;", name, size, err == nil)
+	return err == nil || errors.Is(err, fs.ErrNotExist), nil
 }
 
 type analysisArtifactReader struct {
@@ -458,83 +559,61 @@ func (r analysisArtifactReader) Read(p []byte) (int, error) {
 	return r.Reader.Read(p)
 }
 
+// currentGeneration identifies the files op is read from now. A recording
+// replaced since op was read, or one whose upload is waiting to be rolled
+// back, is unavailable.
+func (h *Handler) currentGeneration(ctx context.Context, op Operation, chunks chunkCheck) (generation, error) {
+	var current generation
+	checked := false
+	err := h.repoOperation.WithCurrentRecording(ctx, op.ID, op.Filename, func() (err error) {
+		checked = true
+		native := h.recordingWorker.NativeManifestAvailable(ctx, op)
+		current, err = recordingGeneration(ctx, os.DirFS(h.setting.Data), op.Filename, native, chunks)
+		return err
+	})
+	if err == nil && !checked {
+		err = ErrRecordingUnavailable
+	}
+	return current, err
+}
+
 // cachedRead returns the cached value of op's copy or reads it, holding one
-// of the analysis slots while it reads. A recording whose upload is waiting
-// to be rolled back is unavailable, cached or not, as a read of it is. A
-// value read from the position chunks, as the control and sides are, is
-// read again once they change.
-func cachedRead[T any](ctx context.Context, h *Handler, cache *recentCache[T], op Operation, chunks bool, read func(context.Context, Operation) (T, error)) (T, error) {
+// of the analysis slots. A value comes from one generation of op's files.
+// When a copy is restored, repaired or replaced while read runs, what it read
+// first and last can belong to copies that number frames and entities
+// otherwise, so it starts over. A recording whose upload is waiting to be
+// rolled back is unavailable, cached or not, as a read of it is. chunks tells
+// how the value depends on the position chunks.
+func cachedRead[T any](ctx context.Context, h *Handler, cache *recentCache[T], op Operation, chunks chunkCheck, read func(context.Context, Operation) (T, error)) (T, error) {
+	var zero T
 	release, err := takeAnalysisSlot(ctx)
 	if err != nil {
-		var zero T
 		return zero, err
 	}
 	defer release()
-	return cachedReadInSlot(ctx, h, cache, op, chunks, read)
-}
-
-// cachedReadInSlot lets a frame lookup share one slot across its manifest
-// and position reads, including the content checks on a cache hit. The
-// journal check, generation lookup and warm cache return execute under the
-// recording's publication reservation; the lock is released before calling
-// read because the worker acquires the same reservation.
-func cachedReadInSlot[T any](ctx context.Context, h *Handler, cache *recentCache[T], op Operation, chunks bool, read func(context.Context, Operation) (T, error)) (T, error) {
-	var zero T
-	data := os.DirFS(h.setting.Data)
-	checkCurrent := func() (bool, error) {
-		var current bool
-		paths := publicationPaths(op.Filename)
-		err := h.repoOperation.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM operations WHERE id = ?4 AND filename = ?5
-			AND NOT `+overlappingUploadSwap+`)`, paths[0], paths[1], paths[2], op.ID, op.Filename).Scan(&current)
-		return current, err
-	}
-	releasePub := h.repoOperation.holdPublication(op.Filename)
-	pending, err := h.repoOperation.uploadSwapPending(ctx, op.Filename)
+	before, err := h.currentGeneration(ctx, op, chunks)
 	if err != nil {
-		releasePub()
 		return zero, err
 	}
-	if pending {
-		releasePub()
-		return zero, ErrRecordingUnavailable
-	}
-	current, err := checkCurrent()
-	if err != nil {
-		releasePub()
-		return zero, err
-	}
-	if !current {
-		releasePub()
-		return zero, ErrRecordingUnavailable
-	}
-	generation, cacheable := recordingGeneration(ctx, data, op.Filename, h.recordingWorker.NativeManifestAvailable(ctx, op), chunks)
-	cacheable = cacheable && ctx.Err() == nil
-	key := analysisKey(op) + generation
-	if cacheable {
+	for range readAttempts {
+		key := analysisKey(op) + before.hash
 		if cached, ok := cache.get(key); ok {
-			releasePub()
 			return cached, nil
 		}
-	}
-	releasePub()
-
-	value, err := read(ctx, op)
-	if err != nil {
-		return zero, err
-	}
-	if cacheable {
-		// Re-check under the publication reservation so a concurrent repair or
-		// replacement cannot store a value under the wrong generation key.
-		releasePub = h.repoOperation.holdPublication(op.Filename)
-		stillCurrent, checkErr := checkCurrent()
-		if checkErr == nil && stillCurrent {
-			if after, ok := recordingGeneration(ctx, data, op.Filename, h.recordingWorker.NativeManifestAvailable(ctx, op), chunks); ok && after == generation {
+		value, readErr := read(ctx, op)
+		after, err := h.currentGeneration(ctx, op, chunks)
+		if err != nil {
+			return zero, err
+		}
+		if after == before {
+			if readErr == nil && before.whole {
 				cache.put(key, value)
 			}
+			return value, readErr
 		}
-		releasePub()
+		before = after
 	}
-	return value, nil
+	return zero, ErrRecordingUnavailable
 }
 
 // takeAnalysisSlot waits for one of the analysis slots.

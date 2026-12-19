@@ -38,6 +38,7 @@ type agentServer struct {
 	mux    http.Handler
 	repo   *server.RepoOperation
 	worker *Worker
+	dir    string
 	data   string
 	db     string
 }
@@ -53,13 +54,19 @@ type agentAnswer struct {
 
 func newAgentServer(t *testing.T) *agentServer {
 	t.Helper()
-	dir := t.TempDir()
+	return openAgentServer(t, t.TempDir())
+}
+
+// openAgentServer starts the server on a directory, as a restart does when it
+// was used before.
+func openAgentServer(t *testing.T, dir string) *agentServer {
+	t.Helper()
 	data := filepath.Join(dir, "data")
 	for _, d := range []string{data, filepath.Join(dir, "markers"), filepath.Join(dir, "ammo")} {
 		require.NoError(t, os.MkdirAll(d, 0o755))
 	}
 	db := filepath.Join(dir, "operations.db")
-	repo, err := server.NewRepoOperation(db)
+	repo, err := server.NewRepoOperationWithDataDir(db, data)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = repo.Close() })
 	markers, err := server.NewRepoMarker(filepath.Join(dir, "markers"))
@@ -72,8 +79,8 @@ func newAgentServer(t *testing.T) *agentServer {
 		PrefixURL: "/ocap", Secret: "synthetic-test-secret", Data: data,
 		Auth: server.Auth{Mode: "public", SessionTTL: time.Hour},
 		API:  server.APIConfig{Enabled: true, AdminKeys: []string{agentTestKey}},
-	}, server.WithRecordingWorker(worker))
-	return &agentServer{t: t, mux: app.Mux, repo: repo, worker: worker, data: data, db: db}
+	}, server.WithRecordingWorker(worker), server.WithChatRedactor(server.NewChatRedactor(repo, data)))
+	return &agentServer{t: t, mux: app.Mux, repo: repo, worker: worker, dir: dir, data: data, db: db}
 }
 
 func (a *agentServer) call(tool string, args map[string]any) (int, agentAnswer) {
@@ -196,7 +203,7 @@ func TestAgentToolsDuringUploadRecovery(t *testing.T) {
 	replaced.ID += 100
 	_, err = a.worker.RecordingManifest(t.Context(), replaced)
 	require.ErrorIs(t, err, server.ErrRecordingUnavailable)
-	_, err = a.worker.FrameStates(t.Context(), replaced, 0)
+	_, err = a.worker.FrameStates(t.Context(), replaced, func(*storage.Manifest) uint32 { return 0 })
 	require.ErrorIs(t, err, server.ErrRecordingUnavailable)
 }
 
@@ -459,33 +466,39 @@ func TestBackgroundConversionClaimsItsRow(t *testing.T) {
 	assert.FileExists(t, filepath.Join(a.data, "pending", "manifest.pb"))
 }
 
-func TestAgentConvertsCompletedJSONUpload(t *testing.T) {
-	a := newAgentServer(t)
-	// No automatic conversion callback is installed on this handler.
+// upload stores a recording as the addon does, and returns its row. No
+// automatic conversion callback is installed on the handler, so it is ready to
+// play from its JSON at once.
+func (a *agentServer) upload(filename string) server.Operation {
+	a.t.Helper()
 	var body bytes.Buffer
 	form := multipart.NewWriter(&body)
 	for key, value := range map[string]string{
-		"secret": "synthetic-test-secret", "filename": "uploaded.json", "worldName": "altis",
+		"secret": "synthetic-test-secret", "filename": filename + ".json", "worldName": "altis",
 		"missionName": "Manual conversion", "missionDuration": "4",
 	} {
-		require.NoError(t, form.WriteField(key, value))
+		require.NoError(a.t, form.WriteField(key, value))
 	}
-	part, err := form.CreateFormFile("file", "uploaded.json")
-	require.NoError(t, err)
+	part, err := form.CreateFormFile("file", filename+".json")
+	require.NoError(a.t, err)
 	_, err = part.Write([]byte(`{"worldName":"altis","missionName":"Manual conversion","captureDelay":1,"endFrame":3,"entities":[],"events":[]}`))
-	require.NoError(t, err)
-	require.NoError(t, form.Close())
+	require.NoError(a.t, err)
+	require.NoError(a.t, form.Close())
 	req := httptest.NewRequest(http.MethodPost, "/ocap/api/v1/operations/add", &body)
 	req.Header.Set("Content-Type", form.FormDataContentType())
 	res := httptest.NewRecorder()
 	a.mux.ServeHTTP(res, req)
-	require.Equal(t, http.StatusOK, res.Code, res.Body.String())
-	uploaded, err := a.repo.SelectAll(t.Context())
-	require.NoError(t, err)
-	require.Len(t, uploaded, 1)
-	op := uploaded[0]
-	require.Equal(t, "json", op.StorageFormat)
-	require.Equal(t, server.ConversionStatusCompleted, op.ConversionStatus)
+	require.Equal(a.t, http.StatusOK, res.Code, res.Body.String())
+	op, err := a.repo.GetByFilename(a.t.Context(), filename)
+	require.NoError(a.t, err)
+	require.Equal(a.t, "json", op.StorageFormat)
+	require.Equal(a.t, server.ConversionStatusCompleted, op.ConversionStatus)
+	return *op
+}
+
+func TestAgentConvertsCompletedJSONUpload(t *testing.T) {
+	a := newAgentServer(t)
+	op := a.upload("uploaded")
 	a.worker.processOnce(t.Context())
 	assert.NoDirExists(t, filepath.Join(a.data, op.Filename), "the background worker leaves it as JSON")
 
@@ -850,17 +863,18 @@ func TestAnalysisWithoutEventResolution(t *testing.T) {
 		StorageFormat: "json", ConversionStatus: server.ConversionStatusPending})
 	a.writeJSON("mission")
 
-	res, err := a.worker.EventResolution(t.Context(), op)
+	res, err := a.worker.RecordingTimeline(t.Context(), op)
 	require.NoError(t, err)
-	require.NotNil(t, res)
+	require.NotNil(t, res.Resolution)
 
 	original := readPlayerTelemetry
 	t.Cleanup(func() { readPlayerTelemetry = original })
 	readPlayerTelemetry = func(context.Context, string, server.Operation, recordingCopy, map[uint32]string) (storage.PlayerTelemetry, error) {
 		return storage.PlayerTelemetry{}, errors.New("synthetic telemetry failure")
 	}
-	_, err = a.worker.EventResolution(t.Context(), op)
-	require.ErrorContains(t, err, "read control and sides: synthetic telemetry failure")
+	res, err = a.worker.RecordingTimeline(t.Context(), op)
+	require.NoError(t, err)
+	assert.Nil(t, res.Resolution)
 	analysis, err := a.worker.AnalyzeRecording(t.Context(), op)
 	require.NoError(t, err)
 	assert.Equal(t, server.AttributionEstimate, analysis.Combat.Attribution)
@@ -870,12 +884,16 @@ func TestAnalysisWithoutEventResolution(t *testing.T) {
 		cancel()
 		return storage.PlayerTelemetry{}, ctx.Err()
 	}
+	_, err = a.worker.RecordingTimeline(ctx, op)
+	require.ErrorIs(t, err, context.Canceled)
+	ctx, cancel = context.WithCancel(t.Context())
+	defer cancel()
 	_, err = a.worker.AnalyzeRecording(ctx, op)
 	require.ErrorIs(t, err, context.Canceled)
 
 	readPlayerTelemetry = original
 	missing := a.store(server.Operation{WorldName: "altis", MissionName: "Missing", Filename: "missing", Date: "2026-01-02",
 		StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted})
-	_, err = a.worker.EventResolution(t.Context(), missing)
+	_, err = a.worker.RecordingTimeline(t.Context(), missing)
 	require.ErrorContains(t, err, "read manifest")
 }

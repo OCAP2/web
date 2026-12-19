@@ -215,11 +215,12 @@ func TestAgentPositionsRejectTruncatedV1ChunkAndAcceptHistoricalBounds(t *testin
 }
 
 type agentIdentityTimeline struct {
-	Attribution string
-	Player      struct{ Name, UID string }
-	Totals      map[string]int
-	Units       []struct{ ID uint32 }
-	Timeline    []struct {
+	FirstSeen, LastSeen, Presence string
+	Attribution                   string
+	Player                        struct{ Name, UID string }
+	Totals                        map[string]int
+	Units                         []struct{ ID uint32 }
+	Timeline                      []struct {
 		Frame uint32
 		Type  string
 	}
@@ -252,9 +253,10 @@ func TestAgentTimelineUsesStatisticsPlayerIdentities(t *testing.T) {
 	],"events":[
 		[0,"connected"," RIdge "],[0,"connected","Echo","76561190000000002"],
 		[1,"connected","Echo","76561190000000003"],[2,"connected","Echo"],
-		[2,"killed",6,[1,"Rifle"],10],[3,"killed",7,[2,"Rifle"],20],
+		[2,"killed",6,[1,"Rifle"],10],[2,"disconnected","Ridge"],
+		[3,"connected","Scout","76561190000000001"],[3,"killed",7,[2,"Rifle"],20],
 		[3,"killed",8,[3,"Rifle"],30],[4,"killed",9,[5,"Rifle"],40],
-		[5,"disconnected","Scout","76561190000000001"],[5,"disconnected","Echo","76561190000000003"]
+		[5,"disconnected","Echo","76561190000000003"]
 	]}`
 	require.NoError(t, os.WriteFile(filepath.Join(a.data, op.Filename+".json"), []byte(legacy), 0o644))
 	require.NoError(t, a.worker.IndexPlayersFor(t.Context(), op))
@@ -266,6 +268,14 @@ func TestAgentTimelineUsesStatisticsPlayerIdentities(t *testing.T) {
 		indexed[player.UID] = player.Kills
 	}
 	require.Equal(t, map[string]int{"76561190000000001": 2, "76561190000000002": 1, "76561190000000003": 0, "": 1}, indexed)
+	status, answer := a.call("analyze_recording", map[string]any{"id": op.ID, "sections": []string{"roster", "connections"}})
+	require.Equal(t, http.StatusOK, status, answer.Error)
+	var analysis server.RecordingAnalysis
+	require.NoError(t, json.Unmarshal(answer.Data, &analysis))
+	assert.Equal(t, len(statistics.Players), analysis.Roster.DistinctPlayers)
+	require.Len(t, analysis.Connections.Reconnected, 1)
+	assert.Contains(t, []string{"Ridge", "ridge"}, analysis.Connections.Reconnected[0])
+	assert.Equal(t, []string{"Echo"}, analysis.Connections.LeftEarly)
 	connections := func(timeline agentIdentityTimeline) []uint32 {
 		var frames []uint32
 		for _, event := range timeline.Timeline {
@@ -280,7 +290,7 @@ func TestAgentTimelineUsesStatisticsPlayerIdentities(t *testing.T) {
 		unitIDs     []uint32
 		connections []uint32
 	}{
-		{"76561190000000001", []uint32{1, 2}, []uint32{0, 5}},
+		{"76561190000000001", []uint32{1, 2}, []uint32{0, 2, 3}},
 		{"76561190000000002", []uint32{3}, []uint32{0}},
 		{"76561190000000003", []uint32{4}, []uint32{1, 5}},
 	} {
@@ -297,7 +307,7 @@ func TestAgentTimelineUsesStatisticsPlayerIdentities(t *testing.T) {
 	byName := a.identityTimeline(op, map[string]any{"name": "RIDGE"})
 	assert.Equal(t, "76561190000000001", byName.Player.UID)
 	assert.Equal(t, 2, byName.Totals["kills"])
-	status, answer := a.call("player_timeline", map[string]any{"id": op.ID, "name": "Echo"})
+	status, answer = a.call("player_timeline", map[string]any{"id": op.ID, "name": "Echo"})
 	require.Equal(t, http.StatusBadRequest, status)
 	assert.Equal(t, "ambiguous_player", answer.Error.Code)
 	status, answer = a.call("player_timeline", map[string]any{"id": op.ID, "uid": "76561190000000004", "name": "Ridge"})

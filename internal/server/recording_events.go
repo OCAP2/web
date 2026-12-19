@@ -297,7 +297,10 @@ func (w *recordingWatcher) publishChanges(current map[int64]watchedRecording) {
 		if now.saved() && (!existed || !before.saved()) {
 			w.hub.publish(eventRecordingSaved, now.target)
 		}
-		if status == ConversionStatusCompleted && (!existed || before.target.Status != ConversionStatusCompleted) {
+		// A recording that could already be played from its JSON copy stays
+		// completed while it is converted.
+		converted := existed && before.format == "json" && now.format == "protobuf"
+		if status == ConversionStatusCompleted && (!existed || before.target.Status != ConversionStatusCompleted || converted) {
 			w.hub.publish(eventRecordingCompleted, now.target)
 		}
 		if status == ConversionStatusFailed && (!existed || before.target.Status != ConversionStatusFailed) {

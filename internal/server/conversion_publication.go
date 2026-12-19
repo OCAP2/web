@@ -22,8 +22,9 @@ const (
 
 // PublishConversion stages a replacement while the caller holds the recording
 // publication reservation. The existing recording is moved only after write
-// finishes. The shared path journal makes the directory swap recoverable until
-// the corresponding recording metadata commits.
+// finishes, and stays playable until then. The shared path journal makes the
+// directory swap recoverable until the corresponding recording metadata
+// commits.
 func (r *RepoOperation) PublishConversion(ctx context.Context, dataDir string, id int64, filename string, write func(string) error) (err error) {
 	if isInvalidStorageName(filename) || inUploadStaging(dataDir, filename) {
 		return fmt.Errorf("invalid conversion output for %q", filename)
@@ -52,16 +53,11 @@ func (r *RepoOperation) PublishConversion(ctx context.Context, dataDir string, i
 	if err != nil {
 		return err
 	}
-	stage := filepath.Base(stageDir)
-	journaled := false
+	recoverable := false
 	defer func() {
-		if journaled {
-			if restoreErr := r.restoreConversionSwap(context.WithoutCancel(ctx), dataDir, filename, stage); restoreErr != nil {
-				err = errors.Join(err, restoreErr)
-				return
-			}
+		if !recoverable {
+			cleanUploadStage(stageDir)
 		}
-		cleanUploadStage(stageDir)
 	}()
 	converted := filepath.Join(stageDir, stagedConversion)
 	if err := write(converted); err != nil {
@@ -74,23 +70,44 @@ func (r *RepoOperation) PublishConversion(ctx context.Context, dataDir string, i
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	recoverable, err = r.swapConversion(ctx, dataDir, id, filename, stageDir, hasOutput, manifest)
+	return err
+}
+
+// swapConversion moves a staged conversion into place and commits it, or puts
+// the previous copy back. Only this part holds the recording's artifacts, so
+// replays are read while a conversion is being written. It reports whether
+// the stage has to be kept, for startup to recover a swap that could not be
+// rolled back.
+func (r *RepoOperation) swapConversion(ctx context.Context, dataDir string, id int64, filename, stageDir string, hasOutput bool, manifest *storage.Manifest) (recoverable bool, err error) {
+	defer r.holdArtifacts(filename)()
+	stage := filepath.Base(stageDir)
+	journaled := false
+	defer func() {
+		if journaled {
+			if restoreErr := r.restoreConversionSwap(context.WithoutCancel(ctx), dataDir, filename, stage); restoreErr != nil {
+				recoverable, err = true, errors.Join(err, restoreErr)
+			}
+		}
+	}()
 	if _, err := r.db.ExecContext(ctx, `INSERT INTO upload_swaps (filename, stage) VALUES (?, ?)`, filename, stage); err != nil {
-		return err
+		return false, err
 	}
 	journaled = true
+	output := filepath.Join(dataDir, filename)
 	if hasOutput {
 		if err := renameUploadArtifact(output, filepath.Join(stageDir, previousConversion)); err != nil {
-			return fmt.Errorf("stage previous conversion: %w", err)
+			return false, fmt.Errorf("stage previous conversion: %w", err)
 		}
 	}
-	if err := renameUploadArtifact(converted, output); err != nil {
-		return fmt.Errorf("install converted recording: %w", err)
+	if err := renameUploadArtifact(filepath.Join(stageDir, stagedConversion), output); err != nil {
+		return false, fmt.Errorf("install converted recording: %w", err)
 	}
 	if err := r.commitConversion(ctx, id, filename, stage, manifest); err != nil {
-		return err
+		return false, err
 	}
 	journaled = false
-	return nil
+	return false, nil
 }
 
 // commitConversion ties the new playback metadata to the removal of its

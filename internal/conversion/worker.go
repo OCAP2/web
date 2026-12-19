@@ -26,6 +26,7 @@ type OperationRepo interface {
 	SelectStatsBackfill(ctx context.Context) ([]server.Operation, error)
 	GetByID(ctx context.Context, id string) (*server.Operation, error)
 	TransitionConversionStatus(ctx context.Context, id int64, fromStatus, toStatus string) error
+	MarkConverting(ctx context.Context, id int64) error
 	UpdateConversionStatus(ctx context.Context, id int64, status string) error
 	PublishConversion(ctx context.Context, dataDir string, id int64, filename string, write func(string) error) error
 	UpdateStorageFormat(ctx context.Context, id int64, format string) error
@@ -180,7 +181,7 @@ func (w *Worker) processOnce(ctx context.Context) {
 		default:
 		}
 
-		if _, err := w.convertPending(ctx, op, false); err != nil {
+		if _, err := w.convertPending(ctx, op, false); err != nil && !errors.Is(err, errKeptAsJSON) {
 			slog.Error("conversion failed", "operation_id", op.ID, "filename", op.Filename, "error", err)
 		}
 	}
@@ -204,7 +205,7 @@ func (w *Worker) convertPending(ctx context.Context, op server.Operation, allowC
 			}
 			if current.ConversionStatus == server.ConversionStatusCompleted && current.StorageFormat == "json" {
 				// Recheck the native and source safeguards while holding the
-				// reservation before changing a completed recording's state.
+				// reservation, before converting a completed recording.
 				if err := server.CheckLegacyConversionRetry(w.dataDir, *current); err != nil {
 					return err
 				}
@@ -227,19 +228,24 @@ func (w *Worker) convertPending(ctx context.Context, op server.Operation, allowC
 
 // ConvertPending converts one recording for the agent API, unless it stopped
 // waiting for conversion since the call was accepted. An individually selected
-// completed JSON recording can also be claimed.
+// completed JSON recording can also be claimed. A recording that had to be kept
+// as JSON is an error here: whoever asked for the conversion did not get one.
 func (w *Worker) ConvertPending(ctx context.Context, id int64, filename string, allowCompletedJSON bool) (bool, error) {
 	return w.convertPending(ctx, server.Operation{ID: id, Filename: filename}, allowCompletedJSON)
 }
 
 // convertOperation converts a single operation from JSON to protobuf format
 func (w *Worker) convertOperation(ctx context.Context, op server.Operation) error {
-	return w.withCurrentRecording(ctx, op, func() error { return w.convertAndRecordFailure(ctx, op) })
+	err := w.withCurrentRecording(ctx, op, func() error { return w.convertAndRecordFailure(ctx, op) })
+	if errors.Is(err, errKeptAsJSON) {
+		return nil
+	}
+	return err
 }
 
 func (w *Worker) convertAndRecordFailure(ctx context.Context, op server.Operation) error {
 	err := w.convertCurrentOperation(ctx, op)
-	if err != nil && ctx.Err() == nil {
+	if err != nil && ctx.Err() == nil && !errors.Is(err, errKeptAsJSON) {
 		return errors.Join(err, w.repo.TransitionConversionStatus(ctx, op.ID, server.ConversionStatusConverting, server.ConversionStatusFailed))
 	}
 	return err
@@ -259,8 +265,9 @@ func (w *Worker) convertCurrentOperation(ctx context.Context, op server.Operatio
 	}
 	slog.Info("converting", "operation_id", op.ID, "filename", op.Filename)
 
-	// Update status to converting
-	if err := w.repo.UpdateConversionStatus(ctx, op.ID, server.ConversionStatusConverting); err != nil {
+	// A recording that is ready to play stays listed as ready until the
+	// replacement commits, and after a conversion that fails.
+	if err := w.repo.MarkConverting(ctx, op.ID); err != nil {
 		return fmt.Errorf("update status to converting: %w", err)
 	}
 
@@ -309,11 +316,16 @@ func (w *Worker) convertCurrentOperation(ctx context.Context, op server.Operatio
 	return nil
 }
 
+// errKeptAsJSON reports a conversion that was refused and left the recording
+// ready to play from its JSON copy.
+var errKeptAsJSON = errors.New("conversion refused, the recording is kept as JSON and can be played")
+
 // keepAsJSON finishes an operation whose conversion was refused because a
 // neighboring recording's regular file holds its protobuf output path.
 // Conversion is optional: the recording list only launches completed rows, so
 // a JSON copy that reads to the end is listed as completed, as with conversion
-// switched off. Only a copy that cannot be read leaves the operation failed.
+// switched off, and the error is errKeptAsJSON. Only a copy that cannot be read
+// leaves the operation failed.
 func (w *Worker) keepAsJSON(ctx context.Context, op server.Operation, refused error) error {
 	manifest, jsonPath, err := storage.NewJSONEngine(w.dataDir).StreamManifestWithPath(ctx, op.Filename)
 	if err != nil {
@@ -330,7 +342,7 @@ func (w *Worker) keepAsJSON(ctx context.Context, op server.Operation, refused er
 	if err := w.repo.UpdateConversionStatus(ctx, op.ID, server.ConversionStatusCompleted); err != nil {
 		return fmt.Errorf("update status to completed: %w", err)
 	}
-	return nil
+	return fmt.Errorf("%w: %w", errKeptAsJSON, refused)
 }
 
 // ConvertOne converts a single operation by ID (for CLI/manual use)
@@ -447,6 +459,10 @@ type playerRoster struct {
 	owners   map[uint32]*server.OperationPlayer
 	unitSide map[uint32]string
 	vehicles map[uint32]bool
+
+	identities server.RecordingPlayerIdentities
+	byKey      map[string]*server.OperationPlayer // identities.Key -> player
+	units      map[*server.OperationPlayer]int    // how many units each player had
 }
 
 func computePlayersWithOwners(manifest *storage.Manifest) ([]server.OperationPlayer, map[uint32]*server.OperationPlayer) {
@@ -473,6 +489,7 @@ func buildPlayerRoster(manifest *storage.Manifest) playerRoster {
 	identities := server.ResolveRecordingPlayerIdentities(manifest)
 
 	owner := make(map[uint32]*server.OperationPlayer) // player unit id -> player
+	units := make(map[*server.OperationPlayer]int)
 	unitSide := make(map[uint32]string)
 	vehicles := make(map[uint32]bool)
 	for _, ent := range manifest.Entities {
@@ -484,6 +501,7 @@ func buildPlayerRoster(manifest *storage.Manifest) playerRoster {
 		if ent.IsPlayer && server.NameKey(ent.Name) != "" {
 			assigned := player(identities.UID(ent.Name, ent.PlayerUID), ent.Name, ent.Side, ent.Role, ent.Group)
 			owner[ent.ID] = assigned
+			units[assigned]++
 			if isCommanderRole(ent.Role) {
 				if assigned.Participation == nil {
 					assigned.Participation = &server.PlayerParticipation{}
@@ -506,7 +524,8 @@ func buildPlayerRoster(manifest *storage.Manifest) playerRoster {
 		}
 	}
 
-	return playerRoster{players: players, owners: owner, unitSide: unitSide, vehicles: vehicles}
+	return playerRoster{players: players, owners: owner, unitSide: unitSide, vehicles: vehicles,
+		identities: identities, byKey: byKey, units: units}
 }
 
 // applyPlayerStats credits each player with what their units did under player

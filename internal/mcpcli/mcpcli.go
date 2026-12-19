@@ -126,6 +126,9 @@ func newAPIClient(base, key string, client *http.Client) (*apiClient, error) {
 		if target := req.URL.Scheme + "://" + req.URL.Host; !strings.EqualFold(target, origin) {
 			return fmt.Errorf("refusing redirect from %s to %s: the API key is only sent to %s", origin, target, origin)
 		}
+		if len(via) > 0 && req.Method != via[len(via)-1].Method {
+			return fmt.Errorf("refusing redirect that changes method from %s to %s", via[len(via)-1].Method, req.Method)
+		}
 		if len(via) >= 10 {
 			return errors.New("stopped after 10 redirects")
 		}

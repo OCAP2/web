@@ -106,6 +106,10 @@ export function forgetNewKey(): void {
  */
 export function forgetRejectedSession(err: unknown, session: string | null): void {
   if (!(err instanceof ApiError) || err.status !== 401) return;
+  rejectKeySession(session);
+}
+
+export function rejectKeySession(session: string | null): void {
   if (secret()?.session === session || (pendingSession !== undefined && pendingSession === session)) {
     forgetNewKey();
   }

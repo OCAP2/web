@@ -64,6 +64,10 @@ func (m *mockRepo) UpdateConversionStatus(ctx context.Context, id int64, status 
 	return nil
 }
 
+func (m *mockRepo) MarkConverting(ctx context.Context, id int64) error {
+	return m.UpdateConversionStatus(ctx, id, server.ConversionStatusConverting)
+}
+
 func (m *mockRepo) UpdateStorageFormat(ctx context.Context, id int64, format string) error {
 	m.format[id] = format
 	return nil
@@ -538,6 +542,10 @@ func (m *errorMockRepo) UpdateConversionStatus(ctx context.Context, id int64, st
 	}
 	m.status[id] = status
 	return nil
+}
+
+func (m *errorMockRepo) MarkConverting(ctx context.Context, id int64) error {
+	return m.UpdateConversionStatus(ctx, id, server.ConversionStatusConverting)
 }
 
 func (m *errorMockRepo) UpdateStorageFormat(ctx context.Context, id int64, format string) error {
