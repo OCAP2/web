@@ -21,6 +21,13 @@ type Manifest struct {
 	ChunkSHA256      [][]byte    `json:"-"`
 	ExtensionVersion string      `json:"extensionVersion,omitempty"`
 	AddonVersion     string      `json:"addonVersion,omitempty"`
+	// ChatEvents are a native v2 recording's chat. Events leaves them out,
+	// as the player index and its repair evidence do not read chat.
+	ChatEvents []Event `json:"-"`
+	// TelemetryFPS are a native v2 recording's telemetry FPS averages, as
+	// serverFps events. Replay and the v1 export use them only when the
+	// recording has no serverFps events of its own, and so does analysis.
+	TelemetryFPS []Event `json:"-"`
 
 	indexManifestBytes []byte
 	manifestDiskLength int

@@ -11,6 +11,14 @@ import (
 	"syscall"
 )
 
+// SQLite accepts slash-prefixed drive names in Windows file URIs.
+func sqliteURIPath(name string) string {
+	if drive, ok := strings.CutPrefix(name, "/"); ok && !strings.HasPrefix(drive, "/") && filepath.VolumeName(drive) != "" {
+		return drive
+	}
+	return name
+}
+
 // namedAsStored reports whether each element of urlPath, under root, names
 // its file as the disk stores it. Windows also opens a file by another case,
 // by its 8.3 short name or with a stream after a colon, and a request by any

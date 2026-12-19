@@ -1678,6 +1678,58 @@ describe("ApiClient", () => {
     });
   });
 
+  describe("API key and audit endpoints", () => {
+    it("getApiKeys GETs the admin key list", async () => {
+      setAuthToken("admin-jwt");
+      const list = { keys: [], configKeys: { admin: 1, viewer: 0 }, tools: [] };
+      mockFetchJson(list);
+      const client = new ApiClient("/aar/");
+      expect(await client.getApiKeys()).toEqual(list);
+      expect(fetch).toHaveBeenCalledWith("/aar/api/v1/admin/api-keys", {
+        method: "GET",
+        cache: "no-cache",
+        headers: { Authorization: "Bearer admin-jwt" },
+      });
+    });
+
+    it("createApiKey POSTs the key as JSON", async () => {
+      setAuthToken("admin-jwt");
+      const created = { key: { id: 1, name: "bot" }, secret: "ocap_synthetic" };
+      mockFetchJson(created, 201);
+      const client = new ApiClient();
+      const body = { name: "bot", role: "viewer", tools: ["search_recordings"], expiresAt: "" };
+      expect(await client.createApiKey(body)).toEqual(created);
+      expect(fetch).toHaveBeenCalledWith("/api/v1/admin/api-keys", {
+        method: "POST",
+        headers: { Authorization: "Bearer admin-jwt", "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    });
+
+    it("revokeApiKey DELETEs the key by id", async () => {
+      setAuthToken("admin-jwt");
+      mockFetchJson(null, 204);
+      const client = new ApiClient();
+      await client.revokeApiKey(7);
+      expect(fetch).toHaveBeenCalledWith("/api/v1/admin/api-keys/7", {
+        method: "DELETE",
+        headers: { Authorization: "Bearer admin-jwt" },
+      });
+    });
+
+    it("getAuditLog sends only the filters that are set", async () => {
+      mockFetchJson({ entries: [], total: 0 });
+      const client = new ApiClient();
+      await client.getAuditLog();
+      expect(fetch).toHaveBeenLastCalledWith("/api/v1/admin/audit", expect.objectContaining({ method: "GET" }));
+      await client.getAuditLog({ subject: "key:bot", action: "edit", failed: true, limit: 50, offset: 100 });
+      expect(fetch).toHaveBeenLastCalledWith(
+        "/api/v1/admin/audit?subject=key%3Abot&action=edit&failed=true&limit=50&offset=100",
+        expect.objectContaining({ method: "GET" }),
+      );
+    });
+  });
+
   describe("allowlist endpoints", () => {
     it("getAllowlist unwraps the steamIds field", async () => {
       setAuthToken("admin-jwt");

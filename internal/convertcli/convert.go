@@ -222,8 +222,6 @@ func convertAll(ctx context.Context, repo convertRepo, setting server.Setting, c
 		log.Printf("Converting operation %d: %s", op.ID, op.Filename)
 		if err := worker.ConvertOne(ctx, op.ID, op.Filename); err != nil {
 			log.Printf("Error converting %s: %v", op.Filename, err)
-			// Update status to failed
-			repo.UpdateConversionStatus(ctx, op.ID, "failed")
 		}
 	}
 

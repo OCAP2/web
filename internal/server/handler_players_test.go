@@ -138,7 +138,16 @@ func TestGetOperationsPaging(t *testing.T) {
 		assert.Equal(t, "three", ops[0].Filename)
 	})
 
+	t.Run("sinceId keeps recordings added after that id", func(t *testing.T) {
+		ops, err := h.GetOperations(listContext(map[string]string{"sinceId": "1"}))
+		require.NoError(t, err)
+		require.Len(t, ops, 2)
+		assert.Equal(t, "two", ops[0].Filename)
+		assert.Equal(t, "three", ops[1].Filename)
+	})
+
 	for name, params := range map[string]map[string]string{
+		"bad sinceId":    {"sinceId": "-1"},
 		"unknown sort":   {"sort": "players"},
 		"unknown dir":    {"dir": "up"},
 		"limit not int":  {"limit": "ten"},
@@ -351,11 +360,11 @@ func TestPlayerAndSummaryRouteAccess(t *testing.T) {
 	require.NoError(t, err)
 	setting := Setting{
 		PrefixURL: "/ocap", Secret: "synthetic-test-secret", Data: dir,
-		Auth: Auth{Mode: "password", SessionTTL: time.Hour},
+		Auth: Auth{Mode: "password", SessionTTL: time.Hour, SessionSecret: testSessionSecret},
 	}
 	srv := fuego.NewServer(fuego.WithoutStartupMessages(), fuego.WithoutAutoGroupTags(), fuego.WithSecurity(OpenAPISecuritySchemes))
 	NewHandler(srv, repo, repoMarker, repoAmmo, setting)
-	viewer, err := NewJWTManager(setting.Secret, setting.Auth.SessionTTL).Create("synthetic-viewer", WithRole("viewer"))
+	viewer, err := NewJWTManager(setting.Auth.SessionSecret, setting.Auth.SessionTTL).Create("synthetic-viewer", WithRole("viewer"))
 	require.NoError(t, err)
 
 	get := func(path, token string) *httptest.ResponseRecorder {
@@ -513,7 +522,7 @@ func TestRecordingListPagingHeadersAreExposedCrossOrigin(t *testing.T) {
 			require.NoError(t, err)
 			setting := Setting{
 				PrefixURL: "/ocap", Secret: "synthetic-test-secret", Data: dir,
-				Auth: Auth{Mode: "password", SessionTTL: time.Hour},
+				Auth: Auth{Mode: "password", SessionTTL: time.Hour, SessionSecret: testSessionSecret},
 				CORS: CORSConfig{AllowedOrigins: tc.allowed},
 			}
 			srv := fuego.NewServer(fuego.WithoutStartupMessages(), fuego.WithoutAutoGroupTags(), fuego.WithSecurity(OpenAPISecuritySchemes))
@@ -521,7 +530,7 @@ func TestRecordingListPagingHeadersAreExposedCrossOrigin(t *testing.T) {
 			// the preflight of a method no API route takes.
 			NewHandler(srv, repo, repoMarker, repoAmmo, setting,
 				WithStaticFS(fstest.MapFS{"index.html": {Data: []byte("<!doctype html>")}}))
-			viewer, err := NewJWTManager(setting.Secret, setting.Auth.SessionTTL).Create("synthetic-viewer", WithRole("viewer"))
+			viewer, err := NewJWTManager(setting.Auth.SessionSecret, setting.Auth.SessionTTL).Create("synthetic-viewer", WithRole("viewer"))
 			require.NoError(t, err)
 
 			// The browser first asks whether it may send the viewer's token.

@@ -982,7 +982,7 @@ func testNativePlayerIndexChunkRestore(t *testing.T, swapControl bool) {
 	chunk := filepath.Join(output, "chunks", "0001.pb")
 	aside := chunk + ".aside"
 	require.NoError(t, os.Rename(chunk, aside))
-	require.NoError(t, worker.IndexPlayersFor(ctx, op))
+	require.ErrorIs(t, worker.IndexPlayersFor(ctx, op), server.ErrPlayerIndexIncomplete)
 	worker.BackfillStats(ctx)
 	duringOutage, err := repo.MissionStatistics(ctx, op.ID)
 	require.NoError(t, err)

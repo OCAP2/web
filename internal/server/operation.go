@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -25,7 +26,12 @@ const operationsDriver = "sqlite3_ocap"
 func init() {
 	sql.Register(operationsDriver, &sqlite3.SQLiteDriver{
 		ConnectHook: func(conn *sqlite3.SQLiteConn) error {
-			return conn.RegisterFunc("ocap_fold", foldText, true)
+			return errors.Join(
+				conn.RegisterFunc("ocap_fold", foldText, true),
+				conn.RegisterFunc("ocap_name_equals", func(stored, name string) bool {
+					return strings.EqualFold(strings.TrimSpace(stored), name)
+				}, true),
+			)
 		},
 	})
 }
@@ -38,7 +44,7 @@ func foldText(text string) string {
 
 // Conversion status constants for operations.
 const (
-	ConversionStatusStreaming   = "streaming"
+	ConversionStatusStreaming  = "streaming"
 	ConversionStatusPending    = "pending"
 	ConversionStatusConverting = "converting"
 	ConversionStatusCompleted  = "completed"
@@ -100,6 +106,7 @@ type Filter struct {
 	Worlds    []string `query:"world" description:"Recorded on one of these worlds; repeat or comma-separate"`
 	Player    string   `query:"player" description:"Recordings a player of this in-game name, any case, took part in"`
 	PlayerUID string   `query:"playerUid" description:"Recordings the player with this Steam UID took part in"`
+	SinceID   int64    `query:"sinceId" description:"Only recordings with an id above this, to pick up recordings added since a previous check"`
 	Sort      string   `query:"sort" description:"date, name or duration; omitted keeps id order"`
 	Dir       string   `query:"dir" description:"asc (default) or desc"`
 	Limit     int      `query:"limit" description:"Page size, at most 500; omitted or 0 returns every match"`
@@ -110,6 +117,9 @@ type Filter struct {
 	// names live in the maps directory, not the database, so the handler
 	// resolves them.
 	queryWorlds []string
+	// nameExact matches a whole mission name by Unicode simple case folding,
+	// before paging, for the mission history tool.
+	nameExact *string
 }
 
 // operationSort is how one Filter.Sort value orders recordings, by an
@@ -188,8 +198,9 @@ func decodeCursor(encoded string) (pageCursor, error) {
 var escapeLike = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace
 
 type RepoOperation struct {
-	db                *sql.DB
-	dataDir           string
+	db               *sql.DB
+	dbPath           string
+	dataDir          string
 	publicationLocks [64]sync.Mutex
 }
 
@@ -258,6 +269,7 @@ func NewRepoOperationWithDataDir(pathDB, dataDir string) (*RepoOperation, error)
 
 	r := &RepoOperation{
 		db:      db,
+		dbPath:  pathDB,
 		dataDir: dataDir,
 	}
 
@@ -629,8 +641,103 @@ func (r *RepoOperation) migration() (err error) {
 			return err
 		}
 	}
+	if version < 27 {
+		// The agent API's managed keys, its audit trail of admin calls, and
+		// the background jobs its admin tools start, so their outcome
+		// outlives a restart.
+		if err = r.runMigration(27,
+			`CREATE TABLE IF NOT EXISTS api_keys (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				name TEXT NOT NULL UNIQUE,
+				role TEXT NOT NULL,
+				key_hash TEXT NOT NULL UNIQUE,
+				key_prefix TEXT NOT NULL,
+				tools TEXT NOT NULL DEFAULT '[]',
+				created_at TEXT NOT NULL,
+				created_by TEXT NOT NULL DEFAULT '',
+				expires_at TEXT,
+				last_used_at TEXT,
+				revoked_at TEXT
+			)`,
+			`CREATE TABLE IF NOT EXISTS api_audit (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				at TEXT NOT NULL,
+				subject TEXT NOT NULL,
+				role TEXT NOT NULL,
+				action TEXT NOT NULL,
+				arguments TEXT NOT NULL DEFAULT '{}',
+				status INTEGER NOT NULL,
+				ok INTEGER NOT NULL,
+				error_code TEXT NOT NULL DEFAULT '',
+				duration_ms INTEGER NOT NULL DEFAULT 0,
+				client_ip TEXT NOT NULL DEFAULT ''
+			)`,
+			`CREATE INDEX IF NOT EXISTS api_audit_at ON api_audit (at)`,
+			`CREATE TABLE IF NOT EXISTS agent_jobs (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				kind TEXT NOT NULL,
+				status TEXT NOT NULL,
+				arguments TEXT NOT NULL DEFAULT '{}',
+				started_by TEXT NOT NULL DEFAULT '',
+				started_at TEXT NOT NULL,
+				finished_at TEXT,
+				progress TEXT NOT NULL DEFAULT '',
+				result TEXT,
+				error TEXT NOT NULL DEFAULT ''
+			)`,
+		); err != nil {
+			return err
+		}
+	}
+	if version < 28 {
+		// Keys the server generates for itself, such as the one signing login
+		// tokens, which must not be the producer secret.
+		if err = r.runMigration(28, `CREATE TABLE IF NOT EXISTS server_secrets (
+			name TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL
+		)`); err != nil {
+			return err
+		}
+	}
+	if version < 29 {
+		// Counters that outlive a restart, such as the run number recording
+		// event ids are numbered from.
+		if err = r.runMigration(29, `CREATE TABLE IF NOT EXISTS server_counters (
+			name TEXT PRIMARY KEY NOT NULL, value INTEGER NOT NULL
+		)`); err != nil {
+			return err
+		}
+	}
 
 	return nil
+}
+
+// NextCounter increments the counter name, which starts at 0, and returns
+// its new value.
+func (r *RepoOperation) NextCounter(ctx context.Context, name string) (int64, error) {
+	var n int64
+	err := r.db.QueryRowContext(ctx, `INSERT INTO server_counters (name, value) VALUES (?, 1)
+		ON CONFLICT (name) DO UPDATE SET value = server_counters.value + 1
+		RETURNING value`, name).Scan(&n)
+	return n, err
+}
+
+// sessionKeyName names the generated login-token signing key.
+const sessionKeyName = "session_signing_key"
+
+// SessionKey returns the key that signs login tokens when auth.sessionSecret
+// is not configured: generated once, then kept, so sessions survive a
+// restart. It is never the producer secret, so a producer cannot sign itself
+// an admin session.
+func (r *RepoOperation) SessionKey(ctx context.Context) ([]byte, error) {
+	// crypto/rand.Read never fails; the conflict clause keeps the stored key
+	// and still returns it.
+	generated := make([]byte, 32)
+	_, _ = rand.Read(generated)
+	var key []byte
+	err := r.db.QueryRowContext(ctx, `INSERT INTO server_secrets (name, value) VALUES (?, ?)
+		ON CONFLICT (name) DO UPDATE SET value = server_secrets.value
+		RETURNING value`, sessionKeyName, generated).Scan(&key)
+	return key, err
 }
 
 // SetStreamMission records the producer mission a streamed operation belongs to.
@@ -742,9 +849,9 @@ func (r *RepoOperation) migrateDecodeFilenames(version int) error {
 	}
 
 	type rename struct {
-		id       int64
-		oldName  string
-		newName  string
+		id      int64
+		oldName string
+		newName string
 	}
 	var renames []rename
 	for rows.Next() {
@@ -1046,6 +1153,11 @@ func (f Filter) where() (string, []any) {
 	}
 	args := []any{f.Name, older, newer, f.Tag}
 
+	if f.nameExact != nil {
+		clauses = append(clauses, `ocap_name_equals(mission_name, ?)`)
+		args = append(args, *f.nameExact)
+	}
+
 	if f.Query != "" {
 		match := `instr(ocap_fold(mission_name), ?) > 0 OR instr(ocap_fold(world_name), ?) > 0 OR instr(ocap_fold(mission_author), ?) > 0`
 		q := foldText(f.Query)
@@ -1079,6 +1191,10 @@ func (f Filter) where() (string, []any) {
 	if f.PlayerUID != "" {
 		clauses = append(clauses, `id IN (SELECT operation_id FROM operation_players WHERE player_key = ?)`)
 		args = append(args, PlayerKey(f.PlayerUID, ""))
+	}
+	if f.SinceID > 0 {
+		clauses = append(clauses, `id > ?`)
+		args = append(args, f.SinceID)
 	}
 
 	return strings.Join(clauses, " AND "), args
@@ -1133,7 +1249,7 @@ func (*RepoOperation) scan(ctx context.Context, rows *sql.Rows) ([]Operation, er
 // GetByID retrieves a single operation by its ID
 func (r *RepoOperation) GetByID(ctx context.Context, id string) (*Operation, error) {
 	row := r.db.QueryRowContext(ctx,
-		`SELECT ` + operationColumns + `
+		`SELECT `+operationColumns+`
 		 FROM operations WHERE id = ?`, id)
 
 	var op Operation
@@ -1152,7 +1268,7 @@ func (r *RepoOperation) GetByID(ctx context.Context, id string) (*Operation, err
 // GetByFilename retrieves a single operation by its filename
 func (r *RepoOperation) GetByFilename(ctx context.Context, filename string) (*Operation, error) {
 	row := r.db.QueryRowContext(ctx,
-		`SELECT ` + operationColumns + `
+		`SELECT `+operationColumns+`
 		 FROM operations WHERE filename = ?`, filename)
 
 	var op Operation
@@ -1170,12 +1286,17 @@ func (r *RepoOperation) GetByFilename(ctx context.Context, filename string) (*Op
 
 // SelectPending returns operations with pending conversion status
 func (r *RepoOperation) SelectPending(ctx context.Context, limit int) ([]Operation, error) {
+	return r.SelectPendingAfter(ctx, 0, limit)
+}
+
+// SelectPendingAfter returns pending operations with id greater than afterID.
+func (r *RepoOperation) SelectPendingAfter(ctx context.Context, afterID int64, limit int) ([]Operation, error) {
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT ` + operationColumns + `
+		`SELECT `+operationColumns+`
 		 FROM operations
-		 WHERE conversion_status = 'pending'
+		 WHERE conversion_status = 'pending' AND id > ?
 		 ORDER BY id ASC
-		 LIMIT ?`, limit)
+		 LIMIT ?`, afterID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1187,7 +1308,7 @@ func (r *RepoOperation) SelectPending(ctx context.Context, limit int) ([]Operati
 // SelectAll returns all operations for conversion
 func (r *RepoOperation) SelectAll(ctx context.Context) ([]Operation, error) {
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT ` + operationColumns + `
+		`SELECT `+operationColumns+`
 		 FROM operations
 		 ORDER BY id ASC`)
 	if err != nil {
@@ -1201,7 +1322,7 @@ func (r *RepoOperation) SelectAll(ctx context.Context) ([]Operation, error) {
 // SelectByStatus returns operations with a specific conversion status
 func (r *RepoOperation) SelectByStatus(ctx context.Context, status string) ([]Operation, error) {
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT ` + operationColumns + `
+		`SELECT `+operationColumns+`
 		 FROM operations
 		 WHERE conversion_status = ?
 		 ORDER BY id ASC`, status)
@@ -1266,6 +1387,28 @@ func (r *RepoOperation) UpdateConversionStatus(ctx context.Context, id int64, st
 	_, err := r.db.ExecContext(ctx,
 		`UPDATE operations SET conversion_status = ? WHERE id = ?`, status, id)
 	return err
+}
+
+// TransitionConversionStatus changes the state only if it still matches the
+// state the caller observed.
+func (r *RepoOperation) TransitionConversionStatus(ctx context.Context, id int64, fromStatus, toStatus string) error {
+	_, err := r.db.ExecContext(ctx, `UPDATE operations SET conversion_status = ? WHERE id = ? AND conversion_status = ?`, toStatus, id, fromStatus)
+	return err
+}
+
+// ClaimConversion marks a pending recording as being converted, or a completed
+// JSON recording explicitly selected for manual conversion. It reports false
+// when another converter has already claimed or converted the row.
+func (r *RepoOperation) ClaimConversion(ctx context.Context, id int64, allowCompletedJSON bool) (bool, error) {
+	res, err := r.db.ExecContext(ctx,
+		`UPDATE operations SET conversion_status = ? WHERE id = ?
+		 AND (conversion_status IN (?, '') OR (? AND conversion_status = ? AND storage_format = 'json'))`,
+		ConversionStatusConverting, id, ConversionStatusPending, allowCompletedJSON, ConversionStatusCompleted)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
 }
 
 // UpdateStorageFormat updates the storage format for an operation
@@ -1402,7 +1545,7 @@ func (r *RepoOperation) SaveFinalizedStream(ctx context.Context, op *Operation, 
 // a player_count (they would otherwise keep the pre-VIRTUAL composition forever).
 func (r *RepoOperation) SelectStatsBackfill(ctx context.Context) ([]Operation, error) {
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT ` + operationColumns + `
+		`SELECT `+operationColumns+`
 		 FROM operations
 		 WHERE conversion_status = 'completed' AND stats_revision < ?
 		 ORDER BY id ASC`, CurrentStatsRevision)
@@ -1413,4 +1556,3 @@ func (r *RepoOperation) SelectStatsBackfill(ctx context.Context) ([]Operation, e
 
 	return r.scan(ctx, rows)
 }
-

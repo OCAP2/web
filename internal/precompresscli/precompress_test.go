@@ -2,6 +2,8 @@ package precompresscli
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -19,7 +21,7 @@ func testDeps(stdout, stderr *bytes.Buffer) deps {
 		loadSettings:  func() (server.Setting, error) { return server.Setting{}, nil },
 		statFile:      os.Stat,
 		readFile:      os.ReadFile,
-		writeSidecars: storage.WriteSidecars,
+		writeSidecars: storage.WriteSidecarsAsOf,
 		stdout:        stdout,
 		stderr:        stderr,
 	}
@@ -169,6 +171,41 @@ func TestRun_RebuildsStaleSidecars(t *testing.T) {
 	}
 }
 
+func TestRun_RebuildsNewerSidecarsAfterRepair(t *testing.T) {
+	root := t.TempDir()
+	chunk := filepath.Join(root, "rec", "chunks", "0000.pb")
+	require.NoError(t, os.MkdirAll(filepath.Dir(chunk), 0o755))
+	stamp := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	oldBytes := bytes.Repeat([]byte("OLD!"), 512)
+	newBytes := bytes.Repeat([]byte("NEW!"), 512)
+
+	require.NoError(t, os.WriteFile(chunk, oldBytes, 0o644))
+	require.NoError(t, os.Chtimes(chunk, stamp, stamp))
+	require.NoError(t, storage.WriteSidecars(chunk, oldBytes))
+	for _, coding := range storage.PrecompressEncodings {
+		info, err := os.Stat(chunk + storage.PrecompressSuffix[coding])
+		require.NoError(t, err)
+		require.True(t, info.ModTime().After(stamp))
+	}
+
+	// A normal backfill skips the ordinary writer's current sidecars.
+	code, stdout, stderr := run1(t, "--data", root)
+	require.Equal(t, 0, code, stderr)
+	assert.Contains(t, stdout, "already current   : 1")
+	require.NoError(t, os.WriteFile(chunk, newBytes, 0o644))
+	require.NoError(t, os.Chtimes(chunk, stamp, stamp))
+
+	code, stdout, stderr = run1(t, "--data", root)
+	require.Equal(t, 0, code, stderr)
+	assert.Contains(t, stdout, "sidecars written  : 1")
+	for _, coding := range storage.PrecompressEncodings {
+		assert.True(t, sidecarMatchesArtifact(coding, chunk+storage.PrecompressSuffix[coding], chunk))
+	}
+	raw, err := os.ReadFile(chunk)
+	require.NoError(t, err)
+	assert.Equal(t, newBytes, raw)
+}
+
 // Sidecars must not themselves be treated as artifacts, or a second run would
 // produce manifest.pb.zst.zst.
 func TestRun_DoesNotRecurseIntoSidecars(t *testing.T) {
@@ -254,7 +291,7 @@ func TestRun_StatReadWriteErrors(t *testing.T) {
 	// writeSidecars error
 	var stdout3, stderr3 bytes.Buffer
 	d3 := testDeps(&stdout3, &stderr3)
-	d3.writeSidecars = func(string, []byte) error { return os.ErrPermission }
+	d3.writeSidecars = func(string, []byte, time.Time) error { return os.ErrPermission }
 	assert.Equal(t, 1, run([]string{"--data", root}, d3))
 	assert.Contains(t, stdout3.String(), "failed            : 3")
 }
@@ -269,4 +306,82 @@ func TestWalk_NonexistentRootLogsSkip(t *testing.T) {
 
 func TestRun_EntryPoint(t *testing.T) {
 	assert.Equal(t, 2, Run([]string{"--unknown-flag-for-test"}))
+}
+
+func TestBackfill_WritesSidecarsQuietly(t *testing.T) {
+	root := t.TempDir()
+	paths := legacyRecording(t, root, "old_mission")
+
+	result, err := Backfill(t.Context(), root, false, false)
+	require.NoError(t, err)
+	assert.Equal(t, root, result.Root)
+	assert.False(t, result.DryRun)
+	assert.Equal(t, 3, result.Stats.Written)
+	assert.Empty(t, result.Errors)
+	for _, p := range paths {
+		assert.FileExists(t, p+".gz")
+	}
+}
+
+func TestBackfill_DryRunWritesNothing(t *testing.T) {
+	root := t.TempDir()
+	paths := legacyRecording(t, root, "old_mission")
+
+	out, err := Backfill(t.Context(), root, true, false)
+	require.NoError(t, err)
+	assert.True(t, out.DryRun)
+	assert.Equal(t, 3, out.Stats.Written)
+	assert.NoFileExists(t, paths[0]+".gz")
+}
+
+func TestBackfill_CanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	out, err := Backfill(ctx, t.TempDir(), false, false)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Zero(t, out)
+}
+
+func TestBackfill_ReportsFailuresAndBoundsErrors(t *testing.T) {
+	root := t.TempDir()
+	for i := range maxBackfillErrors {
+		legacyRecording(t, root, fmt.Sprintf("mission_%02d", i))
+	}
+	var stdout, stderr bytes.Buffer
+	d := testDeps(&stdout, &stderr)
+	d.writeSidecars = func(string, []byte, time.Time) error { return os.ErrPermission }
+
+	result, err := backfill(t.Context(), root, false, false, d)
+	assert.EqualError(t, err, fmt.Sprintf("%d artifacts failed", 3*maxBackfillErrors))
+	assert.Equal(t, 3*maxBackfillErrors, result.Stats.Failed)
+	assert.Len(t, result.Errors, maxBackfillErrors)
+	assert.Contains(t, result.Errors[0], "permission")
+	assert.Empty(t, stdout.String()+stderr.String(), "backfill prints nothing")
+}
+
+func TestBackfill_ArtifactReplacedWhileReadKeepsNoCurrentSidecar(t *testing.T) {
+	root := t.TempDir()
+	path := legacyRecording(t, root, "old_mission")[0]
+	before := time.Now().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(path, before, before))
+	replacement := bytes.Repeat([]byte("replaced while the backfill compressed the old bytes "), 100)
+
+	var stdout, stderr bytes.Buffer
+	d := testDeps(&stdout, &stderr)
+	d.readFile = func(name string) ([]byte, error) {
+		data, err := os.ReadFile(name)
+		if err == nil && name == path {
+			err = os.WriteFile(name, replacement, 0o644)
+		}
+		return data, err
+	}
+	_, err := backfill(t.Context(), root, false, false, d)
+	require.NoError(t, err)
+
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	sidecar, err := os.Stat(path + ".gz")
+	require.NoError(t, err)
+	assert.True(t, sidecar.ModTime().Before(info.ModTime()), "the server ignores a sidecar older than its artifact")
+	assert.True(t, needsSidecars(path, info), "the next run writes it again")
 }

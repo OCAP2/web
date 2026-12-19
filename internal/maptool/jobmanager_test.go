@@ -1,11 +1,14 @@
 package maptool
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -524,4 +527,65 @@ func TestJobManager_Subscribe(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for event")
 	}
+}
+
+// A job cancelled while it waits never runs and publishes nothing, and its
+// upload's staging is removed. A cancel that lands as the job is taken holds
+// too.
+func TestJobManager_CancelQueuedJob(t *testing.T) {
+	maps := t.TempDir()
+	var ran sync.Map
+	jm := NewJobManager(maps, func() *Pipeline {
+		return NewPipeline([]Stage{{Name: "record", Run: func(_ context.Context, job *Job) error {
+			ran.Store(job.WorldName, true)
+			return nil
+		}}})
+	})
+	staging := t.TempDir()
+	extracted := filepath.Join(staging, "extracted")
+	require.NoError(t, os.MkdirAll(extracted, 0o755))
+	cancelled, err := jm.SubmitWithCleanup(extracted, "cancelled", extracted)
+	require.NoError(t, err)
+	_, events := jm.Subscribe()
+
+	require.NoError(t, jm.CancelJob(cancelled.ID))
+	assert.Equal(t, StatusCancelled, jm.GetJob(cancelled.ID).Status)
+	assert.NoDirExists(t, extracted)
+	evt := <-events
+	require.NotNil(t, evt.Job)
+	assert.Equal(t, StatusCancelled, evt.Job.Status)
+	require.Error(t, jm.CancelJob(cancelled.ID), "it is no longer queued")
+
+	kept, err := jm.Submit(t.TempDir(), "kept")
+	require.NoError(t, err)
+	go jm.Start(t.Context())
+	defer jm.Stop()
+	require.Eventually(t, func() bool { return jm.GetJob(kept.ID).Status == StatusDone }, 5*time.Second, time.Millisecond)
+	_, didRun := ran.Load("cancelled")
+	assert.False(t, didRun, "a cancelled job never runs")
+	assert.NoDirExists(t, filepath.Join(maps, "cancelled"), "nor publishes a map")
+	assert.Equal(t, StatusCancelled, jm.GetJob(cancelled.ID).Status)
+
+	// Taken off the queue with its context already cancelled.
+	stopped, stop := context.WithCancel(t.Context())
+	stop()
+	called := false
+	job := &Job{ID: "late", Status: StatusPending, customRun: func(context.Context, *Job) error {
+		called = true
+		return nil
+	}}
+	jm.processJob(stopped, job)
+	assert.False(t, called)
+	assert.Equal(t, StatusCancelled, job.Snapshot().Status)
+}
+
+func TestJobRemoveStagingReportsWhatItCannotRemove(t *testing.T) {
+	var logged bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logged)
+	defer log.SetOutput(previous)
+
+	job := &Job{TempDir: "invalid\x00path"}
+	job.removeStaging()
+	assert.Contains(t, logged.String(), "failed to remove job directory")
 }

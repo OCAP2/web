@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -12,7 +13,6 @@ import (
 	"path/filepath"
 	"strconv"
 
-	"github.com/OCAP2/web/internal/storage"
 	"github.com/go-fuego/fuego"
 )
 
@@ -157,23 +157,37 @@ type RetryResponse struct {
 	Status string `json:"status"`
 }
 
-// RetryConversion resets a failed operation to pending and removes partial output.
+// RetryConversion resets a failed operation to pending.
 func (h *Handler) RetryConversion(c ContextNoBody) (RetryResponse, error) {
 	id, err := strconv.ParseInt(c.PathParam("id"), 10, 64)
 	if err != nil {
 		return RetryResponse{}, fuego.BadRequestError{Err: err, Detail: err.Error()}
 	}
 
-	ctx := c.Context()
-	op, err := h.repoOperation.GetByID(ctx, c.PathParam("id"))
+	filename, err := h.resetFailedConversion(c.Context(), id)
 	if err != nil {
-		return RetryResponse{}, fuego.NotFoundError{Err: err, Detail: "recording not found"}
+		return RetryResponse{}, err
 	}
 
-	// Hold the same publication and recording locks as DELETE across ownership,
-	// upload-swap journal, native-manifest check, directory removal, and status
-	// reset so a concurrent or rolled-back upload cannot hide a native manifest
-	// or have its restored directory deleted.
+	// Trigger immediate conversion if available
+	if h.conversionTrigger != nil {
+		h.conversionTrigger.TriggerConversion(id, filename)
+	}
+
+	return RetryResponse{Status: ConversionStatusPending}, nil
+}
+
+// resetFailedConversion resets a failed operation to pending and returns its
+// filename. The agent API's convert tools share it with RetryConversion.
+func (h *Handler) resetFailedConversion(ctx context.Context, id int64) (string, error) {
+	idText := strconv.FormatInt(id, 10)
+	op, err := h.repoOperation.GetByID(ctx, idText)
+	if err != nil {
+		return "", fuego.NotFoundError{Err: err, Detail: "recording not found"}
+	}
+
+	// Hold the same locks as DELETE across ownership, journal, source checks,
+	// and status reset, so the retry is queued for the row we examined.
 	var filename string
 	retryErr := func() error {
 		defer h.repoOperation.holdPublication(op.Filename)()
@@ -187,41 +201,30 @@ func (h *Handler) RetryConversion(c ContextNoBody) (RetryResponse, error) {
 		if pending {
 			return fuego.ConflictError{Err: errors.New("recording upload recovery is pending"), Detail: "recording upload recovery is pending"}
 		}
-		current, err := h.repoOperation.GetByID(ctx, c.PathParam("id"))
+		current, err := h.repoOperation.GetByID(ctx, idText)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return fuego.NotFoundError{Err: err, Detail: "recording not found"}
 			}
 			return err
 		}
+		if current.Filename != op.Filename {
+			return fuego.ConflictError{Detail: "recording changed while retry was being prepared"}
+		}
 		if current.ConversionStatus != ConversionStatusFailed {
 			return fuego.ConflictError{Detail: "operation is not in failed state"}
 		}
-		if m, err := storage.NewProtobufEngine(h.setting.Data).GetManifest(ctx, current.Filename); err == nil && m.Version >= 2 {
-			return fuego.ConflictError{Detail: "native v2 recording cannot be replaced by legacy conversion"}
+		if err := CheckLegacyConversionRetry(h.setting.Data, *current); err != nil {
+			return fuego.ConflictError{Detail: err.Error()}
 		}
 
-		// Remove partial protobuf output
-		pbDir := filepath.Join(h.setting.Data, current.Filename)
-		_ = removeRecordingDir(pbDir)
-
-		// Reset to pending so the conversion worker picks it up
-		if err := h.repoOperation.UpdateConversionStatus(ctx, id, ConversionStatusPending); err != nil {
+		if err := h.repoOperation.TransitionConversionStatus(ctx, id, ConversionStatusFailed, ConversionStatusPending); err != nil {
 			return err
 		}
 		filename = current.Filename
 		return nil
 	}()
-	if retryErr != nil {
-		return RetryResponse{}, retryErr
-	}
-
-	// Trigger immediate conversion if available
-	if h.conversionTrigger != nil {
-		h.conversionTrigger.TriggerConversion(id, filename)
-	}
-
-	return RetryResponse{Status: ConversionStatusPending}, nil
+	return filename, retryErr
 }
 
 // DeleteOperation removes an operation from DB and cleans up data files.
@@ -236,30 +239,68 @@ func (h *Handler) DeleteOperation(c ContextNoBody) (any, error) {
 	if err != nil {
 		return nil, fuego.NotFoundError{Err: err, Detail: "recording not found"}
 	}
+	if err := h.deleteRecording(ctx, id, op.Filename); err != nil {
+		return nil, err
+	}
 
+	c.SetStatus(http.StatusNoContent)
+	return nil, nil
+}
+
+// deleteRecording removes the operation id, stored as filename, and its data
+// files. The agent API's delete tool shares it with DeleteOperation.
+func (h *Handler) deleteRecording(ctx context.Context, id int64, filename string) error {
 	// Serialize with uploads before taking the recording lock, matching the
 	// publication lock order. A failed upload rollback keeps a journal that
 	// startup needs in order to restore the prior recording.
-	defer h.repoOperation.holdPublication(op.Filename)()
-	release := h.holdRecording(op.Filename)
+	defer h.repoOperation.holdPublication(filename)()
+	release := h.holdRecording(filename)
 	defer release()
-	pending, err := h.repoOperation.uploadSwapPending(ctx, op.Filename)
+	pending, err := h.repoOperation.uploadSwapPending(ctx, filename)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if pending {
-		return nil, fuego.ConflictError{Err: errors.New("recording upload recovery is pending"), Detail: "recording upload recovery is pending"}
+		return fuego.ConflictError{Err: errors.New("recording upload recovery is pending"), Detail: "recording upload recovery is pending"}
 	}
 	// Delete DB record first, then clean up files (best-effort, don't fail
 	// the request). The locks prevent publication or a check rewriting its
 	// files after the removal.
 	if err := h.repoOperation.Delete(ctx, id); err != nil {
-		return nil, err
+		return err
 	}
-	removeRecordingArtifacts(h.setting.Data, op.Filename)
+	removeRecordingArtifactsExcept(ctx, h.repoOperation, h.setting.Data, filename)
+	return nil
+}
 
-	c.SetStatus(http.StatusNoContent)
-	return nil, nil
+// removeRecordingArtifactsExcept removes a recording's artifacts while
+// preserving any side path that matches another stored recording's exact
+// filename (for example, deleting "debrief" while "debrief.json" exists).
+func removeRecordingArtifactsExcept(ctx context.Context, repo *RepoOperation, dataDir, filename string) {
+	if isInvalidStorageName(filename) || inUploadStaging(dataDir, filename) {
+		slog.Warn("refusing to remove recording artifacts for invalid filename", "filename", filename)
+		return
+	}
+	for _, name := range []string{filename + ".json.gz", filename + ".json"} {
+		if repo != nil {
+			var owned bool
+			if err := repo.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM operations WHERE filename = ?)`, name).Scan(&owned); err != nil {
+				slog.Warn("failed to check recording artifact ownership", "filename", name, "error", err)
+				continue
+			}
+			if owned {
+				continue
+			}
+		}
+		path := filepath.Join(dataDir, name)
+		if err := removeRecordingFile(path); err != nil {
+			slog.Warn("failed to remove file", "path", path, "error", err)
+		}
+	}
+	path := filepath.Join(dataDir, filename)
+	if err := removeRecordingDir(path); err != nil {
+		slog.Warn("failed to remove directory", "path", path, "error", err)
+	}
 }
 
 // removeRecordingArtifacts removes a recording's on-disk data: the
@@ -267,25 +308,7 @@ func (h *Handler) DeleteOperation(c ContextNoBody) (any, error) {
 // `<filename>/` protobuf directory. Missing paths are not errors; failures are
 // logged and ignored (best-effort).
 func removeRecordingArtifacts(dataDir, filename string) {
-	// Defense in depth: never let an empty/"."/".."/separator filename turn the
-	// RemoveAll below into a wipe of the entire data directory, or of the
-	// uploads waiting in its staging area.
-	if isInvalidStorageName(filename) || inUploadStaging(dataDir, filename) {
-		slog.Warn("refusing to remove recording artifacts for invalid filename", "filename", filename)
-		return
-	}
-
-	for _, name := range []string{filename + ".json.gz", filename + ".json"} {
-		path := filepath.Join(dataDir, name)
-		if err := removeRecordingFile(path); err != nil {
-			slog.Warn("failed to remove file", "path", path, "error", err)
-		}
-	}
-
-	pbDir := filepath.Join(dataDir, filename)
-	if err := removeRecordingDir(pbDir); err != nil {
-		slog.Warn("failed to remove directory", "path", pbDir, "error", err)
-	}
+	removeRecordingArtifactsExcept(context.Background(), nil, dataDir, filename)
 }
 
 // removeRecordingFile removes path only when it resolves to a regular file, so
@@ -303,6 +326,23 @@ func removeRecordingFile(path string) error {
 		return nil
 	}
 	return os.Remove(path)
+}
+
+// isRegularFile reports whether path is a regular file.
+func isRegularFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+// recordingDirPresent reports whether removeRecordingDir would remove
+// something at path. A stat that fails for another reason than absence
+// counts as present, so nothing is removed on a guess.
+func recordingDirPresent(path string) bool {
+	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	return err != nil || info.IsDir()
 }
 
 // removeRecordingDir removes path only when it is a directory, so cleaning up

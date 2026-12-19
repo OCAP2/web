@@ -1,0 +1,217 @@
+/* Shared layout for the API keys and audit log panels. They reuse the panel,
+   button and row styles of AdminPage.module.css and add form and table parts. */
+
+.note {
+  margin-top: 4px;
+  color: var(--text-dim);
+  font-size: var(--font-size-md);
+}
+
+.formRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 140px;
+}
+
+.field:first-child {
+  flex: 3 1 220px;
+}
+
+.label {
+  color: var(--text-dim);
+  font-size: var(--font-size-sm);
+  font-family: var(--font-mono);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.input,
+.select {
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 6px 10px;
+  background: rgba(0, 0, 0, 0.25);
+  border: var(--border-subtle);
+  border-radius: 5px;
+  outline: none;
+  color: var(--text-primary);
+  font-size: var(--font-size-md);
+  font-family: var(--font-mono);
+}
+
+.input:focus,
+.select:focus {
+  border-color: color-mix(in srgb, var(--accent-primary) 30%, transparent);
+}
+
+.select option {
+  background: var(--bg-panel);
+}
+
+.tools {
+  margin-top: 10px;
+}
+
+.toolGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 4px 12px;
+  margin-top: var(--space-sm);
+}
+
+.tool,
+.check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+  font-size: var(--font-size-md);
+  font-family: var(--font-mono);
+  cursor: pointer;
+}
+
+.secret {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-md);
+  margin-top: var(--space-md);
+  padding: var(--space-md);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--accent-warning) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-warning) 25%, transparent);
+}
+
+.secretText {
+  min-width: 0;
+}
+
+.secretTitle {
+  color: var(--text-primary);
+  font-weight: 700;
+}
+
+.secretValue {
+  display: block;
+  margin-top: var(--space-sm);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  word-break: break-all;
+  user-select: all;
+}
+
+.secretInput {
+  width: 100%;
+  margin-top: var(--space-sm);
+  font-family: var(--font-mono);
+}
+
+.secretActions {
+  display: flex;
+  gap: var(--space-sm);
+}
+
+.keyRow {
+  display: grid;
+  grid-template-columns: 32px 1fr auto;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+}
+
+.keyIcon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-interactive);
+  color: var(--text-muted);
+}
+
+.status {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: var(--font-size-sm);
+  font-family: var(--font-mono);
+  font-weight: 700;
+}
+
+.statusActive {
+  background: color-mix(in srgb, var(--accent-success) 10%, transparent);
+  color: var(--accent-success);
+}
+
+.statusExpired {
+  background: color-mix(in srgb, var(--accent-warning) 10%, transparent);
+  color: var(--accent-warning);
+}
+
+.statusRevoked {
+  background: color-mix(in srgb, var(--accent-danger) 10%, transparent);
+  color: var(--accent-danger);
+}
+
+.meta {
+  color: var(--text-dim);
+  font-size: var(--font-size-sm);
+  font-family: var(--font-mono);
+}
+
+.mono {
+  font-family: var(--font-mono);
+}
+
+.args {
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nowrap {
+  white-space: nowrap;
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  color: var(--text-muted);
+  font-size: var(--font-size-md);
+}
+
+.table th {
+  padding: var(--space-sm) 14px;
+  border-bottom: var(--border-subtle);
+  color: var(--text-dim);
+  font-size: var(--font-size-sm);
+  font-family: var(--font-mono);
+  font-weight: 600;
+  text-align: left;
+  text-transform: uppercase;
+}
+
+.table td {
+  padding: var(--space-sm) 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+  vertical-align: top;
+}
+
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-md);
+  padding: 10px var(--space-lg);
+}

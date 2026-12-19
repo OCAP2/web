@@ -80,15 +80,20 @@ func (h *Handler) GetPlayerLeaderboard(c fuego.Context[any, PlayerLeaderboardPar
 	if err != nil {
 		return nil, badLeaderboardRequest(err.Error())
 	}
+	return h.repoOperation.PlayerLeaderboard(c.Context(), query, c.QueryParamArr("tag"), sortBy, dir, limit, offset)
+}
 
-	ctx := c.Context()
-	tx, err := h.repoOperation.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+// PlayerLeaderboard ranks the players of completed recordings with one of
+// tags, or all of them, by a validated sort field and direction, and returns
+// limit of them after offset.
+func (r *RepoOperation) PlayerLeaderboard(ctx context.Context, query string, tags []string, sortBy, dir string, limit, offset int) (*PlayerLeaderboardPage, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 	page := &PlayerLeaderboardPage{Players: []PlayerLeaderboardEntry{}}
-	filter, args := leaderboardRecordingsFilter(c.QueryParamArr("tag"))
+	filter, args := leaderboardRecordingsFilter(tags)
 	countArgs := append([]any{CurrentPlayerIndexRevision}, args...)
 	if err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*), COUNT(CASE WHEN o.player_index_revision = ? AND o.player_index_incomplete = 0 THEN 1 END)

@@ -334,11 +334,8 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 		if err != nil {
 			return PlayerTelemetry{}, fmt.Errorf("read movement chunk %d: %w", index, err)
 		}
-		if len(manifest.ChunkSHA256) > 0 {
-			digest := sha256.Sum256(data)
-			if !bytes.Equal(digest[:], manifest.ChunkSHA256[index]) {
-				return PlayerTelemetry{}, fmt.Errorf("movement chunk %d: digest mismatch: %w", index, ErrIncompletePlayerPositionData)
-			}
+		if err := checkChunkDigest(index, data, manifest); err != nil {
+			return PlayerTelemetry{}, err
 		}
 		if manifest.Version >= 2 {
 			var chunk pbv2.Chunk
@@ -355,11 +352,8 @@ func (e *ProtobufEngine) ReadPlayerTelemetry(ctx context.Context, filename strin
 		if err := proto.Unmarshal(data, &chunk); err != nil {
 			return PlayerTelemetry{}, fmt.Errorf("decode movement chunk %d: %w", index, err)
 		}
-		if err := validateMovementChunk(index, data, chunk.Index, chunk.StartFrame, chunk.FrameCount, manifest); err != nil {
+		if err := validateV1ChunkLayout(index, data, &chunk, manifest); err != nil {
 			return PlayerTelemetry{}, err
-		}
-		if !denseV1Frames(&chunk) {
-			return PlayerTelemetry{}, fmt.Errorf("movement chunk %d: %w", index, ErrIncompletePlayerPositionData)
 		}
 		for _, frame := range chunk.Frames {
 			for _, state := range frame.Entities {
@@ -459,6 +453,31 @@ func validateNativeChunkDigests(manifest *Manifest) error {
 		if len(digest) != sha256.Size {
 			return fmt.Errorf("native chunk digest has invalid length: %w", ErrIncompletePlayerPositionData)
 		}
+	}
+	return nil
+}
+
+// checkChunkDigest compares a chunk with the digest a native manifest
+// records for it, when it records one: a chunk cut short can still decode,
+// as a prefix of fewer frames. validateNativeChunkDigests has checked the
+// table.
+func checkChunkDigest(index uint32, data []byte, manifest *Manifest) error {
+	if len(manifest.ChunkSHA256) == 0 {
+		return nil
+	}
+	digest := sha256.Sum256(data)
+	if !bytes.Equal(digest[:], manifest.ChunkSHA256[index]) {
+		return fmt.Errorf("movement chunk %d: digest mismatch: %w", index, ErrIncompletePlayerPositionData)
+	}
+	return nil
+}
+
+func validateV1ChunkLayout(index uint32, data []byte, chunk *pbv1.Chunk, manifest *Manifest) error {
+	if err := validateMovementChunk(index, data, chunk.Index, chunk.StartFrame, chunk.FrameCount, manifest); err != nil {
+		return err
+	}
+	if !denseV1Frames(chunk) {
+		return fmt.Errorf("movement chunk %d: %w", index, ErrIncompletePlayerPositionData)
 	}
 	return nil
 }

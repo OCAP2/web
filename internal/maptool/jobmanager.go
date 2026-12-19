@@ -3,19 +3,24 @@ package maptool
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
+// ErrShuttingDown is returned when a job is submitted after the manager stops.
+var ErrShuttingDown = errors.New("map tool is shutting down")
+
 // Event is broadcast to all SSE subscribers.
 type Event struct {
-	Type     string   `json:"type"`              // "progress" | "status"
-	Progress *Progress `json:"data,omitempty"`    // for progress events
-	Job      *JobInfo  `json:"job,omitempty"`     // for status events (done/failed/cancelled)
+	Type     string    `json:"type"`           // "progress" | "status"
+	Progress *Progress `json:"data,omitempty"` // for progress events
+	Job      *JobInfo  `json:"job,omitempty"`  // for status events (done/failed/cancelled)
 }
 
 // eventHub manages SSE subscribers.
@@ -71,20 +76,27 @@ type JobManager struct {
 	mu          sync.RWMutex
 	jobs        map[string]*Job
 	queue       chan *Job
+	queueSpace  *sync.Cond
 	cancel      context.CancelFunc
+	stopped     bool
 	onProgress  func(Progress)
 	hub         *eventHub
+	// ids numbers the jobs, so two submitted in one millisecond, as two
+	// imports of the same world can be, have ids and staging of their own.
+	ids atomic.Uint64
 }
 
 // NewJobManager creates a job manager.
 func NewJobManager(mapsDir string, newPipeline func() *Pipeline) *JobManager {
-	return &JobManager{
+	jm := &JobManager{
 		mapsDir:     mapsDir,
 		newPipeline: newPipeline,
 		jobs:        make(map[string]*Job),
 		queue:       make(chan *Job, 100),
 		hub:         newEventHub(),
 	}
+	jm.queueSpace = sync.NewCond(&jm.mu)
+	return jm
 }
 
 // OnProgress sets a callback for job progress updates (used by standalone CLI).
@@ -107,98 +119,126 @@ func (jm *JobManager) Unsubscribe(id uint64) {
 // Start begins processing queued jobs. Blocks until context is cancelled.
 func (jm *JobManager) Start(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	jm.mu.Lock()
+	if jm.stopped {
+		jm.mu.Unlock()
+		return
+	}
 	jm.cancel = cancel
 	jm.mu.Unlock()
+	defer jm.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case job := <-jm.queue:
+			jm.mu.Lock()
+			jm.queueSpace.Signal()
+			jm.mu.Unlock()
 			jm.processJob(ctx, job)
 		}
 	}
 }
 
-// Stop cancels the job manager.
+// Stop closes admission, cancels the active job and removes the staging of
+// jobs that have been accepted but have not started.
 func (jm *JobManager) Stop() {
-	jm.mu.RLock()
-	cancel := jm.cancel
-	jm.mu.RUnlock()
-	if cancel != nil {
-		cancel()
+	jm.mu.Lock()
+	defer jm.mu.Unlock()
+	if jm.stopped {
+		return
 	}
+	jm.stopped = true
+	jm.queueSpace.Broadcast()
+	if jm.cancel != nil {
+		jm.cancel()
+	}
+
+	// A worker may already have taken a job off the queue without starting
+	// it. Check ownership under the same job lock as processJob.
+	for _, job := range jm.jobs {
+		job.mu.Lock()
+		queued := job.Status == StatusPending && job.cancelFunc == nil
+		if queued {
+			job.Status = StatusCancelled
+			job.Error = ErrShuttingDown.Error()
+			job.removeStaging()
+		}
+		job.mu.Unlock()
+		if queued {
+			jm.broadcastStatus(job)
+		}
+	}
+	for {
+		select {
+		case <-jm.queue:
+		default:
+			return
+		}
+	}
+}
+
+func (jm *JobManager) enqueue(job *Job) (JobInfo, error) {
+	jm.mu.Lock()
+	defer jm.mu.Unlock()
+	for !jm.stopped && len(jm.queue) == cap(jm.queue) {
+		jm.queueSpace.Wait()
+	}
+	if jm.stopped {
+		return JobInfo{}, ErrShuttingDown
+	}
+	// Transfer staging ownership and admit the job atomically with respect
+	// to Stop. The caller still owns staging while waiting for queue space.
+	jm.jobs[job.ID] = job
+	snap := job.Snapshot()
+	jm.broadcastStatus(job)
+	jm.queue <- job
+	return snap, nil
+}
+
+// NewID returns a job id that no other job of this manager has: prefix, the
+// time and a sequence number.
+func (jm *JobManager) NewID(prefix string) string {
+	return fmt.Sprintf("%s-%d-%d", prefix, time.Now().UnixMilli(), jm.ids.Add(1))
 }
 
 // Submit adds a new import job to the queue. Returns a snapshot of the job.
 func (jm *JobManager) Submit(inputPath, worldName string) (JobInfo, error) {
-	id := fmt.Sprintf("%s-%d", worldName, time.Now().UnixMilli())
-	outputDir := filepath.Join(jm.mapsDir, worldName)
-	tempDir := filepath.Join(os.TempDir(), "ocap-maptool", id)
-
-	job := &Job{
+	id := jm.NewID(worldName)
+	return jm.enqueue(&Job{
 		ID:        id,
 		WorldName: worldName,
 		InputPath: inputPath,
-		OutputDir: outputDir,
-		TempDir:   tempDir,
+		OutputDir: filepath.Join(jm.mapsDir, worldName),
+		TempDir:   filepath.Join(os.TempDir(), "ocap-maptool", id),
 		Status:    StatusPending,
-	}
-
-	jm.mu.Lock()
-	jm.jobs[job.ID] = job
-	jm.mu.Unlock()
-
-	snap := job.Snapshot()
-	jm.broadcastStatus(job)
-	jm.queue <- job
-	return snap, nil
+	})
 }
 
 // SubmitWithCleanup is like Submit but sets CleanupDir for safe post-job cleanup.
 func (jm *JobManager) SubmitWithCleanup(inputPath, worldName, cleanupDir string) (JobInfo, error) {
-	id := fmt.Sprintf("%s-%d", worldName, time.Now().UnixMilli())
-	outputDir := filepath.Join(jm.mapsDir, worldName)
-	tempDir := filepath.Join(os.TempDir(), "ocap-maptool", id)
-
-	job := &Job{
+	id := jm.NewID(worldName)
+	return jm.enqueue(&Job{
 		ID:         id,
 		WorldName:  worldName,
 		InputPath:  inputPath,
-		OutputDir:  outputDir,
-		TempDir:    tempDir,
+		OutputDir:  filepath.Join(jm.mapsDir, worldName),
+		TempDir:    filepath.Join(os.TempDir(), "ocap-maptool", id),
 		Status:     StatusPending,
 		CleanupDir: cleanupDir,
-	}
-
-	jm.mu.Lock()
-	jm.jobs[job.ID] = job
-	jm.mu.Unlock()
-
-	snap := job.Snapshot()
-	jm.broadcastStatus(job)
-	jm.queue <- job
-	return snap, nil
+	})
 }
 
 // SubmitFunc adds a custom job to the queue that runs fn instead of the pipeline.
 func (jm *JobManager) SubmitFunc(id, worldName string, fn func(ctx context.Context, job *Job) error) (JobInfo, error) {
-	job := &Job{
+	return jm.enqueue(&Job{
 		ID:        id,
 		WorldName: worldName,
 		Status:    StatusPending,
 		customRun: fn,
-	}
-
-	jm.mu.Lock()
-	jm.jobs[job.ID] = job
-	jm.mu.Unlock()
-
-	snap := job.Snapshot()
-	jm.broadcastStatus(job)
-	jm.queue <- job
-	return snap, nil
+	})
 }
 
 // GetJob returns a snapshot of a job by ID, or nil if not found.
@@ -224,7 +264,8 @@ func (jm *JobManager) ListJobs() []JobInfo {
 	return result
 }
 
-// CancelJob cancels a running job by ID.
+// CancelJob cancels a queued or running job. A queued job never runs, and
+// the staging directories of its upload are removed.
 func (jm *JobManager) CancelJob(id string) error {
 	jm.mu.RLock()
 	job := jm.jobs[id]
@@ -233,13 +274,24 @@ func (jm *JobManager) CancelJob(id string) error {
 		return fmt.Errorf("job %q not found", id)
 	}
 
-	job.mu.RLock()
+	// Deciding and marking under one lock: the job is either marked before
+	// processJob takes it, or already has its cancel function.
+	job.mu.Lock()
 	cancelFn := job.cancelFunc
 	status := job.Status
-	job.mu.RUnlock()
+	queued := status == StatusPending && cancelFn == nil
+	if queued {
+		job.Status = StatusCancelled
+		job.removeStaging()
+	}
+	job.mu.Unlock()
 
 	if status != StatusRunning && status != StatusPending {
 		return fmt.Errorf("job %q is not running (status: %s)", id, status)
+	}
+	if queued {
+		jm.broadcastStatus(job)
+		return nil
 	}
 	if cancelFn != nil {
 		cancelFn()
@@ -247,18 +299,47 @@ func (jm *JobManager) CancelJob(id string) error {
 	return nil
 }
 
+// removeStaging removes a job's temporary and upload extraction directories.
+func (j *Job) removeStaging() {
+	for _, dir := range []string{j.TempDir, j.CleanupDir} {
+		if dir == "" {
+			continue
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			log.Printf("WARNING: failed to remove job directory %s: %v", dir, err)
+		}
+	}
+}
+
 func (jm *JobManager) processJob(ctx context.Context, job *Job) {
 	// Create per-job context for cancellation
 	jobCtx, jobCancel := context.WithCancel(ctx)
+	defer jobCancel()
 	job.mu.Lock()
+	if job.Status == StatusCancelled { // cancelled while queued
+		job.mu.Unlock()
+		return
+	}
+	if jobCtx.Err() != nil {
+		job.Status = StatusCancelled
+		job.Error = ErrShuttingDown.Error()
+		job.removeStaging()
+		job.mu.Unlock()
+		jm.broadcastStatus(job)
+		return
+	}
 	job.cancelFunc = jobCancel
 	job.mu.Unlock()
-	defer jobCancel()
 
 	if job.customRun != nil {
 		job.Start()
 		jm.broadcastStatus(job)
-		if err := job.customRun(jobCtx, job); err != nil {
+		// A cancel that arrived while the job was being taken still holds.
+		err := jobCtx.Err()
+		if err == nil {
+			err = job.customRun(jobCtx, job)
+		}
+		if err != nil {
 			if jobCtx.Err() != nil {
 				job.setStatus(StatusCancelled, "")
 				jm.broadcastStatus(job)

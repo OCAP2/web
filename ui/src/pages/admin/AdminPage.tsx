@@ -9,7 +9,6 @@ import {
   // Used by coming-soon UI that is currently commented out:
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   UsersIcon,
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
   FileTextIcon,
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   SettingsIcon,
@@ -27,6 +26,9 @@ import {
   ClipboardIcon,
 } from "../../components/Icons";
 import { isValidSteamId, hueFromSteamId, initialFromSteamId } from "./helpers";
+import { ConfirmDialog } from "./ConfirmDialog";
+import { ApiKeysPanel } from "./ApiKeysPanel";
+import { AuditLogPanel } from "./AuditLogPanel";
 import styles from "./AdminPage.module.css";
 
 const api = new ApiClient();
@@ -42,6 +44,8 @@ interface AllowlistEntry {
   steamId: string;
 }
 
+type AdminSection = "allowlist" | "apiKeys" | "audit";
+
 export function AdminPage(): JSX.Element {
   const navigate = useNavigate();
   const { t } = useI18n();
@@ -52,6 +56,7 @@ export function AdminPage(): JSX.Element {
   const [toast, setToast] = createSignal<ToastState | null>(null);
   const [confirmSingle, setConfirmSingle] = createSignal<AllowlistEntry | null>(null);
   const [confirmBulk, setConfirmBulk] = createSignal(false);
+  const [section, setSection] = createSignal<AdminSection>("allowlist");
 
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
   function showToast(kind: ToastKind, message: string): void {
@@ -293,14 +298,21 @@ export function AdminPage(): JSX.Element {
         <aside class={styles.sidebar}>
           <div class={styles.sidebarLabel}>{t("admin_nav_section")}</div>
           <nav class={styles.sidebarNav}>
-            <div class={`${styles.sidebarItem} ${styles.sidebarItemActive}`}>
+            <SidebarItem active={section() === "allowlist"} onSelect={() => setSection("allowlist")}>
               <ShieldCheckIcon size={16} />
               <span class={styles.sidebarItemLabel}>{t("admin_nav_allowlist")}</span>
               <span class={styles.sidebarItemCount}>{allowlist().length}</span>
-            </div>
+            </SidebarItem>
+            <SidebarItem active={section() === "apiKeys"} onSelect={() => setSection("apiKeys")}>
+              <LockIcon size={16} />
+              <span class={styles.sidebarItemLabel}>{t("admin_nav_api_keys")}</span>
+            </SidebarItem>
+            <SidebarItem active={section() === "audit"} onSelect={() => setSection("audit")}>
+              <FileTextIcon size={16} />
+              <span class={styles.sidebarItemLabel}>{t("admin_nav_audit")}</span>
+            </SidebarItem>
             {/* Coming-soon sidebar items hidden until implemented:
               <SidebarSoonItem icon={<UsersIcon size={16} />} label={t("admin_nav_users")} soon={t("admin_nav_coming_soon")} />
-              <SidebarSoonItem icon={<FileTextIcon size={16} />} label={t("admin_nav_audit")} soon={t("admin_nav_coming_soon")} />
               <SidebarSoonItem icon={<SettingsIcon size={16} />} label={t("admin_nav_settings")} soon={t("admin_nav_coming_soon")} />
             */}
           </nav>
@@ -309,123 +321,131 @@ export function AdminPage(): JSX.Element {
 
         {/* Main */}
         <main class={styles.main}>
-          <Show when={mismatch() && config()}>
-            <ModeMismatchBanner mode={config()!.mode} />
+          <Show when={section() === "apiKeys"}>
+            <ApiKeysPanel notify={showToast} describeError={actionErrorMessage} />
           </Show>
-
-          <Show when={config()} fallback={null}>
-            <ConfigStrip config={config()!} />
+          <Show when={section() === "audit"}>
+            <AuditLogPanel notify={showToast} describeError={actionErrorMessage} />
           </Show>
+          <Show when={section() === "allowlist"}>
+            <Show when={mismatch() && config()}>
+              <ModeMismatchBanner mode={config()!.mode} />
+            </Show>
 
-          <Show when={!allowlistResource.loading}>
-            <div class={`${styles.panel} ${mismatch() ? styles.panelDisabled : ""}`}>
-              <div class={styles.panelHeader}>
-                <div>
-                  <div class={styles.panelTitleRow}>
-                    <div class={styles.panelTitle}>{t("admin_allowlist_title")}</div>
-                    <Show
-                      when={!mismatch()}
-                      fallback={
-                        <div
-                          class={styles.inactivePill}
-                          title={t("admin_inactive_tooltip")}
-                        >
-                          {t("admin_inactive_pill")}
+            <Show when={config()} fallback={null}>
+              <ConfigStrip config={config()!} />
+            </Show>
+
+            <Show when={!allowlistResource.loading}>
+              <div class={`${styles.panel} ${mismatch() ? styles.panelDisabled : ""}`}>
+                <div class={styles.panelHeader}>
+                  <div>
+                    <div class={styles.panelTitleRow}>
+                      <div class={styles.panelTitle}>{t("admin_allowlist_title")}</div>
+                      <Show
+                        when={!mismatch()}
+                        fallback={
+                          <div
+                            class={styles.inactivePill}
+                            title={t("admin_inactive_tooltip")}
+                          >
+                            {t("admin_inactive_pill")}
+                          </div>
+                        }
+                      >
+                        <div class={styles.countPill}>
+                          {allowlist().length}{" "}
+                          {allowlist().length === 1 ? t("admin_allowlist_count_person") : t("admin_allowlist_count_people")}
                         </div>
-                      }
-                    >
-                      <div class={styles.countPill}>
-                        {allowlist().length}{" "}
-                        {allowlist().length === 1 ? t("admin_allowlist_count_person") : t("admin_allowlist_count_people")}
-                      </div>
-                    </Show>
-                  </div>
-                  <div class={styles.panelSubtitle}>{t("admin_allowlist_subtitle")}</div>
-                </div>
-              </div>
-
-              <AddBar onAdd={handleAdd} onBulkAdd={handleBulkAdd} disabled={mismatch()} />
-
-              <Show when={allowlist().length > 0}>
-                <div class={styles.toolbar}>
-                  <div class={styles.searchWrap}>
-                    <div class={styles.searchIcon}>
-                      <SearchIcon size={14} />
+                      </Show>
                     </div>
-                    <input
-                      class={styles.searchInput}
-                      value={search()}
-                      onInput={(e) => setSearch(e.currentTarget.value)}
-                      placeholder={t("admin_search_placeholder")}
-                    />
-                    <Show when={search()}>
-                      <button class={styles.searchClear} onClick={() => setSearch("")} type="button">
-                        <XIcon size={14} />
+                    <div class={styles.panelSubtitle}>{t("admin_allowlist_subtitle")}</div>
+                  </div>
+                </div>
+
+                <AddBar onAdd={handleAdd} onBulkAdd={handleBulkAdd} disabled={mismatch()} />
+
+                <Show when={allowlist().length > 0}>
+                  <div class={styles.toolbar}>
+                    <div class={styles.searchWrap}>
+                      <div class={styles.searchIcon}>
+                        <SearchIcon size={14} />
+                      </div>
+                      <input
+                        class={styles.searchInput}
+                        value={search()}
+                        onInput={(e) => setSearch(e.currentTarget.value)}
+                        placeholder={t("admin_search_placeholder")}
+                      />
+                      <Show when={search()}>
+                        <button class={styles.searchClear} onClick={() => setSearch("")} type="button">
+                          <XIcon size={14} />
+                        </button>
+                      </Show>
+                    </div>
+
+                    <button
+                      class={`${styles.selectAllBtn} ${allFilteredSelected() ? styles.selectAllBtnActive : ""}`}
+                      onClick={toggleAllFiltered}
+                      disabled={mismatch()}
+                      type="button"
+                      title={mismatch() ? t("admin_inactive_tooltip") : undefined}
+                    >
+                      <div class={`${styles.miniCheckbox} ${allFilteredSelected() ? styles.miniCheckboxActive : ""}`}>
+                        <Show when={allFilteredSelected()}>
+                          <CheckIcon size={11} />
+                        </Show>
+                      </div>
+                      <span>
+                        {allFilteredSelected() ? t("admin_deselect_all") : t("admin_select_all")}
+                      </span>
+                    </button>
+
+                    <div class={styles.toolbarSpacer} />
+
+                    <Show when={selected().size > 0}>
+                      <span class={styles.toolbarSelected}>
+                        {selected().size} {t("admin_selected")}
+                      </span>
+                      <button class={styles.bulkRemove} onClick={() => setConfirmBulk(true)} type="button">
+                        <TrashIcon size={13} />
+                        <span>{t("admin_remove_selected")}</span>
                       </button>
                     </Show>
                   </div>
+                </Show>
 
-                  <button
-                    class={`${styles.selectAllBtn} ${allFilteredSelected() ? styles.selectAllBtnActive : ""}`}
-                    onClick={toggleAllFiltered}
-                    disabled={mismatch()}
-                    type="button"
-                    title={mismatch() ? t("admin_inactive_tooltip") : undefined}
+                <div class={styles.rowList}>
+                  <Show
+                    when={allowlist().length > 0}
+                    fallback={<EmptyState onPaste={focusAddInput} />}
                   >
-                    <div class={`${styles.miniCheckbox} ${allFilteredSelected() ? styles.miniCheckboxActive : ""}`}>
-                      <Show when={allFilteredSelected()}>
-                        <CheckIcon size={11} />
-                      </Show>
-                    </div>
-                    <span>
-                      {allFilteredSelected() ? t("admin_deselect_all") : t("admin_select_all")}
-                    </span>
-                  </button>
-
-                  <div class={styles.toolbarSpacer} />
-
-                  <Show when={selected().size > 0}>
-                    <span class={styles.toolbarSelected}>
-                      {selected().size} {t("admin_selected")}
-                    </span>
-                    <button class={styles.bulkRemove} onClick={() => setConfirmBulk(true)} type="button">
-                      <TrashIcon size={13} />
-                      <span>{t("admin_remove_selected")}</span>
-                    </button>
+                    <Show
+                      when={filtered().length > 0}
+                      fallback={
+                        <div class={styles.noMatches}>
+                          {t("admin_no_matches")} "{search()}"
+                        </div>
+                      }
+                    >
+                      <For each={filtered()}>
+                        {(entry) => (
+                          <AllowlistRow
+                            entry={entry}
+                            selected={selected().has(entry.steamId)}
+                            isAdmin={adminIds().includes(entry.steamId)}
+                            disabled={mismatch()}
+                            onSelect={() => toggleOne(entry.steamId)}
+                            onRemove={() => setConfirmSingle(entry)}
+                            onCopy={() => handleCopy(entry.steamId)}
+                          />
+                        )}
+                      </For>
+                    </Show>
                   </Show>
                 </div>
-              </Show>
-
-              <div class={styles.rowList}>
-                <Show
-                  when={allowlist().length > 0}
-                  fallback={<EmptyState onPaste={focusAddInput} />}
-                >
-                  <Show
-                    when={filtered().length > 0}
-                    fallback={
-                      <div class={styles.noMatches}>
-                        {t("admin_no_matches")} "{search()}"
-                      </div>
-                    }
-                  >
-                    <For each={filtered()}>
-                      {(entry) => (
-                        <AllowlistRow
-                          entry={entry}
-                          selected={selected().has(entry.steamId)}
-                          isAdmin={adminIds().includes(entry.steamId)}
-                          disabled={mismatch()}
-                          onSelect={() => toggleOne(entry.steamId)}
-                          onRemove={() => setConfirmSingle(entry)}
-                          onCopy={() => handleCopy(entry.steamId)}
-                        />
-                      )}
-                    </For>
-                  </Show>
-                </Show>
               </div>
-            </div>
+            </Show>
           </Show>
 
           {/* Future sections hidden until implemented:
@@ -437,21 +457,9 @@ export function AdminPage(): JSX.Element {
                 soonLabel={t("admin_nav_coming_soon")}
               />
               <ComingSoonCard
-                icon={<FileTextIcon size={16} />}
-                title={t("admin_coming_audit_title")}
-                body={t("admin_coming_audit_body")}
-                soonLabel={t("admin_nav_coming_soon")}
-              />
-              <ComingSoonCard
                 icon={<SettingsIcon size={16} />}
                 title={t("admin_coming_settings_title")}
                 body={t("admin_coming_settings_body")}
-                soonLabel={t("admin_nav_coming_soon")}
-              />
-              <ComingSoonCard
-                icon={<LockIcon size={16} />}
-                title={t("admin_coming_tokens_title")}
-                body={t("admin_coming_tokens_body")}
                 soonLabel={t("admin_nav_coming_soon")}
               />
             </div>
@@ -512,6 +520,19 @@ function SidebarSoonItem(props: { icon: JSX.Element; label: string; soon: string
   );
 }
 /* v8 ignore stop */
+
+function SidebarItem(props: { active: boolean; onSelect: () => void; children: JSX.Element }): JSX.Element {
+  return (
+    <button
+      class={`${styles.sidebarItem} ${styles.sidebarButton} ${props.active ? styles.sidebarItemActive : ""}`}
+      onClick={props.onSelect}
+      aria-current={props.active ? "page" : undefined}
+      type="button"
+    >
+      {props.children}
+    </button>
+  );
+}
 
 function ModeMismatchBanner(props: { mode: string }): JSX.Element {
   const { t } = useI18n();
@@ -856,37 +877,6 @@ function ComingSoonCard(props: {
   );
 }
 /* v8 ignore stop */
-
-function ConfirmDialog(props: {
-  title: string;
-  body: JSX.Element;
-  confirmLabel: string;
-  cancelLabel: string;
-  onCancel: () => void;
-  onConfirm: () => void;
-}): JSX.Element {
-  return (
-    <div class={styles.dialogBackdrop} onClick={props.onCancel} role="dialog" aria-modal="true">
-      <div class={styles.dialog} onClick={(e) => e.stopPropagation()}>
-        <div class={styles.dialogHeader}>
-          <div class={`${styles.dialogHeaderIcon} ${styles.dialogHeaderIconDanger}`}>
-            <AlertTriangleIcon size={16} />
-          </div>
-          <div class={styles.dialogTitle}>{props.title}</div>
-        </div>
-        <div class={styles.dialogBody}>{props.body}</div>
-        <div class={styles.dialogActions}>
-          <button class={styles.dialogCancel} onClick={props.onCancel} type="button">
-            {props.cancelLabel}
-          </button>
-          <button class={styles.dialogConfirm} onClick={props.onConfirm} type="button">
-            {props.confirmLabel}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
 
 function ToastView(props: { toast: ToastState; onDismiss: () => void }): JSX.Element {
   const variantClass = () => {

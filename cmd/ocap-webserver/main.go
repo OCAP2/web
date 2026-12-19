@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"log"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/OCAP2/web/internal/conversion"
 	"github.com/OCAP2/web/internal/frontend"
 	"github.com/OCAP2/web/internal/maptool"
+	"github.com/OCAP2/web/internal/precompresscli"
 	"github.com/OCAP2/web/internal/server"
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/go-fuego/fuego"
@@ -45,6 +47,7 @@ type appDeps struct {
 	subFS           func(fsys fs.FS, dir string) (fs.FS, error)
 	detectTools     func() maptool.ToolSet
 	buildPipeline   func(maptool.ToolSet) func() *maptool.Pipeline
+	precompress     server.PrecompressFunc
 	notifySignal    func(c chan<- os.Signal, sig ...os.Signal)
 	runServer       func(s *fuego.Server) error
 }
@@ -61,6 +64,7 @@ func defaultAppDeps() appDeps {
 		buildPipeline: func(tools maptool.ToolSet) func() *maptool.Pipeline {
 			return func() *maptool.Pipeline { return maptool.BuildGradMehPipeline(tools) }
 		},
+		precompress:  precompresscli.Backfill,
 		notifySignal: signal.Notify,
 		runServer:    func(s *fuego.Server) error { return s.Run() },
 	}
@@ -157,6 +161,9 @@ func runApp(d appDeps) error {
 	// Create conversion worker if enabled (before handler so we can pass it)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// Cancel long-lived HTTP requests, including event subscriptions, before
+	// waiting for the server to drain.
+	s.Server.BaseContext = func(net.Listener) context.Context { return ctx }
 
 	if n, err := d.failInterrupted(ctx, operation); err != nil {
 		slog.Error("failed to mark interrupted streaming sessions", "error", err)
@@ -195,13 +202,24 @@ func runApp(d appDeps) error {
 			Interval:    interval,
 			BatchSize:   setting.Conversion.BatchSize,
 			ChunkSize:   setting.Conversion.ChunkSize,
-			RetryFailed: setting.Conversion.RetryFailed,
+			RetryFailed: setting.Conversion.Enabled && setting.Conversion.RetryFailed,
 		},
 	)
+	// Uploads and the agent API can both start conversions as soon as the
+	// server serves requests, including when automatic conversion is off.
+	worker.RecoverInterrupted(ctx)
 
 	// Streamed recordings reach player search through the indexer; uploads
 	// through conversion or the stats computer below.
 	handlerOpts = append(handlerOpts, server.WithPlayerIndexer(worker))
+
+	// The agent API analyzes recordings and runs the CLI's convert, reindex
+	// and precompress commands through the same worker and backfill.
+	handlerOpts = append(handlerOpts,
+		server.WithRecordingWorker(worker),
+		server.WithPrecompress(d.precompress),
+		server.WithBackgroundContext(ctx),
+	)
 
 	if setting.Conversion.Enabled {
 		// Pass worker to handler for event-driven conversion on upload
@@ -219,6 +237,7 @@ func runApp(d appDeps) error {
 
 	// Auto-detect maptool: enable if all required tools are available.
 	tools := d.detectTools()
+	var stopMaptool = func() {}
 	if missing := tools.MissingRequired(); len(missing) > 0 {
 		names := make([]string, len(missing))
 		for i, t := range missing {
@@ -235,6 +254,7 @@ func runApp(d appDeps) error {
 		}
 		newPipeline := d.buildPipeline(tools)
 		jm := maptool.NewJobManager(setting.Maps, newPipeline)
+		stopMaptool = jm.Stop
 		go jm.Start(ctx)
 		handlerOpts = append(handlerOpts, server.WithMapTool(jm, tools, setting.Maps))
 	}
@@ -245,15 +265,31 @@ func runApp(d appDeps) error {
 	handlerOpts = append(handlerOpts, server.WithChatRedactor(chatRedactor))
 	go chatRedactor.Backfill(ctx)
 
-	server.NewHandler(s, operation, marker, ammo, setting, handlerOpts...)
+	handler := server.NewHandler(s, operation, marker, ammo, setting, handlerOpts...)
 
-	// Handle graceful shutdown
+	quit := make(chan os.Signal, 1)
+	d.notifySignal(quit, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(quit)
+	shutdown := make(chan struct{})
 	go func() {
-		quit := make(chan os.Signal, 1)
-		d.notifySignal(quit, syscall.SIGINT, syscall.SIGTERM)
-		<-quit
+		defer close(shutdown)
+		select {
+		case <-quit:
+			handler.StopAgentJobs()
+			stopMaptool()
+			cancel()
+			s.Shutdown(context.Background())
+		case <-ctx.Done():
+		}
+	}()
+	defer func() {
+		// Run may return while Shutdown is still draining HTTP handlers. Both
+		// the handlers and admitted jobs must finish before SQLite closes.
+		handler.StopAgentJobs()
+		stopMaptool()
 		cancel()
-		s.Shutdown(context.Background())
+		<-shutdown
+		handler.WaitForAgentJobs()
 	}()
 
 	return d.runServer(s)

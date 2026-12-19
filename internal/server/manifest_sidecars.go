@@ -28,7 +28,7 @@ func (h *Handler) serveManifest(w http.ResponseWriter, r *http.Request, absolute
 	}
 	defer manifest.Close()
 	info, err := manifest.Stat()
-	if err != nil || info.IsDir() {
+	if err != nil || info.IsDir() || h.databaseFiles.sameFile(info) {
 		http.NotFound(w, r)
 		return
 	}
@@ -37,7 +37,7 @@ func (h *Handler) serveManifest(w http.ResponseWriter, r *http.Request, absolute
 	// whichever one answers.
 	w.Header().Add("Vary", "Accept-Encoding")
 	if coding != "" {
-		sidecar, sidecarInfo := h.manifestSidecars.open(absolutePath, coding, manifest, info)
+		sidecar, sidecarInfo := h.manifestSidecars.open(absolutePath, coding, manifest, info, h.databaseFiles)
 		if sidecar == nil {
 			http.NotFound(w, r)
 			return
@@ -53,7 +53,7 @@ func (h *Handler) serveManifest(w http.ResponseWriter, r *http.Request, absolute
 		if !acceptsEncoding(accepted, coding) {
 			continue
 		}
-		sidecar, sidecarInfo := h.manifestSidecars.open(absolutePath+storage.PrecompressSuffix[coding], coding, manifest, info)
+		sidecar, sidecarInfo := h.manifestSidecars.open(absolutePath+storage.PrecompressSuffix[coding], coding, manifest, info, h.databaseFiles)
 		if sidecar == nil {
 			continue
 		}
@@ -83,13 +83,13 @@ type comparedSidecar struct {
 // open opens the sidecar at path, in the given coding, of an open manifest.
 // It returns the sidecar and its stat if it decodes to the manifest, and nil
 // otherwise.
-func (s *manifestSidecars) open(path, coding string, manifest *os.File, manifestInfo os.FileInfo) (*os.File, os.FileInfo) {
+func (s *manifestSidecars) open(path, coding string, manifest *os.File, manifestInfo os.FileInfo, protected databaseFiles) (*os.File, os.FileInfo) {
 	sidecar, err := os.Open(path)
 	if err != nil {
 		return nil, nil
 	}
 	info, err := sidecar.Stat()
-	if err == nil && !info.IsDir() && s.decodesTo(path, coding, sidecar, info, manifest, manifestInfo) {
+	if err == nil && !info.IsDir() && !protected.sameFile(info) && s.decodesTo(path, coding, sidecar, info, manifest, manifestInfo) {
 		return sidecar, info
 	}
 	sidecar.Close()

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -123,15 +124,57 @@ func (*mockRepo) SelectReadyPlayerIndexesForRepair(context.Context) ([]server.Op
 	return nil, nil
 }
 
-func (m *mockRepo) ResetConversionStatus(ctx context.Context, fromStatus, toStatus string) (int64, error) {
-	ops := m.byStatus[fromStatus]
-	delete(m.byStatus, fromStatus)
-	m.byStatus[toStatus] = append(m.byStatus[toStatus], ops...)
-	// Also update individual status tracking
-	for _, op := range ops {
-		m.status[op.ID] = toStatus
+func (m *mockRepo) GetByID(ctx context.Context, id string) (*server.Operation, error) {
+	for status, ops := range m.byStatus {
+		for _, op := range ops {
+			if fmt.Sprint(op.ID) == id {
+				op.ConversionStatus = status
+				return &op, nil
+			}
+		}
 	}
-	return int64(len(ops)), nil
+	return nil, sql.ErrNoRows
+}
+
+func (m *mockRepo) TransitionConversionStatus(ctx context.Context, id int64, fromStatus, toStatus string) error {
+	for index, op := range m.byStatus[fromStatus] {
+		if op.ID == id {
+			m.byStatus[fromStatus] = append(m.byStatus[fromStatus][:index], m.byStatus[fromStatus][index+1:]...)
+			m.byStatus[toStatus] = append(m.byStatus[toStatus], op)
+			return m.UpdateConversionStatus(ctx, id, toStatus)
+		}
+	}
+	if m.status[id] == fromStatus {
+		return m.UpdateConversionStatus(ctx, id, toStatus)
+	}
+	return nil
+}
+
+func (m *mockRepo) PublishConversion(ctx context.Context, dataDir string, id int64, filename string, write func(string) error) error {
+	return publishMockConversion(ctx, m, dataDir, id, filename, write)
+}
+
+func publishMockConversion(ctx context.Context, repo OperationRepo, dataDir string, id int64, filename string, write func(string) error) error {
+	if err := write(filepath.Join(dataDir, filename)); err != nil {
+		return err
+	}
+	manifest, err := storage.NewProtobufEngine(dataDir).GetManifest(ctx, filename)
+	if err != nil {
+		return err
+	}
+	if err := repo.UpdateMissionDuration(ctx, id, recordingDuration(manifest)); err != nil {
+		return err
+	}
+	if err := repo.UpdateChunkCount(ctx, id, int(manifest.ChunkCount)); err != nil {
+		return err
+	}
+	if err := repo.UpdateSchemaVersion(ctx, id, manifest.Version); err != nil {
+		return err
+	}
+	if err := repo.UpdateStorageFormat(ctx, id, "protobuf"); err != nil {
+		return err
+	}
+	return repo.UpdateConversionStatus(ctx, id, server.ConversionStatusCompleted)
 }
 
 func TestWorker_ConvertOne(t *testing.T) {
@@ -287,8 +330,7 @@ func TestWorker_MissingFile(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "not found")
 
-	// Status should be set to converting before failure
-	assert.Equal(t, "converting", repo.status[1])
+	assert.Equal(t, server.ConversionStatusFailed, repo.status[1])
 }
 
 func TestDefaultConfig(t *testing.T) {
@@ -562,14 +604,19 @@ func (*errorMockRepo) SelectReadyPlayerIndexesForRepair(context.Context) ([]serv
 	return nil, nil
 }
 
-func (m *errorMockRepo) ResetConversionStatus(ctx context.Context, fromStatus, toStatus string) (int64, error) {
+func (m *errorMockRepo) GetByID(ctx context.Context, id string) (*server.Operation, error) {
+	return (&mockRepo{byStatus: m.byStatus}).GetByID(ctx, id)
+}
+
+func (m *errorMockRepo) TransitionConversionStatus(ctx context.Context, id int64, fromStatus, toStatus string) error {
 	if m.resetConversionStatusErr != nil {
-		return 0, m.resetConversionStatusErr
+		return m.resetConversionStatusErr
 	}
-	ops := m.byStatus[fromStatus]
-	delete(m.byStatus, fromStatus)
-	m.byStatus[toStatus] = append(m.byStatus[toStatus], ops...)
-	return int64(len(ops)), nil
+	return m.UpdateConversionStatus(ctx, id, toStatus)
+}
+
+func (m *errorMockRepo) PublishConversion(ctx context.Context, dataDir string, id int64, filename string, write func(string) error) error {
+	return publishMockConversion(ctx, m, dataDir, id, filename, write)
 }
 
 func TestProcessOnce_SelectPendingError(t *testing.T) {
@@ -665,7 +712,7 @@ func TestConvertOperation_UpdateStorageFormatError(t *testing.T) {
 	err = worker.ConvertOne(ctx, 1, "test")
 
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "update storage format")
+	assert.Contains(t, err.Error(), "cannot update format")
 }
 
 func TestConvertOperation_UpdateCompletedStatusError(t *testing.T) {
@@ -694,7 +741,7 @@ func TestConvertOperation_UpdateCompletedStatusError(t *testing.T) {
 	err = worker.ConvertOne(ctx, 1, "test")
 
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "update status to completed")
+	assert.Contains(t, err.Error(), "cannot update to completed")
 }
 
 func TestConvertOperation_UpdateDurationError(t *testing.T) {
@@ -719,11 +766,11 @@ func TestConvertOperation_UpdateDurationError(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	// Should complete successfully despite duration update failure (it's just a warning)
+	// Duration is part of the playback metadata committed during publication.
 	err = worker.ConvertOne(ctx, 1, "test")
 
-	assert.NoError(t, err)
-	assert.Equal(t, "completed", repo.status[1])
+	assert.ErrorContains(t, err, "cannot update duration")
+	assert.Equal(t, "failed", repo.status[1])
 }
 
 func TestConvertOperation_JSONFileNotFound(t *testing.T) {
@@ -914,13 +961,10 @@ func TestWorker_CleanupInterrupted(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	worker.cleanupInterrupted(ctx)
+	worker.RecoverInterrupted(ctx)
 
-	// Verify partial directories removed
-	_, err := os.Stat(partial1)
-	assert.True(t, os.IsNotExist(err), "partial1 should be removed")
-	_, err = os.Stat(partial2)
-	assert.True(t, os.IsNotExist(err), "partial2 should be removed")
+	assert.DirExists(t, partial1)
+	assert.DirExists(t, partial2)
 
 	// Verify converting reset to pending
 	assert.Len(t, repo.byStatus["pending"], 2)
@@ -948,7 +992,7 @@ func TestWorker_CleanupInterrupted_RetryFailed(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	worker.cleanupInterrupted(ctx)
+	worker.RecoverInterrupted(ctx)
 
 	// Verify both converting and failed reset to pending
 	assert.Len(t, repo.byStatus["pending"], 3)
@@ -968,7 +1012,7 @@ func TestWorker_CleanupInterrupted_SelectByStatusError(t *testing.T) {
 
 	ctx := context.Background()
 	// Should not panic, just log the error
-	worker.cleanupInterrupted(ctx)
+	worker.RecoverInterrupted(ctx)
 }
 
 func TestWorker_CleanupInterrupted_ResetStatusError(t *testing.T) {
@@ -986,7 +1030,7 @@ func TestWorker_CleanupInterrupted_ResetStatusError(t *testing.T) {
 
 	ctx := context.Background()
 	// Should not panic, just log the error
-	worker.cleanupInterrupted(ctx)
+	worker.RecoverInterrupted(ctx)
 }
 
 func TestWorker_CleanupInterrupted_LeavesStreaming(t *testing.T) {
@@ -1006,7 +1050,7 @@ func TestWorker_CleanupInterrupted_LeavesStreaming(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	worker.cleanupInterrupted(ctx)
+	worker.RecoverInterrupted(ctx)
 
 	// Converting resets to pending. Interrupted streaming sessions have no
 	// JSON to convert; server.FailInterruptedStreams handles them.
@@ -1186,7 +1230,7 @@ func TestWorker_CleanupInterrupted_ResetFailedError(t *testing.T) {
 
 	ctx := context.Background()
 	// Should not panic, just log the error
-	worker.cleanupInterrupted(ctx)
+	worker.RecoverInterrupted(ctx)
 }
 
 // ComputeStatsFor is the path an upload takes when conversion is switched off.
@@ -1376,7 +1420,7 @@ func TestWorker_CleanupInterrupted_SkipsV2AndHandlesRemoveError(t *testing.T) {
 		},
 	}
 
-	worker.cleanupInterrupted(context.Background())
+	worker.RecoverInterrupted(context.Background())
 	assert.DirExists(t, v2Dir)
 	assert.Equal(t, server.ConversionStatusPending, repo.status[1])
 	assert.Equal(t, server.ConversionStatusPending, repo.status[2])
@@ -1427,14 +1471,21 @@ func TestWorker_ConvertOperation_ErrorsAndWarnings(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, server.ConversionStatusCompleted, repo2.status[2])
 
-	// 3. UpdateChunkCount and UpdateOperationStats warnings
+	// 3. Chunk count is required publication metadata.
 	repo3 := newErrorMockRepo()
 	repo3.updateChunkCountErr = fmt.Errorf("chunk count boom")
-	repo3.updateOperationStatsErr = fmt.Errorf("stats boom")
 	w3 := NewWorker(repo3, Config{DataDir: dir})
 	err = w3.convertOperation(context.Background(), server.Operation{ID: 3, Filename: "m1"})
+	assert.ErrorContains(t, err, "chunk count boom")
+	assert.Equal(t, server.ConversionStatusFailed, repo3.status[3])
+
+	// 4. Stats are rebuilt separately from publication.
+	repo4 := newErrorMockRepo()
+	repo4.updateOperationStatsErr = fmt.Errorf("stats boom")
+	w4 := NewWorker(repo4, Config{DataDir: dir})
+	err = w4.convertOperation(context.Background(), server.Operation{ID: 4, Filename: "m1"})
 	assert.NoError(t, err)
-	assert.Equal(t, server.ConversionStatusCompleted, repo3.status[3])
+	assert.Equal(t, server.ConversionStatusCompleted, repo4.status[4])
 }
 
 func TestWorker_BackfillStats_CancelledContext(t *testing.T) {
@@ -1474,12 +1525,12 @@ func TestUploadWithConverterPreservesNeighboringPlainJSON(t *testing.T) {
 		PrefixURL: "/ocap",
 		Secret:    secret,
 		Data:      dataDir,
-		Auth:      server.Auth{Mode: "password", SessionTTL: time.Hour},
+		Auth:      server.Auth{Mode: "password", SessionTTL: time.Hour, SessionSecret: "synthetic-session-secret"},
 	}
 	srv := fuego.NewServer(fuego.WithoutStartupMessages(), fuego.WithoutAutoGroupTags(), fuego.WithSecurity(server.OpenAPISecuritySchemes))
 	server.NewHandler(srv, repo, repoMarker, repoAmmo, setting, server.WithConversionTrigger(worker))
 
-	viewer, err := server.NewJWTManager(secret, time.Hour).Create("synthetic-viewer", server.WithRole("viewer"))
+	viewer, err := server.NewJWTManager(setting.Auth.SessionSecret, time.Hour).Create("synthetic-viewer", server.WithRole("viewer"))
 	require.NoError(t, err)
 	getData := func(p string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, p, nil)
@@ -1579,7 +1630,7 @@ func TestUploadWithConverterPreservesNeighboringPlainJSON(t *testing.T) {
 	// Interrupted-conversion cleanup must also leave the regular file untouched,
 	// and the conversion it requeues must end with the upload listed as ready.
 	require.NoError(t, repo.UpdateConversionStatus(t.Context(), dotJSONOp.ID, server.ConversionStatusConverting))
-	worker.cleanupInterrupted(t.Context())
+	worker.RecoverInterrupted(t.Context())
 
 	afterCleanup := getData("/ocap/data/debrief.json")
 	require.Equal(t, http.StatusOK, afterCleanup.Code, "neighboring plain .json must survive interrupted-conversion cleanup")
@@ -1661,7 +1712,7 @@ func TestConvertOperation_RefusedOutputPathKeepsReadableJSON(t *testing.T) {
 		repo.updateFormatErr = fmt.Errorf("format boom")
 		err := NewWorker(repo, Config{DataDir: setup(t, uidRecording)}).convertOperation(t.Context(), op)
 		assert.ErrorContains(t, err, "update storage format: format boom")
-		assert.Equal(t, server.ConversionStatusConverting, repo.status[1])
+		assert.Equal(t, server.ConversionStatusFailed, repo.status[1])
 	})
 
 	t.Run("stats error only warns", func(t *testing.T) {

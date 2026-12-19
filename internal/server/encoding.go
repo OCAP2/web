@@ -1,9 +1,11 @@
 package server
 
 import (
+	"io"
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -65,17 +67,23 @@ func acceptsEncoding(accepted map[string]float64, coding string) bool {
 // response; a false return leaves the response untouched for the caller to
 // serve the raw file.
 //
-// A sidecar older than the artifact it belongs to is ignored. That makes a
-// stale compressed copy harmless rather than a source of served-wrong-bytes:
-// the request simply falls through to the file that is definitely current.
-func servePrecompressed(w http.ResponseWriter, r *http.Request, absolutePath, contentType string) bool {
+// A sidecar older than its artifact is ignored. Every candidate must decode
+// to the current raw bytes, since a repair can restore the artifact's original
+// mtime and leave stale sidecars newer than it. A protected source file is
+// never served through a generated sidecar either.
+func (files databaseFiles) servePrecompressed(w http.ResponseWriter, r *http.Request, absolutePath, contentType string) bool {
 	accepted := acceptedEncodings(r.Header.Get("Accept-Encoding"))
 	if len(accepted) == 0 {
 		return false
 	}
 
-	info, err := os.Stat(absolutePath)
+	raw, err := os.Open(absolutePath)
 	if err != nil {
+		return false
+	}
+	defer raw.Close()
+	info, err := raw.Stat()
+	if err != nil || info.IsDir() || files.sameFile(info) {
 		return false
 	}
 
@@ -85,10 +93,23 @@ func servePrecompressed(w http.ResponseWriter, r *http.Request, absolutePath, co
 		}
 
 		sidecar := absolutePath + storage.PrecompressSuffix[coding]
-		sidecarInfo, err := os.Stat(sidecar)
-		if err != nil || sidecarInfo.IsDir() || sidecarInfo.ModTime().Before(info.ModTime()) {
+		f, err := os.Open(sidecar)
+		if err != nil {
 			continue
 		}
+		sidecarInfo, err := f.Stat()
+		if err != nil || sidecarInfo.IsDir() || sidecarInfo.ModTime().Before(info.ModTime()) || files.sameFile(sidecarInfo) {
+			f.Close()
+			continue
+		}
+		match, decErr := storage.DecodesTo(coding,
+			io.NewSectionReader(f, 0, sidecarInfo.Size()),
+			io.NewSectionReader(raw, 0, info.Size()))
+		if decErr != nil || !match {
+			f.Close()
+			continue
+		}
+		defer f.Close()
 
 		// ServeFile would sniff the sidecar's own bytes, so the type of the
 		// payload it decodes to has to be set here.
@@ -96,7 +117,7 @@ func servePrecompressed(w http.ResponseWriter, r *http.Request, absolutePath, co
 			w.Header().Set("Content-Type", contentType)
 		}
 		w.Header().Set("Content-Encoding", coding)
-		http.ServeFile(w, r, sidecar)
+		http.ServeContent(w, r, filepath.Base(sidecar), sidecarInfo.ModTime(), f)
 		return true
 	}
 

@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/spf13/viper"
 )
@@ -33,6 +35,7 @@ type Setting struct {
 	Auth       Auth       `json:"auth" yaml:"auth"`
 	HttpServer HttpServer `json:"httpServer" yaml:"httpServer"`
 	CORS       CORSConfig `json:"cors" yaml:"cors"`
+	API        APIConfig  `json:"api" yaml:"api"`
 
 	// TrustedProxies lists the reverse proxies (IPs or CIDR ranges) whose
 	// RemoteIPHeaders are believed. Empty: headers are ignored.
@@ -67,6 +70,10 @@ type Auth struct {
 	AdminSteamIDs []string      `json:"adminSteamIds" yaml:"adminSteamIds"`
 	SteamAPIKey   string        `json:"steamApiKey" yaml:"steamApiKey"`
 	Password      string        `json:"password" yaml:"password"`
+	// SessionSecret signs login tokens. Empty: the server generates a key
+	// and keeps it in its database. It must differ from the producer
+	// secret, the viewer password, and configured viewer API keys.
+	SessionSecret string `json:"sessionSecret" yaml:"sessionSecret"`
 }
 
 type Streaming struct {
@@ -91,6 +98,52 @@ type Streaming struct {
 	// producer sends the mission again.
 	DisableV1Fallback bool `json:"disableV1Fallback" yaml:"disableV1Fallback"`
 }
+
+// APIConfig configures the agent API and the keys that scripts and
+// assistants authenticate with instead of a browser login.
+type APIConfig struct {
+	// Enabled serves the agent API under /api/v1/agent and its /llms.txt guide.
+	Enabled bool `json:"enabled" yaml:"enabled"`
+	// AdminKeys grant the admin role on every admin route. They are a separate
+	// credential from secret, which only recording producers send.
+	AdminKeys []string `json:"adminKeys" yaml:"adminKeys"`
+	// ViewerKeys grant the viewer role, which matters in a non-public auth mode.
+	ViewerKeys []string `json:"viewerKeys" yaml:"viewerKeys"`
+	// PublicURL is the server's address as clients reach it, prefix
+	// included, for absolute links in webhook payloads. Empty leaves those
+	// links relative.
+	PublicURL string `json:"publicURL" yaml:"publicURL"`
+	// RateLimit bounds the agent API calls of each caller.
+	RateLimit APIRateLimit `json:"rateLimit" yaml:"rateLimit"`
+	// Webhooks receive recording events as signed JSON POSTs.
+	Webhooks []APIWebhook `json:"webhooks" yaml:"webhooks"`
+	// EventInterval is how often the recording list is checked for the
+	// changes the event stream and webhooks report.
+	EventInterval time.Duration `json:"eventInterval" yaml:"eventInterval"`
+	// AuditRetention is how long the audit log keeps an entry.
+	AuditRetention time.Duration `json:"auditRetention" yaml:"auditRetention"`
+}
+
+// APIRateLimit is a per-caller budget of agent API calls. 0 disables a limit.
+type APIRateLimit struct {
+	// PerMinute bounds all calls of one caller.
+	PerMinute int `json:"perMinute" yaml:"perMinute"`
+	// ExpensivePerMinute also bounds the calls that read a whole recording.
+	ExpensivePerMinute int `json:"expensivePerMinute" yaml:"expensivePerMinute"`
+}
+
+// APIWebhook is an endpoint recording events are posted to.
+type APIWebhook struct {
+	URL string `json:"url" yaml:"url"`
+	// Secret signs each delivery: X-OCAP-Signature is sha256= and the
+	// hex HMAC-SHA256 of the body with it.
+	Secret string `json:"secret" yaml:"secret"`
+	// Events limits the deliveries to these event types; empty sends all.
+	Events []string `json:"events" yaml:"events"`
+}
+
+// minAPIKeyLength keeps API keys out of reach of guessing.
+const minAPIKeyLength = 16
 
 type CORSConfig struct {
 	AllowedOrigins []string `json:"allowedOrigins" yaml:"allowedOrigins"`
@@ -162,6 +215,17 @@ func NewSetting() (setting Setting, err error) {
 	viper.SetDefault("auth.steamApiKey", "")
 	viper.SetDefault("auth.mode", "public")
 	viper.SetDefault("auth.password", "")
+	viper.SetDefault("auth.sessionSecret", "")
+
+	viper.SetDefault("api.enabled", true)
+	viper.SetDefault("api.adminKeys", []string{})
+	viper.SetDefault("api.viewerKeys", []string{})
+	viper.SetDefault("api.publicURL", "")
+	viper.SetDefault("api.rateLimit.perMinute", 120)
+	viper.SetDefault("api.rateLimit.expensivePerMinute", 20)
+	viper.SetDefault("api.webhooks", []APIWebhook{})
+	viper.SetDefault("api.eventInterval", "10s")
+	viper.SetDefault("api.auditRetention", "2160h")
 
 	viper.SetDefault("cors.allowedOrigins", []string{})
 	viper.SetDefault("httpServer.readTimeout", "120s")
@@ -174,6 +238,16 @@ func NewSetting() (setting Setting, err error) {
 			return
 		}
 		err = nil
+	}
+
+	// Viper can't decode a JSON string env var into a list of structs
+	// either, so OCAP_API_WEBHOOKS is parsed here and set as the value.
+	if raw := os.Getenv("OCAP_API_WEBHOOKS"); raw != "" {
+		var hooks []map[string]any
+		if err = json.Unmarshal([]byte(raw), &hooks); err != nil {
+			return setting, fmt.Errorf("parse OCAP_API_WEBHOOKS: %w", err)
+		}
+		viper.Set("api.webhooks", hooks)
 	}
 
 	if err = viper.Unmarshal(&setting); err != nil {
@@ -202,15 +276,23 @@ func NewSetting() (setting Setting, err error) {
 		}
 		setting.Customize.CSSOverrides = m
 	}
-
 	if err = os.MkdirAll(setting.Data, 0755); err != nil {
 		return setting, fmt.Errorf("create data directory: %w", err)
 	}
-	if err = os.MkdirAll(filepath.Dir(setting.DB), 0755); err != nil {
-		return setting, fmt.Errorf("create database directory: %w", err)
+	db, err := sqliteFilePath(setting.DB)
+	if err != nil {
+		return setting, fmt.Errorf("db: %w", err)
+	}
+	if db != "" {
+		if err = os.MkdirAll(filepath.Dir(db), 0755); err != nil {
+			return setting, fmt.Errorf("create database directory: %w", err)
+		}
 	}
 	if err = os.MkdirAll(setting.Maps, 0755); err != nil {
 		return setting, fmt.Errorf("create maps directory: %w", err)
+	}
+	if err = setting.validateDatabaseLocation(db); err != nil {
+		return setting, err
 	}
 
 	// One redirect covers every maptool scratch site: Go temp (os.TempDir()
@@ -233,7 +315,72 @@ func NewSetting() (setting Setting, err error) {
 		return setting, fmt.Errorf("change the `secret` value to your own")
 	}
 
+	if key := setting.Auth.SessionSecret; key != "" {
+		switch {
+		case key == setting.Secret:
+			return setting, fmt.Errorf("auth.sessionSecret must differ from secret, which recording producers hold")
+		case key == setting.Auth.Password:
+			return setting, fmt.Errorf("auth.sessionSecret must differ from auth.password")
+		case slices.Contains(setting.API.ViewerKeys, key):
+			return setting, fmt.Errorf("auth.sessionSecret must differ from api.viewerKeys")
+		}
+	}
+
+	err = validateAPIConfig(setting.API, setting.Secret, setting.Auth.Password)
 	return
+}
+
+// validateAPIConfig rejects API keys that are short, padded, reused across
+// roles or equal to the producer secret or viewer password, so one leaked
+// credential never carries another's role.
+func validateAPIConfig(api APIConfig, secret, viewerPassword string) error {
+	seen := map[string]string{}
+	for _, set := range []struct {
+		name string
+		keys []string
+	}{{"api.adminKeys", api.AdminKeys}, {"api.viewerKeys", api.ViewerKeys}} {
+		for i, key := range set.keys {
+			switch {
+			case len(key) < minAPIKeyLength:
+				return fmt.Errorf("%s[%d] must be at least %d characters", set.name, i, minAPIKeyLength)
+			case strings.IndexFunc(key, unicode.IsSpace) >= 0:
+				return fmt.Errorf("%s[%d] must not contain whitespace", set.name, i)
+			case key == secret:
+				return fmt.Errorf("%s[%d] must differ from secret, which only recording producers use", set.name, i)
+			case set.name == "api.adminKeys" && viewerPassword != "" && key == viewerPassword:
+				return fmt.Errorf("%s[%d] must differ from auth.password, which viewers hold", set.name, i)
+			}
+			if other, dup := seen[key]; dup {
+				return fmt.Errorf("%s[%d] repeats a key already listed in %s", set.name, i, other)
+			}
+			seen[key] = set.name
+		}
+	}
+	if api.RateLimit.PerMinute < 0 || api.RateLimit.ExpensivePerMinute < 0 {
+		return fmt.Errorf("api.rateLimit values must not be negative")
+	}
+	if api.EventInterval != 0 && api.EventInterval < time.Second {
+		return fmt.Errorf("api.eventInterval must be at least 1s, or 0 for the default")
+	}
+	if api.AuditRetention < 0 {
+		return fmt.Errorf("api.auditRetention must not be negative")
+	}
+	if api.PublicURL != "" {
+		if u, err := url.Parse(api.PublicURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("api.publicURL must be an absolute http or https URL")
+		}
+	}
+	for i, hook := range api.Webhooks {
+		if u, err := url.Parse(hook.URL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("api.webhooks[%d].url must be an absolute http or https URL", i)
+		}
+		for _, event := range hook.Events {
+			if !slices.Contains(recordingEventTypes, event) {
+				return fmt.Errorf("api.webhooks[%d].events: unknown event %q; known events: %s", i, event, strings.Join(recordingEventTypes, ", "))
+			}
+		}
+	}
+	return nil
 }
 
 // SlogLevel parses LogLevel: debug, info, warn or error.

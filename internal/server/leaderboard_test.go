@@ -338,11 +338,11 @@ func TestPlayerLeaderboardRouteAccessAndPrefix(t *testing.T) {
 	require.NoError(t, err)
 	setting := Setting{
 		PrefixURL: "/ocap", Secret: "synthetic-leaderboard-secret", Data: dir,
-		Auth: Auth{Mode: "password", SessionTTL: time.Hour},
+		Auth: Auth{Mode: "password", SessionTTL: time.Hour, SessionSecret: testSessionSecret},
 	}
 	server := fuego.NewServer(fuego.WithoutStartupMessages(), fuego.WithoutAutoGroupTags(), fuego.WithSecurity(OpenAPISecuritySchemes))
 	NewHandler(server, repo, markers, ammo, setting)
-	viewer, err := NewJWTManager(setting.Secret, setting.Auth.SessionTTL).Create("synthetic-viewer", WithRole("viewer"))
+	viewer, err := NewJWTManager(setting.Auth.SessionSecret, setting.Auth.SessionTTL).Create("synthetic-viewer", WithRole("viewer"))
 	require.NoError(t, err)
 
 	get := func(token string) *httptest.ResponseRecorder {

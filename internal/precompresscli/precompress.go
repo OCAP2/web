@@ -8,6 +8,8 @@
 package precompresscli
 
 import (
+	"bytes"
+	"context"
 	"flag"
 	"fmt"
 	"io"
@@ -16,6 +18,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/OCAP2/web/internal/server"
 	"github.com/OCAP2/web/internal/storage"
@@ -32,7 +35,9 @@ type deps struct {
 	loadSettings  func() (server.Setting, error)
 	statFile      func(string) (os.FileInfo, error)
 	readFile      func(string) ([]byte, error)
-	writeSidecars func(string, []byte) error
+	writeSidecars func(string, []byte, time.Time) error
+	protectedFile func(string) bool
+	artifactsOnly bool
 	stdout        io.Writer
 	stderr        io.Writer
 }
@@ -42,21 +47,51 @@ func defaultDeps() deps {
 		loadSettings:  server.NewSetting,
 		statFile:      os.Stat,
 		readFile:      os.ReadFile,
-		writeSidecars: storage.WriteSidecars,
+		writeSidecars: storage.WriteSidecarsAsOf,
 		stdout:        os.Stdout,
 		stderr:        os.Stderr,
 	}
 }
 
 // Stats is the tally reported at the end of a run.
-type Stats struct {
-	Scanned     int
-	Written     int
-	Skipped     int
-	Failed      int
-	RawBytes    int64
-	BestBytes   int64
-	SidecarSeen int64
+type Stats = server.PrecompressStats
+
+// BackfillResult is the outcome of Backfill.
+type BackfillResult = server.PrecompressResult
+
+// maxBackfillErrors bounds the error lines Backfill returns.
+const maxBackfillErrors = 20
+
+// Backfill runs the precompress command's backfill under root for the
+// admin API, quietly, returning its tally and first errors instead of
+// printing them. It fails when any artifact failed. The caller keeps
+// writers away from root.
+func Backfill(ctx context.Context, root string, dryRun, force bool) (server.PrecompressResult, error) {
+	return backfill(ctx, root, dryRun, force, defaultDeps())
+}
+
+func backfill(ctx context.Context, root string, dryRun, force bool, d deps) (BackfillResult, error) {
+	if err := ctx.Err(); err != nil {
+		return BackfillResult{}, err
+	}
+	d.artifactsOnly = true
+	if d.protectedFile == nil {
+		if setting, err := d.loadSettings(); err == nil {
+			d.protectedFile = server.ProtectedDatabaseFile(setting.DB)
+		}
+	}
+	var problems bytes.Buffer
+	d.stdout, d.stderr = io.Discard, &problems
+	result := BackfillResult{Root: root, DryRun: dryRun, Stats: walk(root, dryRun, force, true, d)}
+	for _, line := range strings.Split(strings.TrimSpace(problems.String()), "\n") {
+		if line = strings.TrimSpace(line); line != "" && len(result.Errors) < maxBackfillErrors {
+			result.Errors = append(result.Errors, line)
+		}
+	}
+	if result.Stats.Failed > 0 {
+		return result, fmt.Errorf("%d artifacts failed", result.Stats.Failed)
+	}
+	return result, nil
 }
 
 func run(args []string, d deps) int {
@@ -118,17 +153,60 @@ func isArtifact(path string) bool {
 	return strings.EqualFold(filepath.Ext(path), ".pb")
 }
 
+// isRecordingArtifact reports whether rel (slash-separated, relative to a
+// recording directory or data root) is a protobuf artifact a recording stores:
+// manifest.pb, chunks/*.pb, or snapshots/*.pb (optionally under one recording
+// directory segment).
+func isRecordingArtifact(rel string) bool {
+	if isDirectRecordingArtifact(rel) {
+		return true
+	}
+	_, rest, ok := strings.Cut(rel, "/")
+	return ok && isDirectRecordingArtifact(rest)
+}
+
+func isDirectRecordingArtifact(rel string) bool {
+	if rel == "manifest.pb" {
+		return true
+	}
+	dir, name, ok := strings.Cut(rel, "/")
+	if !ok || strings.Contains(name, "/") || !isArtifact(name) {
+		return false
+	}
+	return dir == "chunks" || dir == storage.SnapshotsDirName
+}
+
 // needsSidecars reports whether path is missing an up-to-date sidecar for any
-// coding. A sidecar older than the artifact is treated as missing, matching the
-// staleness rule the server applies when it decides whether to serve one.
+// coding. A sidecar older than the artifact is treated as missing; every
+// candidate is verified against the artifact's bytes, since a repair can
+// restore the original mtime and leave stale sidecars newer than it.
 func needsSidecars(path string, info os.FileInfo) bool {
 	for _, coding := range storage.PrecompressEncodings {
-		sidecar, err := os.Stat(path + storage.PrecompressSuffix[coding])
+		sidecarPath := path + storage.PrecompressSuffix[coding]
+		sidecar, err := os.Stat(sidecarPath)
 		if err != nil || sidecar.ModTime().Before(info.ModTime()) {
+			return true
+		}
+		if !sidecarMatchesArtifact(coding, sidecarPath, path) {
 			return true
 		}
 	}
 	return false
+}
+
+func sidecarMatchesArtifact(coding, sidecarPath, artifactPath string) bool {
+	sf, err := os.Open(sidecarPath)
+	if err != nil {
+		return false
+	}
+	defer sf.Close()
+	af, err := os.Open(artifactPath)
+	if err != nil {
+		return false
+	}
+	defer af.Close()
+	match, err := storage.DecodesTo(coding, sf, af)
+	return err == nil && match
 }
 
 // sidecarBytes returns the size of the smallest existing sidecar, which is what
@@ -154,8 +232,15 @@ func walk(root string, dryRun, force, quiet bool, d deps) Stats {
 			fmt.Fprintf(d.stderr, "  skip %s: %v\n", path, err)
 			return nil
 		}
-		if entry.IsDir() || !isArtifact(path) {
+		// Never follow symlinks or encode non-regular files.
+		if entry.IsDir() || !entry.Type().IsRegular() || !isArtifact(path) {
 			return nil
+		}
+		if d.artifactsOnly {
+			rel, relErr := filepath.Rel(root, path)
+			if relErr != nil || !isRecordingArtifact(filepath.ToSlash(rel)) {
+				return nil
+			}
 		}
 		artifacts = append(artifacts, path)
 		return nil
@@ -168,6 +253,11 @@ func walk(root string, dryRun, force, quiet bool, d deps) Stats {
 		info, err := d.statFile(path)
 		if err != nil {
 			fmt.Fprintf(d.stderr, "  skip %s: %v\n", path, err)
+			stats.Failed++
+			continue
+		}
+		if d.protectedFile != nil && d.protectedFile(path) {
+			fmt.Fprintf(d.stderr, "  skip %s: aliases a protected database file\n", path)
 			stats.Failed++
 			continue
 		}
@@ -197,7 +287,9 @@ func walk(root string, dryRun, force, quiet bool, d deps) Stats {
 			stats.Failed++
 			continue
 		}
-		if err := d.writeSidecars(path, data); err != nil {
+		// info is from before the read: an artifact replaced since is newer
+		// than the sidecars, so they are not served for it.
+		if err := d.writeSidecars(path, data, info.ModTime()); err != nil {
 			fmt.Fprintf(d.stderr, "  %s: %v\n", rel, err)
 			stats.Failed++
 			continue

@@ -1,0 +1,193 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/OCAP2/web/internal/storage"
+)
+
+const (
+	conversionStagePrefix    = "conversion-"
+	newConversionStagePrefix = conversionStagePrefix + "new-"
+	stagedConversion         = "converted-protobuf"
+	previousConversion       = "previous-protobuf"
+)
+
+// PublishConversion stages a replacement while the caller holds the recording
+// publication reservation. The existing recording is moved only after write
+// finishes. The shared path journal makes the directory swap recoverable until
+// the corresponding recording metadata commits.
+func (r *RepoOperation) PublishConversion(ctx context.Context, dataDir string, id int64, filename string, write func(string) error) (err error) {
+	if isInvalidStorageName(filename) || inUploadStaging(dataDir, filename) {
+		return fmt.Errorf("invalid conversion output for %q", filename)
+	}
+	op, err := r.GetByID(ctx, strconv.FormatInt(id, 10))
+	if err != nil {
+		return err
+	}
+	if nativeConversionOutput(dataDir, *op) {
+		return errors.New("native v2 recording cannot be replaced by legacy conversion; its files are kept")
+	}
+	output := filepath.Join(dataDir, filename)
+	info, err := os.Lstat(output)
+	hasOutput := err == nil
+	if hasOutput && !info.IsDir() {
+		return storage.ErrOutputNotDirectory
+	}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	prefix := conversionStagePrefix
+	if !hasOutput {
+		prefix = newConversionStagePrefix
+	}
+	stageDir, err := makeRecordingStage(dataDir, prefix)
+	if err != nil {
+		return err
+	}
+	stage := filepath.Base(stageDir)
+	journaled := false
+	defer func() {
+		if journaled {
+			if restoreErr := r.restoreConversionSwap(context.WithoutCancel(ctx), dataDir, filename, stage); restoreErr != nil {
+				err = errors.Join(err, restoreErr)
+				return
+			}
+		}
+		cleanUploadStage(stageDir)
+	}()
+	converted := filepath.Join(stageDir, stagedConversion)
+	if err := write(converted); err != nil {
+		return err
+	}
+	manifest, err := storage.NewProtobufEngine(stageDir).GetManifest(ctx, stagedConversion)
+	if err != nil {
+		return fmt.Errorf("read staged conversion: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := r.db.ExecContext(ctx, `INSERT INTO upload_swaps (filename, stage) VALUES (?, ?)`, filename, stage); err != nil {
+		return err
+	}
+	journaled = true
+	if hasOutput {
+		if err := renameUploadArtifact(output, filepath.Join(stageDir, previousConversion)); err != nil {
+			return fmt.Errorf("stage previous conversion: %w", err)
+		}
+	}
+	if err := renameUploadArtifact(converted, output); err != nil {
+		return fmt.Errorf("install converted recording: %w", err)
+	}
+	if err := r.commitConversion(ctx, id, filename, stage, manifest); err != nil {
+		return err
+	}
+	journaled = false
+	return nil
+}
+
+// commitConversion ties the new playback metadata to the removal of its
+// recovery journal. Until this transaction commits the backup stays recoverable.
+func (r *RepoOperation) commitConversion(ctx context.Context, id int64, filename, stage string, manifest *storage.Manifest) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	duration := (float64(manifest.EndFrame) + 1) * float64(manifest.CaptureDelayMs) / 1000
+	result, err := tx.ExecContext(ctx, `UPDATE operations
+		SET storage_format = 'protobuf', conversion_status = ?, schema_version = ?,
+		    mission_duration = ?, mission_duration_inferred = 0, chunk_count = ?, stats_revision = 0
+		WHERE id = ? AND filename = ?`, ConversionStatusCompleted, manifest.Version, duration, manifest.ChunkCount, id, filename)
+	if err != nil {
+		return fmt.Errorf("commit conversion metadata: %w", err)
+	}
+	if rows, _ := result.RowsAffected(); rows == 0 {
+		return ErrNotFound
+	}
+	if err := invalidateUploadSwapRedaction(ctx, tx, filename); err != nil {
+		return err
+	}
+	if err := clearUploadSwap(ctx, tx, filename, stage); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func nativeConversionOutput(dataDir string, op Operation) bool {
+	if op.StorageFormat == "protobuf" && op.SchemaVersion >= uint32(storage.SchemaVersionV2) {
+		return true
+	}
+	data, err := os.ReadFile(filepath.Join(dataDir, op.Filename, "manifest.pb"))
+	return err == nil && storage.ManifestVersion(data) >= uint64(storage.SchemaVersionV2)
+}
+
+// CheckLegacyConversionRetry verifies that a failed recording can be queued
+// for legacy conversion. Call while holding the publication reservation.
+func CheckLegacyConversionRetry(dataDir string, op Operation) error {
+	if nativeConversionOutput(dataDir, op) {
+		return errors.New("native v2 recording cannot be replaced by legacy conversion; its files are kept")
+	}
+	if !recordingDirPresent(filepath.Join(dataDir, op.Filename)) {
+		return nil
+	}
+	jsonPath := filepath.Join(dataDir, op.Filename+".json.gz")
+	if !isRegularFile(jsonPath) {
+		return errors.New("recording has no JSON copy to convert from; its files are kept")
+	}
+	reader, err := storage.OpenStreamingJSONReader(jsonPath)
+	if err == nil {
+		defer reader.Close()
+		meta, readErr := reader.Process(storage.StreamingCallbacks{})
+		if readErr == nil && meta.WorldName != "" && meta.MissionName != "" && meta.EndFrame != 0 {
+			return nil
+		}
+	}
+	return errors.New("recording has no readable JSON copy to convert from; its files are kept")
+}
+
+func (r *RepoOperation) restoreConversionSwap(ctx context.Context, dataDir, filename, stage string) error {
+	if isInvalidStorageName(filename) || inUploadStaging(dataDir, filename) || !filepath.IsLocal(stage) || isInvalidStorageName(stage) {
+		return fmt.Errorf("invalid conversion swap for %q in %q", filename, stage)
+	}
+	stageDir := filepath.Join(dataDir, uploadStagingDir, stage)
+	info, err := os.Lstat(stageDir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("conversion stage is not a directory: %s", stageDir)
+	}
+	previous := filepath.Join(stageDir, previousConversion)
+	_, err = lstatUploadArtifact(previous)
+	hasPrevious := err == nil
+	if !hasPrevious && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if !hasPrevious && !strings.HasPrefix(stage, newConversionStagePrefix) {
+		// The previous copy was never moved or has already been restored.
+		return r.finishUploadSwapRecovery(ctx, filename, stage)
+	}
+	output := filepath.Join(dataDir, filename)
+	converted := filepath.Join(stageDir, stagedConversion)
+	if _, err := lstatUploadArtifact(converted); errors.Is(err, fs.ErrNotExist) {
+		if err := renameUploadArtifact(output, converted); err != nil {
+			return fmt.Errorf("withdraw converted recording: %w", err)
+		}
+	} else if err != nil {
+		return err
+	}
+	if hasPrevious {
+		if err := renameUploadArtifact(previous, output); err != nil {
+			return fmt.Errorf("restore previous conversion: %w", err)
+		}
+	}
+	return r.finishUploadSwapRecovery(ctx, filename, stage)
+}

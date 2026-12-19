@@ -275,32 +275,34 @@ func (h *Handler) Logout(c ContextNoBody) (any, error) {
 
 // requireViewer is middleware that enforces site-wide access control.
 // In "public" mode it passes all requests through. In all other modes
-// it requires a valid JWT with any role (viewer or admin).
+// it requires a valid JWT with any role (viewer or admin) or an API key.
 func (h *Handler) requireViewer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if h.setting.Auth.Mode == "public" {
-			next.ServeHTTP(w, r)
-			return
+		if h.setting.Auth.Mode != "public" {
+			// X-API-Key does not prevent shared caches from storing responses
+			// the way Authorization does.
+			w.Header().Set("Cache-Control", "private, no-store")
 		}
-		token := bearerToken(r)
-		if token == "" || h.jwt.Validate(token) != nil {
+		p := h.restPrincipal(r)
+		if p.role == roleNone {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, withAuthorizedPrincipal(r, p))
 	})
 }
 
-// requireAdmin is middleware that checks for a valid JWT Bearer token with admin role.
+// requireAdmin is middleware that checks for a valid JWT Bearer token with
+// admin role, or an admin API key.
 func (h *Handler) requireAdmin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		token := bearerToken(r)
-		claims := h.jwt.Claims(token)
-		if claims == nil || claims.Role != "admin" {
+		w.Header().Set("Cache-Control", "private, no-store")
+		p := h.restPrincipal(r)
+		if p.role != roleAdmin {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, withAuthorizedPrincipal(r, p))
 	})
 }
 

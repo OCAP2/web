@@ -40,12 +40,19 @@ func NewRepoMarker(root string) (*RepoMarker, error) {
 }
 
 func (r *RepoMarker) Get(ctx context.Context, name, scolor string) (io.Reader, string, error) {
+	return r.get(ctx, name, scolor, nil)
+}
+
+func (r *RepoMarker) get(_ context.Context, name, scolor string, files databaseFiles) (io.Reader, string, error) {
 	name = strings.ToLower(name)
 	r.mu.RLock()
 	upath, ok := r.markers[name]
 	r.mu.RUnlock()
 	if !ok {
 		upath = r.defaultMarker
+	}
+	if files.blocks(upath) {
+		return nil, "", ErrNotFound
 	}
 
 	color, err := r.scanColor(scolor)
