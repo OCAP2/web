@@ -392,7 +392,7 @@ A manual conversion of a completed JSON recording leaves its status completed
 until the replacement commits. A failed or interrupted job leaves the original
 playable. During a pending swap, replay requests return HTTP 503 with
 `Retry-After` and `no-store`. Successful responses use the opened file for
-the entire transfer. Repairs can preserve modification times, so HTTP
+the entire transfer. On-demand v2 downloads hold the artifact lock while reading snapshots and chunks so a rollback cannot hide medical events. Public recording URLs require cache revalidation on every request. Repairs can preserve modification times, so HTTP
 revalidation uses content ETags where available and ignores date validators.
 
 ```mermaid

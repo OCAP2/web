@@ -260,6 +260,7 @@ func newHandler(
 	}
 
 	hdlr.rejectedAudits = newRejectedAuditBudget()
+	hdlr.startAuditRetention()
 	hdlr.jwt = NewJWTManagerKey(sessionSigningKey(repoOperation, setting.Auth.SessionSecret), setting.Auth.SessionTTL)
 	hdlr.openIDCache = openid.NewSimpleDiscoveryCache()
 	hdlr.openIDNonceStore = openid.NewSimpleNonceStore()
@@ -304,7 +305,7 @@ func newHandler(
 
 	// Assets (static file serving)
 	cacheMiddleware := hdlr.cacheControl(CacheDuration)
-	fuego.GetStd(viewer, "/data/{path...}", hdlr.GetData, fuego.OptionTags("Assets"), fuego.OptionMiddleware(hdlr.recordingCacheControl(CacheDuration)))
+	fuego.GetStd(viewer, "/data/{path...}", hdlr.GetData, fuego.OptionTags("Assets"), fuego.OptionMiddleware(hdlr.recordingCacheControl()))
 	fuego.GetStd(g, "/images/markers/{name}/{color}", hdlr.GetMarker, fuego.OptionTags("Assets"), fuego.OptionMiddleware(cacheMiddleware))
 	fuego.GetStd(g, "/images/markers/magicons/{name}", hdlr.GetAmmo, fuego.OptionTags("Assets"), fuego.OptionMiddleware(cacheMiddleware))
 	fuego.GetStd(g, "/images/maps/fonts/{fontstack}/{range}", hdlr.GetFont, fuego.OptionTags("Assets"), fuego.OptionMiddleware(cacheMiddleware))
@@ -427,13 +428,12 @@ func (*Handler) cacheControl(duration time.Duration) func(http.Handler) http.Han
 	}
 }
 
-// recordingCacheControl caches recording files as cacheControl does when
-// anyone may read them. When access is restricted it forbids storing them: a
-// shared cache would hand a private replay to the next caller without asking
-// the origin, and unlike Authorization the X-API-Key header does not stop it.
-func (h *Handler) recordingCacheControl(duration time.Duration) func(http.Handler) http.Handler {
+// Recording URLs survive replacements. Public caches must revalidate every
+// request, including lazy chunks and snapshots. Keep private recordings
+// out of shared caches since X-API-Key alone allows shared caching.
+func (h *Handler) recordingCacheControl() func(http.Handler) http.Handler {
 	if h.setting.Auth.Mode == "public" {
-		return h.cacheControl(duration)
+		return h.cacheControl(0)
 	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -263,7 +263,7 @@ func readV2FrameStates(ctx context.Context, read func(uint32) ([]byte, error), m
 		}
 		states = append(states, FrameState{
 			EntityID: id, Bearing: s.Bearing, Alive: s.Lifestate > 0, Unconscious: s.Lifestate == 2,
-			InVehicle: s.InVehicle, VehicleID: s.VehicleId, Name: s.Name, IsPlayer: s.IsPlayer, HasPlayerFlag: true,
+			InVehicle: s.InVehicle || s.VehicleId != 0, VehicleID: s.VehicleId, Name: s.Name, IsPlayer: s.IsPlayer, HasPlayerFlag: true,
 			Group: s.GroupName, Side: s.Side, Role: s.Role,
 			X: float64(s.Position.X), Y: float64(s.Position.Y), Z: float64(s.Position.Z),
 		})

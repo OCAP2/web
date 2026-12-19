@@ -273,18 +273,19 @@ func (h *Handler) deleteRecording(ctx context.Context, id int64, filename string
 	return nil
 }
 
-// removeRecordingArtifactsExcept removes a recording's artifacts while
-// preserving any side path that matches another stored recording's exact
-// filename (for example, deleting "debrief" while "debrief.json" exists).
+// After the row is gone, check each path for surviving owners, including
+// aliases on case-insensitive disks and legacy rows named after a JSON file.
 func removeRecordingArtifactsExcept(ctx context.Context, repo *RepoOperation, dataDir, filename string) {
 	if isInvalidStorageName(filename) || inUploadStaging(dataDir, filename) {
 		slog.Warn("refusing to remove recording artifacts for invalid filename", "filename", filename)
 		return
 	}
-	for _, name := range []string{filename + ".json.gz", filename + ".json"} {
+	for _, kind := range []string{"json.gz", "json", "protobuf"} {
+		name := filename + orphanSuffix[kind]
+		path := filepath.Join(dataDir, name)
 		if repo != nil {
-			var owned bool
-			if err := repo.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM operations WHERE filename = ?)`, name).Scan(&owned); err != nil {
+			owned, err := repo.artifactOwned(ctx, dataDir, orphanFile{Name: name, Kind: kind, key: filename, path: path})
+			if err != nil {
 				slog.Warn("failed to check recording artifact ownership", "filename", name, "error", err)
 				continue
 			}
@@ -292,14 +293,13 @@ func removeRecordingArtifactsExcept(ctx context.Context, repo *RepoOperation, da
 				continue
 			}
 		}
-		path := filepath.Join(dataDir, name)
-		if err := removeRecordingFile(path); err != nil {
-			slog.Warn("failed to remove file", "path", path, "error", err)
+		remove := removeRecordingFile
+		if kind == "protobuf" {
+			remove = removeRecordingDir
 		}
-	}
-	path := filepath.Join(dataDir, filename)
-	if err := removeRecordingDir(path); err != nil {
-		slog.Warn("failed to remove directory", "path", path, "error", err)
+		if err := remove(path); err != nil {
+			slog.Warn("failed to remove recording artifact", "path", path, "error", err)
+		}
 	}
 }
 

@@ -1,21 +1,27 @@
 package server
 
 import (
+	"compress/gzip"
 	"context"
 	"database/sql"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/OCAP2/web/internal/maptool"
+	"github.com/OCAP2/web/internal/storage"
 )
 
 // Operational tools: live streams, map imports, API keys, the audit log,
@@ -495,7 +501,7 @@ func (h *Handler) orphanFiles(listed map[string]bool) ([]orphanFile, error) {
 		path := filepath.Join(h.setting.Data, name)
 		var key, kind string
 		switch {
-		case entry.IsDir() && hasManifest(path):
+		case entry.IsDir():
 			key, kind = name, "protobuf"
 		case !entry.IsDir() && strings.HasSuffix(name, ".json.gz"):
 			key, kind = strings.TrimSuffix(name, ".json.gz"), "json.gz"
@@ -510,16 +516,80 @@ func (h *Handler) orphanFiles(listed map[string]bool) ([]orphanFile, error) {
 			continue
 		}
 		orphan := orphanFile{Name: name, Kind: kind, path: path, key: key}
-		// A file removed since the listing is reported without size or time.
-		if info, err := entry.Info(); err == nil {
-			orphan.Bytes, orphan.Modified = info.Size(), info.ModTime().UTC()
+		info, err := entry.Info()
+		if err != nil || !orphan.recording(info) {
+			continue
 		}
+		orphan.Bytes, orphan.Modified = info.Size(), info.ModTime().UTC()
 		if entry.IsDir() {
 			orphan.Bytes = dirSize(path)
 		}
 		orphans = append(orphans, orphan)
 	}
 	return orphans, nil
+}
+
+// A directory is removed as a whole. Leave mixed directories, links and
+// unfamiliar formats for an operator even when they contain a real manifest.
+var replayArtifact = regexp.MustCompile(`^(manifest|(?:chunks|snapshots)/[0-9]+)\.pb(?:\.gz|\.zst)?$`)
+
+func (o orphanFile) recording(info fs.FileInfo) bool {
+	if o.Kind == "protobuf" {
+		if !info.IsDir() {
+			return false
+		}
+		root := os.DirFS(o.path)
+		err := fs.WalkDir(root, ".", func(name string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return fs.ErrInvalid
+			}
+			validDir := d.IsDir() && (name == "." || name == "chunks" || name == "snapshots")
+			validFile := d.Type().IsRegular() && replayArtifact.MatchString(name)
+			if !validDir && !validFile {
+				return fs.ErrInvalid
+			}
+			return nil
+		})
+		if err != nil {
+			return false
+		}
+		m, err := storage.NewProtobufEngine(filepath.Dir(o.path)).GetManifest(context.Background(), o.Name)
+		return err == nil && (m.Version == 1 || m.Version == 2) && m.WorldName != "" && m.MissionName != ""
+	}
+	if !info.Mode().IsRegular() {
+		return false
+	}
+	f, err := os.Open(o.path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var reader io.Reader = f
+	if o.Kind == "json.gz" {
+		gz, err := gzip.NewReader(f)
+		if err != nil {
+			return false
+		}
+		defer gz.Close()
+		reader = gz
+	}
+	// Check the whole document, including the gzip trailer, before deletion.
+	var doc struct {
+		WorldName   string         `json:"worldName"`
+		MissionName string         `json:"missionName"`
+		EndFrame    *uint32        `json:"endFrame"`
+		Entities    recordingArray `json:"entities"`
+		Events      recordingArray `json:"events"`
+	}
+	return json.UnmarshalRead(reader, &doc) == nil && doc.WorldName != "" && doc.MissionName != "" && doc.EndFrame != nil && bool(doc.Entities) && bool(doc.Events)
+}
+
+// Check the array shape without retaining a whole mission's positions.
+type recordingArray bool
+
+func (a *recordingArray) UnmarshalJSONFrom(d *jsontext.Decoder) error {
+	*a = d.PeekKind() == '['
+	return d.SkipValue()
 }
 
 // orphanSuffix is what a kind of artifact adds to the key that stores it.
@@ -629,6 +699,9 @@ func (h *Handler) removeOrphan(ctx context.Context, orphan orphanFile, cutoff ti
 	if newestModTime(orphan.path).After(cutoff) {
 		return errors.New("changed in the last 10 minutes")
 	}
+	if !orphan.recording(info) {
+		return errors.New("unrecognized recording format")
+	}
 	if dryRun {
 		return nil
 	}
@@ -639,8 +712,12 @@ func (h *Handler) removeOrphan(ctx context.Context, orphan orphanFile, cutoff ti
 // kind of artifact, by its own name or by a spelling the disk treats as the
 // same file.
 func (h *Handler) artifactOwned(ctx context.Context, orphan orphanFile) (bool, error) {
+	return h.repoOperation.artifactOwned(ctx, h.setting.Data, orphan)
+}
+
+func (r *RepoOperation) artifactOwned(ctx context.Context, dataDir string, orphan orphanFile) (bool, error) {
 	paths := publicationPaths(orphan.key)
-	rows, err := h.repoOperation.db.QueryContext(ctx,
+	rows, err := r.db.QueryContext(ctx,
 		`SELECT filename FROM operations WHERE `+overlappingRecordingPaths, paths[0], paths[1], paths[2])
 	if err != nil {
 		return false, err
@@ -656,8 +733,10 @@ func (h *Handler) artifactOwned(ctx context.Context, orphan orphanFile) (bool, e
 			owned = true
 			continue
 		}
-		other, err := os.Stat(filepath.Join(h.setting.Data, filename+orphanSuffix[orphan.Kind]))
-		owned = owned || (err == nil && statErr == nil && os.SameFile(info, other))
+		for _, suffix := range orphanSuffix {
+			other, err := os.Stat(filepath.Join(dataDir, filename+suffix))
+			owned = owned || (err == nil && statErr == nil && os.SameFile(info, other))
+		}
 	}
 	return owned, errors.Join(scanErr, rows.Err())
 }
@@ -818,8 +897,7 @@ func (h *Handler) toolCleanupArchive(ctx context.Context, call *agentCall) (*age
 
 // launchReindexJob records a job that reindexes recordings one after
 // another, runs prepare, and starts it. The caller holds the reindex
-// admission. A recording whose control and position data cannot be read
-// whole is not rebuilt: it is listed as incomplete, not as reindexed.
+// admission. Only a complete index counts toward the reindexed total.
 func (h *Handler) launchReindexJob(items []archiveItem, startedBy string, prepare func() error) (agentJob, error) {
 	ids := make([]int64, len(items))
 	for i, it := range items {

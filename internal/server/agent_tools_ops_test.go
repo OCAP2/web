@@ -366,14 +366,16 @@ func TestAgentCancelOneOfTwoImportsOfTheSameWorld(t *testing.T) {
 	assert.Equal(t, []string{ids[1]}, ran, "only the second import ran")
 }
 
+const orphanJSON = `{"worldName":"altis","missionName":"Synthetic","endFrame":5,"entities":[],"events":[]}`
+
 // archiveHarness is the seeded archive with unlisted files around it.
 func archiveHarness(t *testing.T, opts ...HandlerOption) (*agentHarness, archiveFixture) {
 	t.Helper()
 	a := newAgentHarness(t, "public", opts...)
 	f := a.seedArchive()
-	a.write("lost/manifest.pb.zst", "synthetic")
-	a.write("lost/chunks/0000.pb", "synthetic chunk")
-	a.write("stray.json", "{}")
+	writeReplayCopy(t, filepath.Join(a.data, "lost"), "lost")
+	a.write("orphan.json.gz", string(gzipBytes(t, orphanJSON)))
+	a.write("stray.json", orphanJSON)
 	a.write("notes.txt", "not a recording")
 	a.write("empty/readme", "a directory without a manifest")
 	a.write(".upload-staging/x/recording.json.gz", "staged")
@@ -398,7 +400,7 @@ func TestAgentCheckArchive(t *testing.T) {
 		orphans = append(orphans, o.Name+":"+o.Kind)
 	}
 	assert.Equal(t, []string{"lost:protobuf", "orphan.json.gz:json.gz", "stray.json:json"}, orphans)
-	assert.Equal(t, int64(len("synthetic")+len("synthetic chunk")), report.OrphanFiles[0].Bytes)
+	assert.Equal(t, dirSize(filepath.Join(a.data, "lost")), report.OrphanFiles[0].Bytes)
 	assert.False(t, report.Truncated)
 	require.Len(t, env.Next, 1)
 	assert.Equal(t, "cleanup_archive", env.Next[0].Tool)
@@ -414,7 +416,7 @@ func TestCheckArchiveTruncatesLongLists(t *testing.T) {
 	for i := range maxArchiveItems + 1 {
 		name := "f" + string(rune('a'+i/26)) + string(rune('a'+i%26))
 		a.store(Operation{MissionName: name, Filename: name, Date: "2026-01-01", ConversionStatus: ConversionStatusFailed})
-		a.write("o-"+name+".json", "{}")
+		a.write("o-"+name+".json", orphanJSON)
 	}
 	report, err := a.h.checkArchive(t.Context())
 	require.NoError(t, err)
@@ -879,4 +881,82 @@ func TestAgentFinalizeReportsAFailedSave(t *testing.T) {
 	assert.False(t, entries[0].OK)
 	assert.Equal(t, "save_failed", entries[0].ErrorCode)
 	assert.Equal(t, "finalize_live_session", entries[0].Action)
+}
+
+func TestCleanupRequiresRecordingContent(t *testing.T) {
+	a, _ := archiveHarness(t)
+	other := map[string]string{
+		"settings.json":     `{"worldName":"altis","events":[]}`,
+		"export.json":       "{}",
+		"backup.json.gz":    string(gzipBytes(t, "{}")),
+		"broken.json.gz":    "not gzip",
+		"extra.json":        orphanJSON + "{}",
+		"docs/manifest.pb":  "not protobuf",
+		"docs/notes.txt":    "notes",
+		"mixed/private.txt": "private",
+	}
+	writeReplayCopy(t, filepath.Join(a.data, "mixed"), "real")
+	for name, body := range other {
+		a.write(name, body)
+	}
+	status, env := a.call("cleanup_archive", testAdminKey, map[string]any{"actions": []string{"removeOrphanFiles"}, "dryRun": false})
+	require.Equal(t, 200, status, env.Error)
+	for name, body := range other {
+		got, err := os.ReadFile(filepath.Join(a.data, name))
+		require.NoError(t, err, name)
+		assert.Equal(t, body, string(got))
+	}
+	assert.NoDirExists(t, filepath.Join(a.data, "lost"))
+	assert.NoFileExists(t, filepath.Join(a.data, "stray.json"))
+	assert.NoFileExists(t, filepath.Join(a.data, "orphan.json.gz"))
+	a.write("changed.json", orphanJSON)
+	list, err := a.h.orphanFiles(map[string]bool{})
+	require.NoError(t, err)
+	var candidate orphanFile
+	for _, o := range list {
+		if o.Name == "changed.json" {
+			candidate = o
+		}
+	}
+	a.write("changed.json", "{}")
+	require.ErrorContains(t, a.h.removeOrphan(t.Context(), candidate, a.h.clock(), false), "unrecognized")
+	assert.FileExists(t, candidate.path)
+	info, err := os.Stat(a.data)
+	require.NoError(t, err)
+	assert.False(t, candidate.recording(info))
+	require.NoError(t, os.Remove(candidate.path))
+	info, err = os.Stat(filepath.Join(a.data, "settings.json"))
+	require.NoError(t, err)
+	assert.False(t, candidate.recording(info))
+	candidate.Kind = "protobuf"
+	assert.False(t, candidate.recording(info))
+	dirInfo, err := os.Stat(a.data)
+	require.NoError(t, err)
+	assert.False(t, candidate.recording(dirInfo), "directory removed since discovery")
+}
+
+func TestDeleteRecordingKeepsCaseAlias(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	first := a.store(Operation{Filename: "Debrief", MissionName: "First", Date: "2026-01-01"})
+	second := a.store(Operation{Filename: "debrief", MissionName: "Second", Date: "2026-01-02"})
+	parts := map[string]string{".json": orphanJSON, ".json.gz": string(gzipBytes(t, orphanJSON)), "/manifest.pb": "original manifest", "/chunks/0000.pb": "original chunk"}
+	for part, body := range parts {
+		a.write("debrief"+part, body)
+	}
+	status, env := a.call("delete_recordings", testAdminKey, map[string]any{"ids": []string{idOf(first)}, "dryRun": false})
+	require.Equal(t, 200, status, env.Error)
+	_, err := a.repo.GetByID(t.Context(), idOf(first))
+	require.Error(t, err)
+	_, err = a.repo.GetByID(t.Context(), idOf(second))
+	require.NoError(t, err)
+	for part, body := range parts {
+		got, err := os.ReadFile(filepath.Join(a.data, "debrief"+part))
+		require.NoError(t, err)
+		assert.Equal(t, body, string(got))
+	}
+	for _, part := range []string{".json", "/chunks/0000.pb"} {
+		rec := a.serve(http.MethodGet, "/ocap/data/debrief"+part, "", "")
+		require.Equal(t, 200, rec.Code, part)
+		assert.Equal(t, parts[part], rec.Body.String())
+	}
 }

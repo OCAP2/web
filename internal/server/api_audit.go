@@ -91,9 +91,7 @@ func (h *Handler) recordAudit(r *http.Request, p principal, action string, args 
 	}
 	retention := h.setting.API.AuditRetention
 	if h.auditWrites.Add(1)%auditPruneEvery == 0 && retention > 0 {
-		if _, err := h.repoOperation.PruneAudit(ctx, now.Add(-retention)); err != nil {
-			slog.Warn("prune audit log", "error", err)
-		}
+		h.pruneAudit(ctx, now, retention)
 	}
 }
 
@@ -223,4 +221,38 @@ func (r *RepoOperation) PruneAudit(ctx context.Context, before time.Time) (int64
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+func (h *Handler) pruneAudit(ctx context.Context, now time.Time, retention time.Duration) {
+	if _, err := h.repoOperation.PruneAudit(ctx, now.Add(-retention)); err != nil {
+		slog.Warn("prune audit log", "error", err)
+	}
+}
+
+// Idle installations must enforce retention even without another request.
+// The server owns the timer, including when agent tools are disabled.
+func (h *Handler) startAuditRetention() {
+	retention := h.setting.API.AuditRetention
+	if h.repoOperation == nil || retention <= 0 {
+		return
+	}
+	h.pruneAudit(context.Background(), h.clock(), retention)
+	if ctx := h.backgroundCtx; ctx != nil {
+		go func() {
+			interval := retention
+			if interval > time.Hour {
+				interval = time.Hour
+			}
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					h.pruneAudit(ctx, h.clock(), retention)
+				}
+			}
+		}()
+	}
 }

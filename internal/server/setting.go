@@ -366,8 +366,8 @@ func validateAPIConfig(api APIConfig, secret, viewerPassword string) error {
 		return fmt.Errorf("api.auditRetention must not be negative")
 	}
 	if api.PublicURL != "" {
-		if u, err := url.Parse(api.PublicURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("api.publicURL must be an absolute http or https URL")
+		if u, err := url.Parse(api.PublicURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || strings.Contains(api.PublicURL, "#") {
+			return fmt.Errorf("api.publicURL must be an absolute http or https URL without credentials, query or fragment")
 		}
 	}
 	for i, hook := range api.Webhooks {

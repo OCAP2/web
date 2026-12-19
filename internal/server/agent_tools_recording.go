@@ -617,6 +617,7 @@ type historyRun struct {
 	Players         int            `json:"players"`
 	Kills           int            `json:"kills"`
 	PlayerKills     int            `json:"playerKills"`
+	KillsByPlayers  *int           `json:"killsByPlayers,omitempty"`
 	Outcome         string         `json:"outcome,omitempty"`
 	ServerFPS       *float64       `json:"serverFps,omitempty"`
 	SameSideKills   *int           `json:"sameSideKills,omitempty"`
@@ -664,7 +665,8 @@ func (h *Handler) addRunAnalysis(ctx context.Context, op Operation, run *history
 	}
 	run.DurationSeconds = analysis.DurationSeconds
 	run.Kills = analysis.Combat.Kills
-	run.PlayerKills = analysis.Combat.KillsByPlayers
+	// Stored playerKills includes vehicle targets and units under AI control.
+	run.KillsByPlayers = &analysis.Combat.KillsByPlayers
 	run.analyzedKills = analysis.Combat.Kills
 	run.Attribution = analysis.Combat.Attribution
 	run.Outcome = "no recorded ending"

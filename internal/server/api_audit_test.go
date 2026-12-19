@@ -1,11 +1,14 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -296,4 +299,45 @@ func TestAuditStoresValidatedArgumentsOnly(t *testing.T) {
 	status, _ = a.call("edit_recording", testAdminKey, map[string]any{"id": f.alpha.ID, "secretNested": map[string]any{"password": "hunter2"}})
 	require.Equal(t, http.StatusBadRequest, status)
 	assert.Equal(t, map[string]any{}, latest().Arguments, "a rejected body is not stored")
+}
+
+func TestAuditRetentionWithoutNewWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "operations.db")
+	repo, err := NewRepoOperation(path)
+	require.NoError(t, err)
+	now := time.Now().UTC()
+	for _, at := range []time.Time{now.Add(-24 * time.Hour), now.Add(time.Hour)} {
+		require.NoError(t, repo.InsertAudit(t.Context(), auditEntry{At: at, Action: "synthetic", Subject: "caller", Role: "admin", Status: 200}))
+	}
+	require.NoError(t, repo.Close())
+	repo, err = NewRepoOperation(path)
+	require.NoError(t, err)
+	defer repo.Close()
+	h := &Handler{repoOperation: repo, now: func() time.Time { return now }}
+	h.setting.API.AuditRetention = 2 * time.Hour
+	h.startAuditRetention()
+	count := func() int {
+		_, n, err := repo.ListAudit(t.Context(), auditFilter{Limit: 10})
+		require.NoError(t, err)
+		return n
+	}
+	assert.Equal(t, 1, count())
+	var later atomic.Bool
+	h.now = func() time.Time {
+		if later.Load() {
+			return now.Add(2 * time.Hour)
+		}
+		return now
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	h.backgroundCtx = ctx
+	h.startAuditRetention()
+	cancel()
+	h.backgroundCtx, cancel = context.WithCancel(t.Context())
+	defer cancel()
+	h.setting.API.AuditRetention = 20 * time.Millisecond
+	h.startAuditRetention()
+	later.Store(true)
+	require.Eventually(t, func() bool { return count() == 0 }, 2*time.Second, 10*time.Millisecond)
 }

@@ -236,7 +236,10 @@ func (w *Worker) ConvertPending(ctx context.Context, id int64, filename string, 
 
 // convertOperation converts a single operation from JSON to protobuf format
 func (w *Worker) convertOperation(ctx context.Context, op server.Operation) error {
-	err := w.withCurrentRecording(ctx, op, func() error { return w.convertAndRecordFailure(ctx, op) })
+	err := w.readCurrentRecording(ctx, op, func() error { return w.convertAndRecordFailure(ctx, op) })
+	if errors.Is(err, server.ErrRecordingUnavailable) {
+		return fmt.Errorf("%w: wait for publication or restart the web server to recover an interrupted swap before retrying", err)
+	}
 	if errors.Is(err, errKeptAsJSON) {
 		return nil
 	}
@@ -808,8 +811,16 @@ func (w *Worker) indexCurrentPlayers(ctx context.Context, op server.Operation) e
 	if err != nil {
 		return errors.Join(fmt.Errorf("read manifest for players: %w", err), w.repo.MarkPlayerIndexIncomplete(ctx, op.ID))
 	}
-	return w.storePlayerIndex(ctx, op, src)
+	err = w.storePlayerIndex(ctx, op, src)
+	// A background index pass may commit provisional statistics. The row
+	// stays eligible for backfill until all declared snapshots are readable.
+	if err == errProvisionalIndex {
+		return nil
+	}
+	return err
 }
+
+var errProvisionalIndex = fmt.Errorf("%w: missing or unreadable medical snapshots", server.ErrPlayerIndexIncomplete)
 
 func recordingDuration(manifest *storage.Manifest) float64 {
 	return (float64(manifest.EndFrame) + 1) * float64(manifest.CaptureDelayMs) / 1000
@@ -936,6 +947,9 @@ func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, src 
 	}
 	if err := w.repo.ReplaceOperationPlayers(ctx, op.ID, manifest.MissionAuthor, options, statistics, players); err != nil {
 		return fmt.Errorf("index players: %w", err)
+	}
+	if incomplete {
+		return errProvisionalIndex
 	}
 	return nil
 }

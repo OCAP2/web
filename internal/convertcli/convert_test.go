@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -582,4 +583,39 @@ func TestDefaultDeps_NewRepo(t *testing.T) {
 
 func TestRun_EntryPoint(t *testing.T) {
 	assert.Equal(t, 2, Run([]string{"--unknown-flag-for-test"}))
+}
+
+func TestInputAfterInterruptedSwap(t *testing.T) {
+	repo, dir := newTempRepo(t)
+	dbPath := filepath.Join(dir, "test.db")
+	op := server.Operation{Filename: "mission", MissionName: "Synthetic", StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted}
+	require.NoError(t, repo.Store(t.Context(), &op))
+	require.NoError(t, repo.Close())
+	input := filepath.Join(dir, "mission.json.gz")
+	writeGzipJSON(t, input, simpleTestJSON)
+	parked := filepath.Join(dir, ".upload-staging", "conversion-fixture", "previous-protobuf")
+	require.NoError(t, os.MkdirAll(parked, 0755))
+	previous := filepath.Join(parked, "manifest.pb")
+	require.NoError(t, os.WriteFile(previous, []byte("original"), 0600))
+	db, err := sql.Open("sqlite3", dbPath)
+	require.NoError(t, err)
+	_, err = db.Exec("INSERT INTO upload_swaps(filename,stage) VALUES ('mission','conversion-fixture')")
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	d := defaultDeps()
+	open := d.newRepo
+	d.newRepo = func(path string) (convertRepo, error) {
+		reopened, err := open(path)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, reopened.(*server.RepoOperation).Close()) })
+		return reopened, nil
+	}
+	d.loadSettings = func() (server.Setting, error) { return server.Setting{DB: dbPath, Data: dir}, nil }
+	var stderr bytes.Buffer
+	d.stderr = &stderr
+	require.Equal(t, 1, run([]string{"--input", input}, d))
+	assert.Contains(t, stderr.String(), "restart the web server")
+	got, err := os.ReadFile(previous)
+	require.NoError(t, err)
+	assert.Equal(t, "original", string(got))
 }

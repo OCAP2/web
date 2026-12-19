@@ -492,6 +492,7 @@ func TestEventLinks(t *testing.T) {
 		"api":        "/ocap" + agentBasePath + "/tools/get_recording?id=4",
 	}, h.eventLinks(4, "op"))
 	h.setting.API.PublicURL = "https://ocap.example.test/"
+	assert.Equal(t, "https://ocap.example.test/recording/4/a%3Fb%23c%25%20d%2Fe", h.eventLinks(4, "a?b#c% d/e")["playback"])
 	assert.Equal(t, "https://ocap.example.test/recording/4/op", h.eventLinks(4, "op")["playback"])
 }
 
@@ -975,4 +976,42 @@ func (f *flushOnce) FlushError() error {
 	}
 	f.flushed = true
 	return f.failingStream.FlushError()
+}
+
+type revokeOnEvent struct {
+	*httptest.ResponseRecorder
+	revoke func()
+}
+
+func (w *revokeOnEvent) Write(b []byte) (int, error) {
+	n, err := w.ResponseRecorder.Write(b)
+	if w.revoke != nil && strings.Contains(string(b), "First private") {
+		w.revoke()
+		w.revoke = nil
+	}
+	return n, err
+}
+
+func TestRecordingEventStreamRevokedDuringReplay(t *testing.T) {
+	for _, mode := range []string{"password", "public"} {
+		a := newAgentHarness(t, mode)
+		status, env := a.call("create_api_key", testAdminKey, map[string]any{"name": "watcher", "role": "viewer"})
+		require.Equal(t, 200, status)
+		key := data[createdKey](t, env)
+		for i, name := range []string{"First private", "Second private"} {
+			a.h.events.publish(eventRecordingAdded, recordingEventTarget{ID: int64(i + 1), MissionName: name})
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/ocap"+agentBasePath+"/events?since=0", nil)
+		req.Header.Set(apiKeyHeader, key.Secret)
+		rec := &revokeOnEvent{httptest.NewRecorder(), func() {
+			status, _ := a.call("revoke_api_key", testAdminKey, map[string]any{"id": key.Key.ID})
+			require.Equal(t, 200, status)
+		}}
+		a.srv.Mux.ServeHTTP(rec, req)
+		assert.NoError(t, ctx.Err())
+		cancel()
+		assert.Contains(t, rec.Body.String(), "First private")
+		assert.NotContains(t, rec.Body.String(), "Second private")
+	}
 }

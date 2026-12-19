@@ -1667,7 +1667,7 @@ func TestQueuedConversionSkipsReplacedRecording(t *testing.T) {
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
 	require.ErrorIs(t, w.convertOperation(canceled, replacement), context.Canceled)
-	require.NoError(t, w.convertOperation(t.Context(), op))
+	require.ErrorIs(t, w.convertOperation(t.Context(), op), server.ErrRecordingUnavailable)
 	assert.NoDirExists(t, filepath.Join(dir, op.Filename))
 	require.NoError(t, w.convertOperation(t.Context(), replacement))
 	assert.FileExists(t, filepath.Join(dir, op.Filename, "manifest.pb"))

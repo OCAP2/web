@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -523,8 +524,9 @@ func (h *Handler) eventLinks(id int64, filename string) map[string]string {
 		base = strings.TrimRight(h.setting.PrefixURL, "/")
 	}
 	ids := strconv.FormatInt(id, 10)
+	segment := url.PathEscape(filename)
 	return map[string]string{
-		"playback":   base + "/recording/" + ids + "/" + filename,
+		"playback":   base + "/recording/" + ids + "/" + segment,
 		"statistics": base + "/statistics?mission=" + ids,
 		"api":        base + agentBasePath + "/tools/get_recording?id=" + ids,
 	}
@@ -541,14 +543,16 @@ const eventGap = "gap"
 // stream ends once it is revoked or expires.
 func (h *Handler) serveRecordingEvents(w http.ResponseWriter, r *http.Request) {
 	tool := &agentTool{Name: "recent_events", Access: roleViewer}
-	authorized := func() (principal, bool) {
-		p := h.requestPrincipal(r)
-		return p, roleAllows(p.role, roleViewer) && p.allowsTool(tool.Name)
-	}
-	p, ok := authorized()
-	if !ok {
+	p := h.requestPrincipal(r)
+	if !roleAllows(p.role, roleViewer) || !p.allowsTool(tool.Name) {
 		writeAgentFailure(w, "", h.accessError(p, tool))
 		return
+	}
+	// A revoked key can otherwise fall back to another credential on the
+	// same request, including anonymous access on a public server.
+	authorized := func() bool {
+		current := h.requestPrincipal(r)
+		return current.subject == p.subject && current.role == p.role && current.keyID == p.keyID && current.allowsTool(tool.Name)
 	}
 	// Anonymous viewers of a public server are admitted too, so streams are
 	// bounded in all and per caller: each one holds a connection.
@@ -583,7 +587,7 @@ func (h *Handler) serveRecordingEvents(w http.ResponseWriter, r *http.Request) {
 		out.printf("id: %d\n\n", cursor)
 	}
 	send := func() bool {
-		if _, ok := authorized(); !ok {
+		if !authorized() {
 			return false
 		}
 		missed := h.events.replay(cursor)
@@ -592,6 +596,9 @@ func (h *Handler) serveRecordingEvents(w http.ResponseWriter, r *http.Request) {
 			out.printf("id: %d\nevent: %s\ndata: {}\n\n", cursor, eventGap)
 		}
 		for _, evt := range missed.Events {
+			if !authorized() {
+				return false
+			}
 			data, _ := json.Marshal(evt) // its fields always encode
 			out.printf("id: %d\nevent: %s\ndata: %s\n\n", evt.ID, evt.Type, data)
 			cursor = evt.ID
@@ -612,7 +619,7 @@ func (h *Handler) serveRecordingEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case <-keepAlive.C:
-			if _, ok := authorized(); !ok {
+			if !authorized() {
 				return
 			}
 			out.printf(": keep-alive\n\n")

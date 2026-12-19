@@ -435,7 +435,7 @@ func (h *Handler) toolReindexRecording(ctx context.Context, call *agentCall) (*a
 		progress("reading " + target.Filename)
 		if err := h.recordingWorker.ComputeStatsFor(ctx, target); err != nil {
 			if errors.Is(err, ErrPlayerIndexIncomplete) {
-				// The stored index is kept and marked to be read again.
+				// Statistics may serve preserved or provisional rows pending retry.
 				return map[string]any{"id": target.ID, "reindexed": false, "incomplete": true}, err
 			}
 			return nil, err

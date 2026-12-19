@@ -24,6 +24,7 @@ import (
 	"github.com/OCAP2/web/internal/ingestion"
 	"github.com/OCAP2/web/internal/server"
 	"github.com/OCAP2/web/internal/storage"
+	pbv1 "github.com/OCAP2/web/pkg/schemas/protobuf/v1"
 	pbv2 "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
 	"github.com/go-fuego/fuego"
 	"github.com/stretchr/testify/assert"
@@ -308,14 +309,21 @@ func TestAgentPositionsFollowPlayback(t *testing.T) {
 	// The manifest keeps the bound of the first stint.
 	write(filepath.Join(a.data, "native", "manifest.pb"), &pbv2.Manifest{Version: 2, FrameCount: 20, ChunkSize: 10, ChunkCount: 2,
 		CaptureDelayMs: 1000, World: &pbv2.WorldMeta{WorldName: "altis"}, Mission: &pbv2.MissionMeta{MissionName: "Native"},
+		Vehicles: []*pbv2.VehicleDef{{Id: 9, Name: "Truck", EndFrame: 19}},
 		Soldiers: []*pbv2.SoldierDef{{Id: 1, Name: "Back", IsPlayer: true, EndFrame: 4}}})
 	state := func(frame uint32, x float32) *pbv2.Frame {
 		return &pbv2.Frame{FrameNum: frame, Soldiers: []*pbv2.SoldierState{
-			{Id: 1, Position: &pbv2.Position3D{X: x}, Lifestate: 1, Name: "Back", IsPlayer: true}}}
+			{Id: 1, Position: &pbv2.Position3D{X: x}, Lifestate: 1, Name: "Back", VehicleId: 9, IsPlayer: true}}}
 	}
 	write(filepath.Join(dir, "0000.pb"), &pbv2.Chunk{FrameCount: 10, Frames: []*pbv2.Frame{state(0, 100), state(4, 140)}})
 	write(filepath.Join(dir, "0001.pb"), &pbv2.Chunk{Index: 1, StartFrame: 10, FrameCount: 10, Frames: []*pbv2.Frame{state(12, 300)}})
 	assert.Equal(t, map[uint32]float64{1: 140}, a.positions(native, 4))
+	status, answer := a.call("positions_at", map[string]any{"id": native.ID, "frame": 4})
+	require.Equal(t, http.StatusOK, status)
+	var mounted struct{ Units []struct{ Vehicle string } }
+	require.NoError(t, json.Unmarshal(answer.Data, &mounted))
+	require.Len(t, mounted.Units, 1)
+	assert.Equal(t, "Truck", mounted.Units[0].Vehicle)
 	assert.Empty(t, a.positions(native, 8), "the gap between the stints")
 	assert.Equal(t, map[uint32]float64{1: 300}, a.positions(native, 15))
 }
@@ -811,16 +819,35 @@ func TestAgentCachesFollowARestoredChunk(t *testing.T) {
 // A previously indexed recording whose declared chunk goes missing is not
 // rebuilt: the reindex reports it incomplete, the archive cleanup does not
 // count it as reindexed, and the stored index stays, marked not ready.
-func TestAgentReindexWithAMissingChunkIsIncomplete(t *testing.T) {
+func TestAgentReindexWithAMissingChunkIsIncomplete(t *testing.T)    { checkIncompleteReindex(t, false) }
+func TestAgentReindexWithAMissingSnapshotIsIncomplete(t *testing.T) { checkIncompleteReindex(t, true) }
+
+func checkIncompleteReindex(t *testing.T, snapshot bool) {
 	a := newAgentServer(t)
 	op := writeTakeover(t, a)
+	if snapshot {
+		dir := filepath.Join(a.data, op.Filename)
+		path := filepath.Join(dir, "manifest.pb")
+		raw, err := os.ReadFile(path)
+		require.NoError(t, err)
+		var m pbv2.Manifest
+		require.NoError(t, proto.Unmarshal(raw, &m))
+		m.SnapshotUnitIds = []uint32{1}
+		raw, err = proto.Marshal(&m)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path, raw, 0644))
+		require.NoError(t, storage.WritePlayerSnapshots(dir, map[uint32][]*pbv1.Event{1: {{Type: "medicalSnapshot", Message: `{"unitId":1,"ace":{"unconscious":false}}`}}}))
+	}
 	require.NoError(t, a.worker.IndexPlayersFor(t.Context(), op))
 	indexed, err := a.repo.MissionStatistics(t.Context(), op.ID)
 	require.NoError(t, err)
 	require.True(t, indexed.IndexReady)
 
-	chunk := filepath.Join(a.data, "takeover", "chunks", "0001.pb")
-	require.NoError(t, os.Rename(chunk, chunk+".aside"))
+	artifact := filepath.Join(a.data, "takeover", "chunks", "0001.pb")
+	if snapshot {
+		artifact = filepath.Join(a.data, "takeover", "snapshots", "1.pb")
+	}
+	require.NoError(t, os.Rename(artifact, artifact+".aside"))
 	status, answer := a.call("reindex_recording", map[string]any{"id": op.ID})
 	require.Equal(t, http.StatusOK, status, answer.Summary)
 	job := finishJob(t, a, answer)
@@ -846,7 +873,7 @@ func TestAgentReindexWithAMissingChunkIsIncomplete(t *testing.T) {
 	assert.EqualValues(t, 0, job.Result["reindexed"])
 	assert.Len(t, job.Result["incomplete"], 1)
 
-	require.NoError(t, os.Rename(chunk+".aside", chunk))
+	require.NoError(t, os.Rename(artifact+".aside", artifact))
 	status, answer = a.call("reindex_recording", map[string]any{"id": op.ID})
 	require.Equal(t, http.StatusOK, status, answer.Summary)
 	assert.Equal(t, "succeeded", finishJob(t, a, answer).Status)
@@ -896,4 +923,31 @@ func TestAnalysisWithoutEventResolution(t *testing.T) {
 		StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted})
 	_, err = a.worker.RecordingTimeline(t.Context(), missing)
 	require.ErrorContains(t, err, "read manifest")
+}
+
+func TestMissionHistoryKeepsStoredPlayerKillsAcrossUnreadableRuns(t *testing.T) {
+	a := newAgentServer(t)
+	op := writeTakeover(t, a)
+	require.NoError(t, a.worker.IndexPlayersFor(t.Context(), op))
+	stored, err := a.repo.GetByFilename(t.Context(), op.Filename)
+	require.NoError(t, err)
+	a.store(server.Operation{Filename: "missing", WorldName: "altis", MissionName: op.MissionName, Date: "2025-01-01", PlayerKillCount: stored.PlayerKillCount, ConversionStatus: server.ConversionStatusCompleted})
+	status, answer := a.call("mission_history", map[string]any{"missionName": op.MissionName})
+	require.Equal(t, http.StatusOK, status)
+	var history struct {
+		Runs []struct {
+			PlayerKills    int
+			KillsByPlayers *int
+			AnalysisError  string
+		}
+	}
+	require.NoError(t, json.Unmarshal(answer.Data, &history))
+	require.Len(t, history.Runs, 2)
+	fresh, missing := history.Runs[0], history.Runs[1]
+	require.NotNil(t, fresh.KillsByPlayers)
+	assert.NotEqual(t, *fresh.KillsByPlayers, fresh.PlayerKills)
+	assert.Equal(t, stored.PlayerKillCount, fresh.PlayerKills)
+	assert.Equal(t, fresh.PlayerKills, missing.PlayerKills)
+	assert.Nil(t, missing.KillsByPlayers)
+	assert.NotEmpty(t, missing.AnalysisError)
 }

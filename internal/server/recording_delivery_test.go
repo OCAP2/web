@@ -16,6 +16,7 @@ import (
 
 	"github.com/OCAP2/web/internal/ingestion"
 	"github.com/OCAP2/web/internal/storage"
+	pbv1 "github.com/OCAP2/web/pkg/schemas/protobuf/v1"
 	pbv2 "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -125,7 +126,7 @@ func (s *replayServer) requireCopy(t *testing.T, want string, when string) {
 		}
 		assert.Contains(t, string(body), want+" ", "%s %s", r, when)
 		assert.Equal(t, r.accept, rec.Header().Get("Content-Encoding"), "%s %s", r, when)
-		assert.Equal(t, "max-age=604800", rec.Header().Get("Cache-Control"), "%s %s", r, when)
+		assert.Equal(t, "no-cache", rec.Header().Get("Cache-Control"), "%s %s", r, when)
 	}
 	for _, r := range jsonRequests() {
 		assert.Equal(t, http.StatusOK, s.ask(t, r).Code, "%s %s", r, when)
@@ -444,7 +445,7 @@ func TestMissingRecordingFilesAreNotCached(t *testing.T) {
 		require.Equal(t, status, rec.Code, name)
 		assert.Equal(t, "private, no-store", rec.Header().Get("Cache-Control"), name)
 	}
-	assert.Equal(t, "max-age=604800", s.ask(t, dataRequest{name: "readme.txt"}).Header().Get("Cache-Control"))
+	assert.Equal(t, "no-cache", s.ask(t, dataRequest{name: "readme.txt"}).Header().Get("Cache-Control"))
 }
 
 // Some archives keep only the compressed copy of a chunk, to be asked for by
@@ -504,6 +505,36 @@ func TestDownloadOfARecordingReplacedWhileItIsExported(t *testing.T) {
 		assert.Equal(t, http.StatusNotModified, s.ask(t, download, "If-None-Match", tag).Code)
 	})
 
+	t.Run("rollback cannot hide a snapshot during export", func(t *testing.T) {
+		s := newServer(t)
+		dir := filepath.Join(s.dataDir, "native")
+		manifest, err := proto.Marshal(&pbv2.Manifest{Version: 2, FrameCount: 1, Mission: &pbv2.MissionMeta{MissionName: "Native"}, SnapshotUnitIds: []uint32{7}})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "manifest.pb"), manifest, 0644))
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "snapshots"), 0755))
+		series, err := proto.Marshal(&pbv1.PlayerSnapshotSeries{UnitId: 7, Events: []*pbv1.Event{{Type: "ace_medical", Message: "synthetic-marker"}}})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "snapshots", "7.pb"), series, 0644))
+		// Park and restore the same directory while waiting for the export slot.
+		v2DownloadTestHooks.beforeWait = func() {
+			release := s.repo.holdArtifacts("native")
+			defer release()
+			assert.NoError(t, os.Rename(dir, dir+".parked"))
+			assert.NoError(t, os.Rename(dir+".parked", dir))
+		}
+		t.Cleanup(func() { v2DownloadTestHooks.beforeExport = nil })
+		v2DownloadTestHooks.beforeExport = func() {
+			lock := &s.repo.artifactLocks[s.repo.artifactLocks.stripe("native")]
+			if lock.TryLock() {
+				lock.Unlock()
+				t.Error("an upload can park the directory during export")
+			}
+		}
+		rec := s.ask(t, download)
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.Contains(t, string(responseBody(t, rec)), "synthetic-marker")
+	})
+
 	t.Run("a swap in progress", func(t *testing.T) {
 		s := newServer(t)
 		v2DownloadTestHooks.beforeWait = func() {
@@ -560,4 +591,33 @@ func TestPublicationStateWithoutARepository(t *testing.T) {
 	state, err := (&Handler{}).settledPublication(context.Background(), replayName)
 	require.NoError(t, err)
 	assert.Equal(t, publication{}, state)
+}
+
+func TestWarmReplayCacheAfterPublication(t *testing.T) {
+	s := newReplayServer(t, t.TempDir())
+	// A fresh cache hit bypasses the mux. Only revalidate when required by
+	// the cached response and reuse the previous bytes on 304.
+	cache := map[dataRequest]*httptest.ResponseRecorder{}
+	fetch := func(r dataRequest) string {
+		old := cache[r]
+		if old == nil {
+			cache[r] = s.ask(t, r)
+		} else if old.Header().Get("Cache-Control") == "no-cache" {
+			next := s.ask(t, r, "If-None-Match", old.Header().Get("ETag"))
+			if next.Code != http.StatusNotModified {
+				cache[r] = next
+			}
+		}
+		require.Equal(t, 200, cache[r].Code)
+		return string(responseBody(t, cache[r]))
+	}
+	for _, part := range []string{"old", "new"} {
+		if part == "new" {
+			require.NoError(t, s.publish(t, part, func() {}))
+		}
+		for _, name := range []string{"manifest.pb", "chunks/0000.pb", "snapshots/7.pb"} {
+			req := dataRequest{replayName + "/" + name, "gzip"}
+			assert.Contains(t, fetch(req), part+" ", name)
+		}
+	}
 }

@@ -156,8 +156,7 @@ func (h *Handler) openPublished(ctx context.Context, recording, path string, par
 }
 
 // dataNotFound answers a request for a recording file that is not there. No
-// cache may keep the answer: the route lets recordings be stored for a week,
-// and the file can appear with the next conversion or repair.
+// cache may keep the answer: the file can appear with the next conversion or repair.
 func dataNotFound(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	http.NotFound(w, r)

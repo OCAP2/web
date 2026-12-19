@@ -22,7 +22,7 @@ import (
 var v2DownloadSlots = make(chan struct{}, 1)
 
 // v2DownloadTestHooks.beforeWait runs before a download waits for an export slot.
-var v2DownloadTestHooks struct{ beforeWait func() }
+var v2DownloadTestHooks struct{ beforeWait, beforeExport func() }
 
 func (h *Handler) serveV2AsV1Download(w http.ResponseWriter, r *http.Request, urlPath string) bool {
 	filename := strings.TrimSuffix(strings.TrimPrefix(urlPath, "/"), ".json.gz")
@@ -56,10 +56,16 @@ func (h *Handler) serveV2AsV1Download(w http.ResponseWriter, r *http.Request, ur
 	case <-r.Context().Done():
 		return true // the client is gone
 	}
+	// A rollback can restore the same manifest inode after briefly hiding
+	// optional snapshots. Keep the directory in place for all file reads.
+	release := h.holdRecording(filename)
+	if hook := v2DownloadTestHooks.beforeExport; hook != nil {
+		hook()
+	}
 	compressed, err := exportV2AsV1Gzip(r, recordingDir)
+	release()
 	<-v2DownloadSlots
-	// The export reads the recording file by file. Of one replaced meanwhile it
-	// can hold parts of both, or of a copy that was withdrawn.
+	// A replacement may have committed while the download waited for its slot.
 	if _, stateErr := h.settledPublication(r.Context(), filename); stateErr != nil || !stillNames(manifest, source.info) {
 		dataUnavailable(w, filename, errors.Join(errReplacedWhileRead, stateErr, err))
 		return true
