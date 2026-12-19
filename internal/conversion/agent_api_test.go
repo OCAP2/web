@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -234,6 +235,35 @@ func TestAgentCachesFollowTheRestoredCopy(t *testing.T) {
 	assert.Equal(t, "json", source())
 	require.NoError(t, os.Rename(manifest+".away", manifest))
 	assert.Equal(t, "native", source(), "the restored manifest is read, not the cached fallback")
+
+	// An existing but damaged native manifest can also fall back to JSON.
+	// If gzip is damaged too, a repaired plain JSON copy must invalidate the
+	// cached analysis even with the same size and timestamp.
+	require.NoError(t, os.WriteFile(manifest, nil, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(a.data, "native.json.gz"), []byte("broken"), 0o644))
+	plain := filepath.Join(a.data, "native.json")
+	writePlain := func(name string) {
+		data := fmt.Sprintf(`{"worldName":"altis","missionName":%q,"endFrame":3,"captureDelay":1,"entities":[],"events":[]}`, name)
+		require.NoError(t, os.WriteFile(plain, []byte(data), 0o644))
+	}
+	mission := func() string {
+		status, answer := a.call("analyze_recording", map[string]any{"id": op.ID, "sections": []string{"summary"}})
+		require.Equal(t, http.StatusOK, status, answer.Summary)
+		var got struct {
+			Summary struct {
+				MissionName string `json:"missionName"`
+			} `json:"summary"`
+		}
+		require.NoError(t, json.Unmarshal(answer.Data, &got))
+		return got.Summary.MissionName
+	}
+	writePlain("Before")
+	assert.Equal(t, "Before", mission())
+	info, err := os.Stat(plain)
+	require.NoError(t, err)
+	writePlain("Repair")
+	require.NoError(t, os.Chtimes(plain, info.ModTime(), info.ModTime()))
+	assert.Equal(t, "Repair", mission())
 }
 
 // positions_at places what playback draws: a unit at (0, 0) is there, one

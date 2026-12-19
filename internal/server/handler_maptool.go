@@ -200,9 +200,16 @@ func (h *Handler) importMapDir(dir, cleanupDir string) (maptool.JobInfo, error) 
 		return maptool.JobInfo{}, fuego.BadRequestError{Detail: fmt.Sprintf("invalid grad_meh meta.json: %v", err)}
 	}
 	if cleanupDir == "" {
-		return h.maptoolMgr.Submit(gradMehDir, meta.WorldName)
+		return maptoolSubmitError(h.maptoolMgr.Submit(gradMehDir, meta.WorldName))
 	}
-	return h.maptoolMgr.SubmitWithCleanup(gradMehDir, meta.WorldName, cleanupDir)
+	return maptoolSubmitError(h.maptoolMgr.SubmitWithCleanup(gradMehDir, meta.WorldName, cleanupDir))
+}
+
+func maptoolSubmitError(snap maptool.JobInfo, err error) (maptool.JobInfo, error) {
+	if errors.Is(err, maptool.ErrShuttingDown) {
+		return maptool.JobInfo{}, fuego.HTTPError{Status: http.StatusServiceUnavailable, Err: err, Detail: err.Error()}
+	}
+	return snap, err
 }
 
 // restyleMapToolAll restyles all existing maps.
@@ -225,7 +232,7 @@ func (h *Handler) startRestyleAll() (maptool.JobInfo, error) {
 		return maptool.JobInfo{}, fuego.BadRequestError{Detail: "no maps found"}
 	}
 
-	snap, _ := h.maptoolMgr.SubmitFunc(h.maptoolMgr.NewID("restyle"), "restyle-all", func(ctx context.Context, job *maptool.Job) error {
+	return maptoolSubmitError(h.maptoolMgr.SubmitFunc(h.maptoolMgr.NewID("restyle"), "restyle-all", func(ctx context.Context, job *maptool.Job) error {
 		var errs []error
 		for i, m := range maps {
 			if err := ctx.Err(); err != nil {
@@ -243,8 +250,7 @@ func (h *Handler) startRestyleAll() (maptool.JobInfo, error) {
 			return fmt.Errorf("failed to restyle %d map(s)", len(errs))
 		}
 		return nil
-	})
-	return snap, nil
+	}))
 }
 
 // getMapToolJobs returns all job snapshots.
@@ -269,8 +275,13 @@ func (h *Handler) mapToolEventStream(w http.ResponseWriter, r *http.Request) {
 	if token == "" {
 		token = r.URL.Query().Get("token")
 	}
-	if token == "" || h.jwt.Validate(token) != nil {
+	claims := h.jwt.Claims(token)
+	if token == "" || claims == nil {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if claims.Role != roleAdmin {
+		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
 	}
 

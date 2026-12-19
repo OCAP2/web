@@ -237,6 +237,7 @@ func runApp(d appDeps) error {
 
 	// Auto-detect maptool: enable if all required tools are available.
 	tools := d.detectTools()
+	var stopMaptool = func() {}
 	if missing := tools.MissingRequired(); len(missing) > 0 {
 		names := make([]string, len(missing))
 		for i, t := range missing {
@@ -253,6 +254,7 @@ func runApp(d appDeps) error {
 		}
 		newPipeline := d.buildPipeline(tools)
 		jm := maptool.NewJobManager(setting.Maps, newPipeline)
+		stopMaptool = jm.Stop
 		go jm.Start(ctx)
 		handlerOpts = append(handlerOpts, server.WithMapTool(jm, tools, setting.Maps))
 	}
@@ -274,6 +276,7 @@ func runApp(d appDeps) error {
 		select {
 		case <-quit:
 			handler.StopAgentJobs()
+			stopMaptool()
 			cancel()
 			s.Shutdown(context.Background())
 		case <-ctx.Done():
@@ -283,6 +286,7 @@ func runApp(d appDeps) error {
 		// Run may return while Shutdown is still draining HTTP handlers. Both
 		// the handlers and admitted jobs must finish before SQLite closes.
 		handler.StopAgentJobs()
+		stopMaptool()
 		cancel()
 		<-shutdown
 		handler.WaitForAgentJobs()

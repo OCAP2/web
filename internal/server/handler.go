@@ -530,10 +530,28 @@ func isValidOperationDate(s string) bool {
 
 func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 	var (
-		ctx    = r.Context()
-		secret = r.FormValue("secret")
-		err    error
+		ctx             = r.Context()
+		secret          = r.FormValue("secret")
+		err             error
+		started         = h.clock()
+		adminAuthorized bool
+		actor           principal
 	)
+	rec := &statusRecorder{ResponseWriter: w}
+	w = rec
+	defer func() {
+		if !adminAuthorized {
+			return
+		}
+		code := rec.status
+		args := map[string]any{}
+		for _, field := range []string{"filename", "worldName", "missionName", "tag", "date"} {
+			if v := r.FormValue(field); v != "" {
+				args[field] = v
+			}
+		}
+		h.recordAudit(r, actor, "POST /api/v1/operations/add", args, code, "", started)
+	}()
 
 	if secret != h.setting.Secret {
 		// Fall back to JWT Bearer token auth (admin UI uploads)
@@ -557,6 +575,8 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		adminAuthorized = true
+		actor = principal{role: roleAdmin, subject: "login:" + claims.Subject}
 	}
 
 	filename := filepath.Base(r.FormValue("filename"))
@@ -738,6 +758,14 @@ func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	absolutePath := filepath.Join(h.setting.Data, relativePath)
+	// An explicitly requested compressed protobuf sidecar must not bypass the
+	// protected-source check used by negotiated delivery.
+	for _, coding := range storage.PrecompressEncodings {
+		if source, ok := strings.CutSuffix(absolutePath, ".pb"+storage.PrecompressSuffix[coding]); ok && h.databaseFiles.blocks(source+".pb") {
+			http.NotFound(w, r)
+			return
+		}
+	}
 
 	// A recording stored before chat was masked may still hold a #login
 	// password; mask it before any of its chat leaves the server. A file that

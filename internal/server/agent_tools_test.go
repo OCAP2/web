@@ -350,7 +350,7 @@ func TestAnalysisCacheAndSlots(t *testing.T) {
 func TestCachedReadChecksRecoveryAndArtifacts(t *testing.T) {
 	a := newAgentHarness(t, "public")
 	a.worker.analysis = &RecordingAnalysis{Source: "json"}
-	op := Operation{ID: 1, Filename: "mission"}
+	op := a.store(Operation{Filename: "mission", Date: "2026-01-01", ConversionStatus: ConversionStatusCompleted})
 	a.write("mission.json.gz", "synthetic")
 	first, err := a.h.analyzeRecording(t.Context(), op)
 	require.NoError(t, err)

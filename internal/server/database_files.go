@@ -140,6 +140,12 @@ func (s Setting) validateDatabaseLocation(db string) error {
 
 type databaseFiles []string
 
+// ProtectedDatabaseFile returns a predicate reporting whether path refers to
+// the SQLite database file or one of its sidecars (-journal, -wal, -shm).
+func ProtectedDatabaseFile(dsn string) func(string) bool {
+	return protectedDatabaseFiles(dsn).blocks
+}
+
 func protectedDatabaseFiles(dsn string) databaseFiles {
 	name, err := sqliteFilePath(dsn)
 	if err != nil || name == "" {

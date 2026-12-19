@@ -1068,6 +1068,10 @@ func (h *Handler) finalizeSession(session *ingestion.Session, tag string, v2Outp
 			storageFormat = "protobuf"
 			schemaVersion = uint32(storage.SchemaVersionV2)
 			conversionStatus = ConversionStatusCompleted // v2 is already in final format
+		} else if h.conversionTrigger == nil {
+			// With automatic conversion disabled the v1 copy is ready as soon
+			// as the row is visible, matching StoreOperation.
+			conversionStatus = ConversionStatusCompleted
 		}
 
 		op = Operation{
@@ -1118,15 +1122,10 @@ func (h *Handler) finalizeSession(session *ingestion.Session, tag string, v2Outp
 		"duration", duration,
 		"tag", tag)
 
-	// Only trigger conversion for v1 JSON (v2 is already complete).
-	if !hasV2 {
-		if h.conversionTrigger != nil {
-			h.conversionTrigger.TriggerConversion(op.ID, op.Filename)
-		} else {
-			if err := h.repoOperation.UpdateConversionStatus(ctx, op.ID, ConversionStatusCompleted); err != nil {
-				slog.Error("stream: failed to mark completed", "error", err)
-			}
-		}
+	// Only trigger conversion for v1 JSON (v2 and conversion-disabled v1 are
+	// already committed as completed).
+	if !hasV2 && h.conversionTrigger != nil {
+		h.conversionTrigger.TriggerConversion(op.ID, op.Filename)
 	}
 
 	return nil

@@ -617,7 +617,7 @@ func TestMapToolEventStream_QueryToken(t *testing.T) {
 	t.Cleanup(func() { cancel(); <-done })
 
 	jwt := NewJWTManager("test-secret", time.Hour)
-	token, err := jwt.Create("")
+	token, err := jwt.Create("", WithRole(roleAdmin))
 	require.NoError(t, err)
 
 	hdlr := &Handler{
@@ -693,7 +693,7 @@ func TestMapToolEventStream_BearerToken(t *testing.T) {
 	t.Cleanup(func() { cancel(); <-done })
 
 	jwt := NewJWTManager("test-secret", time.Hour)
-	token, err := jwt.Create("")
+	token, err := jwt.Create("", WithRole(roleAdmin))
 	require.NoError(t, err)
 
 	hdlr := &Handler{
@@ -791,7 +791,7 @@ func TestMapToolEventStream_ChannelClosed(t *testing.T) {
 	t.Cleanup(func() { cancel(); <-done })
 
 	jwt := NewJWTManager("test-secret", time.Hour)
-	token, err := jwt.Create("")
+	token, err := jwt.Create("", WithRole(roleAdmin))
 	require.NoError(t, err)
 
 	hdlr := &Handler{
@@ -849,7 +849,7 @@ func TestMapToolEventStream_FlusherNotSupported(t *testing.T) {
 	t.Cleanup(func() { cancel(); <-done })
 
 	jwt := NewJWTManager("test-secret", time.Hour)
-	token, err := jwt.Create("")
+	token, err := jwt.Create("", WithRole(roleAdmin))
 	require.NoError(t, err)
 
 	hdlr := &Handler{
@@ -874,7 +874,9 @@ type nonFlushableWriter struct {
 	code   int
 }
 
-func (w *nonFlushableWriter) Header() http.Header         { return w.header }
-func (w *nonFlushableWriter) Write(b []byte) (int, error)  { w.body = append(w.body, b...); return len(b), nil }
-func (w *nonFlushableWriter) WriteHeader(code int)         { w.code = code }
-
+func (w *nonFlushableWriter) Header() http.Header { return w.header }
+func (w *nonFlushableWriter) Write(b []byte) (int, error) {
+	w.body = append(w.body, b...)
+	return len(b), nil
+}
+func (w *nonFlushableWriter) WriteHeader(code int) { w.code = code }

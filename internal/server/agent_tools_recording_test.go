@@ -141,22 +141,22 @@ func TestAgentPlayerTimeline(t *testing.T) {
 
 	status, env := a.call("player_timeline", "", map[string]any{"id": f.alpha.ID, "uid": aliceUID})
 	require.Equal(t, http.StatusOK, status, env.Error)
-	assert.Equal(t, `Alice in "Operation Alpha": 3 kills, 2 deaths, 1 hits given, 1 taken.`, env.Summary)
+	assert.Equal(t, `Alice in "Operation Alpha": 3 kills, 2 deaths, 2 hits given, 2 taken.`, env.Summary)
 	totals, timeline, truncated := timelineOf(t, env)
-	assert.Equal(t, map[string]int{"kills": 3, "deaths": 2, "teamKills": 1, "vehicleKills": 0, "hitsGiven": 1, "hitsTaken": 1, "shots": 2}, totals)
+	assert.Equal(t, map[string]int{"kills": 3, "deaths": 2, "teamKills": 1, "vehicleKills": 0, "hitsGiven": 2, "hitsTaken": 2, "shots": 2}, totals)
 	assert.False(t, truncated)
 	var kinds []string
 	for _, e := range timeline {
 		kinds = append(kinds, e.Type)
 	}
-	assert.Equal(t, []string{"connected", "hit_given", "hit_taken", "kill", "kill", "kill", "death", "death", "disconnected"}, kinds)
+	assert.Equal(t, []string{"connected", "hit_given", "hit_taken", "hit_taken", "hit_given", "kill", "kill", "kill", "death", "death", "disconnected"}, kinds)
 	assert.Equal(t, timelineEntry{Frame: 20, TimeSeconds: 20, Time: "0:20", Type: "hit_given", Other: "Bob", OtherSide: "EAST",
 		Weapon: "MX", Distance: 120.4}, timeline[1])
-	assert.True(t, timeline[4].TeamKill, "Carol was on the same side")
-	assert.False(t, timeline[5].TeamKill, "civilians are no team kill")
-	assert.Equal(t, "Bob", timeline[6].Other)
-	assert.Zero(t, timeline[6].Distance, "an infinite distance is left out")
-	assert.Empty(t, timeline[7].Other, "a death by the player's own unit has no opponent")
+	assert.True(t, timeline[6].TeamKill, "Carol was on the same side")
+	assert.False(t, timeline[7].TeamKill, "civilians are no team kill")
+	assert.Equal(t, "Bob", timeline[8].Other)
+	assert.Zero(t, timeline[8].Distance, "an infinite distance is left out")
+	assert.Empty(t, timeline[9].Other, "a death by the player's own unit has no opponent")
 	whole := data[map[string]any](t, env)
 	assert.Equal(t, AttributionEventFrame, whole["attribution"])
 	assert.Equal(t, "0:00", whole["firstSeen"])
@@ -426,8 +426,8 @@ func TestAgentMissionHistory(t *testing.T) {
 	assert.Equal(t, map[string]any{
 		"runs": float64(3), "minPlayers": float64(2), "maxPlayers": float64(18), "averagePlayers": 11.3,
 		"averageDurationSeconds": float64(3483), "playersOldestFirst": []any{float64(14), float64(18), float64(2)},
-		"outcomes": []any{map[string]any{"outcome": "WEST Won", "runs": float64(2)}}, "friendlyFireRate": 0.2,
-		"averageServerFps": float64(0),
+		"outcomes": []any{map[string]any{"outcome": "WEST Won", "runs": float64(2)}}, "friendlyFireRate": 0.333,
+		"attribution": AttributionEventFrame, "averageServerFps": float64(0),
 	}, got.Summary)
 
 	status, env = a.call("mission_history", "", map[string]any{"missionName": "Operation Example", "analyze": false})
@@ -447,9 +447,12 @@ func TestAgentMissionHistory(t *testing.T) {
 
 func TestRunAnalysisAndSummary(t *testing.T) {
 	worker := &fakeRecordingWorker{analysis: &RecordingAnalysis{DurationSeconds: 60, Combat: AnalysisCombat{SameSideKills: 1}}}
-	h := &Handler{analyses: newAnalysisCache(), recordingWorker: worker, repoOperation: newTestRepo(t)}
+	repo := newTestRepo(t)
+	stored := Operation{Filename: "run-1", Date: "2026-01-01", ConversionStatus: ConversionStatusCompleted}
+	require.NoError(t, repo.Store(t.Context(), &stored))
+	h := &Handler{analyses: newAnalysisCache(), recordingWorker: worker, repoOperation: repo}
 	var run historyRun
-	h.addRunAnalysis(t.Context(), Operation{ID: 1}, &run)
+	h.addRunAnalysis(t.Context(), stored, &run)
 	assert.Equal(t, "no recorded ending", run.Outcome)
 	assert.Nil(t, run.ServerFPS)
 	require.NotNil(t, run.SameSideKills)

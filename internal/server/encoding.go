@@ -1,6 +1,7 @@
 package server
 
 import (
+	"io"
 	"net/http"
 	"os"
 	"path"
@@ -66,17 +67,23 @@ func acceptsEncoding(accepted map[string]float64, coding string) bool {
 // response; a false return leaves the response untouched for the caller to
 // serve the raw file.
 //
-// A sidecar older than the artifact it belongs to is ignored. That makes a
-// stale compressed copy harmless rather than a source of served-wrong-bytes:
-// the request simply falls through to the file that is definitely current.
+// A sidecar older than the artifact it belongs to is ignored, and one whose
+// timestamp equals the artifact's is verified to decode to the current raw
+// bytes so an equal-mtime repair never serves stale bytes. A protected source
+// file is never served through a generated sidecar either.
 func (files databaseFiles) servePrecompressed(w http.ResponseWriter, r *http.Request, absolutePath, contentType string) bool {
 	accepted := acceptedEncodings(r.Header.Get("Accept-Encoding"))
 	if len(accepted) == 0 {
 		return false
 	}
 
-	info, err := os.Stat(absolutePath)
+	raw, err := os.Open(absolutePath)
 	if err != nil {
+		return false
+	}
+	defer raw.Close()
+	info, err := raw.Stat()
+	if err != nil || info.IsDir() || files.sameFile(info) {
 		return false
 	}
 
@@ -94,6 +101,15 @@ func (files databaseFiles) servePrecompressed(w http.ResponseWriter, r *http.Req
 		if err != nil || sidecarInfo.IsDir() || sidecarInfo.ModTime().Before(info.ModTime()) || files.sameFile(sidecarInfo) {
 			f.Close()
 			continue
+		}
+		if sidecarInfo.ModTime().Equal(info.ModTime()) {
+			match, decErr := storage.DecodesTo(coding,
+				io.NewSectionReader(f, 0, sidecarInfo.Size()),
+				io.NewSectionReader(raw, 0, info.Size()))
+			if decErr != nil || !match {
+				f.Close()
+				continue
+			}
 		}
 		defer f.Close()
 

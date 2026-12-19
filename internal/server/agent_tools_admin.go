@@ -14,9 +14,11 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/OCAP2/web/internal/maptool"
+	"github.com/OCAP2/web/internal/storage"
 )
 
 // processStart is when the server process started, for its uptime.
@@ -298,11 +300,33 @@ func (h *Handler) toolConvertPending(ctx context.Context, call *agentCall) (*age
 		return nil, err
 	}
 	defer release()
-	// Read candidates before recording the job. Refused retries do not occupy
-	// a slot, so an older failed row cannot keep newer pending work queued.
-	pending, err := h.repoOperation.SelectPending(ctx, limit)
-	if err != nil {
-		return nil, err
+	// Read eligible candidates before recording the job. Both rollback-blocked
+	// pending rows and refused retries do not occupy a slot, so older blocked
+	// rows cannot starve newer eligible work.
+	var pending []Operation
+	var afterID int64
+	for len(pending) < limit {
+		page, err := h.repoOperation.SelectPendingAfter(ctx, afterID, limit)
+		if err != nil {
+			return nil, err
+		}
+		if len(page) == 0 {
+			break
+		}
+		afterID = page[len(page)-1].ID
+		for _, op := range page {
+			blocked, err := h.repoOperation.uploadSwapPending(ctx, op.Filename)
+			if err != nil {
+				return nil, err
+			}
+			if blocked {
+				continue
+			}
+			pending = append(pending, op)
+			if len(pending) == limit {
+				break
+			}
+		}
 	}
 	worklist := pending
 	if call.boolean("includeFailed") {
@@ -481,6 +505,22 @@ func (h *Handler) toolDeleteRecordings(ctx context.Context, call *agentCall) (*a
 		matched[op.ID] = *op
 	}
 	for _, name := range names {
+		if isInvalidStorageName(name) {
+			notFound = append(notFound, name)
+			continue
+		}
+		// Prefer the exact stored key so distinct keys such as "debrief" and
+		// "debrief.json" never drag each other into a deletion set.
+		exact, err := h.repoOperation.Select(ctx, Filter{Filename: name})
+		if err != nil {
+			return nil, err
+		}
+		if len(exact) > 0 {
+			for _, op := range exact {
+				matched[op.ID] = op
+			}
+			continue
+		}
 		base, valid := recordingBase(name)
 		if !valid {
 			notFound = append(notFound, name)
@@ -490,13 +530,24 @@ func (h *Handler) toolDeleteRecordings(ctx context.Context, call *agentCall) (*a
 		if err != nil {
 			return nil, err
 		}
-		if len(ops) == 0 {
+		switch len(ops) {
+		case 0:
 			notFound = append(notFound, name)
-		}
-		for _, op := range ops {
-			matched[op.ID] = op
+		case 1:
+			matched[ops[0].ID] = ops[0]
+		default:
+			choices := make([]string, len(ops))
+			for i, op := range ops {
+				choices[i] = fmt.Sprintf("%d (%s)", op.ID, op.Filename)
+			}
+			return nil, agentErrorf(http.StatusConflict, "ambiguous_filename",
+				"specify the exact stored filename or row id: "+strings.Join(choices, ", "),
+				"%q matches %d recordings", name, len(ops))
 		}
 	}
+	// Each selector resolves to at most one row: filenames are unique and an
+	// alias matching several rows is refused above. The input cap therefore
+	// also bounds the resolved deletion set.
 	order := slices.Sorted(maps.Keys(matched))
 	dryRun := call.boolean("dryRun")
 	outcomes := make([]deleteOutcome, 0, len(order))
@@ -610,17 +661,65 @@ func (h *Handler) precompressRecording(ctx context.Context, op Operation, dryRun
 			return nil
 		}
 		dir := filepath.Join(h.setting.Data, op.Filename)
-		info, err := os.Lstat(dir)
-		if errors.Is(err, fs.ErrNotExist) || (err == nil && !info.IsDir()) {
+		if info, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) || (err == nil && !info.IsDir()) {
 			return nil
+		} else if err != nil {
+			return err
 		}
-		if err != nil {
+		if err := checkPrecompressArtifacts(dir, h.databaseFiles); err != nil {
 			return err
 		}
 		result, err = h.precompress(ctx, dir, dryRun, force)
 		return err
 	})
 	return result, reserved
+}
+
+// checkPrecompressArtifacts refuses a recording directory that holds a symlink
+// or a file sharing an OS identity with the SQLite database or its sidecars.
+func checkPrecompressArtifacts(dir string, protected databaseFiles) error {
+	if len(protected) == 0 {
+		return nil
+	}
+	for _, rel := range recordingArtifactPaths(dir) {
+		info, err := os.Lstat(rel)
+		if err != nil {
+			continue
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			if target, statErr := os.Stat(rel); statErr == nil && protected.sameFile(target) {
+				return errors.New("recording artifact links to a protected database file")
+			}
+			continue
+		}
+		if protected.sameFile(info) {
+			return errors.New("recording artifact aliases a protected database file")
+		}
+	}
+	return nil
+}
+
+// recordingArtifactPaths returns the paths of protobuf recording artifacts
+// directly inside dir (manifest.pb, chunks/*.pb, snapshots/*.pb).
+func recordingArtifactPaths(dir string) []string {
+	var paths []string
+	manifest := filepath.Join(dir, manifestName)
+	if _, err := os.Lstat(manifest); err == nil {
+		paths = append(paths, manifest)
+	}
+	for _, sub := range []string{"chunks", storage.SnapshotsDirName} {
+		subDir := filepath.Join(dir, sub)
+		entries, err := os.ReadDir(subDir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if strings.EqualFold(filepath.Ext(entry.Name()), ".pb") {
+				paths = append(paths, filepath.Join(subDir, entry.Name()))
+			}
+		}
+	}
+	return paths
 }
 
 func (h *Handler) toolMaptoolStatus(ctx context.Context, call *agentCall) (*agentResult, error) {

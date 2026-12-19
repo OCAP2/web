@@ -36,6 +36,8 @@ type deps struct {
 	statFile      func(string) (os.FileInfo, error)
 	readFile      func(string) ([]byte, error)
 	writeSidecars func(string, []byte, time.Time) error
+	protectedFile func(string) bool
+	artifactsOnly bool
 	stdout        io.Writer
 	stderr        io.Writer
 }
@@ -71,6 +73,12 @@ func Backfill(ctx context.Context, root string, dryRun, force bool) (server.Prec
 func backfill(ctx context.Context, root string, dryRun, force bool, d deps) (BackfillResult, error) {
 	if err := ctx.Err(); err != nil {
 		return BackfillResult{}, err
+	}
+	d.artifactsOnly = true
+	if d.protectedFile == nil {
+		if setting, err := d.loadSettings(); err == nil {
+			d.protectedFile = server.ProtectedDatabaseFile(setting.DB)
+		}
 	}
 	var problems bytes.Buffer
 	d.stdout, d.stderr = io.Discard, &problems
@@ -145,17 +153,60 @@ func isArtifact(path string) bool {
 	return strings.EqualFold(filepath.Ext(path), ".pb")
 }
 
+// isRecordingArtifact reports whether rel (slash-separated, relative to a
+// recording directory or data root) is a protobuf artifact a recording stores:
+// manifest.pb, chunks/*.pb, or snapshots/*.pb (optionally under one recording
+// directory segment).
+func isRecordingArtifact(rel string) bool {
+	if isDirectRecordingArtifact(rel) {
+		return true
+	}
+	_, rest, ok := strings.Cut(rel, "/")
+	return ok && isDirectRecordingArtifact(rest)
+}
+
+func isDirectRecordingArtifact(rel string) bool {
+	if rel == "manifest.pb" {
+		return true
+	}
+	dir, name, ok := strings.Cut(rel, "/")
+	if !ok || strings.Contains(name, "/") || !isArtifact(name) {
+		return false
+	}
+	return dir == "chunks" || dir == storage.SnapshotsDirName
+}
+
 // needsSidecars reports whether path is missing an up-to-date sidecar for any
-// coding. A sidecar older than the artifact is treated as missing, matching the
-// staleness rule the server applies when it decides whether to serve one.
+// coding. A sidecar older than the artifact is treated as missing; a sidecar
+// sharing the artifact's exact timestamp is verified against the artifact's
+// bytes so an equal-mtime repair never leaves a stale compressed copy.
 func needsSidecars(path string, info os.FileInfo) bool {
 	for _, coding := range storage.PrecompressEncodings {
-		sidecar, err := os.Stat(path + storage.PrecompressSuffix[coding])
+		sidecarPath := path + storage.PrecompressSuffix[coding]
+		sidecar, err := os.Stat(sidecarPath)
 		if err != nil || sidecar.ModTime().Before(info.ModTime()) {
+			return true
+		}
+		if sidecar.ModTime().Equal(info.ModTime()) && !sidecarMatchesArtifact(coding, sidecarPath, path) {
 			return true
 		}
 	}
 	return false
+}
+
+func sidecarMatchesArtifact(coding, sidecarPath, artifactPath string) bool {
+	sf, err := os.Open(sidecarPath)
+	if err != nil {
+		return false
+	}
+	defer sf.Close()
+	af, err := os.Open(artifactPath)
+	if err != nil {
+		return false
+	}
+	defer af.Close()
+	match, err := storage.DecodesTo(coding, sf, af)
+	return err == nil && match
 }
 
 // sidecarBytes returns the size of the smallest existing sidecar, which is what
@@ -181,8 +232,15 @@ func walk(root string, dryRun, force, quiet bool, d deps) Stats {
 			fmt.Fprintf(d.stderr, "  skip %s: %v\n", path, err)
 			return nil
 		}
-		if entry.IsDir() || !isArtifact(path) {
+		// Never follow symlinks or encode non-regular files.
+		if entry.IsDir() || !entry.Type().IsRegular() || !isArtifact(path) {
 			return nil
+		}
+		if d.artifactsOnly {
+			rel, relErr := filepath.Rel(root, path)
+			if relErr != nil || !isRecordingArtifact(filepath.ToSlash(rel)) {
+				return nil
+			}
 		}
 		artifacts = append(artifacts, path)
 		return nil
@@ -195,6 +253,11 @@ func walk(root string, dryRun, force, quiet bool, d deps) Stats {
 		info, err := d.statFile(path)
 		if err != nil {
 			fmt.Fprintf(d.stderr, "  skip %s: %v\n", path, err)
+			stats.Failed++
+			continue
+		}
+		if d.protectedFile != nil && d.protectedFile(path) {
+			fmt.Fprintf(d.stderr, "  skip %s: aliases a protected database file\n", path)
 			stats.Failed++
 			continue
 		}

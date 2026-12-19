@@ -326,14 +326,14 @@ func NewSetting() (setting Setting, err error) {
 		}
 	}
 
-	err = validateAPIConfig(setting.API, setting.Secret)
+	err = validateAPIConfig(setting.API, setting.Secret, setting.Auth.Password)
 	return
 }
 
 // validateAPIConfig rejects API keys that are short, padded, reused across
-// roles or equal to the producer secret, so one leaked credential never
-// carries another's role.
-func validateAPIConfig(api APIConfig, secret string) error {
+// roles or equal to the producer secret or viewer password, so one leaked
+// credential never carries another's role.
+func validateAPIConfig(api APIConfig, secret, viewerPassword string) error {
 	seen := map[string]string{}
 	for _, set := range []struct {
 		name string
@@ -347,6 +347,8 @@ func validateAPIConfig(api APIConfig, secret string) error {
 				return fmt.Errorf("%s[%d] must not contain whitespace", set.name, i)
 			case key == secret:
 				return fmt.Errorf("%s[%d] must differ from secret, which only recording producers use", set.name, i)
+			case set.name == "api.adminKeys" && viewerPassword != "" && key == viewerPassword:
+				return fmt.Errorf("%s[%d] must differ from auth.password, which viewers hold", set.name, i)
 			}
 			if other, dup := seen[key]; dup {
 				return fmt.Errorf("%s[%d] repeats a key already listed in %s", set.name, i, other)

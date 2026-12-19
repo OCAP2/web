@@ -66,6 +66,10 @@ func (f *fakeRecordingWorker) RecordingManifest(ctx context.Context, op Operatio
 	return f.manifest, f.manifestErr
 }
 
+func (f *fakeRecordingWorker) NativeManifestAvailable(context.Context, Operation) bool {
+	return (f.manifest != nil && f.manifest.Version >= 2) || (f.analysis != nil && f.analysis.Source == "native")
+}
+
 func (f *fakeRecordingWorker) FrameStates(ctx context.Context, op Operation, frame uint32) ([]storage.FrameState, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

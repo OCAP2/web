@@ -8,8 +8,10 @@ import (
 	"hash"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 
@@ -33,6 +35,10 @@ type RecordingWorker interface {
 	ComputeStatsFor(ctx context.Context, op Operation) error
 	// RecordingManifest reads a recording's entities and events.
 	RecordingManifest(ctx context.Context, op Operation) (*storage.Manifest, error)
+	// NativeManifestAvailable reports whether the worker would use the native
+	// manifest instead of a JSON copy, without opening the JSON recording.
+	// The caller holds the recording's publication reservation.
+	NativeManifestAvailable(ctx context.Context, op Operation) bool
 	// FrameStates reads every entity's state at one frame.
 	FrameStates(ctx context.Context, op Operation, frame uint32) ([]storage.FrameState, error)
 	// EventResolution reads who controlled each player unit, and the side of
@@ -342,30 +348,83 @@ func (h *Handler) recordingManifest(ctx context.Context, op Operation) (*storage
 	return cachedRead(ctx, h, h.manifests, op, false, h.recordingWorker.RecordingManifest)
 }
 
-// recordingGeneration uses artifact bytes because repairs can preserve both
-// size and timestamps, including when a preferred manifest comes back.
-func recordingGeneration(ctx context.Context, data fs.FS, filename string, chunks bool) (string, bool) {
-	files := []string{
-		path.Join(filename, "manifest.pb"), path.Join(filename, "manifest.pb.zst"), path.Join(filename, "manifest.pb.gz"),
-		filename + ".json.gz", filename + ".json",
+// recordingGeneration identifies the active artifact bytes of op without
+// reading unused fallback copies or redundant sidecar encodings. Repairs can
+// preserve both size and timestamps, so the active source files are hashed,
+// while alternate candidate paths are tracked by presence via stat.
+func recordingGeneration(ctx context.Context, data fs.FS, filename string, nativeManifest, chunks bool) (string, bool) {
+	sum := sha256.New()
+	manifestCandidates := []string{
+		path.Join(filename, "manifest.pb"),
+		path.Join(filename, "manifest.pb.zst"),
+		path.Join(filename, "manifest.pb.gz"),
+		filename + ".json.gz",
+		filename + ".json",
 	}
-	if chunks {
+	usesJSON := false
+	for _, candidate := range manifestCandidates {
+		info, err := fs.Stat(data, candidate)
+		if errors.Is(err, fs.ErrNotExist) {
+			fmt.Fprintf(sum, "p:%q:-;", candidate)
+			continue
+		}
+		if err != nil || !info.Mode().IsRegular() {
+			return "", false
+		}
+		fmt.Fprintf(sum, "p:%q:%d:%d;", candidate, info.Size(), info.ModTime().UnixNano())
+		// The worker reads the raw protobuf manifest. When it cannot use a
+		// complete native manifest it can read either JSON copy, including
+		// plain JSON when gzip is damaged. Track both in that case.
+		jsonCandidate := !nativeManifest && (candidate == filename+".json.gz" || candidate == filename+".json")
+		usesJSON = usesJSON || jsonCandidate
+		if candidate == manifestCandidates[0] || jsonCandidate {
+			if !hashAnalysisArtifact(ctx, data, candidate, sum) {
+				return "", false
+			}
+		}
+	}
+	if chunks && !usesJSON {
 		dir := path.Join(filename, "chunks")
 		entries, err := fs.ReadDir(data, dir)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return "", false
 		}
+		byStem := map[string]map[string]string{}
 		for _, entry := range entries {
 			name := entry.Name()
-			if strings.HasSuffix(name, ".pb") || strings.HasSuffix(name, ".pb.zst") || strings.HasSuffix(name, ".pb.gz") {
-				files = append(files, path.Join(dir, name))
+			var stem, ext string
+			switch {
+			case strings.HasSuffix(name, ".pb"):
+				stem, ext = strings.TrimSuffix(name, ".pb"), ".pb"
+			case strings.HasSuffix(name, ".pb.zst"):
+				stem, ext = strings.TrimSuffix(name, ".pb.zst"), ".pb.zst"
+			case strings.HasSuffix(name, ".pb.gz"):
+				stem, ext = strings.TrimSuffix(name, ".pb.gz"), ".pb.gz"
+			default:
+				continue
 			}
+			if byStem[stem] == nil {
+				byStem[stem] = map[string]string{}
+			}
+			byStem[stem][ext] = path.Join(dir, name)
 		}
-	}
-	sum := sha256.New()
-	for _, file := range files {
-		if !hashAnalysisArtifact(ctx, data, file, sum) {
-			return "", false
+		stems := slices.Sorted(maps.Keys(byStem))
+		for _, stem := range stems {
+			encodings := byStem[stem]
+			// Track presence of all encodings, hash only the active one.
+			for _, ext := range []string{".pb", ".pb.zst", ".pb.gz"} {
+				if p, ok := encodings[ext]; ok {
+					fmt.Fprintf(sum, "c:%q:+;", p)
+				}
+			}
+			for _, ext := range []string{".pb", ".pb.zst", ".pb.gz"} {
+				if p, ok := encodings[ext]; ok {
+					if !hashAnalysisArtifact(ctx, data, p, sum) {
+						return "", false
+					}
+					break
+				}
+			}
 		}
 	}
 	return fmt.Sprintf("|%x", sum.Sum(nil)), true
@@ -373,10 +432,6 @@ func recordingGeneration(ctx context.Context, data fs.FS, filename string, chunk
 
 func hashAnalysisArtifact(ctx context.Context, data fs.FS, name string, sum hash.Hash) bool {
 	info, err := fs.Stat(data, name)
-	if errors.Is(err, fs.ErrNotExist) {
-		fmt.Fprintf(sum, "%q:-;", name)
-		return true
-	}
 	if err != nil || !info.Mode().IsRegular() {
 		return false
 	}
@@ -418,35 +473,65 @@ func cachedRead[T any](ctx context.Context, h *Handler, cache *recentCache[T], o
 }
 
 // cachedReadInSlot lets a frame lookup share one slot across its manifest
-// and position reads, including the content checks on a cache hit.
+// and position reads, including the content checks on a cache hit. The
+// journal check, generation lookup and warm cache return execute under the
+// recording's publication reservation; the lock is released before calling
+// read because the worker acquires the same reservation.
 func cachedReadInSlot[T any](ctx context.Context, h *Handler, cache *recentCache[T], op Operation, chunks bool, read func(context.Context, Operation) (T, error)) (T, error) {
 	var zero T
+	data := os.DirFS(h.setting.Data)
+	checkCurrent := func() (bool, error) {
+		var current bool
+		paths := publicationPaths(op.Filename)
+		err := h.repoOperation.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM operations WHERE id = ?4 AND filename = ?5
+			AND NOT `+overlappingUploadSwap+`)`, paths[0], paths[1], paths[2], op.ID, op.Filename).Scan(&current)
+		return current, err
+	}
+	releasePub := h.repoOperation.holdPublication(op.Filename)
 	pending, err := h.repoOperation.uploadSwapPending(ctx, op.Filename)
 	if err != nil {
+		releasePub()
 		return zero, err
 	}
 	if pending {
+		releasePub()
 		return zero, ErrRecordingUnavailable
 	}
-	data := os.DirFS(h.setting.Data)
-	generation, cacheable := recordingGeneration(ctx, data, op.Filename, chunks)
+	current, err := checkCurrent()
+	if err != nil {
+		releasePub()
+		return zero, err
+	}
+	if !current {
+		releasePub()
+		return zero, ErrRecordingUnavailable
+	}
+	generation, cacheable := recordingGeneration(ctx, data, op.Filename, h.recordingWorker.NativeManifestAvailable(ctx, op), chunks)
 	cacheable = cacheable && ctx.Err() == nil
 	key := analysisKey(op) + generation
 	if cacheable {
 		if cached, ok := cache.get(key); ok {
+			releasePub()
 			return cached, nil
 		}
 	}
+	releasePub()
+
 	value, err := read(ctx, op)
 	if err != nil {
 		return zero, err
 	}
 	if cacheable {
-		// A publication or repair may have overlapped the read. Cache only
-		// when both observations identify the same artifact bytes.
-		if after, ok := recordingGeneration(ctx, data, op.Filename, chunks); ok && after == generation {
-			cache.put(key, value)
+		// Re-check under the publication reservation so a concurrent repair or
+		// replacement cannot store a value under the wrong generation key.
+		releasePub = h.repoOperation.holdPublication(op.Filename)
+		stillCurrent, checkErr := checkCurrent()
+		if checkErr == nil && stillCurrent {
+			if after, ok := recordingGeneration(ctx, data, op.Filename, h.recordingWorker.NativeManifestAvailable(ctx, op), chunks); ok && after == generation {
+				cache.put(key, value)
+			}
 		}
+		releasePub()
 	}
 	return value, nil
 }

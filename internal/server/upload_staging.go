@@ -223,7 +223,9 @@ func (r *RepoOperation) recoverUploadSwaps(ctx context.Context) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	journaled := make(map[string]bool, len(pending))
 	for _, swap := range pending {
+		journaled[swap.stage] = true
 		restore := r.restoreUploadSwap
 		if strings.HasPrefix(swap.stage, conversionStagePrefix) {
 			restore = r.restoreConversionSwap
@@ -233,7 +235,27 @@ func (r *RepoOperation) recoverUploadSwaps(ctx context.Context) error {
 		}
 		cleanUploadStage(filepath.Join(r.dataDir, uploadStagingDir, swap.stage))
 	}
+	cleanAbandonedConversionStages(r.dataDir, journaled)
 	return nil
+}
+
+// cleanAbandonedConversionStages removes conversion stage directories left
+// behind before PublishConversion inserted a swap journal row (for example,
+// after an abrupt exit mid-conversion). Startup calls this after journaled
+// swaps are recovered and before new conversions are admitted.
+func cleanAbandonedConversionStages(dataDir string, journaled map[string]bool) {
+	stagingDir := filepath.Join(dataDir, uploadStagingDir)
+	entries, err := os.ReadDir(stagingDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, conversionStagePrefix) || journaled[name] {
+			continue
+		}
+		cleanUploadStage(filepath.Join(stagingDir, name))
+	}
 }
 
 func cleanUploadStage(stageDir string) {

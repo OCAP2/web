@@ -3,6 +3,7 @@ package maptool
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -12,11 +13,14 @@ import (
 	"time"
 )
 
+// ErrShuttingDown is returned when a job is submitted after the manager stops.
+var ErrShuttingDown = errors.New("map tool is shutting down")
+
 // Event is broadcast to all SSE subscribers.
 type Event struct {
-	Type     string   `json:"type"`              // "progress" | "status"
-	Progress *Progress `json:"data,omitempty"`    // for progress events
-	Job      *JobInfo  `json:"job,omitempty"`     // for status events (done/failed/cancelled)
+	Type     string    `json:"type"`           // "progress" | "status"
+	Progress *Progress `json:"data,omitempty"` // for progress events
+	Job      *JobInfo  `json:"job,omitempty"`  // for status events (done/failed/cancelled)
 }
 
 // eventHub manages SSE subscribers.
@@ -73,6 +77,8 @@ type JobManager struct {
 	jobs        map[string]*Job
 	queue       chan *Job
 	cancel      context.CancelFunc
+	stopCh      chan struct{}
+	stopped     bool
 	onProgress  func(Progress)
 	hub         *eventHub
 	// ids numbers the jobs, so two submitted in one millisecond, as two
@@ -87,6 +93,7 @@ func NewJobManager(mapsDir string, newPipeline func() *Pipeline) *JobManager {
 		newPipeline: newPipeline,
 		jobs:        make(map[string]*Job),
 		queue:       make(chan *Job, 100),
+		stopCh:      make(chan struct{}),
 		hub:         newEventHub(),
 	}
 }
@@ -114,6 +121,7 @@ func (jm *JobManager) Start(ctx context.Context) {
 	jm.mu.Lock()
 	jm.cancel = cancel
 	jm.mu.Unlock()
+	defer jm.Stop()
 
 	for {
 		select {
@@ -125,13 +133,40 @@ func (jm *JobManager) Start(ctx context.Context) {
 	}
 }
 
-// Stop cancels the job manager.
+// Stop cancels the job manager and unblocks any submission waiting on a full
+// queue.
 func (jm *JobManager) Stop() {
-	jm.mu.RLock()
+	jm.mu.Lock()
 	cancel := jm.cancel
-	jm.mu.RUnlock()
+	if !jm.stopped {
+		jm.stopped = true
+		close(jm.stopCh)
+	}
+	jm.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+}
+
+func (jm *JobManager) enqueue(job *Job) (JobInfo, error) {
+	jm.mu.Lock()
+	if jm.stopped {
+		jm.mu.Unlock()
+		return JobInfo{}, ErrShuttingDown
+	}
+	jm.jobs[job.ID] = job
+	stop := jm.stopCh
+	jm.mu.Unlock()
+
+	snap := job.Snapshot()
+	jm.broadcastStatus(job)
+	select {
+	case jm.queue <- job:
+		return snap, nil
+	case <-stop:
+		job.setStatus(StatusCancelled, ErrShuttingDown.Error())
+		jm.broadcastStatus(job)
+		return JobInfo{}, ErrShuttingDown
 	}
 }
 
@@ -144,71 +179,38 @@ func (jm *JobManager) NewID(prefix string) string {
 // Submit adds a new import job to the queue. Returns a snapshot of the job.
 func (jm *JobManager) Submit(inputPath, worldName string) (JobInfo, error) {
 	id := jm.NewID(worldName)
-	outputDir := filepath.Join(jm.mapsDir, worldName)
-	tempDir := filepath.Join(os.TempDir(), "ocap-maptool", id)
-
-	job := &Job{
+	return jm.enqueue(&Job{
 		ID:        id,
 		WorldName: worldName,
 		InputPath: inputPath,
-		OutputDir: outputDir,
-		TempDir:   tempDir,
+		OutputDir: filepath.Join(jm.mapsDir, worldName),
+		TempDir:   filepath.Join(os.TempDir(), "ocap-maptool", id),
 		Status:    StatusPending,
-	}
-
-	jm.mu.Lock()
-	jm.jobs[job.ID] = job
-	jm.mu.Unlock()
-
-	snap := job.Snapshot()
-	jm.broadcastStatus(job)
-	jm.queue <- job
-	return snap, nil
+	})
 }
 
 // SubmitWithCleanup is like Submit but sets CleanupDir for safe post-job cleanup.
 func (jm *JobManager) SubmitWithCleanup(inputPath, worldName, cleanupDir string) (JobInfo, error) {
 	id := jm.NewID(worldName)
-	outputDir := filepath.Join(jm.mapsDir, worldName)
-	tempDir := filepath.Join(os.TempDir(), "ocap-maptool", id)
-
-	job := &Job{
+	return jm.enqueue(&Job{
 		ID:         id,
 		WorldName:  worldName,
 		InputPath:  inputPath,
-		OutputDir:  outputDir,
-		TempDir:    tempDir,
+		OutputDir:  filepath.Join(jm.mapsDir, worldName),
+		TempDir:    filepath.Join(os.TempDir(), "ocap-maptool", id),
 		Status:     StatusPending,
 		CleanupDir: cleanupDir,
-	}
-
-	jm.mu.Lock()
-	jm.jobs[job.ID] = job
-	jm.mu.Unlock()
-
-	snap := job.Snapshot()
-	jm.broadcastStatus(job)
-	jm.queue <- job
-	return snap, nil
+	})
 }
 
 // SubmitFunc adds a custom job to the queue that runs fn instead of the pipeline.
 func (jm *JobManager) SubmitFunc(id, worldName string, fn func(ctx context.Context, job *Job) error) (JobInfo, error) {
-	job := &Job{
+	return jm.enqueue(&Job{
 		ID:        id,
 		WorldName: worldName,
 		Status:    StatusPending,
 		customRun: fn,
-	}
-
-	jm.mu.Lock()
-	jm.jobs[job.ID] = job
-	jm.mu.Unlock()
-
-	snap := job.Snapshot()
-	jm.broadcastStatus(job)
-	jm.queue <- job
-	return snap, nil
+	})
 }
 
 // GetJob returns a snapshot of a job by ID, or nil if not found.

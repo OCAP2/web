@@ -1273,12 +1273,17 @@ func (r *RepoOperation) GetByFilename(ctx context.Context, filename string) (*Op
 
 // SelectPending returns operations with pending conversion status
 func (r *RepoOperation) SelectPending(ctx context.Context, limit int) ([]Operation, error) {
+	return r.SelectPendingAfter(ctx, 0, limit)
+}
+
+// SelectPendingAfter returns pending operations with id greater than afterID.
+func (r *RepoOperation) SelectPendingAfter(ctx context.Context, afterID int64, limit int) ([]Operation, error) {
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT `+operationColumns+`
 		 FROM operations
-		 WHERE conversion_status = 'pending'
+		 WHERE conversion_status = 'pending' AND id > ?
 		 ORDER BY id ASC
-		 LIMIT ?`, limit)
+		 LIMIT ?`, afterID, limit)
 	if err != nil {
 		return nil, err
 	}

@@ -649,6 +649,13 @@ func (w *Worker) readManifest(ctx context.Context, op server.Operation) (recordi
 	return recordingCopy{manifest: manifest, source: server.PlayerIndexSourceConvertedProtobuf}, nil
 }
 
+// NativeManifestAvailable makes the same native-copy decision as readManifest
+// without opening the potentially recording-sized JSON fallback.
+func (w *Worker) NativeManifestAvailable(ctx context.Context, op server.Operation) bool {
+	manifest, err := w.engine.GetManifest(ctx, op.Filename)
+	return err == nil && manifest.Version >= 2 && w.completeManifest(op, manifest)
+}
+
 // completeManifest reports whether a decoded Protobuf manifest of either
 // schema is a whole copy of the saved operation's recording. A manifest
 // truncated at a field boundary still decodes.

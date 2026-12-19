@@ -206,7 +206,11 @@ func (h *Handler) toolPlayerTimeline(ctx context.Context, call *agentCall) (*age
 	mine := map[uint32]storage.EntityDef{}
 	for _, u := range units {
 		mine[u.ID] = u
-		totals["shots"] += len(u.FramesFired)
+		for _, fired := range u.FramesFired {
+			if !res.ControlledByAI(u.ID, fired.FrameNum) {
+				totals["shots"]++
+			}
+		}
 	}
 	// other is the opponent's entity id; noOther marks an entry without one.
 	const noOther = math.MaxUint32
@@ -224,18 +228,24 @@ func (h *Handler) toolPlayerTimeline(ctx context.Context, call *agentCall) (*age
 	for _, e := range m.Events {
 		source, isSource := mine[e.SourceID]
 		_, isTarget := mine[e.TargetID]
+		selfEntity := e.SourceID == e.TargetID
 		// What the unit did while AI controlled it is not the player's.
 		acted := isSource && !res.ControlledByAI(e.SourceID, e.ActorFrame())
 		switch e.Type {
+		case "projectile":
+			if acted && !e.ProjectileHasFireLine {
+				totals["shots"]++
+			}
 		case "killed":
 			if isTarget {
 				totals["deaths"]++
 				killer := e.SourceID
-				if isSource {
-					killer = noOther // the player's own unit: a suicide or an accident
+				if selfEntity {
+					killer = noOther // exact entity self-kill: a suicide or an accident
 				}
 				timeline = append(timeline, entry(e, "death", killer))
-			} else if acted {
+			}
+			if acted && !selfEntity {
 				// As the statistics count them: a vehicle destroyed is a
 				// vehicle kill; a unit of the player's side at the kill,
 				// civilians included, a team kill.
@@ -256,10 +266,11 @@ func (h *Handler) toolPlayerTimeline(ctx context.Context, call *agentCall) (*age
 				timeline = append(timeline, t)
 			}
 		case "hit":
-			if isTarget && !isSource {
+			if isTarget && !selfEntity {
 				totals["hitsTaken"]++
 				timeline = append(timeline, entry(e, "hit_taken", e.SourceID))
-			} else if acted && !isTarget {
+			}
+			if acted && !selfEntity {
 				totals["hitsGiven"]++
 				timeline = append(timeline, entry(e, "hit_given", e.TargetID))
 			}
@@ -528,7 +539,11 @@ func (h *Handler) toolPositionsAt(ctx context.Context, call *agentCall) (*agentR
 			vehicles = append(vehicles, view)
 			continue
 		}
-		view.Group, view.Role, view.Player = firstNonEmpty(s.Group, def.Group), firstNonEmpty(s.Role, def.Role), s.IsPlayer
+		isPlayer := s.IsPlayer
+		if !s.HasPlayerFlag {
+			isPlayer = def.IsPlayer
+		}
+		view.Group, view.Role, view.Player = firstNonEmpty(s.Group, def.Group), firstNonEmpty(s.Role, def.Role), isPlayer
 		if s.InVehicle && s.VehicleID != 0 {
 			view.Vehicle = entityName(byID, s.VehicleID)
 		}
@@ -586,8 +601,10 @@ type historyRun struct {
 	SameSideKills   *int           `json:"sameSideKills,omitempty"`
 	PlayerDeaths    *int           `json:"playerDeaths,omitempty"`
 	Disconnects     *int           `json:"disconnects,omitempty"`
+	Attribution     string         `json:"attribution,omitempty"`
 	AnalysisError   string         `json:"analysisError,omitempty"`
 	Links           recordingLinks `json:"links"`
+	analyzedKills   int
 }
 
 func (h *Handler) toolMissionHistory(ctx context.Context, call *agentCall) (*agentResult, error) {
@@ -628,6 +645,10 @@ func (h *Handler) addRunAnalysis(ctx context.Context, op Operation, run *history
 		return
 	}
 	run.DurationSeconds = analysis.DurationSeconds
+	run.Kills = analysis.Combat.Kills
+	run.PlayerKills = analysis.Combat.KillsByPlayers
+	run.analyzedKills = analysis.Combat.Kills
+	run.Attribution = analysis.Combat.Attribution
 	run.Outcome = "no recorded ending"
 	if end := analysis.EndMission; end != nil {
 		run.Outcome = strings.TrimSpace(end.Side + " " + end.Message)
@@ -644,7 +665,7 @@ func (h *Handler) addRunAnalysis(ctx context.Context, op Operation, run *history
 func summarizeRuns(runs []historyRun) map[string]any {
 	players, outcomes := []int{}, map[string]int{}
 	var duration, fps, kills, sameSide float64
-	minPlayers, maxPlayers, fpsRuns, analyzed := runs[0].Players, runs[0].Players, 0, 0
+	minPlayers, maxPlayers, fpsRuns, analyzed, estimates := runs[0].Players, runs[0].Players, 0, 0, 0
 	for i := len(runs) - 1; i >= 0; i-- {
 		run := runs[i]
 		players = append(players, run.Players)
@@ -657,7 +678,10 @@ func summarizeRuns(runs []historyRun) map[string]any {
 		if run.SameSideKills != nil {
 			analyzed++
 			sameSide += float64(*run.SameSideKills)
-			kills += float64(run.Kills)
+			kills += float64(run.analyzedKills)
+			if run.Attribution == AttributionEstimate {
+				estimates++
+			}
 			outcomes[run.Outcome]++
 		}
 	}
@@ -669,6 +693,11 @@ func summarizeRuns(runs []historyRun) map[string]any {
 	}
 	if analyzed > 0 {
 		summary["outcomes"] = rankOutcomes(outcomes)
+		if estimates > 0 {
+			summary["attribution"] = AttributionEstimate
+		} else {
+			summary["attribution"] = AttributionEventFrame
+		}
 		if kills > 0 {
 			summary["friendlyFireRate"] = math.Round(sameSide/kills*1000) / 1000
 		}

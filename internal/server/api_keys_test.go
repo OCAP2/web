@@ -98,6 +98,7 @@ func TestValidateAPIConfig(t *testing.T) {
 		{"short", APIConfig{AdminKeys: []string{"short"}}, "api.adminKeys[0] must be at least 16 characters"},
 		{"whitespace", APIConfig{ViewerKeys: []string{long + " x"}}, "api.viewerKeys[0] must not contain whitespace"},
 		{"secret", APIConfig{ViewerKeys: []string{long + "secret"}}, "must differ from secret"},
+		{"admin key matches viewer password", APIConfig{AdminKeys: []string{long + "viewerpw"}}, "api.adminKeys[0] must differ from auth.password"},
 		{"reused across roles", APIConfig{AdminKeys: []string{long}, ViewerKeys: []string{long}}, "api.viewerKeys[0] repeats a key already listed in api.adminKeys"},
 		{"repeated", APIConfig{AdminKeys: []string{long, long}}, "api.adminKeys[1] repeats"},
 		{"negative rate limit", APIConfig{RateLimit: APIRateLimit{ExpensivePerMinute: -1}}, "api.rateLimit values must not be negative"},
@@ -113,7 +114,7 @@ func TestValidateAPIConfig(t *testing.T) {
 		{"webhook event", APIConfig{Webhooks: []APIWebhook{{URL: "http://hooks.example.test", Events: []string{"recording.renamed"}}}}, `api.webhooks[0].events: unknown event "recording.renamed"`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			err := validateAPIConfig(test.api, long+"secret")
+			err := validateAPIConfig(test.api, long+"secret", long+"viewerpw")
 			if test.wantErr == "" {
 				assert.NoError(t, err)
 				return

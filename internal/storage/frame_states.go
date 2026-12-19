@@ -15,20 +15,21 @@ import (
 // FrameState is one entity's recorded state at a frame: where it was and
 // what it was doing, as the playback draws it.
 type FrameState struct {
-	EntityID    uint32
-	Vehicle     bool
-	X, Y, Z     float64
-	Bearing     uint32
-	Alive       bool
-	Unconscious bool
-	InVehicle   bool
-	VehicleID   uint32
-	Name        string
-	IsPlayer    bool
-	Group       string
-	Side        string
-	Role        string
-	CrewIDs     []uint32
+	EntityID      uint32
+	Vehicle       bool
+	X, Y, Z       float64
+	Bearing       uint32
+	Alive         bool
+	Unconscious   bool
+	InVehicle     bool
+	VehicleID     uint32
+	Name          string
+	IsPlayer      bool
+	HasPlayerFlag bool
+	Group         string
+	Side          string
+	Role          string
+	CrewIDs       []uint32
 }
 
 // errFrameFound stops a JSON entity's position walk at the wanted frame.
@@ -64,7 +65,7 @@ func ReadJSONFrameStates(ctx context.Context, path string, frame uint32) ([]Fram
 				EntityID: id, Vehicle: entityType == "vehicle",
 				X: float64(pos.PosX), Y: float64(pos.PosY), Z: float64(pos.PosZ), Bearing: pos.Direction,
 				Alive: pos.Alive > 0, Unconscious: pos.Alive == 2, InVehicle: pos.IsInVehicle, VehicleID: pos.VehicleID,
-				Name: pos.Name, IsPlayer: pos.IsPlayer, Group: pos.GroupName, Side: pos.Side, CrewIDs: pos.CrewIDs,
+				Name: pos.Name, IsPlayer: pos.IsPlayer, HasPlayerFlag: pos.HasPlayerFlag, Group: pos.GroupName, Side: pos.Side, CrewIDs: pos.CrewIDs,
 			})
 			return errFrameFound
 		}))
@@ -129,9 +130,13 @@ func readV1FrameStates(read func(uint32) ([]byte, error), manifest *Manifest, fr
 		return nil, err
 	}
 	vehicles := map[uint32]bool{}
+	entities := make(map[uint32]EntityDef, len(manifest.Entities))
 	for _, e := range manifest.Entities {
 		if e.Type == "vehicle" {
 			vehicles[e.ID] = true
+		}
+		if _, dup := entities[e.ID]; !dup {
+			entities[e.ID] = e
 		}
 	}
 	var states []FrameState
@@ -143,11 +148,13 @@ func readV1FrameStates(read func(uint32) ([]byte, error), manifest *Manifest, fr
 			if s.PositionMissing {
 				continue
 			}
+			def := entities[s.EntityId]
+			hasFlag := s.IsPlayer || (def.PlayerControlRecorded && !s.PlayerFlagMissing)
 			states = append(states, FrameState{
 				EntityID: s.EntityId, Vehicle: vehicles[s.EntityId],
 				X: float64(s.PosX), Y: float64(s.PosY), Z: float64(s.PosZ), Bearing: s.Direction,
 				Alive: s.Alive > 0, Unconscious: s.Alive == 2, InVehicle: s.IsInVehicle, VehicleID: s.VehicleId,
-				Name: s.Name, IsPlayer: s.IsPlayer, Group: s.GroupName, Side: s.Side, CrewIDs: s.CrewIds,
+				Name: s.Name, IsPlayer: s.IsPlayer, HasPlayerFlag: hasFlag, Group: s.GroupName, Side: s.Side, CrewIDs: s.CrewIds,
 			})
 		}
 	}
@@ -173,10 +180,7 @@ func readV2FrameStates(ctx context.Context, read func(uint32) ([]byte, error), m
 	if manifest.ChunkSize > 0 {
 		last = min(frame/manifest.ChunkSize, last)
 	}
-	for index := uint32(0); index <= last; index++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+	loadChunk := func(index uint32) (*pbv2.Chunk, error) {
 		data, err := read(index)
 		if err != nil {
 			return nil, err
@@ -191,9 +195,9 @@ func readV2FrameStates(ctx context.Context, read func(uint32) ([]byte, error), m
 		if err := validateMovementChunk(index, data, chunk.Index, chunk.StartFrame, chunk.FrameCount, manifest); err != nil {
 			return nil, err
 		}
-		if chunk.StartFrame > frame {
-			break
-		}
+		return &chunk, nil
+	}
+	applyChunk := func(chunk *pbv2.Chunk) {
 		for _, f := range chunk.Frames {
 			if f.FrameNum > frame {
 				break
@@ -209,6 +213,36 @@ func readV2FrameStates(ctx context.Context, read func(uint32) ([]byte, error), m
 				vehicles[v.Id] = v
 			}
 		}
+	}
+	// Try reading from chunk 0 up to last (required for unseeded historical
+	// v2 recordings). If a predecessor chunk is unavailable but target chunk
+	// last is valid and seeded at its boundary (matching playback's per-chunk
+	// expansion), read from target chunk last directly.
+	var target *pbv2.Chunk
+	for index := uint32(0); index <= last; index++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		chunk, err := loadChunk(index)
+		if err != nil {
+			if index < last && len(manifest.ChunkSHA256) > 0 && manifest.ChunkSize > 0 {
+				t, tErr := loadChunk(last)
+				if tErr == nil && len(t.Frames) > 0 && t.Frames[0].FrameNum == t.StartFrame {
+					clear(soldiers)
+					clear(vehicles)
+					target = t
+					break
+				}
+			}
+			return nil, err
+		}
+		if chunk.StartFrame > frame {
+			break
+		}
+		applyChunk(chunk)
+	}
+	if target != nil {
+		applyChunk(target)
 	}
 	// A native manifest bounds every entity: one that stays to the end
 	// ends at the last frame, so an EndFrame of 0 is a deletion at frame 0.
@@ -229,7 +263,7 @@ func readV2FrameStates(ctx context.Context, read func(uint32) ([]byte, error), m
 		}
 		states = append(states, FrameState{
 			EntityID: id, Bearing: s.Bearing, Alive: s.Lifestate > 0, Unconscious: s.Lifestate == 2,
-			InVehicle: s.InVehicle, VehicleID: s.VehicleId, Name: s.Name, IsPlayer: s.IsPlayer,
+			InVehicle: s.InVehicle, VehicleID: s.VehicleId, Name: s.Name, IsPlayer: s.IsPlayer, HasPlayerFlag: true,
 			Group: s.GroupName, Side: s.Side, Role: s.Role,
 			X: float64(s.Position.X), Y: float64(s.Position.Y), Z: float64(s.Position.Z),
 		})

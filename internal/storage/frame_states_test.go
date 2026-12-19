@@ -35,7 +35,7 @@ func TestReadJSONFrameStates(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, states, 2, "an entity without a state at the frame is left out")
 	assert.Equal(t, FrameState{EntityID: 2, X: 11, Y: 21, Z: 1, Bearing: 95, Alive: true, Unconscious: true, InVehicle: true,
-		VehicleID: 7, Name: "Alice", IsPlayer: true, Group: "Alpha", Side: "WEST"}, states[0])
+		VehicleID: 7, Name: "Alice", IsPlayer: true, HasPlayerFlag: true, Group: "Alpha", Side: "WEST"}, states[0])
 	assert.Equal(t, FrameState{EntityID: 7, Vehicle: true, X: 30, Y: 40, Bearing: 180, Alive: true, CrewIDs: []uint32{2}}, states[1])
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -71,7 +71,7 @@ func TestReadProtobufFrameStatesV1(t *testing.T) {
 	states, err := ReadProtobufFrameStates(t.Context(), data, "op", m, 10)
 	require.NoError(t, err)
 	assert.Equal(t, []FrameState{
-		{EntityID: 3, X: 5, Y: 6, Z: 2, Alive: true, InVehicle: true, VehicleID: 4, Name: "Bob", IsPlayer: true, Group: "Red", Side: "EAST"},
+		{EntityID: 3, X: 5, Y: 6, Z: 2, Alive: true, InVehicle: true, VehicleID: 4, Name: "Bob", IsPlayer: true, HasPlayerFlag: true, Group: "Red", Side: "EAST"},
 		{EntityID: 4, Vehicle: true, X: 5, Y: 6, Bearing: 10, Alive: true, CrewIDs: []uint32{3}},
 	}, states)
 
@@ -129,7 +129,7 @@ func TestReadProtobufFrameStatesV2(t *testing.T) {
 		ids = append(ids, s.EntityID)
 	}
 	assert.Equal(t, []uint32{1, 9, 10}, ids, "Bob disconnected, entity 5 and vehicle 11 ended, and unit 6 and vehicle 13 have no position")
-	assert.Equal(t, FrameState{EntityID: 1, X: 150, Y: 151, Alive: true, Unconscious: true, Name: "Alice", IsPlayer: true, Side: "WEST"}, states[0])
+	assert.Equal(t, FrameState{EntityID: 1, X: 150, Y: 151, Alive: true, Unconscious: true, Name: "Alice", IsPlayer: true, HasPlayerFlag: true, Side: "WEST"}, states[0])
 	assert.Equal(t, FrameState{EntityID: 9, Vehicle: true, X: 900, Y: 901, Alive: true, Side: "WEST", CrewIDs: []uint32{1}}, states[1])
 	assert.Equal(t, FrameState{EntityID: 10, Vehicle: true, X: 1000, Y: 1001, Alive: true}, states[2])
 
@@ -246,6 +246,69 @@ func TestFrameStatesKeepCoordinatePresence(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, states, 1)
 	assert.Equal(t, "Corner", states[0].Name)
+}
+
+func TestReadProtobufFrameStatesV2SeededMissingPredecessor(t *testing.T) {
+	data := t.TempDir()
+	dir := filepath.Join(data, "seeded")
+	pos := func(x float32) *pbv2.Position3D { return &pbv2.Position3D{X: x, Y: x + 1, Z: 0} }
+	chunk1 := &pbv2.Chunk{Index: 1, StartFrame: 10, FrameCount: 10, Frames: []*pbv2.Frame{
+		{FrameNum: 10, Soldiers: []*pbv2.SoldierState{{Id: 1, Position: pos(100), Lifestate: 1, Name: "Alice", IsPlayer: true, Side: "WEST"}}},
+		{FrameNum: 12, Soldiers: []*pbv2.SoldierState{{Id: 1, Position: pos(120), Lifestate: 1, Name: "Alice", IsPlayer: true, Side: "WEST"}}},
+	}}
+	writeChunk(t, dir, 1, chunk1)
+	raw1, err := os.ReadFile(filepath.Join(dir, "chunks", "0001.pb"))
+	require.NoError(t, err)
+	sum1 := sha256.Sum256(raw1)
+	m := &Manifest{
+		Version: 2, EndFrame: 19, ChunkSize: 10, ChunkCount: 2,
+		ChunkSHA256: [][]byte{make([]byte, sha256.Size), sum1[:]},
+		Entities:    []EntityDef{{ID: 1, Type: "unit", EndFrame: 19}},
+	}
+	states, err := ReadProtobufFrameStates(t.Context(), data, "seeded", m, 12)
+	require.NoError(t, err)
+	require.Len(t, states, 1)
+	assert.Equal(t, 120.0, states[0].X)
+	assert.True(t, states[0].HasPlayerFlag)
+}
+
+func TestReadFrameStatesControlFlagPresence(t *testing.T) {
+	dir := t.TempDir()
+	jsonPath := filepath.Join(dir, "legacy.json")
+	require.NoError(t, os.WriteFile(jsonPath, []byte(`{
+		"entities": [
+			{"id": 1, "type": "unit", "startFrameNum": 0, "positions": [[[1, 2], 0, 1, 0, "Omitted"]]},
+			{"id": 2, "type": "unit", "startFrameNum": 0, "positions": [[[3, 4], 0, 1, 0, "ExplicitAI", 0]]},
+			{"id": 3, "type": "unit", "startFrameNum": 0, "positions": [[[5, 6], 0, 1, 0, "ExplicitPlayer", 1]]}
+		]}`), 0o644))
+	states, err := ReadJSONFrameStates(t.Context(), jsonPath, 0)
+	require.NoError(t, err)
+	require.Len(t, states, 3)
+	assert.False(t, states[0].HasPlayerFlag)
+	assert.True(t, states[1].HasPlayerFlag)
+	assert.False(t, states[1].IsPlayer)
+	assert.True(t, states[2].HasPlayerFlag)
+	assert.True(t, states[2].IsPlayer)
+
+	data := t.TempDir()
+	writeChunk(t, filepath.Join(data, "v1"), 0, &pbv1.Chunk{FrameCount: 1, Frames: []*pbv1.Frame{{FrameNum: 0, Entities: []*pbv1.EntityState{
+		{EntityId: 1, Name: "Omitted", PlayerFlagMissing: true},
+		{EntityId: 2, Name: "ExplicitAI", IsPlayer: false},
+		{EntityId: 3, Name: "ExplicitPlayer", IsPlayer: true},
+	}}}})
+	m := &Manifest{Version: 1, ChunkSize: 10, ChunkCount: 1, Entities: []EntityDef{
+		{ID: 1, Type: "unit", PlayerControlRecorded: true},
+		{ID: 2, Type: "unit", PlayerControlRecorded: true},
+		{ID: 3, Type: "unit", PlayerControlRecorded: true},
+	}}
+	states, err = ReadProtobufFrameStates(t.Context(), data, "v1", m, 0)
+	require.NoError(t, err)
+	require.Len(t, states, 3)
+	assert.False(t, states[0].HasPlayerFlag)
+	assert.True(t, states[1].HasPlayerFlag)
+	assert.False(t, states[1].IsPlayer)
+	assert.True(t, states[2].HasPlayerFlag)
+	assert.True(t, states[2].IsPlayer)
 }
 
 // Native chat stays out of Events, which the player index reads, and joins

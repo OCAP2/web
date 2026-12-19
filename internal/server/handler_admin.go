@@ -269,8 +269,38 @@ func (h *Handler) deleteRecording(ctx context.Context, id int64, filename string
 	if err := h.repoOperation.Delete(ctx, id); err != nil {
 		return err
 	}
-	removeRecordingArtifacts(h.setting.Data, filename)
+	removeRecordingArtifactsExcept(ctx, h.repoOperation, h.setting.Data, filename)
 	return nil
+}
+
+// removeRecordingArtifactsExcept removes a recording's artifacts while
+// preserving any side path that matches another stored recording's exact
+// filename (for example, deleting "debrief" while "debrief.json" exists).
+func removeRecordingArtifactsExcept(ctx context.Context, repo *RepoOperation, dataDir, filename string) {
+	if isInvalidStorageName(filename) || inUploadStaging(dataDir, filename) {
+		slog.Warn("refusing to remove recording artifacts for invalid filename", "filename", filename)
+		return
+	}
+	for _, name := range []string{filename + ".json.gz", filename + ".json"} {
+		if repo != nil {
+			var owned bool
+			if err := repo.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM operations WHERE filename = ?)`, name).Scan(&owned); err != nil {
+				slog.Warn("failed to check recording artifact ownership", "filename", name, "error", err)
+				continue
+			}
+			if owned {
+				continue
+			}
+		}
+		path := filepath.Join(dataDir, name)
+		if err := removeRecordingFile(path); err != nil {
+			slog.Warn("failed to remove file", "path", path, "error", err)
+		}
+	}
+	path := filepath.Join(dataDir, filename)
+	if err := removeRecordingDir(path); err != nil {
+		slog.Warn("failed to remove directory", "path", path, "error", err)
+	}
 }
 
 // removeRecordingArtifacts removes a recording's on-disk data: the
@@ -278,25 +308,7 @@ func (h *Handler) deleteRecording(ctx context.Context, id int64, filename string
 // `<filename>/` protobuf directory. Missing paths are not errors; failures are
 // logged and ignored (best-effort).
 func removeRecordingArtifacts(dataDir, filename string) {
-	// Defense in depth: never let an empty/"."/".."/separator filename turn the
-	// RemoveAll below into a wipe of the entire data directory, or of the
-	// uploads waiting in its staging area.
-	if isInvalidStorageName(filename) || inUploadStaging(dataDir, filename) {
-		slog.Warn("refusing to remove recording artifacts for invalid filename", "filename", filename)
-		return
-	}
-
-	for _, name := range []string{filename + ".json.gz", filename + ".json"} {
-		path := filepath.Join(dataDir, name)
-		if err := removeRecordingFile(path); err != nil {
-			slog.Warn("failed to remove file", "path", path, "error", err)
-		}
-	}
-
-	pbDir := filepath.Join(dataDir, filename)
-	if err := removeRecordingDir(pbDir); err != nil {
-		slog.Warn("failed to remove directory", "path", pbDir, "error", err)
-	}
+	removeRecordingArtifactsExcept(context.Background(), nil, dataDir, filename)
 }
 
 // removeRecordingFile removes path only when it resolves to a regular file, so
