@@ -216,6 +216,11 @@ func (r *RepoOperation) restoreUploadSwap(ctx context.Context, dataDir, filename
 }
 
 func (r *RepoOperation) recoverUploadSwaps(ctx context.Context) error {
+	release, err := r.reserveStages(true)
+	if err != nil {
+		return err
+	}
+	defer release()
 	rows, err := r.db.QueryContext(ctx, `SELECT filename, stage FROM upload_swaps`)
 	if err != nil {
 		return err

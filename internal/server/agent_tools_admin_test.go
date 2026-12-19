@@ -972,3 +972,27 @@ func TestAgentConversionJobRecordedBeforeReset(t *testing.T) {
 	status, _ = b.call("convert_recording", testAdminKey, map[string]any{"id": native.ID})
 	assert.Equal(t, http.StatusConflict, status)
 }
+
+func TestAgentEditRecordingInterleavedSave(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	op := a.seedArchive().alpha
+	snapshot, err := a.repo.GetByID(t.Context(), idOf(op))
+	require.NoError(t, err)
+	start, end := int64(10), int64(20)
+	require.NoError(t, a.repo.UpdateOperation(t.Context(), op.ID, "Playback edit", "old", "2026-03-01", &start, &end))
+	call := adminCall(map[string]any{"tag": "new"})
+	_, err = a.h.editRecordingFields(t.Context(), snapshot.ID, call)
+	require.NoError(t, err)
+	current, err := a.repo.GetByID(t.Context(), idOf(op))
+	require.NoError(t, err)
+	assert.Equal(t, "new", current.Tag)
+	assert.Equal(t, "Playback edit", current.MissionName)
+	assert.Equal(t, &start, current.FocusStart)
+	assert.Equal(t, &end, current.FocusEnd)
+	replacement := Operation{Filename: op.Filename, MissionName: "New", Date: "2026-03-02"}
+	require.NoError(t, a.repo.StoreReplacingByFilename(t.Context(), &replacement))
+	_, err = a.h.editRecordingFields(t.Context(), snapshot.ID, call)
+	var missing *agentError
+	require.ErrorAs(t, err, &missing)
+	assert.Equal(t, 404, missing.Status)
+}

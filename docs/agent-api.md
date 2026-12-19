@@ -89,7 +89,7 @@ Startup fails when a key is shorter than 16 characters, contains whitespace, equ
 
 ### Managed keys
 
-Admins create managed keys on the admin page under **API keys**, or with the `create_api_key` tool. They work without a restart. A managed key starts with `ocap_`, and its secret is shown only in the answer that creates it. The server stores a SHA-256 hash of it. A managed key has:
+Admins create managed keys on the admin page under **API keys**, or with the `create_api_key` tool. They work without a restart. A managed key starts with `ocap_`, and its secret is shown only in the answer that creates it. The server stores a SHA-256 hash of it. If your session ends during creation, sign in again and revoke the unused key by name and prefix before creating another. A managed key has:
 
 - A unique name, which the audit log and the rate limiter identify it by, as `key:<name>`.
 - A role, viewer or admin.
@@ -155,7 +155,7 @@ Admin tools:
 | `revoke_api_key` | | Revoke a managed key |
 | `audit_log` | | Who called which state-changing tool or admin route, and how it ended |
 
-`convert_recording`, `convert_pending`, `reindex_recording`, `precompress` and `cleanup_archive` with `dryRun: false` start a background job and return its id. `list_jobs` reports its progress and result. Only one job of each kind runs at a time. During graceful shutdown the server stops accepting jobs, cancels running work and waits for job outcomes to reach SQLite before closing the database. On restart, jobs still marked as running are marked `interrupted`. The server keeps the newest 500 jobs. During optional conversion of a completed JSON recording, the original stays playable until publication commits. Check the job for failure or interruption even when the recording still shows as completed.
+`convert_recording`, `convert_pending`, `reindex_recording`, `precompress` and `cleanup_archive` with `dryRun: false` start a background job and return its id. `list_jobs` reports its progress and result. Only one job of each kind runs at a time. During graceful shutdown the server stops accepting jobs, cancels running work and waits for job outcomes to reach SQLite before closing the database. On restart, jobs still marked as running are marked `interrupted`. The server keeps the newest 500 jobs. Manual conversion accepts both `.json.gz` and `.json`, preferring a readable gzip copy. During optional conversion of a completed JSON recording, the original stays playable until publication commits. Check the job for failure or interruption even when the recording still shows as completed.
 
 `positions_at` leaves out a unit or vehicle that has no recorded position at that moment. For converted v1 recordings, a chunk missing a declared frame is unreadable. Historical chunks that use an exclusive end bound remain supported.
 

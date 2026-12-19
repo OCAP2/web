@@ -52,11 +52,16 @@ describe("AuditLogPanel", () => {
   });
   afterEach(() => cleanup());
 
-  it("shows the empty state and reports a load failure", async () => {
+  it("keeps a failed read visible until a successful retry", async () => {
     mockGetAuditLog.mockRejectedValue(new Error("offline"));
     const { screen, notify } = renderPanel();
     await waitFor(() => expect(notify).toHaveBeenCalledWith("error", "offline"));
-    expect(screen.getByText("No entries match.")).toBeTruthy();
+    expect(screen.queryByText("No entries match.")).toBeNull();
+    expect(screen.getByRole("alert").textContent).toContain("offline");
+    mockGetAuditLog.mockResolvedValue({ entries: [], total: 0 });
+    fireEvent.click(screen.getByText("Retry"));
+    await screen.findByText("No entries match.");
+    expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.queryByText("Older")).toBeNull();
   });
 

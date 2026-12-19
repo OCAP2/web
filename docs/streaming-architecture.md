@@ -86,7 +86,9 @@ cannot read to the end is refused with 400, and the recording it would replace
 is left as it was. A check holds its recording's lock from reading a file to
 renaming the masked copy into place, and publishing an upload, deleting a
 recording and removing a stream segment hold it too, so that copy never lands
-on the files that replaced or removed the ones it read. Publishing an upload
+on the files that replaced or removed the ones it read. Live chunk writes also
+hold this lock and check the recording ID before renaming a chunk, so an old
+connection cannot overwrite a replacement replay. Publishing an upload
 moves the previous recording's gzip, plain `.json` file, and protobuf directory
 into private staging before writing the new row, so the conversion worker
 cannot finish or index that row from the old native manifest. SQLite records

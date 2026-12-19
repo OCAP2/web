@@ -456,19 +456,29 @@ func (h *Handler) toolEditRecording(ctx context.Context, call *agentCall) (*agen
 	if err != nil {
 		return nil, err
 	}
-	if call.has("missionName") {
-		op.MissionName = call.str("missionName")
+	return h.editRecordingFields(ctx, op.ID, call)
+}
+
+// Only write fields supplied by the caller. A playback edit may have
+// committed since the ID was resolved, including a new focus range.
+func (h *Handler) editRecordingFields(ctx context.Context, id int64, call *agentCall) (*agentResult, error) {
+	var fields []string
+	var args []any
+	for _, field := range []struct{ name, column string }{{"missionName", "mission_name"}, {"tag", "tag"}, {"date", "date"}} {
+		if call.has(field.name) {
+			fields = append(fields, field.column+" = ?")
+			args = append(args, call.str(field.name))
+		}
 	}
-	if call.has("tag") {
-		op.Tag = call.str("tag")
+	row := h.repoOperation.db.QueryRowContext(ctx, "UPDATE operations SET "+strings.Join(fields, ", ")+" WHERE id = ? RETURNING "+operationColumns, append(args, id)...)
+	current, err := scanOperationRow(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, agentErrorf(http.StatusNotFound, "not_found", "refresh the recording list", "recording %d no longer exists", id)
 	}
-	if call.has("date") {
-		op.Date = call.str("date")
-	}
-	if err := h.repoOperation.UpdateOperation(ctx, op.ID, op.MissionName, op.Tag, op.Date, op.FocusStart, op.FocusEnd); err != nil {
+	if err != nil {
 		return nil, err
 	}
-	return &agentResult{Summary: fmt.Sprintf("Recording %d updated.", op.ID), Data: h.recordingView(call.r, *op)}, nil
+	return &agentResult{Summary: fmt.Sprintf("Recording %d updated.", id), Data: h.recordingView(call.r, *current)}, nil
 }
 
 // deleteOutcome is what delete_recordings did, or would do, to a recording.

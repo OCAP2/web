@@ -328,12 +328,6 @@ func removeRecordingFile(path string) error {
 	return os.Remove(path)
 }
 
-// isRegularFile reports whether path is a regular file.
-func isRegularFile(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular()
-}
-
 // recordingDirPresent reports whether removeRecordingDir would remove
 // something at path. A stat that fails for another reason than absence
 // counts as present, so nothing is removed on a guess.

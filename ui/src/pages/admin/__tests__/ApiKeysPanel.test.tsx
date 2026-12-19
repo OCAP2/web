@@ -103,8 +103,13 @@ describe("ApiKeysPanel", () => {
     mockGetApiKeys.mockRejectedValue(new Error("boom"));
     const { screen, notify } = renderPanel();
     await waitFor(() => expect(notify).toHaveBeenCalledWith("error", "boom"));
-    expect(screen.getByText("No API keys yet.")).toBeTruthy();
-    expect(screen.queryByText(/Limit to tools/)).toBeNull();
+    expect(screen.queryByText("No API keys yet.")).toBeNull();
+    expect(screen.getByRole("alert").textContent).toContain("boom");
+    mockGetApiKeys.mockResolvedValue(listFixture({ keys: [] }));
+    fireEvent.click(screen.getByText("Retry"));
+    await screen.findByText("No API keys yet.");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText(/Limit to tools/)).toBeTruthy();
   });
 
   it("requires an explicit scope while tools load and after the catalog fails", async () => {
@@ -326,8 +331,13 @@ describe("ApiKeysPanel", () => {
 
     if (pending) forgetNewKey();
     finish({ key: key({ name: "bot" }), secret: "ocap_session_secret" });
-    await waitFor(() => expect(notify).toHaveBeenCalledWith("success", "Created key bot."));
-    if (!pending) forgetNewKey();
+    if (pending) {
+      await waitFor(() => expect(notify).toHaveBeenCalledWith("error", expect.stringContaining("revoke bot (ocap_ab12)")));
+      expect(nameInput(screen).value).toBe("bot");
+    } else {
+      await waitFor(() => expect(notify).toHaveBeenCalledWith("success", "Created key bot."));
+      forgetNewKey();
+    }
     expect(screen.queryByText("ocap_session_secret")).toBeNull();
   });
 
@@ -366,7 +376,8 @@ describe("ApiKeysPanel", () => {
     fireEvent.click(screen.getByText("REVOKE"));
     await waitFor(() => expect(notify).toHaveBeenCalledWith("error", "Unauthorized"));
     finish({ key: key({ name: "bot" }), secret: "ocap_pending_refused" });
-    await waitFor(() => expect(notify).toHaveBeenCalledWith("success", "Created key bot."));
+    await waitFor(() => expect(notify).toHaveBeenCalledWith("error", expect.stringContaining("revoke bot (ocap_ab12)")));
+    expect(notify).not.toHaveBeenCalledWith("success", expect.anything());
     expect(screen.queryByText("ocap_pending_refused")).toBeNull();
     setAuthToken(null);
   });

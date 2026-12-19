@@ -351,6 +351,11 @@ func (h *Handler) startStream(envelope streaming.Envelope, conn *streamConn) (*s
 	session := ingestion.NewSession()
 	session.SetFrameBase(framing.FrameBase)
 	session.SetMission(payload.Mission, payload.World)
+	cf.GuardWrites(func(write func() error) error {
+		// A same-name upload can retire this row while the socket stays open.
+		// Hold the reservation through rename so a stale flush cannot land later.
+		return h.repoOperation.WithCurrentRecording(context.Background(), op.ID, op.Filename, write)
+	})
 	session.SetChunkFlusher(cf)
 
 	ss := &streamSession{session: session, outputDir: output, opID: op.ID, counts: map[string]int{}, owner: conn}
@@ -1039,6 +1044,8 @@ func (h *Handler) finalizeSession(session *ingestion.Session, tag string, v2Outp
 
 		// Write v2 protobuf (manifest + finalize chunks).
 		if hasV2 {
+			// We now own the publication lock through the final flush.
+			session.ChunkFlusher().GuardWrites(nil)
 			session.SetManifestJSON(!opts.ProtobufOnly)
 			if err := session.Finalize(v2OutputDir); err != nil {
 				if opts.DisableV1Fallback {

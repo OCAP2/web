@@ -309,14 +309,17 @@ func TestAgentPositionsFollowPlayback(t *testing.T) {
 	// The manifest keeps the bound of the first stint.
 	write(filepath.Join(a.data, "native", "manifest.pb"), &pbv2.Manifest{Version: 2, FrameCount: 20, ChunkSize: 10, ChunkCount: 2,
 		CaptureDelayMs: 1000, World: &pbv2.WorldMeta{WorldName: "altis"}, Mission: &pbv2.MissionMeta{MissionName: "Native"},
-		Vehicles: []*pbv2.VehicleDef{{Id: 9, Name: "Truck", EndFrame: 19}},
+		Vehicles: []*pbv2.VehicleDef{{Id: 9, Name: "Truck", EndFrame: 19}, {Id: 0, Name: "Jeep", EndFrame: 19}},
 		Soldiers: []*pbv2.SoldierDef{{Id: 1, Name: "Back", IsPlayer: true, EndFrame: 4}}})
 	state := func(frame uint32, x float32) *pbv2.Frame {
 		return &pbv2.Frame{FrameNum: frame, Soldiers: []*pbv2.SoldierState{
 			{Id: 1, Position: &pbv2.Position3D{X: x}, Lifestate: 1, Name: "Back", VehicleId: 9, IsPlayer: true}}}
 	}
 	write(filepath.Join(dir, "0000.pb"), &pbv2.Chunk{FrameCount: 10, Frames: []*pbv2.Frame{state(0, 100), state(4, 140)}})
-	write(filepath.Join(dir, "0001.pb"), &pbv2.Chunk{Index: 1, StartFrame: 10, FrameCount: 10, Frames: []*pbv2.Frame{state(12, 300)}})
+	resumed := state(12, 300)
+	resumed.Soldiers[0].VehicleId = 0
+	resumed.Soldiers[0].InVehicle = true
+	write(filepath.Join(dir, "0001.pb"), &pbv2.Chunk{Index: 1, StartFrame: 10, FrameCount: 10, Frames: []*pbv2.Frame{resumed}})
 	assert.Equal(t, map[uint32]float64{1: 140}, a.positions(native, 4))
 	status, answer := a.call("positions_at", map[string]any{"id": native.ID, "frame": 4})
 	require.Equal(t, http.StatusOK, status)
@@ -324,6 +327,11 @@ func TestAgentPositionsFollowPlayback(t *testing.T) {
 	require.NoError(t, json.Unmarshal(answer.Data, &mounted))
 	require.Len(t, mounted.Units, 1)
 	assert.Equal(t, "Truck", mounted.Units[0].Vehicle)
+	status, answer = a.call("positions_at", map[string]any{"id": native.ID, "frame": 15})
+	require.Equal(t, http.StatusOK, status)
+	require.NoError(t, json.Unmarshal(answer.Data, &mounted))
+	require.Len(t, mounted.Units, 1)
+	assert.Equal(t, "Jeep", mounted.Units[0].Vehicle)
 	assert.Empty(t, a.positions(native, 8), "the gap between the stints")
 	assert.Equal(t, map[uint32]float64{1: 300}, a.positions(native, 15))
 }
@@ -950,4 +958,32 @@ func TestMissionHistoryKeepsStoredPlayerKillsAcrossUnreadableRuns(t *testing.T) 
 	assert.Equal(t, fresh.PlayerKills, missing.PlayerKills)
 	assert.Nil(t, missing.KillsByPlayers)
 	assert.NotEmpty(t, missing.AnalysisError)
+}
+
+func TestAgentConvertPlainLegacy(t *testing.T) {
+	for _, name := range []string{"plain", "damaged gzip"} {
+		t.Run(name, func(t *testing.T) {
+			a := newAgentServer(t)
+			op := a.store(server.Operation{Filename: "legacy", WorldName: "altis", MissionName: "Plain", Date: "2026-01-01", StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted})
+			require.NoError(t, os.WriteFile(filepath.Join(a.data, "legacy.json"), []byte(`{"worldName":"altis","missionName":"Plain","captureDelay":1,"endFrame":3,"entities":[],"events":[]}`), 0644))
+			if name == "damaged gzip" {
+				require.NoError(t, os.WriteFile(filepath.Join(a.data, "legacy.json.gz"), []byte("broken"), 0644))
+			}
+			status, answer := a.call("convert_recording", map[string]any{"id": op.ID})
+			require.Equal(t, 200, status, answer.Error)
+			job := finishJob(t, a, answer)
+			require.Equal(t, "succeeded", job.Status, job.Error)
+			assert.FileExists(t, filepath.Join(a.data, "legacy", "manifest.pb"))
+			assert.FileExists(t, filepath.Join(a.data, "legacy", "chunks", "0000.pb"))
+		})
+	}
+}
+
+func TestConversionRejectsTwoDamagedCopies(t *testing.T) {
+	a := newAgentServer(t)
+	op := a.store(server.Operation{Filename: "legacy", WorldName: "altis", MissionName: "Plain", Date: "2026-01-01", StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted})
+	require.NoError(t, os.WriteFile(filepath.Join(a.data, "legacy.json.gz"), []byte{0x1f, 0x8b}, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(a.data, "legacy.json"), []byte("{"), 0o644))
+	require.ErrorContains(t, a.worker.ConvertOne(t.Context(), op.ID, op.Filename), "no readable JSON copy")
+	assert.NoDirExists(t, filepath.Join(a.data, op.Filename))
 }

@@ -249,3 +249,28 @@ func getFloat64(m map[string]interface{}, key string) float64 {
 func getUint32(m map[string]interface{}, key string) uint32 {
 	return uint32(getFloat64(m, key))
 }
+
+// ConversionSource uses the archive's gzip-first order. Validate before
+// replacing existing output or choosing between two copies. Otherwise the
+// converter can validate the only source on its first pass.
+func (e *JSONEngine) ConversionSource(filename string, validate bool) (string, error) {
+	paths := e.jsonPaths(filename)
+	if len(paths) == 0 {
+		return "", os.ErrNotExist
+	}
+	if len(paths) == 1 && !validate {
+		return paths[0], nil
+	}
+	for _, path := range paths {
+		reader, err := OpenStreamingJSONReader(path)
+		if err != nil {
+			continue
+		}
+		meta, err := reader.Process(StreamingCallbacks{})
+		reader.Close()
+		if err == nil && meta.WorldName != "" && meta.MissionName != "" && meta.EndFrame != 0 {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("no readable JSON copy for %s", filename)
+}

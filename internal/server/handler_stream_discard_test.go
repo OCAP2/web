@@ -340,7 +340,7 @@ func TestStreamCleanupPreservesRecordingReplacedWhileWaitingForItsLock(t *testin
 		require.Len(t, ops, 1)
 		streamOp := ops[0]
 
-		const replacementJSON = `{"missionName":"Replacement","events":[]}`
+		const replacementJSON = `{"worldName":"altis","missionName":"Replacement","endFrame":5,"entities":[],"events":[]}`
 		require.Equal(t, http.StatusOK, rs.upload(t, streamOp.Filename, []byte(replacementJSON)).Code)
 
 		replacedOp, err := rs.repo.GetByFilename(t.Context(), streamOp.Filename)
@@ -354,8 +354,20 @@ func TestStreamCleanupPreservesRecordingReplacedWhileWaitingForItsLock(t *testin
 		}
 		require.Equal(t, replacementJSON, readReplay())
 
-		// Old stream sends end_mission after its ID was retired.
-		sendEnv(t, c, streaming.TypeEndMission, 2, map[string]any{})
+		require.NoError(t, repo.WithCurrentRecording(t.Context(), replacedOp.ID, streamOp.Filename, func() error {
+			return repo.PublishConversion(t.Context(), dataDir, replacedOp.ID, streamOp.Filename, func(output string) error {
+				writeConvertedPublicationFixture(t, dataDir, output, "Converted", 5)
+				return nil
+			})
+		}))
+		chunkURL := "/ocap/data/" + streamOp.Filename + "/chunks/0000.pb"
+		before := rs.get(chunkURL, "")
+		require.Equal(t, 200, before.Code)
+		sendEnv(t, c, streaming.TypeSoldierState, 2, soldierState(1))
+		sendEnv(t, c, streaming.TypeSoldierState, 3, soldierState(301))
+		readUntil(t, c, func(m streaming.AckMessage) bool { return m.Type == streaming.ServerAck && m.Seq == 3 })
+		assert.Equal(t, before.Body.Bytes(), rs.get(chunkURL, "").Body.Bytes(), "late flush before finalization")
+		sendEnv(t, c, streaming.TypeEndMission, 4, map[string]any{})
 		requireClosed(t, c)
 
 		surviving, err := rs.repo.GetByFilename(t.Context(), streamOp.Filename)

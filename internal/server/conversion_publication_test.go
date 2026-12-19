@@ -404,3 +404,34 @@ func TestConversionSwapRecoveryKeepsJournalOnFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestStartupCannotSweepActiveConversion(t *testing.T) {
+	dir := t.TempDir()
+	db := filepath.Join(dir, "archive.db")
+	writer, err := NewRepoOperation(db)
+	require.NoError(t, err)
+	defer writer.Close()
+	op := Operation{Filename: "mission", MissionName: "Synthetic", ConversionStatus: ConversionStatusCompleted, StorageFormat: "json"}
+	require.NoError(t, writer.Store(t.Context(), &op))
+	publish := func() error {
+		return writer.PublishConversion(t.Context(), dir, op.ID, op.Filename, func(out string) error {
+			writeConvertedPublicationFixture(t, dir, out, "Active", 5)
+			_, err := NewRepoOperationWithDataDir(db, dir)
+			require.ErrorContains(t, err, "recovery is active")
+			assert.FileExists(t, filepath.Join(out, "manifest.pb"))
+			return nil
+		})
+	}
+	release, err := writer.reserveStages(true)
+	require.NoError(t, err)
+	require.ErrorContains(t, publish(), "recovery is active")
+	release()
+	require.NoError(t, publish())
+	reopened, err := NewRepoOperationWithDataDir(db, dir)
+	require.NoError(t, err)
+	defer reopened.Close()
+	assert.FileExists(t, filepath.Join(dir, op.Filename, "chunks", "0000.pb"))
+	broken := &RepoOperation{dbPath: filepath.Join(dir, "missing", "test.db")}
+	_, err = broken.reserveStages(true)
+	require.ErrorContains(t, err, "lock recording publication")
+}

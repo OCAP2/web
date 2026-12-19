@@ -632,3 +632,27 @@ func TestAgentFromFuegoKeepsStatusAndDetail(t *testing.T) {
 	plain := os.ErrPermission
 	assert.Equal(t, plain, agentFromFuego(plain))
 }
+
+func TestCompleteMutationBodyRequired(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	op := a.store(Operation{Filename: "mission", MissionName: "Synthetic", Date: "2026-01-01"})
+	a.write("mission.json", "original")
+	call := `{"tool":"delete_recordings","arguments":{"ids":["` + idOf(op) + `"],"dryRun":false}}`
+	for _, suffix := range []string{"{}", "!", strings.Repeat(" ", maxAgentBody)} {
+		rec := a.serve(http.MethodPost, "/ocap"+agentBasePath+"/call", testAdminKey, call+suffix)
+		if len(suffix) >= maxAgentBody {
+			assert.Equal(t, 413, rec.Code)
+			assert.Contains(t, rec.Body.String(), "body_too_large")
+		} else {
+			assert.Equal(t, 400, rec.Code)
+		}
+		_, err := a.repo.GetByID(t.Context(), idOf(op))
+		require.NoError(t, err)
+		assert.FileExists(t, filepath.Join(a.data, "mission.json"))
+		rec = a.serve(http.MethodPost, "/ocap/api/v1/admin/api-keys", testAdminKey, `{"name":"synthetic","role":"viewer"}`+suffix)
+		assert.Equal(t, 400, rec.Code)
+		keys, err := a.h.apiKeys.list(t.Context())
+		require.NoError(t, err)
+		assert.Empty(t, keys)
+	}
+}

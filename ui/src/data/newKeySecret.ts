@@ -60,7 +60,7 @@ export function newKeySecret(): string | null {
 }
 
 /** Runs a key creation and keeps its secret. */
-export async function issueKey(request: () => Promise<CreatedApiKey>): Promise<CreatedApiKey> {
+export async function issueKey(request: () => Promise<CreatedApiKey>): Promise<{ key: CreatedApiKey["key"]; retained: boolean }> {
   const mine = generation;
   const session = getAuthToken();
   pendingSession = session;
@@ -68,13 +68,14 @@ export async function issueKey(request: () => Promise<CreatedApiKey>): Promise<C
   watchExpiry(session);
   try {
     const result = await request();
-    if (mine === generation) {
+    const retained = mine === generation && session === getAuthToken();
+    if (retained) {
       batch(() => {
         setSecret({ value: result.secret, session });
         setCreated((count) => count + 1);
       });
     }
-    return result;
+    return { key: result.key, retained };
   } finally {
     if (mine === generation) {
       pendingSession = undefined;

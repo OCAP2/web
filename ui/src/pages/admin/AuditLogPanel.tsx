@@ -30,15 +30,16 @@ export function AuditLogPanel(props: AdminPanelProps): JSX.Element {
 
   const [page, { refetch }] = createResource(query, async (q) => {
     try {
-      return await api.getAuditLog(q);
+      return { value: await api.getAuditLog(q) };
     } catch (err) {
-      props.notify("error", props.describeError(err));
-      return undefined;
+      const error = props.describeError(err);
+      props.notify("error", error);
+      return { error };
     }
   });
 
-  const entries = createMemo(() => page.latest?.entries ?? []);
-  const total = createMemo(() => page.latest?.total ?? 0);
+  const entries = createMemo(() => page.latest?.value?.entries ?? []);
+  const total = createMemo(() => page.latest?.value?.total ?? 0);
 
   function filter(set: (value: string) => void, value: string): void {
     set(value);
@@ -51,7 +52,7 @@ export function AuditLogPanel(props: AdminPanelProps): JSX.Element {
         <div>
           <div class={styles.panelTitleRow}>
             <div class={styles.panelTitle}>{t("admin_nav_audit")}</div>
-            <div class={styles.countPill}>{total()}</div>
+            <Show when={page()?.value}><div class={styles.countPill}>{total()}</div></Show>
           </div>
           <div class={styles.panelSubtitle}>{t("admin_audit_subtitle")}</div>
         </div>
@@ -87,20 +88,29 @@ export function AuditLogPanel(props: AdminPanelProps): JSX.Element {
       </div>
 
       <div class={styles.rowList}>
-        <Show when={entries().length > 0} fallback={<div class={styles.noMatches}>{t("admin_audit_empty")}</div>}>
-          <table class={panel.table}>
-            <thead>
-              <tr>
-                <th>{t("admin_audit_col_time")}</th>
-                <th>{t("admin_audit_col_who")}</th>
-                <th>{t("admin_audit_col_action")}</th>
-                <th>{t("admin_audit_col_result")}</th>
-              </tr>
-            </thead>
-            <tbody>
-              <For each={entries()}>{(entry) => <AuditRow entry={entry} />}</For>
-            </tbody>
-          </table>
+        <Show when={page()?.error} keyed>
+          {(error) => (
+            <div role="alert" class={styles.noMatches}>
+              {error} <button type="button" class={styles.bulkCancel} onClick={() => void refetch()}>{t("retry")}</button>
+            </div>
+          )}
+        </Show>
+        <Show when={page()?.value}>
+          <Show when={entries().length > 0} fallback={<div class={styles.noMatches}>{t("admin_audit_empty")}</div>}>
+            <table class={panel.table}>
+              <thead>
+                <tr>
+                  <th>{t("admin_audit_col_time")}</th>
+                  <th>{t("admin_audit_col_who")}</th>
+                  <th>{t("admin_audit_col_action")}</th>
+                  <th>{t("admin_audit_col_result")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <For each={entries()}>{(entry) => <AuditRow entry={entry} />}</For>
+              </tbody>
+            </table>
+          </Show>
         </Show>
       </div>
 

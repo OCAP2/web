@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/OCAP2/web/internal/storage"
+	"github.com/gofrs/flock"
 )
 
 const (
@@ -19,6 +20,25 @@ const (
 	stagedConversion         = "converted-protobuf"
 	previousConversion       = "previous-protobuf"
 )
+
+// Startup needs an exclusive view from the journal scan through stage cleanup.
+// Writers share this OS lock from before stage creation through rollback or
+// commit. A crashed process releases its lock without removing the journal.
+func (r *RepoOperation) reserveStages(recovering bool) (func(), error) {
+	lock := flock.New(r.dbPath + ".publication.lock")
+	acquire := lock.TryRLock
+	if recovering {
+		acquire = lock.TryLock
+	}
+	ok, err := acquire()
+	if err != nil {
+		return nil, fmt.Errorf("lock recording publication: %w", err)
+	}
+	if !ok {
+		return nil, errors.New("recording publication or recovery is active; retry when it finishes")
+	}
+	return func() { _ = lock.Unlock() }, nil
+}
 
 // PublishConversion stages a replacement while the caller holds the recording
 // publication reservation. The existing recording is moved only after write
@@ -49,6 +69,11 @@ func (r *RepoOperation) PublishConversion(ctx context.Context, dataDir string, i
 	if !hasOutput {
 		prefix = newConversionStagePrefix
 	}
+	release, err := r.reserveStages(false)
+	if err != nil {
+		return err
+	}
+	defer release()
 	stageDir, err := makeRecordingStage(dataDir, prefix)
 	if err != nil {
 		return err
@@ -155,17 +180,12 @@ func CheckLegacyConversionRetry(dataDir string, op Operation) error {
 	if !recordingDirPresent(filepath.Join(dataDir, op.Filename)) {
 		return nil
 	}
-	jsonPath := filepath.Join(dataDir, op.Filename+".json.gz")
-	if !isRegularFile(jsonPath) {
-		return errors.New("recording has no JSON copy to convert from; its files are kept")
-	}
-	reader, err := storage.OpenStreamingJSONReader(jsonPath)
+	_, err := storage.NewJSONEngine(dataDir).ConversionSource(op.Filename, true)
 	if err == nil {
-		defer reader.Close()
-		meta, readErr := reader.Process(storage.StreamingCallbacks{})
-		if readErr == nil && meta.WorldName != "" && meta.MissionName != "" && meta.EndFrame != 0 {
-			return nil
-		}
+		return nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return errors.New("recording has no JSON copy to convert from; its files are kept")
 	}
 	return errors.New("recording has no readable JSON copy to convert from; its files are kept")
 }

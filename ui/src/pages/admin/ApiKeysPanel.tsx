@@ -55,6 +55,7 @@ export function ApiKeysPanel(props: AdminPanelProps): JSX.Element {
   const [unrestricted, setUnrestricted] = createSignal(false);
   const [showInactive, setShowInactive] = createSignal(false);
   const [revoking, setRevoking] = createSignal<ApiKeyRecord | null>(null);
+  const [lostKey, setLostKey] = createSignal("");
   const [copyFailed, setCopyFailed] = createSignal(false);
 
   // A request the server refuses for the session ends the session's
@@ -62,19 +63,20 @@ export function ApiKeysPanel(props: AdminPanelProps): JSX.Element {
   const [list, { refetch }] = createResource(createdKeys, async () => {
     const session = getAuthToken();
     try {
-      return await api.getApiKeys();
+      return { value: await api.getApiKeys() };
     } catch (err) {
       forgetRejectedSession(err, session);
-      props.notify("error", props.describeError(err));
-      return undefined;
+      const error = props.describeError(err);
+      props.notify("error", error);
+      return { error };
     }
   });
 
-  const keys = createMemo(() => list()?.keys ?? []);
+  const keys = createMemo(() => list()?.value?.keys ?? []);
   const active = createMemo(() => keys().filter((k) => k.status === "active"));
   const shown = createMemo(() => (showInactive() ? keys() : active()));
-  const offeredTools = createMemo(() => (list()?.tools ?? []).filter((tool) => toolAllowed(role(), tool)));
-  const configKeys = createMemo(() => list()?.configKeys ?? { admin: 0, viewer: 0 });
+  const offeredTools = createMemo(() => (list()?.value?.tools ?? []).filter((tool) => toolAllowed(role(), tool)));
+  const configKeys = createMemo(() => list()?.value?.configKeys ?? { admin: 0, viewer: 0 });
 
   function chooseRole(next: string): void {
     setRole(next);
@@ -108,6 +110,12 @@ export function ApiKeysPanel(props: AdminPanelProps): JSX.Element {
           expiresAt: expiresAt(days(), Date.now()),
         }),
       );
+      if (!created.retained) {
+        const warning = t("admin_keys_secret_lost", { name: created.key.name, prefix: created.key.prefix });
+        setLostKey(warning);
+        props.notify("error", warning);
+        return;
+      }
       setName("");
       setTools([]);
       setUnrestricted(false);
@@ -153,7 +161,7 @@ export function ApiKeysPanel(props: AdminPanelProps): JSX.Element {
         <div>
           <div class={styles.panelTitleRow}>
             <div class={styles.panelTitle}>{t("admin_nav_api_keys")}</div>
-            <div class={styles.countPill}>{active().length}</div>
+            <Show when={list()?.value}><div class={styles.countPill}>{active().length}</div></Show>
           </div>
           <div class={styles.panelSubtitle}>{t("admin_keys_subtitle")}</div>
           <Show when={configKeys().admin + configKeys().viewer > 0}>
@@ -246,6 +254,7 @@ export function ApiKeysPanel(props: AdminPanelProps): JSX.Element {
           <span>{t("admin_keys_allow_all")}</span>
         </label>
 
+        <Show when={lostKey()}><div role="alert" class={panel.note}>{lostKey()}</div></Show>
         <Show when={newKeySecret()}>
           {(value) => (
             <div class={panel.secret} role="alert">
@@ -290,10 +299,19 @@ export function ApiKeysPanel(props: AdminPanelProps): JSX.Element {
 
       <div class={styles.rowList}>
         <Show when={!list.loading}>
-          <Show when={shown().length > 0} fallback={<div class={styles.noMatches}>{t("admin_keys_empty")}</div>}>
-            <For each={shown()}>
-              {(key) => <KeyRow key={key} onRevoke={() => setRevoking(key)} />}
-            </For>
+          <Show when={list()?.error} keyed>
+            {(error) => (
+              <div role="alert" class={styles.noMatches}>
+                {error} <button type="button" class={styles.bulkCancel} onClick={() => void refetch()}>{t("retry")}</button>
+              </div>
+            )}
+          </Show>
+          <Show when={list()?.value}>
+            <Show when={shown().length > 0} fallback={<div class={styles.noMatches}>{t("admin_keys_empty")}</div>}>
+              <For each={shown()}>
+                {(key) => <KeyRow key={key} onRevoke={() => setRevoking(key)} />}
+              </For>
+            </Show>
           </Show>
         </Show>
       </div>

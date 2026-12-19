@@ -274,12 +274,12 @@ func (w *Worker) convertCurrentOperation(ctx context.Context, op server.Operatio
 		return fmt.Errorf("update status to converting: %w", err)
 	}
 
-	// Determine paths
-	jsonPath := filepath.Join(w.dataDir, op.Filename+".json.gz")
-
-	// Check if JSON file exists
-	if _, err := os.Stat(jsonPath); os.IsNotExist(err) {
-		return fmt.Errorf("JSON file not found: %s", jsonPath)
+	jsonPath, err := storage.NewJSONEngine(w.dataDir).ConversionSource(op.Filename, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("JSON file not found: %s", op.Filename)
+	}
+	if err != nil {
+		return fmt.Errorf("conversion failed: %w", err)
 	}
 
 	// Run conversion using the storage engine

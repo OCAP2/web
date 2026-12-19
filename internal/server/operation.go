@@ -1277,6 +1277,10 @@ func (r *RepoOperation) GetByID(ctx context.Context, id string) (*Operation, err
 		`SELECT `+operationColumns+`
 		 FROM operations WHERE id = ?`, id)
 
+	return scanOperationRow(row)
+}
+
+func scanOperationRow(row *sql.Row) (*Operation, error) {
 	var op Operation
 	var sideRaw string
 	err := row.Scan(&op.ID, &op.WorldName, &op.MissionName, &op.MissionDuration,

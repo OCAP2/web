@@ -82,10 +82,13 @@ func (h *Handler) ListAPIKeys(c ContextNoBody) (*APIKeyList, error) {
 // stored.
 func (h *Handler) CreateAPIKey(c ContextNoBody) (*CreatedAPIKey, error) {
 	var req CreateAPIKeyRequest
-	decoder := json.NewDecoder(io.LimitReader(c.Request().Body, maxAgentBody))
+	decoder := json.NewDecoder(http.MaxBytesReader(nil, c.Request().Body, maxAgentBody))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&req); err != nil {
 		return nil, fuego.BadRequestError{Err: err, Detail: "send {name, role, tools, expiresAt}"}
+	}
+	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
+		return nil, fuego.BadRequestError{Detail: "send exactly one JSON object within the request size limit"}
 	}
 	var tools []string
 	if req.Tools != nil {

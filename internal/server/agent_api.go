@@ -427,12 +427,16 @@ func (h *Handler) serveAgentTool(tool *agentTool) http.HandlerFunc {
 
 // serveAgentCall calls the tool a JSON body names.
 func (h *Handler) serveAgentCall(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxAgentBody)
+	raw, readErr := readAgentBody(w, r)
+	if readErr != nil {
+		writeAgentFailure(w, "", readErr)
+		return
+	}
 	var body struct {
 		Tool      string         `json:"tool"`
 		Arguments map[string]any `json:"arguments"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.Unmarshal(raw, &body); err != nil {
 		writeAgentFailure(w, "", agentErrorf(http.StatusBadRequest, "invalid_json",
 			`send {"tool": "<name>", "arguments": {...}}`, "request body is not valid JSON: %v", err))
 		return
@@ -562,13 +566,20 @@ func roleName(role string) string {
 	return role
 }
 
-// decodeAgentBody reads a POSTed arguments object. An empty body is no
-// arguments.
-func decodeAgentBody(w http.ResponseWriter, r *http.Request) (map[string]any, *agentError) {
+// Read the entire bounded request before dispatching a mutation.
+func readAgentBody(w http.ResponseWriter, r *http.Request) ([]byte, *agentError) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxAgentBody))
 	if err != nil {
 		return nil, agentErrorf(http.StatusRequestEntityTooLarge, "body_too_large", "",
 			"arguments must be at most %d bytes", maxAgentBody)
+	}
+	return body, nil
+}
+
+func decodeAgentBody(w http.ResponseWriter, r *http.Request) (map[string]any, *agentError) {
+	body, err := readAgentBody(w, r)
+	if err != nil {
+		return nil, err
 	}
 	args := map[string]any{}
 	if strings.TrimSpace(string(body)) == "" {

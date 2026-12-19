@@ -565,7 +565,7 @@ func (h *Handler) toolPositionsAt(ctx context.Context, call *agentCall) (*agentR
 			isPlayer = def.IsPlayer
 		}
 		view.Group, view.Role, view.Player = firstNonEmpty(s.Group, def.Group), firstNonEmpty(s.Role, def.Role), isPlayer
-		if s.InVehicle && s.VehicleID != 0 {
+		if s.InVehicle && (s.VehicleID != 0 || byID[0].Type == "vehicle") {
 			view.Vehicle = entityName(byID, s.VehicleID)
 		}
 		if view.Side != "" {
