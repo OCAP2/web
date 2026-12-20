@@ -1192,7 +1192,12 @@ func TestSelectByStatus(t *testing.T) {
 	assert.Len(t, failed, 1)
 }
 
-func TestUpdateOperation(t *testing.T) {
+func editMetadata(ctx context.Context, repo *RepoOperation, id int64, missionName, tag, date string) error {
+	_, err := repo.EditOperation(ctx, id, operationEdit{MissionName: &missionName, Tag: &tag, Date: &date})
+	return err
+}
+
+func TestEditOperationMetadata(t *testing.T) {
 	dir := t.TempDir()
 	repo, err := NewRepoOperation(filepath.Join(dir, "test.db"))
 	require.NoError(t, err)
@@ -1205,7 +1210,7 @@ func TestUpdateOperation(t *testing.T) {
 	}
 	require.NoError(t, repo.Store(ctx, op))
 
-	err = repo.UpdateOperation(ctx, op.ID, "Renamed", "COOP", "2026-02-01", nil, nil)
+	err = editMetadata(ctx, repo, op.ID, "Renamed", "COOP", "2026-02-01")
 	require.NoError(t, err)
 
 	updated, err := repo.GetByID(ctx, fmt.Sprintf("%d", op.ID))
@@ -1604,8 +1609,8 @@ func TestDBClosedErrors(t *testing.T) {
 		_, err := repo.ResetConversionStatus(ctx, "a", "b")
 		assert.Error(t, err)
 	})
-	t.Run("UpdateOperation", func(t *testing.T) {
-		err := repo.UpdateOperation(ctx, 1, "x", "x", "x", nil, nil)
+	t.Run("EditOperation", func(t *testing.T) {
+		err := editMetadata(ctx, repo, 1, "x", "x", "x")
 		assert.Error(t, err)
 	})
 	t.Run("UpdateConversionStatus", func(t *testing.T) {

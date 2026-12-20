@@ -187,10 +187,11 @@ func TestAgentMapTools(t *testing.T) {
 	mtMkdirTemp = func(_, pattern string) (string, error) { return os.MkdirTemp(extractRoot, pattern) }
 	defer func() { mtMkdirTemp = mkdirTemp }()
 
+	exports := t.TempDir()
 	a := newAgentHarness(t, "public", func(h *Handler) {
+		h.setting.API.MapImportDir = exports
 		WithMapTool(maptool.NewJobManager(h.setting.Maps, nil), nil, h.setting.Maps)(h)
 	})
-	exports := t.TempDir()
 	zipPath := filepath.Join(exports, "Tanoa.ZIP")
 	writeGradMehZip(t, zipPath, "tanoa")
 	status, env := a.call("import_map", testAdminKey, map[string]any{"path": zipPath})
@@ -213,7 +214,8 @@ func TestAgentMapTools(t *testing.T) {
 	status, env = a.call("cancel_map_job", testAdminKey, map[string]any{"id": "nope"})
 	assert.Equal(t, http.StatusNotFound, status)
 
-	notExport := t.TempDir()
+	notExport := filepath.Join(exports, "empty")
+	require.NoError(t, os.Mkdir(notExport, 0o755))
 	badZip := filepath.Join(exports, "bad.zip")
 	require.NoError(t, os.WriteFile(badZip, []byte("not a zip"), 0o644))
 	text := filepath.Join(exports, "notes.txt")
@@ -267,6 +269,40 @@ func TestAgentMapTools(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, status)
 }
 
+func TestAgentImportsMapsOnlyFromTheirDirectory(t *testing.T) {
+	base := t.TempDir()
+	exports := filepath.Join(base, "exports")
+	outside := filepath.Join(base, "exports-private")
+	a := newAgentHarness(t, "public", func(h *Handler) {
+		WithMapTool(maptool.NewJobManager(h.setting.Maps, nil), nil, h.setting.Maps)(h)
+	})
+	status, env := a.call("import_map", testAdminKey, map[string]any{"path": exports})
+	assert.Equal(t, http.StatusServiceUnavailable, status, "off until a directory is configured")
+	assert.Contains(t, env.Error.Hint, "api.mapImportDir")
+	a.h.setting.API.MapImportDir = exports
+	status, _ = a.call("import_map", testAdminKey, map[string]any{"path": exports})
+	assert.Equal(t, http.StatusServiceUnavailable, status, "the directory does not exist")
+
+	for _, dir := range []string{filepath.Join(exports, "inside", "sat"), filepath.Join(outside, "sat")} {
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(dir), "meta.json"), []byte(`{"worldName":"tanoa","worldSize":10240}`), 0o644))
+	}
+	for _, path := range []string{"inside", filepath.Join(exports, "inside"), filepath.Join("x", "..", "inside")} {
+		status, env = a.call("import_map", testAdminKey, map[string]any{"path": path})
+		require.Equal(t, http.StatusOK, status, env.Error)
+		assert.Equal(t, "tanoa", data[maptool.JobInfo](t, env).WorldName)
+	}
+	refused := []string{outside, filepath.Join("..", "exports-private"), filepath.Join(exports, "..", "exports-private"), base, filepath.Join(base, "missing.zip")}
+	if os.Symlink(outside, filepath.Join(exports, "link")) == nil {
+		refused = append(refused, "link")
+	}
+	for _, path := range refused {
+		status, env = a.call("import_map", testAdminKey, map[string]any{"path": path})
+		assert.Equal(t, http.StatusBadRequest, status, path)
+		assert.Contains(t, env.Error.Message, "is not inside api.mapImportDir", path)
+	}
+}
+
 // A cancelled queued import never runs: no map is published and its
 // extraction is removed.
 func TestAgentCancelQueuedMapJobNeverRuns(t *testing.T) {
@@ -278,7 +314,9 @@ func TestAgentCancelQueuedMapJobNeverRuns(t *testing.T) {
 	var mu sync.Mutex
 	var ran []string
 	var manager *maptool.JobManager
+	exports := t.TempDir()
 	a := newAgentHarness(t, "public", func(h *Handler) {
+		h.setting.API.MapImportDir = exports
 		manager = maptool.NewJobManager(h.setting.Maps, func() *maptool.Pipeline {
 			return maptool.NewPipeline([]maptool.Stage{{Name: "publish", Run: func(_ context.Context, job *maptool.Job) error {
 				mu.Lock()
@@ -289,7 +327,6 @@ func TestAgentCancelQueuedMapJobNeverRuns(t *testing.T) {
 		})
 		WithMapTool(manager, nil, h.setting.Maps)(h)
 	})
-	exports := t.TempDir()
 	imported := map[string]string{}
 	for _, world := range []string{"tanoa", "stratis"} {
 		path := filepath.Join(exports, world+".zip")
@@ -325,7 +362,9 @@ func TestAgentCancelOneOfTwoImportsOfTheSameWorld(t *testing.T) {
 	var mu sync.Mutex
 	var ran []string
 	var manager *maptool.JobManager
+	export := t.TempDir()
 	a := newAgentHarness(t, "public", func(h *Handler) {
+		h.setting.API.MapImportDir = export
 		manager = maptool.NewJobManager(h.setting.Maps, func() *maptool.Pipeline {
 			return maptool.NewPipeline([]maptool.Stage{{Name: "publish", Run: func(_ context.Context, job *maptool.Job) error {
 				if _, err := os.Stat(job.TempDir); err != nil {
@@ -339,7 +378,6 @@ func TestAgentCancelOneOfTwoImportsOfTheSameWorld(t *testing.T) {
 		})
 		WithMapTool(manager, nil, h.setting.Maps)(h)
 	})
-	export := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(export, "tanoa", "sat"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(export, "tanoa", "meta.json"), []byte(`{"worldName":"tanoa","worldSize":10240}`), 0o644))
 	var ids []string
@@ -451,9 +489,22 @@ func TestCheckArchiveFailures(t *testing.T) {
 
 func TestAgentCleanupArchiveDryRun(t *testing.T) {
 	a, f := archiveHarness(t)
+	failed := a.store(Operation{MissionName: "Failed", Filename: "failed", Date: "2026-01-01", ConversionStatus: ConversionStatusFailed})
+	a.write("failed.json.gz", "synthetic")
+	a.store(Operation{MissionName: "Native failed", Filename: "nativefail", Date: "2026-01-01", ConversionStatus: ConversionStatusFailed})
+	a.writeNativeRecording("nativefail")
 	status, env := a.call("cleanup_archive", testAdminKey, map[string]any{"actions": cleanupActions})
 	require.Equal(t, http.StatusOK, status, env.Error)
-	assert.Equal(t, "Would change: deleteMissingRows 1, removeOrphanFiles 3, retryFailed 0, reindexStale 4.", env.Summary)
+	assert.Equal(t, "Would change: deleteMissingRows 1, removeOrphanFiles 3, retryFailed 1, reindexStale 4.", env.Summary)
+	retry := data[struct {
+		Outcomes []cleanupOutcome `json:"outcomes"`
+	}](t, env).Outcomes[2]
+	assert.Equal(t, []string{"failed"}, retry.Changed)
+	assert.Equal(t, []string{"nativefail: native v2 recording cannot be replaced by legacy conversion; its files are kept"}, retry.Skipped,
+		"the dry run skips what the cleanup would skip")
+	unchanged, err := a.repo.GetByID(t.Context(), idOf(failed))
+	require.NoError(t, err)
+	assert.Equal(t, ConversionStatusFailed, unchanged.ConversionStatus)
 	assert.FileExists(t, filepath.Join(a.data, "stray.json"))
 	got, err := a.repo.GetByID(t.Context(), idOf(f.ghost))
 	require.NoError(t, err)

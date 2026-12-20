@@ -121,8 +121,8 @@ func TestGetOperationsPaging(t *testing.T) {
 	})
 
 	t.Run("tagExact selects one tag exactly", func(t *testing.T) {
-		require.NoError(t, repo.UpdateOperation(t.Context(), 1, "One", "COOP", "2026-01-01", nil, nil))
-		require.NoError(t, repo.UpdateOperation(t.Context(), 2, "Two", "COOP-training", "2026-01-02", nil, nil))
+		require.NoError(t, editMetadata(t.Context(), repo, 1, "One", "COOP", "2026-01-01"))
+		require.NoError(t, editMetadata(t.Context(), repo, 2, "Two", "COOP-training", "2026-01-02"))
 		ops, err := h.GetOperations(listContext(map[string]string{"tagExact": "COOP"}))
 		require.NoError(t, err)
 		require.Len(t, ops, 1)

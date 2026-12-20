@@ -113,6 +113,9 @@ type APIConfig struct {
 	// included, for absolute links in webhook payloads. Empty leaves those
 	// links relative.
 	PublicURL string `json:"publicURL" yaml:"publicURL"`
+	// MapImportDir is the directory import_map takes exports from. Empty
+	// turns the tool off: a caller must not reach the rest of the disk.
+	MapImportDir string `json:"mapImportDir" yaml:"mapImportDir"`
 	// RateLimit bounds the agent API calls of each caller.
 	RateLimit APIRateLimit `json:"rateLimit" yaml:"rateLimit"`
 	// Webhooks receive recording events as signed JSON POSTs.
@@ -221,6 +224,7 @@ func NewSetting() (setting Setting, err error) {
 	viper.SetDefault("api.adminKeys", []string{})
 	viper.SetDefault("api.viewerKeys", []string{})
 	viper.SetDefault("api.publicURL", "")
+	viper.SetDefault("api.mapImportDir", "")
 	viper.SetDefault("api.rateLimit.perMinute", 120)
 	viper.SetDefault("api.rateLimit.expensivePerMinute", 20)
 	viper.SetDefault("api.webhooks", []APIWebhook{})
@@ -313,6 +317,10 @@ func NewSetting() (setting Setting, err error) {
 
 	if setting.Secret == "" || setting.Secret == "same-secret" {
 		return setting, fmt.Errorf("change the `secret` value to your own")
+	}
+
+	if setting.Auth.Mode == "password" && setting.Auth.Password == setting.Secret {
+		return setting, fmt.Errorf("auth.password must differ from secret: viewers hold it, and secret lets a producer write recordings")
 	}
 
 	if key := setting.Auth.SessionSecret; key != "" {

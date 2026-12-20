@@ -261,6 +261,25 @@ func TestSessionSecretCannotReuseViewerCredentials(t *testing.T) {
 	}
 }
 
+func TestViewerPasswordCannotBeTheProducerSecret(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("OCAP_SECRET", "synthetic-shared-credential")
+	t.Setenv("OCAP_AUTH_PASSWORD", "synthetic-shared-credential")
+	t.Setenv("OCAP_DATA", filepath.Join(dir, "data"))
+	t.Setenv("OCAP_MAPS", filepath.Join(dir, "maps"))
+	t.Setenv("OCAP_DB", filepath.Join(dir, "store.db"))
+	viper.Reset()
+	defer viper.Reset()
+	t.Setenv("OCAP_AUTH_MODE", "password")
+	_, err := NewSetting()
+	require.ErrorContains(t, err, "auth.password must differ from secret")
+	assert.NotContains(t, err.Error(), "synthetic-shared-credential")
+
+	t.Setenv("OCAP_AUTH_MODE", "public")
+	_, err = NewSetting()
+	require.NoError(t, err, "a password no login accepts grants nothing")
+}
+
 func TestDatabaseFilesUnavailableThroughRegisteredRoutes(t *testing.T) {
 	dir := t.TempDir()
 	filename := "operations.db"

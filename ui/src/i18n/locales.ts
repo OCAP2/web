@@ -3369,6 +3369,7 @@ export const translations: Record<string, Record<Locale, string>> = {
   admin_selected: { en: "selected", ru: "выбрано", de: "ausgewählt", cs: "vybráno", it: "selezionati", fr: "sélectionnés", fi: "valittu", uk: "вибрано" },
   admin_remove_selected: { en: "REMOVE SELECTED", ru: "УДАЛИТЬ ВЫБРАННОЕ", de: "AUSGEWÄHLTE ENTF", cs: "ODEBRAT VYBRANÉ", it: "RIMUOVI SELEZIONATI", fr: "SUPPRIMER SÉLECTION", fi: "POISTA VALITUT", uk: "ВИДАЛИТИ ВИБРАНІ" },
 
+  admin_steam_id_only: { en: "Steam ID only", ru: "Только Steam ID", de: "Nur Steam-ID", cs: "Pouze Steam ID", it: "Solo Steam ID", fr: "Steam ID uniquement", fi: "Vain Steam ID", uk: "Лише Steam ID" },
   admin_admin_badge: { en: "ADMIN", ru: "АДМИН", de: "ADMIN", cs: "ADMIN", it: "ADMIN", fr: "ADMIN", fi: "ADMIN", uk: "АДМІН" },
   admin_admin_badge_config: { en: "(config)", ru: "(конфиг)", de: "(Konfig)", cs: "(konfig)", it: "(config)", fr: "(config)", fi: "(asetus)", uk: "(конфіг)" },
   admin_admin_badge_tooltip: { en: "This Steam ID is also listed as an admin in setting.json", ru: "Этот Steam ID также указан как администратор в setting.json", de: "Diese Steam ID ist auch in setting.json als Admin aufgeführt", cs: "Toto Steam ID je také uvedeno jako admin v setting.json", it: "Questo Steam ID è anche elencato come admin in setting.json", fr: "Ce Steam ID est aussi listé comme admin dans setting.json", fi: "Tämä Steam ID on listattu adminiksi myös setting.json:ssa", uk: "Цей Steam ID також вказано як адміністратор у setting.json" },

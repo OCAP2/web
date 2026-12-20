@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -1400,12 +1401,49 @@ func (r *RepoOperation) Delete(ctx context.Context, id int64) error {
 	return tx.Commit()
 }
 
-// UpdateOperation updates the editable metadata fields of an operation.
-func (r *RepoOperation) UpdateOperation(ctx context.Context, id int64, missionName, tag, date string, focusStart, focusEnd *int64) error {
-	_, err := r.db.ExecContext(ctx,
-		`UPDATE operations SET mission_name = ?, tag = ?, date = ?, focus_start = ?, focus_end = ? WHERE id = ?`,
-		missionName, tag, date, focusStart, focusEnd, id)
-	return err
+// focusEdit changes one end of the focus range when Set; a nil Frame clears it.
+type focusEdit struct {
+	Set   bool
+	Frame *int64
+}
+
+// operationEdit names the metadata to change. A nil field stays as it is.
+type operationEdit struct {
+	MissionName, Tag, Date *string
+	FocusStart, FocusEnd   focusEdit
+}
+
+// errFocusRange refuses an edit that would leave half or an inverted range.
+var errFocusRange = errors.New("invalid focus range")
+
+// EditOperation applies edit and returns the recording as it then is, or
+// sql.ErrNoRows when there is none. Only the named columns are written, so two
+// edits of different fields both last. The range is checked after the write,
+// in the same transaction: one end may come from another edit.
+func (r *RepoOperation) EditOperation(ctx context.Context, id int64, edit operationEdit) (*Operation, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	op, err := scanOperationRow(tx.QueryRowContext(ctx, `UPDATE operations SET
+			mission_name = COALESCE(?1, mission_name), tag = COALESCE(?2, tag), date = COALESCE(?3, date),
+			focus_start = CASE WHEN ?4 THEN ?5 ELSE focus_start END,
+			focus_end = CASE WHEN ?6 THEN ?7 ELSE focus_end END
+		WHERE id = ?8 RETURNING `+operationColumns,
+		edit.MissionName, edit.Tag, edit.Date, edit.FocusStart.Set, edit.FocusStart.Frame, edit.FocusEnd.Set, edit.FocusEnd.Frame, id))
+	if err != nil {
+		return nil, err
+	}
+	if edit.FocusStart.Set || edit.FocusEnd.Set {
+		if (op.FocusStart == nil) != (op.FocusEnd == nil) {
+			return nil, fmt.Errorf("%w: focusStart and focusEnd must both be present or both absent", errFocusRange)
+		}
+		if op.FocusStart != nil && *op.FocusStart >= *op.FocusEnd {
+			return nil, fmt.Errorf("%w: focusStart must be less than focusEnd", errFocusRange)
+		}
+	}
+	return op, tx.Commit()
 }
 
 // UpdateConversionStatus updates the conversion status for an operation
@@ -1454,6 +1492,34 @@ func (r *RepoOperation) UpdateStorageFormat(ctx context.Context, id int64, forma
 	_, err := r.db.ExecContext(ctx,
 		`UPDATE operations SET storage_format = ? WHERE id = ?`, format, id)
 	return err
+}
+
+// ErrRecordingBusy refuses a change to a recording that is being streamed,
+// converted or replaced.
+var ErrRecordingBusy = errors.New("the recording is being recorded, converted or replaced; retry when that has finished")
+
+// SetStorageFormat records the format an admin says a recording is stored in
+// and returns the recording, or sql.ErrNoRows when there is none. The
+// reservation waits for a conversion in this process. The conditions are part
+// of the write because the convert CLI runs beside the server.
+func (r *RepoOperation) SetStorageFormat(ctx context.Context, id int64, format string) (*Operation, error) {
+	idText := strconv.FormatInt(id, 10)
+	op, err := r.GetByID(ctx, idText)
+	if err != nil {
+		return nil, err
+	}
+	defer r.holdPublication(op.Filename)()
+	paths := publicationPaths(op.Filename)
+	updated, err := scanOperationRow(r.db.QueryRowContext(ctx, `UPDATE operations SET storage_format = ?4
+		WHERE id = ?5 AND conversion_status NOT IN (?6, ?7) AND NOT `+overlappingUploadSwap+` RETURNING `+operationColumns,
+		paths[0], paths[1], paths[2], format, id, ConversionStatusStreaming, ConversionStatusConverting))
+	if !errors.Is(err, sql.ErrNoRows) {
+		return updated, err
+	}
+	if _, err := r.GetByID(ctx, idText); err != nil {
+		return nil, err // an upload replaced the recording while this waited
+	}
+	return nil, ErrRecordingBusy
 }
 
 // UpdateSchemaVersion updates the schema version for an operation

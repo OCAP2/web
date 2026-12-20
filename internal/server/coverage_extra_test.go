@@ -188,7 +188,7 @@ func TestHandlerAdmin_RetryV2AndDeleteLocked(t *testing.T) {
 	assert.Equal(t, http.StatusConflict, rec.Code)
 
 	assert.NotPanics(t, func() {
-		removeRecordingArtifacts(testfs.InvalidPath(t), "recording")
+		removeRecordingArtifacts(t.Context(), nil, testfs.InvalidPath(t), "recording")
 	})
 }
 

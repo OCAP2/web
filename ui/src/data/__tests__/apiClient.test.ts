@@ -1800,10 +1800,10 @@ describe("additional API responses", () => {
     mockFetchJson({ players: [], total: 0 });
     const client = new ApiClient("/aar/");
     expect(await client.getPlayerLeaderboard({
-      query: "Player One", tags: ["Sci-fi", "World War II"], sort: "accuracy", dir: "desc", limit: 50, offset: 0,
+      query: "Player One", tags: ["Sci-fi", "World War II"], sort: "accuracy", dir: "desc", limit: 50, after: "next",
     })).toEqual({ players: [], total: 0 });
     expect(fetch).toHaveBeenCalledWith(
-      "/aar/api/v1/players/leaderboard?q=Player+One&tag=Sci-fi&tag=World+War+II&sort=accuracy&dir=desc&limit=50&offset=0",
+      "/aar/api/v1/players/leaderboard?q=Player+One&tag=Sci-fi&tag=World+War+II&sort=accuracy&dir=desc&limit=50&after=next",
       expect.anything(),
     );
     await client.getPlayerLeaderboard({});

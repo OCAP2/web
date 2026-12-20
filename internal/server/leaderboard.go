@@ -3,6 +3,9 @@ package server
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -30,7 +33,8 @@ type PlayerLeaderboardParams struct {
 	Sort   string   `query:"sort" description:"name, missions, shots, hits, kills, deaths, teamHits, teamKills, vehicleKills, accuracy, killRate, kd or killsPerMission"`
 	Dir    string   `query:"dir" description:"asc or desc"`
 	Limit  int      `query:"limit" description:"Players to return, at most 100; default 50"`
-	Offset int      `query:"offset" description:"Number of matching players to skip"`
+	After  string   `query:"after" description:"nextCursor of the previous page, with the same filters and order: continues right after its last player, in the recordings the first page ranked"`
+	Offset int      `query:"offset" description:"Number of matching players to skip, counted when the request runs; ignored with after"`
 }
 
 // PlayerLeaderboardEntry keeps the established player summary fields and
@@ -50,6 +54,38 @@ type PlayerLeaderboardPage struct {
 	Total             int                      `json:"total"`
 	Recordings        int                      `json:"recordings"`
 	IndexedRecordings int                      `json:"indexedRecordings"`
+	// NextCursor continues after the last player; empty on the last page.
+	NextCursor string `json:"nextCursor,omitempty"`
+}
+
+// leaderboardCursor is the position after the last player of a page. Through
+// is the newest recording the first page ranked: the later pages rank no newer
+// one, so an upload between two pages moves nobody past the reader.
+type leaderboardCursor struct {
+	Through int64           `json:"through"`
+	Sort    string          `json:"sort"`
+	Dir     string          `json:"dir"`
+	Last    leaderboardRank `json:"last"`
+}
+
+func (c leaderboardCursor) encode() string {
+	data, _ := json.Marshal(c) // strings and finite numbers always encode
+	return base64.RawURLEncoding.EncodeToString(data)
+}
+
+func decodeLeaderboardCursor(encoded, sortBy, dir string) (leaderboardCursor, error) {
+	var cursor leaderboardCursor
+	data, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err == nil {
+		err = json.Unmarshal(data, &cursor)
+	}
+	if err == nil && (cursor.Sort != sortBy || cursor.Dir != dir) {
+		err = errors.New("the page it follows was ordered differently")
+	}
+	if err != nil {
+		return cursor, fmt.Errorf("%w: %w", ErrInvalidCursor, err)
+	}
+	return cursor, nil
 }
 
 // PlayerLeaderboard returns the selected player page and the full result count.
@@ -80,20 +116,46 @@ func (h *Handler) GetPlayerLeaderboard(c fuego.Context[any, PlayerLeaderboardPar
 	if err != nil {
 		return nil, badLeaderboardRequest(err.Error())
 	}
-	return h.repoOperation.PlayerLeaderboard(c.Context(), query, c.QueryParamArr("tag"), sortBy, dir, limit, offset)
+	page, err := h.repoOperation.PlayerLeaderboard(c.Context(), leaderboardQuery{Query: query, Tags: c.QueryParamArr("tag"),
+		Sort: sortBy, Dir: dir, Limit: limit, Offset: offset, After: c.QueryParam("after")})
+	if errors.Is(err, ErrInvalidCursor) {
+		return nil, badLeaderboardRequest("after is not a cursor this server returned for this order")
+	}
+	return page, err
 }
 
-// PlayerLeaderboard ranks the players of completed recordings with one of
-// tags, or all of them, by a validated sort field and direction, and returns
-// limit of them after offset.
-func (r *RepoOperation) PlayerLeaderboard(ctx context.Context, query string, tags []string, sortBy, dir string, limit, offset int) (*PlayerLeaderboardPage, error) {
+// leaderboardQuery selects a page of the ranking. Sort and Dir are validated
+// by the caller. After, a page's NextCursor, takes precedence over Offset.
+type leaderboardQuery struct {
+	Query         string
+	Tags          []string
+	Sort, Dir     string
+	Limit, Offset int
+	After         string
+}
+
+// PlayerLeaderboard ranks the players of completed recordings with one of the
+// tags, or all of them, and returns the page q selects.
+func (r *RepoOperation) PlayerLeaderboard(ctx context.Context, q leaderboardQuery) (*PlayerLeaderboardPage, error) {
+	cursor := leaderboardCursor{Sort: q.Sort, Dir: q.Dir}
+	if q.After != "" {
+		var err error
+		if cursor, err = decodeLeaderboardCursor(q.After, q.Sort, q.Dir); err != nil {
+			return nil, err
+		}
+	}
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 	page := &PlayerLeaderboardPage{Players: []PlayerLeaderboardEntry{}}
-	filter, args := leaderboardRecordingsFilter(tags)
+	if q.After == "" {
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM operations`).Scan(&cursor.Through); err != nil {
+			return nil, err
+		}
+	}
+	filter, args := leaderboardRecordingsFilter(q.Tags, cursor.Through)
 	countArgs := append([]any{CurrentPlayerIndexRevision}, args...)
 	if err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*), COUNT(CASE WHEN o.player_index_revision = ? AND o.player_index_incomplete = 0 THEN 1 END)
@@ -103,14 +165,23 @@ func (r *RepoOperation) PlayerLeaderboard(ctx context.Context, query string, tag
 	if page.Recordings == 0 {
 		return page, nil
 	}
-	players, err := playerLeaderboard(ctx, tx, query, filter, args)
+	players, err := playerLeaderboard(ctx, tx, q.Query, filter, args)
 	if err != nil {
 		return nil, err
 	}
 	page.Total = len(players)
-	if offset < page.Total {
-		sortLeaderboard(players, sortBy, dir)
-		page.Players = players[offset:min(offset+limit, page.Total)]
+	sortLeaderboard(players, q.Sort, q.Dir)
+	start := min(q.Offset, page.Total)
+	if q.After != "" {
+		start = sort.Search(page.Total, func(i int) bool {
+			return cursor.Last.before(rankOf(players[i], q.Sort), q.Sort, q.Dir)
+		})
+	}
+	end := min(start+q.Limit, page.Total)
+	page.Players = players[start:end]
+	if start < end && end < page.Total {
+		cursor.Last = rankOf(players[end-1], q.Sort)
+		page.NextCursor = cursor.encode()
 	}
 	return page, nil
 }
@@ -119,9 +190,10 @@ func badLeaderboardRequest(detail string) error {
 	return fuego.BadRequestError{Err: fmt.Errorf("%s", detail), Detail: detail}
 }
 
-func leaderboardRecordingsFilter(tags []string) (string, []any) {
-	filter := "o.conversion_status = ?"
-	args := []any{ConversionStatusCompleted}
+func leaderboardRecordingsFilter(tags []string, through int64) (string, []any) {
+	filter := "o.conversion_status = ? AND o.id <= ?"
+	args := []any{ConversionStatusCompleted, through}
+	pinned := len(args)
 	seen := make(map[string]bool, len(tags))
 	for _, tag := range tags {
 		key := NameKey(tag)
@@ -130,8 +202,8 @@ func leaderboardRecordingsFilter(tags []string) (string, []any) {
 			args = append(args, key)
 		}
 	}
-	if len(args) > 1 {
-		filter += " AND ocap_fold(TRIM(o.tag)) IN (" + strings.Repeat("?,", len(args)-2) + "?)"
+	if tagged := len(args) - pinned; tagged > 0 {
+		filter += " AND ocap_fold(TRIM(o.tag)) IN (" + strings.Repeat("?,", tagged-1) + "?)"
 	}
 	return filter, args
 }
@@ -221,34 +293,55 @@ func ratio(numerator, denominator, scale float64) *float64 {
 	return &value
 }
 
+// leaderboardRank is what places a player in the ranking by one field. Value
+// is nil when the player has no observation of the field, which ranks last in
+// both directions.
+type leaderboardRank struct {
+	Value      *float64 `json:"value,omitempty"`
+	Missions   int      `json:"missions"`
+	Name       string   `json:"name"`
+	UID        string   `json:"uid,omitempty"`
+	LastPlayed string   `json:"lastPlayed"`
+}
+
+func rankOf(player PlayerLeaderboardEntry, field string) leaderboardRank {
+	rank := leaderboardRank{Missions: player.Missions, Name: player.Name, UID: player.UID, LastPlayed: player.LastPlayed}
+	if value, ok := leaderboardValue(player, field); ok {
+		rank.Value = &value
+	}
+	return rank
+}
+
 func sortLeaderboard(players []PlayerLeaderboardEntry, field, direction string) {
 	sort.Slice(players, func(i, j int) bool {
-		left, right := players[i], players[j]
-		if field == "name" {
-			if strings.ToLower(left.Name) != strings.ToLower(right.Name) {
-				return compareString(left.Name, right.Name, direction)
-			}
-			return leaderboardTie(left, right)
-		}
-		leftValue, leftPresent := leaderboardValue(left, field)
-		rightValue, rightPresent := leaderboardValue(right, field)
-		if leftPresent != rightPresent {
-			return leftPresent
-		}
-		if leftPresent && leftValue != rightValue {
-			if direction == "asc" {
-				return leftValue < rightValue
-			}
-			return leftValue > rightValue
-		}
-		if left.Missions != right.Missions {
-			return left.Missions > right.Missions
-		}
-		return leaderboardTie(left, right)
+		return rankOf(players[i], field).before(rankOf(players[j], field), field, direction)
 	})
 }
 
-func leaderboardTie(left, right PlayerLeaderboardEntry) bool {
+// before reports whether left ranks ahead of right.
+func (left leaderboardRank) before(right leaderboardRank, field, direction string) bool {
+	if field == "name" {
+		if strings.ToLower(left.Name) != strings.ToLower(right.Name) {
+			return compareString(left.Name, right.Name, direction)
+		}
+		return leaderboardTie(left, right)
+	}
+	if (left.Value != nil) != (right.Value != nil) {
+		return left.Value != nil
+	}
+	if left.Value != nil && *left.Value != *right.Value {
+		if direction == "asc" {
+			return *left.Value < *right.Value
+		}
+		return *left.Value > *right.Value
+	}
+	if left.Missions != right.Missions {
+		return left.Missions > right.Missions
+	}
+	return leaderboardTie(left, right)
+}
+
+func leaderboardTie(left, right leaderboardRank) bool {
 	if strings.ToLower(left.Name) != strings.ToLower(right.Name) {
 		return strings.ToLower(left.Name) < strings.ToLower(right.Name)
 	}

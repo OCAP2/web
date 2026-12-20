@@ -823,7 +823,8 @@ func (h *Handler) removeStreamOperation(ctx context.Context, id int64, filename 
 			return err
 		}
 	}
-	removeRecordingArtifacts(h.setting.Data, filename)
+	// The row is gone, so the files go even if the request has ended.
+	removeRecordingArtifacts(context.WithoutCancel(ctx), h.repoOperation, h.setting.Data, filename)
 	return nil
 }
 

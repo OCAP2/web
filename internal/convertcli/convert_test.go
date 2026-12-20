@@ -503,11 +503,11 @@ func (e *errConvertRepo) SelectAll(ctx context.Context) ([]server.Operation, err
 	return e.convertRepo.SelectAll(ctx)
 }
 
-func (e *errConvertRepo) UpdateStorageFormat(ctx context.Context, id int64, format string) error {
+func (e *errConvertRepo) SetStorageFormat(ctx context.Context, id int64, format string) (*server.Operation, error) {
 	if e.updateFormatErr != nil {
-		return e.updateFormatErr
+		return nil, e.updateFormatErr
 	}
-	return e.convertRepo.UpdateStorageFormat(ctx, id, format)
+	return e.convertRepo.SetStorageFormat(ctx, id, format)
 }
 
 func TestRun_Status_Error(t *testing.T) {
@@ -530,6 +530,15 @@ func TestRun_SetFormat_UpdateErrorAndStatusError(t *testing.T) {
 	}
 	assert.Equal(t, 1, run([]string{"--set-format", "protobuf", "--id", "1"}, d1))
 	assert.Contains(t, stderr1.String(), "update failed")
+
+	d, _, stderr := testDeps(t, repo, t.TempDir())
+	assert.Equal(t, 1, run([]string{"--set-format", "protobuf", "--id", "1"}, d), "there is no recording 1")
+	assert.Contains(t, stderr.String(), "update format")
+	op := server.Operation{MissionName: "Live", Filename: "live", StorageFormat: "json", ConversionStatus: server.ConversionStatusStreaming}
+	require.NoError(t, repo.Store(t.Context(), &op))
+	assert.Equal(t, 1, run([]string{"--set-format", "protobuf", "--id", "1"}, d), "it is being recorded")
+	assert.Contains(t, stderr.String(), server.ErrRecordingBusy.Error())
+	require.NoError(t, repo.UpdateConversionStatus(t.Context(), op.ID, server.ConversionStatusCompleted))
 
 	d2, _, stderr2 := testDeps(t, repo, t.TempDir())
 	d2.newRepo = func(_ string) (convertRepo, error) {

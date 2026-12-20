@@ -342,6 +342,42 @@ func TestAgentSetStorageFormat(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, status, "a view cannot be updated")
 }
 
+// A conversion in this process reserves the recording, and one in the convert
+// CLI marks it or journals its swap.
+func TestStorageFormatIsNotChangedUnderAConversion(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	op := a.store(Operation{MissionName: "Busy", Filename: "busy", StorageFormat: "json", ConversionStatus: ConversionStatusCompleted})
+	set := func() (int, envelope) {
+		return a.call("set_storage_format", testAdminKey, map[string]any{"id": op.ID, "format": "protobuf"})
+	}
+	release := a.repo.holdPublication(op.Filename)
+	answered := make(chan int, 1)
+	go func() {
+		status, _ := set()
+		answered <- status
+	}()
+	require.NoError(t, a.repo.UpdateConversionStatus(t.Context(), op.ID, ConversionStatusConverting))
+	release()
+	assert.Equal(t, http.StatusConflict, <-answered, "the status is read once the reservation is held")
+
+	require.NoError(t, a.repo.UpdateConversionStatus(t.Context(), op.ID, ConversionStatusCompleted))
+	_, err := a.repo.db.Exec(`INSERT INTO upload_swaps (filename, stage) VALUES ('busy', 'conversion-synthetic')`)
+	require.NoError(t, err)
+	status, env := set()
+	assert.Equal(t, http.StatusConflict, status, "a swap is pending")
+	assert.Equal(t, "conflict", env.Error.Code)
+	_, err = a.repo.db.Exec(`DELETE FROM upload_swaps`)
+	require.NoError(t, err)
+	current, err := a.repo.GetByID(t.Context(), idOf(op))
+	require.NoError(t, err)
+	assert.Equal(t, "json", current.StorageFormat)
+
+	breakQueries(t, a.repo, `CREATE TEMP TRIGGER replaced BEFORE UPDATE ON main.operations BEGIN DELETE FROM operations WHERE id = OLD.id; END`)
+	status, env = set()
+	assert.Equal(t, http.StatusNotFound, status, "the recording went away meanwhile")
+	assert.Equal(t, "not_found", env.Error.Code)
+}
+
 func TestAgentReindexRecording(t *testing.T) {
 	a := newAgentHarness(t, "public")
 	f := a.seedArchive()
@@ -979,7 +1015,9 @@ func TestAgentEditRecordingInterleavedSave(t *testing.T) {
 	snapshot, err := a.repo.GetByID(t.Context(), idOf(op))
 	require.NoError(t, err)
 	start, end := int64(10), int64(20)
-	require.NoError(t, a.repo.UpdateOperation(t.Context(), op.ID, "Playback edit", "old", "2026-03-01", &start, &end))
+	require.NoError(t, editMetadata(t.Context(), a.repo, op.ID, "Playback edit", "old", "2026-03-01"))
+	_, err = a.repo.EditOperation(t.Context(), op.ID, operationEdit{FocusStart: focusEdit{true, &start}, FocusEnd: focusEdit{true, &end}})
+	require.NoError(t, err)
 	call := adminCall(map[string]any{"tag": "new"})
 	_, err = a.h.editRecordingFields(t.Context(), snapshot.ID, call)
 	require.NoError(t, err)

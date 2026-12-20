@@ -258,7 +258,7 @@ func (h *Handler) toolConvertRecording(ctx context.Context, call *agentCall) (*a
 		if op.ConversionStatus != ConversionStatusFailed {
 			return nil
 		}
-		if _, err := h.resetFailedConversion(ctx, op.ID); err != nil {
+		if _, err := h.resetFailedConversion(ctx, op.ID, false); err != nil {
 			return agentFromFuego(err)
 		}
 		return nil
@@ -354,7 +354,7 @@ func (h *Handler) toolConvertPending(ctx context.Context, call *agentCall) (*age
 			if op.ConversionStatus == ConversionStatusFailed {
 				// A native v2 recording, one without a JSON copy or with a
 				// pending upload swap is refused, as the retry route refuses it.
-				if _, err := h.resetFailedConversion(ctx, op.ID); err != nil {
+				if _, err := h.resetFailedConversion(ctx, op.ID, false); err != nil {
 					refused = append(refused, map[string]any{"id": op.ID, "filename": op.Filename, "error": agentFromFuego(err).Error()})
 					continue
 				}
@@ -404,18 +404,20 @@ func (h *Handler) toolSetStorageFormat(ctx context.Context, call *agentCall) (*a
 	if err != nil {
 		return nil, err
 	}
-	if op.ConversionStatus == ConversionStatusStreaming || op.ConversionStatus == ConversionStatusConverting {
-		return nil, agentErrorf(http.StatusConflict, "conflict", "wait until it is completed or failed",
-			"%q is %s", op.MissionName, op.ConversionStatus)
-	}
 	format := call.str("format")
-	if err := h.repoOperation.UpdateStorageFormat(ctx, op.ID, format); err != nil {
+	updated, err := h.repoOperation.SetStorageFormat(ctx, op.ID, format)
+	if errors.Is(err, ErrRecordingBusy) {
+		return nil, agentErrorf(http.StatusConflict, "conflict", "wait until it is completed or failed", "%q: %v", op.MissionName, err)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, recordingGone(op.ID)
+	}
+	if err != nil {
 		return nil, err
 	}
-	op.StorageFormat = format
 	return &agentResult{
-		Summary: fmt.Sprintf("%q is now recorded as %s.", op.MissionName, format),
-		Data:    h.recordingView(call.r, *op),
+		Summary: fmt.Sprintf("%q is now recorded as %s.", updated.MissionName, format),
+		Data:    h.recordingView(call.r, *updated),
 	}, nil
 }
 
@@ -462,23 +464,27 @@ func (h *Handler) toolEditRecording(ctx context.Context, call *agentCall) (*agen
 // Only write fields supplied by the caller. A playback edit may have
 // committed since the ID was resolved, including a new focus range.
 func (h *Handler) editRecordingFields(ctx context.Context, id int64, call *agentCall) (*agentResult, error) {
-	var fields []string
-	var args []any
-	for _, field := range []struct{ name, column string }{{"missionName", "mission_name"}, {"tag", "tag"}, {"date", "date"}} {
-		if call.has(field.name) {
-			fields = append(fields, field.column+" = ?")
-			args = append(args, call.str(field.name))
+	var edit operationEdit
+	for name, target := range map[string]**string{"missionName": &edit.MissionName, "tag": &edit.Tag, "date": &edit.Date} {
+		if call.has(name) {
+			value := call.str(name)
+			*target = &value
 		}
 	}
-	row := h.repoOperation.db.QueryRowContext(ctx, "UPDATE operations SET "+strings.Join(fields, ", ")+" WHERE id = ? RETURNING "+operationColumns, append(args, id)...)
-	current, err := scanOperationRow(row)
+	current, err := h.repoOperation.EditOperation(ctx, id, edit)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, agentErrorf(http.StatusNotFound, "not_found", "refresh the recording list", "recording %d no longer exists", id)
+		return nil, recordingGone(id)
 	}
 	if err != nil {
 		return nil, err
 	}
 	return &agentResult{Summary: fmt.Sprintf("Recording %d updated.", id), Data: h.recordingView(call.r, *current)}, nil
+}
+
+// recordingGone refuses a call whose recording was removed after its id was
+// resolved.
+func recordingGone(id int64) error {
+	return agentErrorf(http.StatusNotFound, "not_found", "refresh the recording list", "recording %d no longer exists", id)
 }
 
 // deleteOutcome is what delete_recordings did, or would do, to a recording.

@@ -429,7 +429,7 @@ export class ApiClient {
     if (query.sort) params.set("sort", query.sort);
     if (query.dir) params.set("dir", query.dir);
     if (query.limit != null) params.set("limit", String(query.limit));
-    if (query.offset != null) params.set("offset", String(query.offset));
+    if (query.after) params.set("after", query.after);
     return this.fetchJson<PlayerLeaderboardPage>(`${this.baseUrl}/api/v1/players/leaderboard?${params}`);
   }
 

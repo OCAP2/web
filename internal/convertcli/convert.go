@@ -25,6 +25,7 @@ type convertRepo interface {
 	Select(ctx context.Context, filter server.Filter) ([]server.Operation, error)
 	SelectAll(ctx context.Context) ([]server.Operation, error)
 	GetByFilename(ctx context.Context, filename string) (*server.Operation, error)
+	SetStorageFormat(ctx context.Context, id int64, format string) (*server.Operation, error)
 }
 
 // deps bundles injectable dependencies for the convert CLI.
@@ -98,7 +99,7 @@ func run(args []string, d deps) int {
 			fmt.Fprintf(d.stderr, "error: --id is required when using --set-format\n")
 			return 1
 		}
-		if err := repo.UpdateStorageFormat(ctx, *opID, *setFormat); err != nil {
+		if _, err := repo.SetStorageFormat(ctx, *opID, *setFormat); err != nil {
 			fmt.Fprintf(d.stderr, "error: update format: %v\n", err)
 			return 1
 		}

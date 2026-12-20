@@ -1,3 +1,7 @@
+/// <reference types="node" />
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { createRoot } from "solid-js";
 import { detectLocale, createI18n } from "../i18n";
@@ -230,4 +234,16 @@ it("falls back through partial translations and preserves missing placeholders",
     delete translations.test_fallback;
     delete translations.test_no_english;
   }
+});
+
+// t() falls back to the key itself, so a missing translation shows as its name.
+it("translates every key the source names", () => {
+  const src = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+  const missing = readdirSync(src, { recursive: true, encoding: "utf-8" })
+    .filter((file) => /\.tsx?$/.test(file) && !/__tests__/.test(file))
+    .flatMap((file) => Array.from(
+      readFileSync(join(src, file), "utf-8").matchAll(/\bt\(\s*"([^"]+)"/g),
+      ([, key]) => key,
+    ).filter((key) => !(key in translations)).map((key) => `${file}: ${key}`));
+  expect(missing).toEqual([]);
 });

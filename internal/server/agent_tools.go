@@ -143,14 +143,14 @@ func (h *Handler) agentTools() []*agentTool {
 		},
 		{
 			Name: "player_leaderboard", Title: "Player leaderboard", Access: roleViewer,
-			Description: "Rank players of completed recordings by kills, deaths, accuracy, K/D and more, optionally only in recordings with given tags.",
+			Description: "Rank players of completed recordings by kills, deaths, accuracy, K/D and more, optionally only in recordings with given tags; page with cursor.",
 			Params: []agentParam{
 				{Name: "query", Type: paramString, Description: "Only players whose name or alias contains this"},
 				{Name: "tags", Type: paramArray, Description: "Only recordings with one of these exact tags"},
 				{Name: "sort", Type: paramString, Enum: leaderboardSortEnum, Default: "kills", Description: "Ranking field"},
 				{Name: "dir", Type: paramString, Enum: []string{"asc", "desc"}, Default: "desc", Description: "Direction"},
 				{Name: "limit", Type: paramInteger, Minimum: intPtr(1), Maximum: intPtr(maxLeaderboardLimit), Default: 25, Description: "Players per page"},
-				{Name: "offset", Type: paramInteger, Minimum: intPtr(0), Default: 0, Description: "Players to skip"},
+				{Name: "cursor", Type: paramString, Description: "nextCursor of the previous page, with the same filters and order"},
 			},
 			Example: map[string]any{"sort": "kd", "limit": 10},
 			Run:     h.toolPlayerLeaderboard,
@@ -702,15 +702,19 @@ func (h *Handler) toolPlayerProfile(ctx context.Context, call *agentCall) (*agen
 }
 
 func (h *Handler) toolPlayerLeaderboard(ctx context.Context, call *agentCall) (*agentResult, error) {
-	page, err := h.repoOperation.PlayerLeaderboard(ctx, call.str("query"), call.strs("tags"), call.str("sort"),
-		call.str("dir"), call.integer("limit"), call.integer("offset"))
+	page, err := h.repoOperation.PlayerLeaderboard(ctx, leaderboardQuery{Query: call.str("query"), Tags: call.strs("tags"),
+		Sort: call.str("sort"), Dir: call.str("dir"), Limit: call.integer("limit"), After: call.str("cursor")})
+	if errors.Is(err, ErrInvalidCursor) {
+		return nil, agentErrorf(http.StatusBadRequest, "invalid_argument", "pass nextCursor from the previous page unchanged, with the same filters and order",
+			"cursor is not one this server returned for this order")
+	}
 	if err != nil {
 		return nil, err
 	}
 	var next []agentNext
-	if end := call.integer("offset") + len(page.Players); end < page.Total {
+	if page.NextCursor != "" {
 		args := maps.Clone(call.args)
-		args["offset"] = end
+		args["cursor"] = page.NextCursor
 		next = append(next, agentNext{Tool: "player_leaderboard", Arguments: args, Reason: "next page"})
 	}
 	return &agentResult{

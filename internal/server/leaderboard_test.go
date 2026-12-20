@@ -34,7 +34,7 @@ func leaderboardContext(params map[string]string, tags ...string) *fuego.MockCon
 func storeLeaderboardPlayer(t *testing.T, repo *RepoOperation, filename, mission, date, tag string, players []OperationPlayer) int64 {
 	t.Helper()
 	id := storePlayerOp(t, repo, filename, mission, "altis", date)
-	require.NoError(t, repo.UpdateOperation(t.Context(), id, mission, tag, date, nil, nil))
+	require.NoError(t, editMetadata(t.Context(), repo, id, mission, tag, date))
 	require.NoError(t, repo.ReplaceOperationPlayers(t.Context(), id, "", PlayerIndexOptions{}, IndexedMissionStatistics{}, players))
 	return id
 }
@@ -308,9 +308,9 @@ func TestPlayerLeaderboardSorts(t *testing.T) {
 	t.Run("all-missing ratios sort consistently", func(t *testing.T) {
 		left := PlayerLeaderboardEntry{PlayerSummary: PlayerSummary{Name: "Bravo"}}
 		right := PlayerLeaderboardEntry{PlayerSummary: PlayerSummary{Name: "Alpha"}}
-		assert.True(t, leaderboardTie(right, left))
-		assert.False(t, leaderboardTie(left, right))
-		assert.False(t, leaderboardTie(left, left))
+		assert.True(t, leaderboardTie(rankOf(right, "name"), rankOf(left, "name")))
+		assert.False(t, leaderboardTie(rankOf(left, "name"), rankOf(right, "name")))
+		assert.False(t, leaderboardTie(rankOf(left, "name"), rankOf(left, "name")))
 	})
 	t.Run("all leaderboard fields expose values or absent ratios", func(t *testing.T) {
 		for _, field := range []string{"missions", "shots", "hits", "kills", "deaths", "teamHits", "teamKills", "vehicleKills", "accuracy", "killRate", "kd", "killsPerMission", "bogus"} {
@@ -371,4 +371,57 @@ func mustJSON(t *testing.T, value any) string {
 	encoded, err := json.Marshal(value)
 	require.NoError(t, err)
 	return string(encoded)
+}
+
+// Uploads, deletions and reindexing go on while a client pages.
+func TestPlayerLeaderboardPagesFollowTheLastPlayer(t *testing.T) {
+	repo := newTestRepo(t)
+	handler := &Handler{repoOperation: repo}
+	player := func(name string, kills int) OperationPlayer {
+		return OperationPlayer{Name: name, Kills: kills}
+	}
+	storeLeaderboardPlayer(t, repo, "one", "One", "2026-01-01", "COOP", []OperationPlayer{
+		player("Alpha", 9), player("Bravo", 8), player("Charlie", 7), player("Delta", 6), player("Echo", 5), player("Foxtrot", 5),
+	})
+	leader := storeLeaderboardPlayer(t, repo, "two", "Two", "2026-01-02", "COOP", []OperationPlayer{player("Golf", 20)})
+	read := func(after string) *PlayerLeaderboardPage {
+		page, err := handler.GetPlayerLeaderboard(leaderboardContext(map[string]string{"limit": "2", "after": after}))
+		require.NoError(t, err)
+		return page
+	}
+	names := func(page *PlayerLeaderboardPage) (names []string) {
+		for _, p := range page.Players {
+			names = append(names, p.Name)
+		}
+		return names
+	}
+	first := read("")
+	assert.Equal(t, []string{"Golf", "Alpha"}, names(first))
+	assert.Equal(t, 7, first.Total)
+
+	// Echo would rank first now, and the last player read is followed by one
+	// fewer.
+	storeLeaderboardPlayer(t, repo, "three", "Three", "2026-01-03", "COOP", []OperationPlayer{player("Echo", 90), player("Hotel", 80)})
+	require.NoError(t, repo.Delete(t.Context(), leader))
+	second := read(first.NextCursor)
+	assert.Equal(t, []string{"Bravo", "Charlie"}, names(second))
+	assert.Equal(t, 6, second.Total)
+	third := read(second.NextCursor)
+	assert.Equal(t, []string{"Delta", "Echo"}, names(third))
+	last := read(third.NextCursor)
+	assert.Equal(t, []string{"Foxtrot"}, names(last))
+	assert.Empty(t, last.NextCursor)
+	assert.Equal(t, []string{"Echo", "Hotel"}, names(read("")), "a new read ranks every recording")
+
+	for _, after := range []string{"!", "bm90IGpzb24", first.NextCursor} {
+		_, err := handler.GetPlayerLeaderboard(leaderboardContext(map[string]string{"sort": "deaths", "after": after}))
+		var refused fuego.BadRequestError
+		require.ErrorAs(t, err, &refused, after)
+	}
+
+	for _, view := range []string{`CREATE TEMP VIEW operations AS SELECT 1 AS unrelated`, `DROP VIEW temp.operations; CREATE TEMP VIEW operations AS SELECT 1 AS id`} {
+		breakQueries(t, repo, view)
+		_, err := handler.GetPlayerLeaderboard(leaderboardContext(nil))
+		require.ErrorContains(t, err, "no such column")
+	}
 }

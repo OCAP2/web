@@ -472,7 +472,7 @@ func TestAdminFlow_LoginEditDelete(t *testing.T) {
 	})
 }
 
-func TestEditOperation_UpdateError(t *testing.T) {
+func TestEditOperation_KeepsOmittedFields(t *testing.T) {
 	dir := t.TempDir()
 	repo, err := NewRepoOperation(filepath.Join(dir, "test.db"))
 	require.NoError(t, err)
@@ -489,10 +489,7 @@ func TestEditOperation_UpdateError(t *testing.T) {
 	jwt := NewJWTManager("secret", time.Hour)
 	h := &Handler{repoOperation: repo, jwt: jwt}
 
-	// We need GetByID to succeed but UpdateOperation to fail.
-	// Can't easily do that with a real DB, so just test the EditOperation
-	// with partial fields to cover the empty name/date fallback paths.
-	body := `{"tag":"PvP"}` // no missionName, no date — covers fallback paths
+	body := `{"tag":"PvP"}`
 	req := httptest.NewRequest(http.MethodPut, "/", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 
@@ -721,7 +718,6 @@ func TestEditOperation_InvalidFieldTypes(t *testing.T) {
 }
 
 func TestEditOperation_UpdateOperationWriteError(t *testing.T) {
-	// Cover L138-140: UpdateOperation returns an error.
 	// Use PRAGMA query_only to make reads succeed but writes fail.
 	dir := t.TempDir()
 	repo, err := NewRepoOperation(filepath.Join(dir, "test.db"))
@@ -736,7 +732,6 @@ func TestEditOperation_UpdateOperationWriteError(t *testing.T) {
 	}
 	require.NoError(t, repo.Store(tctx, op))
 
-	// Make DB read-only: GetByID succeeds, UpdateOperation fails
 	_, err = repo.db.Exec("PRAGMA query_only = ON")
 	require.NoError(t, err)
 
@@ -752,7 +747,7 @@ func TestEditOperation_UpdateOperationWriteError(t *testing.T) {
 	ctx.SetRequest(req)
 
 	_, err = h.EditOperation(ctx)
-	assert.Error(t, err, "should fail with read-only DB on UpdateOperation")
+	assert.Error(t, err, "should fail with read-only DB ")
 }
 
 func TestRetryConversion_DBUpdateStatusError(t *testing.T) {
@@ -869,7 +864,7 @@ func TestRemoveRecordingArtifacts(t *testing.T) {
 		pbDir := filepath.Join(dataDir, "rec")
 		require.NoError(t, os.MkdirAll(filepath.Join(pbDir, "chunks"), 0755))
 
-		removeRecordingArtifacts(dataDir, "rec")
+		removeRecordingArtifacts(t.Context(), nil, dataDir, "rec")
 
 		assert.NoFileExists(t, jsonGz)
 		assert.NoDirExists(t, pbDir)
@@ -883,7 +878,7 @@ func TestRemoveRecordingArtifacts(t *testing.T) {
 		require.NoError(t, os.MkdirAll(neighborDir, 0755))
 		require.NoError(t, os.WriteFile(filepath.Join(dataDir, "debrief.json.gz"), []byte("data"), 0644))
 
-		removeRecordingArtifacts(dataDir, "debrief")
+		removeRecordingArtifacts(t.Context(), nil, dataDir, "debrief")
 
 		assert.NoFileExists(t, filepath.Join(dataDir, "debrief.json.gz"))
 		assert.DirExists(t, neighborDir)
@@ -894,7 +889,7 @@ func TestRemoveRecordingArtifacts(t *testing.T) {
 		require.NoError(t, os.WriteFile(neighborFile, []byte(`{"events":[]}`), 0644))
 		require.NoError(t, os.WriteFile(filepath.Join(dataDir, "other.json.json.gz"), []byte("data"), 0644))
 
-		removeRecordingArtifacts(dataDir, "other.json")
+		removeRecordingArtifacts(t.Context(), nil, dataDir, "other.json")
 
 		assert.NoFileExists(t, filepath.Join(dataDir, "other.json.json.gz"))
 		assert.FileExists(t, neighborFile)
@@ -910,11 +905,89 @@ func TestRemoveRecordingArtifacts(t *testing.T) {
 			staged := filepath.Join(stage, "recording.json.gz")
 			require.NoError(t, os.WriteFile(staged, []byte("in flight"), 0644))
 
-			removeRecordingArtifacts(dataDir, name)
+			removeRecordingArtifacts(t.Context(), nil, dataDir, name)
 
 			assert.FileExists(t, canary, "data dir must survive removeRecordingArtifacts(%q)", name)
 			assert.FileExists(t, staged, "staged uploads must survive removeRecordingArtifacts(%q)", name)
 			assert.DirExists(t, dataDir)
 		}
 	})
+}
+
+// The player saves a focus range without the other fields, and two admins can
+// edit different fields at once.
+func TestPatchWritesOnlyTheFieldsItNames(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	op := a.store(Operation{MissionName: "Synthetic", Filename: "patched", Date: "2026-01-01", Tag: "COOP", ConversionStatus: ConversionStatusCompleted})
+	patch := func(id int64, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPatch, fmt.Sprintf("/ocap/api/v1/operations/%d", id), strings.NewReader(body))
+		req.Header.Set("X-API-Key", testAdminKey)
+		rec := httptest.NewRecorder()
+		a.srv.Mux.ServeHTTP(rec, req)
+		return rec
+	}
+	stored := func() *Operation {
+		current, err := a.repo.GetByID(t.Context(), idOf(op))
+		require.NoError(t, err)
+		return current
+	}
+	require.Equal(t, http.StatusOK, patch(op.ID, `{"focusStart":10,"focusEnd":20}`).Code)
+	assert.Equal(t, "COOP", stored().Tag, "saving a focus range keeps the tag")
+
+	for _, refused := range []string{
+		`{"missionName":"One"} {"missionName":"Two"}`, `{"missionName":"One"} trailing`, `{"focusStart":20}`, `{"focusEnd":null}`,
+		`{"focusStart":"x"}`, `{"missionName":"Not stored","focusEnd":5}`,
+	} {
+		rec := patch(op.ID, refused)
+		assert.Equal(t, http.StatusBadRequest, rec.Code, refused)
+	}
+	current := stored()
+	assert.Equal(t, "Synthetic", current.MissionName, "a refused edit changes nothing")
+	require.NotNil(t, current.FocusStart)
+	assert.Equal(t, []int64{10, 20}, []int64{*current.FocusStart, *current.FocusEnd})
+
+	require.Equal(t, http.StatusOK, patch(op.ID, `{"focusEnd":30}`).Code, "one end moves against the stored other")
+	require.Equal(t, http.StatusOK, patch(op.ID, `{"missionName":"","date":""}`).Code)
+	current = stored()
+	assert.Equal(t, "Synthetic", current.MissionName)
+	assert.Equal(t, "2026-01-01", current.Date)
+	assert.EqualValues(t, 30, *current.FocusEnd)
+	require.Equal(t, http.StatusOK, patch(op.ID, `{"tag":""}`).Code)
+	assert.Empty(t, stored().Tag)
+
+	// The first edit commits while the second waits for the database.
+	tx, err := a.repo.db.Begin()
+	require.NoError(t, err)
+	_, err = tx.Exec(`UPDATE operations SET tag = 'TvT' WHERE id = ?`, op.ID)
+	require.NoError(t, err)
+	answered := make(chan int, 1)
+	go func() { answered <- patch(op.ID, `{"missionName":"Renamed"}`).Code }()
+	require.NoError(t, tx.Commit())
+	require.Equal(t, http.StatusOK, <-answered)
+	current = stored()
+	assert.Equal(t, []string{"Renamed", "TvT"}, []string{current.MissionName, current.Tag})
+	assert.Equal(t, http.StatusNotFound, patch(op.ID+1, `{"tag":"x"}`).Code)
+}
+
+// A discarded segment can share a path with another recording: a legacy row
+// names its file exactly, and a case-insensitive disk opens one file under two
+// spellings.
+func TestStreamRemovalKeepsAnotherRecordingsFiles(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	segment := a.store(Operation{MissionName: "Segment", Filename: "segment", ConversionStatus: ConversionStatusStreaming})
+	a.store(Operation{MissionName: "Legacy", Filename: "segment.json.gz", ConversionStatus: ConversionStatusCompleted})
+	a.write("segment.json.gz", "legacy bytes")
+	a.write("segment/manifest.pb", "segment bytes")
+	_, err := os.Stat(filepath.Join(a.data, "SEGMENT.json.gz"))
+	insensitive := err == nil
+	if insensitive {
+		a.store(Operation{MissionName: "Spelling", Filename: "SEGMENT", ConversionStatus: ConversionStatusCompleted})
+	}
+	require.NoError(t, a.h.removeStreamOperation(t.Context(), segment.ID, segment.Filename))
+	assert.FileExists(t, filepath.Join(a.data, "segment.json.gz"))
+	if insensitive {
+		assert.FileExists(t, filepath.Join(a.data, "segment", "manifest.pb"))
+	} else {
+		assert.NoDirExists(t, filepath.Join(a.data, "segment"))
+	}
 }

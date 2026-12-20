@@ -15,9 +15,6 @@ const mockRec: Recording = {
   conversionStatus: "completed",
 };
 
-// Input date converted to UTC: 2000-01-01T01:01:01+09:00 = 1999-12-31T16:01:01Z
-const expectedDateUTC = "1999-12-31T16:01:01.000Z";
-
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 // ─── EditModal ───
@@ -69,11 +66,7 @@ describe("EditModal", () => {
     fireEvent.submit(container.querySelector("form")!);
 
     expect(onSave).toHaveBeenCalledTimes(1);
-    expect(onSave).toHaveBeenCalledWith("42", {
-      missionName: "Op Lightning",
-      tag: "TvT",
-      date: expectedDateUTC,
-    });
+    expect(onSave).toHaveBeenCalledWith("42", { missionName: "Op Lightning" });
   });
 
   it("shows tag input and allows free-form entry", () => {
@@ -95,14 +88,15 @@ describe("EditModal", () => {
 
     // Submit and verify the new tag is sent
     fireEvent.submit(container.querySelector("form")!);
-    expect(onSave).toHaveBeenCalledWith("42", {
-      missionName: "Op Thunder",
-      tag: "CustomTag",
-      date: expectedDateUTC,
-    });
+    expect(onSave).toHaveBeenCalledWith("42", { tag: "CustomTag" });
+
+    // The server keeps a tag that is left out, so clearing one sends "".
+    fireEvent.input(tagInput, { target: { value: "" } });
+    fireEvent.submit(container.querySelector("form")!);
+    expect(onSave).toHaveBeenLastCalledWith("42", { tag: "" });
   });
 
-  it("round-trips ISO date with timezone offset as UTC", () => {
+  it("sends a changed date as UTC and leaves an unchanged one out", () => {
     const onClose = vi.fn();
     const onSave = vi.fn();
 
@@ -112,12 +106,13 @@ describe("EditModal", () => {
       </I18nProvider>
     ));
 
-    // Submit without changing the date
     fireEvent.submit(container.querySelector("form")!);
+    expect(onSave).toHaveBeenCalledWith("42", {});
 
-    expect(onSave).toHaveBeenCalledWith("42", expect.objectContaining({
-      date: expectedDateUTC,
-    }));
+    const dateInput = container.querySelector("input[type='datetime-local']") as HTMLInputElement;
+    fireEvent.input(dateInput, { target: { value: "2024-01-01T12:00:00" } });
+    fireEvent.submit(container.querySelector("form")!);
+    expect(onSave).toHaveBeenLastCalledWith("42", { date: new Date("2024-01-01T12:00:00").toISOString() });
   });
 });
 
@@ -218,7 +213,7 @@ describe("EditModal additional branches", () => {
     const dtInput = container.querySelector("input[type='datetime-local']") as HTMLInputElement;
     fireEvent.input(dtInput, { target: { value: "2024-01-01T12:00:00" } });
     fireEvent.submit(container.querySelector("form")!);
-    expect(onSave).toHaveBeenCalledWith("42", expect.objectContaining({ tag: undefined }));
+    expect(onSave).toHaveBeenCalledWith("42", { date: new Date("2024-01-01T12:00:00").toISOString() });
 
     // Inner card click does not close; overlay and close X button do
     const overlay = container.firstElementChild as HTMLElement;

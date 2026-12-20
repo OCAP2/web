@@ -121,7 +121,7 @@ The configuration file is called `setting.json`. All settings can also be set vi
 |---------|---------|-------------|---------|
 | `listen` | `OCAP_LISTEN` | Server address | `127.0.0.1:5000` |
 | `prefixURL` | `OCAP_PREFIXURL` | URL prefix for all routes | `""` |
-| `secret` | `OCAP_SECRET` | Authenticates recording producers for uploads and streaming | *required* |
+| `secret` | `OCAP_SECRET` | Authenticates recording producers for uploads and streaming. With `auth.mode` `password`, it must differ from `auth.password`, which viewers hold | *required* |
 | `logger` | `OCAP_LOGGER` | Also write logs to `ocap.log` (they always go to STDOUT) | `false` |
 | `logLevel` | `OCAP_LOGLEVEL` | Minimum log level: `debug`, `info`, `warn`, `error`. Healthcheck requests are logged at `debug` | `info` |
 
@@ -166,6 +166,7 @@ The Steam API key is optional. Without it, the admin badge shows the raw Steam64
 | `api.rateLimit.expensivePerMinute` | `OCAP_API_RATELIMIT_EXPENSIVEPERMINUTE` | Calls per minute of one caller to tools that read a whole recording; `0` disables the limit | `20` |
 | `api.webhooks` | `OCAP_API_WEBHOOKS` | Endpoints that receive signed recording events (a JSON array in the env var) | `[]` |
 | `api.eventInterval` | `OCAP_API_EVENTINTERVAL` | How often the recording list is checked for events, at least `1s` | `10s` |
+| `api.mapImportDir` | `OCAP_API_MAPIMPORTDIR` | Directory the `import_map` tool takes map exports from. Empty turns the tool off | `""` |
 | `api.auditRetention` | `OCAP_API_AUDITRETENTION` | How long the audit log keeps an entry; `0` keeps every entry | `2160h` |
 
 Send a key in the `X-API-Key` header or as `Authorization: Bearer <key>`. Configured keys and unrestricted managed keys also authorize the UI's REST routes with the same role. Each key must be at least 16 characters, contain no whitespace, and differ from `secret`, which stays the recording producers' credential.
@@ -315,7 +316,7 @@ Players are indexed per recording by Steam UID when the recording has one and by
 
 `GET /api/v1/players?q=` searches players by any name they used or by exact Steam UID. `GET /api/v1/players/summary` gives totals across the player index, with one participation per player and recording. `GET /api/v1/players/profile?uid=` returns one player's missions, kills, deaths, sides and other names across recordings. Use `?name=` to find a player recorded without a UID.
 
-`GET /api/v1/players/leaderboard` returns a page of `players`, the total matching players in `total`, and the selected mission types' index coverage in `indexedRecordings` and `recordings`. Use `q` for names and aliases, repeat `tag` to select one or more mission types, and page with `limit` (maximum 100) and `offset`. Use `sort` with `dir=asc` or `dir=desc` to order the entire result before paging. The firing ratios use the recordings that have observed shot totals. Multiple hit events can be credited to one shot.
+`GET /api/v1/players/leaderboard` returns a page of `players`, the total matching players in `total`, and the selected mission types' index coverage in `indexedRecordings` and `recordings`. Use `q` for names and aliases, repeat `tag` to select one or more mission types, and page with `limit` (maximum 100). Pass an answer's `nextCursor` as `after` for the next page: it continues after the last player and ranks the same recordings as the first page, so uploads in between neither repeat nor skip a player. `offset` skips a number of players instead. Use `sort` with `dir=asc` or `dir=desc` to order the entire result before paging. The firing ratios use the recordings that have observed shot totals. Multiple hit events can be credited to one shot.
 
 The **Players** page uses this data for recording activity, mission credits, medical coverage and combat averages. Recording time is the full duration of the relevant replays. Mission author credits match the exact recorded name or an unambiguous alias, and can include recordings the maker did not play in. Medical figures count samples and incapacitations observed in the recorded snapshots. The profile omits a recording's medical figures when there is no usable snapshot.
 

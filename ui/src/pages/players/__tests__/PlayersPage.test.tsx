@@ -79,10 +79,11 @@ function mockServer(options: ServerOptions = {}) {
         const q = (url.searchParams.get("q") ?? "").toLowerCase();
         const tags = url.searchParams.getAll("tag");
         const filtered = leaderboardPlayers.filter((player) => player.name.toLowerCase().includes(q) && (!tags.length || tags.includes("TvT")));
-        const offset = Number(url.searchParams.get("offset") ?? 0);
+        const start = Number(url.searchParams.get("after") ?? 0);
         const limit = Number(url.searchParams.get("limit") ?? 50);
         return Promise.resolve(json({
-          players: filtered.slice(offset, offset + limit),
+          players: filtered.slice(start, start + limit),
+          nextCursor: start + limit < filtered.length ? String(start + limit) : undefined,
           total: filtered.length,
           recordings: 120,
           indexedRecordings: 110,
@@ -156,15 +157,16 @@ describe("PlayersPage", () => {
   });
 
   it("reloads the last remaining page when the leaderboard shrinks", async () => {
-    const offsets: number[] = [];
+    const cursors: (string | null)[] = [];
     mockServer({
       route(url) {
         if (url.pathname !== "/api/v1/players/leaderboard") return;
-        const offset = Number(url.searchParams.get("offset"));
-        offsets.push(offset);
+        const after = url.searchParams.get("after");
+        cursors.push(after);
         return Promise.resolve(json({
-          players: offset ? [] : leaderboardPlayers.slice(0, 1),
-          total: offsets.includes(50) ? 1 : 51,
+          players: after ? [] : leaderboardPlayers.slice(0, 1),
+          total: cursors.includes("second") ? 1 : 51,
+          nextCursor: cursors.includes("second") ? undefined : "second",
           recordings: 1,
           indexedRecordings: 1,
         }));
@@ -174,7 +176,7 @@ describe("PlayersPage", () => {
     await screen.findByTestId("leaderboard-player-Nosey");
     await vi.waitFor(() => expect(screen.getByTestId("player-leaderboard").getAttribute("aria-busy")).toBe("false"));
     fireEvent.click(screen.getByRole("button", { name: "Next page" }));
-    await vi.waitFor(() => expect(offsets.slice(-3)).toEqual([0, 50, 0]));
+    await vi.waitFor(() => expect(cursors.slice(-3)).toEqual([null, "second", null]));
     expect(await screen.findByTestId("leaderboard-player-Nosey")).toBeDefined();
   });
 
@@ -227,10 +229,11 @@ describe("PlayersPage", () => {
         const q = (url.searchParams.get("q") ?? "").toLowerCase();
         const selected = url.searchParams.getAll("tag");
         const filtered = manyPlayers.filter((player) => player.name.toLowerCase().includes(q) && (!selected.length || selected.includes("COOP")));
-        const offset = Number(url.searchParams.get("offset") ?? 0);
+        const start = Number(url.searchParams.get("after") ?? 0);
         const limit = Number(url.searchParams.get("limit") ?? 50);
         return Promise.resolve(json({
-          players: filtered.slice(offset, offset + limit),
+          players: filtered.slice(start, start + limit),
+          nextCursor: start + limit < filtered.length ? String(start + limit) : undefined,
           total: filtered.length,
           recordings: 120,
           indexedRecordings: 110,
@@ -260,19 +263,27 @@ describe("PlayersPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Next page" }));
     await vi.waitFor(() => {
       const current = requests("/api/v1/players/leaderboard");
-      expect(current[current.length - 1]?.searchParams.get("offset")).toBe("50");
+      expect(current[current.length - 1]?.searchParams.get("after")).toBe("50");
     });
     await screen.findByTestId("leaderboard-player-Player 50");
     const pagedRequests = requests("/api/v1/players/leaderboard");
-    expect(pagedRequests[pagedRequests.length - 1]?.searchParams.get("offset")).toBe("50");
+    expect(pagedRequests[pagedRequests.length - 1]?.searchParams.get("after")).toBe("50");
+    expect(screen.getByText("Showing 51–100 of 120 players")).toBeDefined();
+    await vi.waitFor(() => expect(screen.getByTestId("player-leaderboard").getAttribute("aria-busy")).toBe("false"));
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+    await screen.findByTestId("leaderboard-player-Player 119");
+    await vi.waitFor(() => expect(screen.getByTestId("player-leaderboard").getAttribute("aria-busy")).toBe("false"));
+    expect((screen.getByRole("button", { name: "Next page" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Previous page" }));
+    await screen.findByTestId("leaderboard-player-Player 50");
 
     expect(screen.getByRole("columnheader", { name: "Kills" }).getAttribute("aria-sort")).toBe("ascending");
     fireEvent.click(screen.getByRole("button", { name: "Kills" }));
     await vi.waitFor(() => {
       const current = requests("/api/v1/players/leaderboard");
-      expect(current[current.length - 1]?.searchParams.get("offset")).toBe("0");
+      expect(current[current.length - 1]?.searchParams.has("after")).toBe(false);
     });
-    expect(requests("/api/v1/players/leaderboard")).toHaveLength(pagedRequests.length + 1);
+    expect(requests("/api/v1/players/leaderboard")).toHaveLength(pagedRequests.length + 3);
 
     fireEvent.click(screen.getByRole("button", { name: "Player" }));
     await vi.waitFor(() => {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -15,21 +16,6 @@ import (
 
 	"github.com/go-fuego/fuego"
 )
-
-type editOperationRequest struct {
-	MissionName string `json:"missionName"`
-	Tag         string `json:"tag"`
-	Date        string `json:"date"`
-
-	// Focus range fields use json.RawMessage to distinguish
-	// "field absent" (don't change) from "field is null" (clear value).
-	// Populated manually from raw JSON; not decoded by struct tags.
-	FocusStart json.RawMessage `json:"-"`
-	FocusEnd   json.RawMessage `json:"-"`
-
-	hasFocusStart bool
-	hasFocusEnd   bool
-}
 
 // parseFocusField parses a nullable int64 from a json.RawMessage that is known to be present.
 // Returns nil for JSON null, or the parsed int64 value.
@@ -44,45 +30,50 @@ func parseFocusField(raw json.RawMessage) (*int64, bool) {
 	return &v, true
 }
 
-// decodeEditRequest decodes the JSON body into an editOperationRequest,
-// tracking whether focusStart/focusEnd keys were present.
-func decodeEditRequest(r *http.Request) (editOperationRequest, error) {
-	var req editOperationRequest
-
-	// Decode into a raw map to detect key presence
-	var rawMap map[string]json.RawMessage
-	if err := json.NewDecoder(r.Body).Decode(&rawMap); err != nil {
-		return req, err
+// decodeEditRequest decodes the JSON body of an edit. A field that is absent
+// stays as it is. So does an empty missionName or date, which every recording
+// has; an empty or null tag clears it.
+func decodeEditRequest(r *http.Request) (operationEdit, error) {
+	var edit operationEdit
+	var fields map[string]json.RawMessage
+	decoder := json.NewDecoder(r.Body)
+	if err := decoder.Decode(&fields); err != nil {
+		return edit, err
 	}
-
-	// Decode standard string fields from the raw map
-	if v, ok := rawMap["missionName"]; ok {
-		if err := json.Unmarshal(v, &req.MissionName); err != nil {
-			return req, fmt.Errorf("invalid missionName: %w", err)
+	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
+		return edit, errors.New("send exactly one JSON object")
+	}
+	for _, field := range []struct {
+		name      string
+		target    **string
+		clearable bool
+	}{{"missionName", &edit.MissionName, false}, {"tag", &edit.Tag, true}, {"date", &edit.Date, false}} {
+		raw, ok := fields[field.name]
+		if !ok {
+			continue
+		}
+		var value string
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return edit, fmt.Errorf("invalid %s: %w", field.name, err)
+		}
+		if value != "" || field.clearable {
+			*field.target = &value
 		}
 	}
-	if v, ok := rawMap["tag"]; ok {
-		if err := json.Unmarshal(v, &req.Tag); err != nil {
-			return req, fmt.Errorf("invalid tag: %w", err)
+	for _, field := range []struct {
+		name   string
+		target *focusEdit
+	}{{"focusStart", &edit.FocusStart}, {"focusEnd", &edit.FocusEnd}} {
+		raw, ok := fields[field.name]
+		if !ok {
+			continue
 		}
-	}
-	if v, ok := rawMap["date"]; ok {
-		if err := json.Unmarshal(v, &req.Date); err != nil {
-			return req, fmt.Errorf("invalid date: %w", err)
+		if field.target.Frame, ok = parseFocusField(raw); !ok {
+			return edit, fmt.Errorf("invalid %s", field.name)
 		}
+		field.target.Set = true
 	}
-
-	// Track focus field presence (key exists in JSON, even if value is null)
-	if v, ok := rawMap["focusStart"]; ok {
-		req.FocusStart = v
-		req.hasFocusStart = true
-	}
-	if v, ok := rawMap["focusEnd"]; ok {
-		req.FocusEnd = v
-		req.hasFocusEnd = true
-	}
-
-	return req, nil
+	return edit, nil
 }
 
 // EditOperation updates the editable metadata of an operation.
@@ -91,65 +82,18 @@ func (h *Handler) EditOperation(c ContextNoBody) (*Operation, error) {
 	if err != nil {
 		return nil, fuego.BadRequestError{Err: err, Detail: err.Error()}
 	}
-
-	req, err := decodeEditRequest(c.Request())
+	edit, err := decodeEditRequest(c.Request())
 	if err != nil {
 		return nil, fuego.BadRequestError{Err: err, Detail: err.Error()}
 	}
-
-	// Fetch current to fill in any fields not provided
-	current, err := h.repoOperation.GetByID(c.Context(), c.PathParam("id"))
-	if err != nil {
+	op, err := h.repoOperation.EditOperation(c.Context(), id, edit)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fuego.NotFoundError{Err: err, Detail: "recording not found"}
 	}
-
-	name := req.MissionName
-	if name == "" {
-		name = current.MissionName
+	if errors.Is(err, errFocusRange) {
+		return nil, fuego.BadRequestError{Err: err, Detail: err.Error()}
 	}
-	tag := req.Tag
-	date := req.Date
-	if date == "" {
-		date = current.Date
-	}
-
-	// Focus range: only update if the field was present in the JSON body
-	focusStart := current.FocusStart
-	focusEnd := current.FocusEnd
-	if req.hasFocusStart {
-		val, ok := parseFocusField(req.FocusStart)
-		if !ok {
-			return nil, fuego.BadRequestError{Detail: "invalid focusStart"}
-		}
-		focusStart = val
-	}
-	if req.hasFocusEnd {
-		val, ok := parseFocusField(req.FocusEnd)
-		if !ok {
-			return nil, fuego.BadRequestError{Detail: "invalid focusEnd"}
-		}
-		focusEnd = val
-	}
-
-	// Validate focus range: both must be present or both absent, and start < end
-	if (focusStart == nil) != (focusEnd == nil) {
-		return nil, fuego.BadRequestError{Detail: "focusStart and focusEnd must both be present or both absent"}
-	}
-	if focusStart != nil && focusEnd != nil && *focusStart >= *focusEnd {
-		return nil, fuego.BadRequestError{Detail: "focusStart must be less than focusEnd"}
-	}
-
-	if err := h.repoOperation.UpdateOperation(c.Context(), id, name, tag, date, focusStart, focusEnd); err != nil {
-		return nil, err
-	}
-
-	current.MissionName = name
-	current.Tag = tag
-	current.Date = date
-	current.FocusStart = focusStart
-	current.FocusEnd = focusEnd
-
-	return current, nil
+	return op, err
 }
 
 // RetryResponse is the response for a retry conversion request.
@@ -164,7 +108,7 @@ func (h *Handler) RetryConversion(c ContextNoBody) (RetryResponse, error) {
 		return RetryResponse{}, fuego.BadRequestError{Err: err, Detail: err.Error()}
 	}
 
-	filename, err := h.resetFailedConversion(c.Context(), id)
+	filename, err := h.resetFailedConversion(c.Context(), id, false)
 	if err != nil {
 		return RetryResponse{}, err
 	}
@@ -178,8 +122,9 @@ func (h *Handler) RetryConversion(c ContextNoBody) (RetryResponse, error) {
 }
 
 // resetFailedConversion resets a failed operation to pending and returns its
-// filename. The agent API's convert tools share it with RetryConversion.
-func (h *Handler) resetFailedConversion(ctx context.Context, id int64) (string, error) {
+// filename. The agent API's convert tools share it with RetryConversion. A dry
+// run refuses what a reset would refuse and changes nothing.
+func (h *Handler) resetFailedConversion(ctx context.Context, id int64, dryRun bool) (string, error) {
 	idText := strconv.FormatInt(id, 10)
 	op, err := h.repoOperation.GetByID(ctx, idText)
 	if err != nil {
@@ -217,12 +162,11 @@ func (h *Handler) resetFailedConversion(ctx context.Context, id int64) (string, 
 		if err := CheckLegacyConversionRetry(h.setting.Data, *current); err != nil {
 			return fuego.ConflictError{Detail: err.Error()}
 		}
-
-		if err := h.repoOperation.TransitionConversionStatus(ctx, id, ConversionStatusFailed, ConversionStatusPending); err != nil {
-			return err
-		}
 		filename = current.Filename
-		return nil
+		if dryRun {
+			return nil
+		}
+		return h.repoOperation.TransitionConversionStatus(ctx, id, ConversionStatusFailed, ConversionStatusPending)
 	}()
 	return filename, retryErr
 }
@@ -269,13 +213,19 @@ func (h *Handler) deleteRecording(ctx context.Context, id int64, filename string
 	if err := h.repoOperation.Delete(ctx, id); err != nil {
 		return err
 	}
-	removeRecordingArtifactsExcept(ctx, h.repoOperation, h.setting.Data, filename)
+	removeRecordingArtifacts(ctx, h.repoOperation, h.setting.Data, filename)
 	return nil
 }
 
-// After the row is gone, check each path for surviving owners, including
-// aliases on case-insensitive disks and legacy rows named after a JSON file.
-func removeRecordingArtifactsExcept(ctx context.Context, repo *RepoOperation, dataDir, filename string) {
+// removeRecordingArtifacts removes a recording's on-disk data: the
+// `<filename>.json.gz` source file, a plain `<filename>.json` and the
+// `<filename>/` protobuf directory. Missing paths are not errors; failures are
+// logged and ignored (best-effort).
+//
+// The caller has removed the recording's row: each path is first checked for
+// surviving owners, including aliases on case-insensitive disks and legacy
+// rows named after a JSON file.
+func removeRecordingArtifacts(ctx context.Context, repo *RepoOperation, dataDir, filename string) {
 	if isInvalidStorageName(filename) || inUploadStaging(dataDir, filename) {
 		slog.Warn("refusing to remove recording artifacts for invalid filename", "filename", filename)
 		return
@@ -301,14 +251,6 @@ func removeRecordingArtifactsExcept(ctx context.Context, repo *RepoOperation, da
 			slog.Warn("failed to remove recording artifact", "path", path, "error", err)
 		}
 	}
-}
-
-// removeRecordingArtifacts removes a recording's on-disk data: the
-// `<filename>.json.gz` source file, a plain `<filename>.json` and the
-// `<filename>/` protobuf directory. Missing paths are not errors; failures are
-// logged and ignored (best-effort).
-func removeRecordingArtifacts(dataDir, filename string) {
-	removeRecordingArtifactsExcept(context.Background(), nil, dataDir, filename)
 }
 
 // removeRecordingFile removes path only when it resolves to a regular file, so

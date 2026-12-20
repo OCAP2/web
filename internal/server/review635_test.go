@@ -65,7 +65,7 @@ func TestReview635_DeletePreservesArtifactsWhenOwnershipCannotBeChecked(t *testi
 	a.write("debrief.json.gz", "preserve-on-error")
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	removeRecordingArtifactsExcept(ctx, a.repo, a.data, "debrief")
+	removeRecordingArtifacts(ctx, a.repo, a.data, "debrief")
 	assert.FileExists(t, filepath.Join(a.data, "debrief.json.gz"))
 }
 

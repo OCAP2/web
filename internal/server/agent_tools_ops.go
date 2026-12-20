@@ -70,8 +70,8 @@ func (h *Handler) opsAgentTools() []*agentTool {
 		},
 		{
 			Name: "import_map", Title: "Import a map", Access: roleAdmin, Mutates: true,
-			Description: "Import a grad_meh map export from a path on the server, a .zip or a directory, as the map manager's upload does. Runs as a map tool job; maptool_status follows it.",
-			Params:      []agentParam{{Name: "path", Type: paramString, Required: true, Description: "Path on the server of the export .zip or directory"}},
+			Description: "Import a grad_meh map export copied to the server's map import directory, a .zip or a directory, as the map manager's upload does. Runs as a map tool job; maptool_status follows it.",
+			Params:      []agentParam{{Name: "path", Type: paramString, Required: true, Description: "The export .zip or directory, inside api.mapImportDir: relative to it, or absolute"}},
 			Run:         h.toolImportMap,
 		},
 		{
@@ -276,15 +276,59 @@ func (h *Handler) requireMaptool() error {
 	return nil
 }
 
+// mapImportPath finds the export a caller names in dir, the only place maps
+// are imported from: an admin key must not read the rest of the server's
+// disk. A path outside is refused without saying whether it exists, and links
+// are resolved so that none leads out.
+func mapImportPath(dir, name string) (string, fs.FileInfo, error) {
+	if dir == "" {
+		return "", nil, agentErrorf(http.StatusServiceUnavailable, "unavailable",
+			"set api.mapImportDir to the directory exports are copied to, or upload the export in the map manager",
+			"importing maps from the server's disk is not set up")
+	}
+	root, err := settingAbs(dir)
+	if err == nil {
+		dir = root
+		root, err = filepath.EvalSymlinks(root)
+	}
+	if err != nil {
+		return "", nil, agentErrorf(http.StatusServiceUnavailable, "unavailable", "create the directory api.mapImportDir names", "cannot read api.mapImportDir")
+	}
+	path := filepath.Clean(name)
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(dir, path)
+	}
+	outside := agentErrorf(http.StatusBadRequest, "invalid_argument", "copy the export there and give its path relative to it", "%s is not inside api.mapImportDir", name)
+	if !pathInside(dir, path) && !pathInside(root, path) {
+		return "", nil, outside
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err == nil && !pathInside(root, resolved) {
+		return "", nil, outside
+	}
+	var info fs.FileInfo
+	if err == nil {
+		info, err = os.Stat(resolved)
+	}
+	if err != nil {
+		return "", nil, agentErrorf(http.StatusBadRequest, "invalid_argument", "give the path of an export in api.mapImportDir", "cannot read %s", name)
+	}
+	return resolved, info, nil
+}
+
+// pathInside reports whether path is dir or lies below it.
+func pathInside(dir, path string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && filepath.IsLocal(rel)
+}
+
 func (h *Handler) toolImportMap(ctx context.Context, call *agentCall) (*agentResult, error) {
 	if err := h.requireMaptool(); err != nil {
 		return nil, err
 	}
-	path := filepath.Clean(call.str("path"))
-	info, err := os.Stat(path)
+	path, info, err := mapImportPath(h.setting.API.MapImportDir, call.str("path"))
 	if err != nil {
-		return nil, agentErrorf(http.StatusBadRequest, "invalid_argument", "give a path on the server, where the export was copied",
-			"cannot read %s", path)
+		return nil, err
 	}
 	var snap maptool.JobInfo
 	switch {
@@ -670,7 +714,7 @@ func (h *Handler) deleteMissingRow(ctx context.Context, it archiveItem, dryRun b
 	if err := h.repoOperation.Delete(ctx, op.ID); err != nil {
 		return err
 	}
-	removeRecordingArtifacts(h.setting.Data, op.Filename)
+	removeRecordingArtifacts(ctx, h.repoOperation, h.setting.Data, op.Filename)
 	return nil
 }
 
@@ -848,11 +892,9 @@ func (h *Handler) toolCleanupArchive(ctx context.Context, call *agentCall) (*age
 				}
 			case "retryFailed":
 				for _, it := range report.FailedConversions {
-					if !dryRun {
-						if _, err := h.resetFailedConversion(ctx, it.ID); err != nil {
-							outcome.Skipped = append(outcome.Skipped, fmt.Sprintf("%s: %v", it.Filename, agentFromFuego(err)))
-							continue
-						}
+					if _, err := h.resetFailedConversion(ctx, it.ID, dryRun); err != nil {
+						outcome.Skipped = append(outcome.Skipped, fmt.Sprintf("%s: %v", it.Filename, agentFromFuego(err)))
+						continue
 					}
 					outcome.Changed = append(outcome.Changed, it.Filename)
 				}

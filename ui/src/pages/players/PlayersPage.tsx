@@ -121,7 +121,11 @@ export function PlayersPage(): JSX.Element {
   const [leaderboardTotal, setLeaderboardTotal] = createSignal(0);
   const [leaderboardRecordings, setLeaderboardRecordings] = createSignal<number>();
   const [leaderboardIndexedRecordings, setLeaderboardIndexedRecordings] = createSignal<number>();
-  const [leaderboardPage, setLeaderboardPage] = createSignal(0);
+  // The cursors that lead to the shown page; empty on the first one.
+  const [leaderboardCursors, setLeaderboardCursors] = createSignal<string[]>([], {
+    equals: (a, b) => a.length === b.length && a[a.length - 1] === b[b.length - 1],
+  });
+  const [leaderboardNext, setLeaderboardNext] = createSignal<string>();
   const [leaderboardSort, setLeaderboardSort] = createSignal<LeaderboardSort>("kills");
   const [leaderboardDir, setLeaderboardDir] = createSignal<"asc" | "desc">("desc");
   const [leaderboardLoading, setLeaderboardLoading] = createSignal(true);
@@ -168,7 +172,7 @@ export function PlayersPage(): JSX.Element {
   }));
 
   let leaderboardRequest = 0;
-  createEffect(on([query, selectedTags, leaderboardPage, effectiveLeaderboardSort, leaderboardDir, uploadRevision], () => {
+  createEffect(on([query, selectedTags, leaderboardCursors, effectiveLeaderboardSort, leaderboardDir, uploadRevision], ([, , cursors]) => {
     const request = ++leaderboardRequest;
     setLeaderboardLoading(true);
     setLeaderboardFailed(false);
@@ -178,24 +182,22 @@ export function PlayersPage(): JSX.Element {
       sort: effectiveLeaderboardSort(),
       dir: leaderboardDir(),
       limit: LEADERBOARD_PAGE_SIZE,
-      offset: leaderboardPage() * LEADERBOARD_PAGE_SIZE,
+      after: cursors[cursors.length - 1],
     }).then((result) => {
       if (request !== leaderboardRequest) return;
       setLeaderboard(result.players);
       setLeaderboardTotal(result.total);
       setLeaderboardRecordings(result.recordings);
       setLeaderboardIndexedRecordings(result.indexedRecordings);
-      const lastPage = Math.max(0, Math.ceil(result.total / LEADERBOARD_PAGE_SIZE) - 1);
-      if (leaderboardPage() > lastPage) {
-        setLeaderboardPage(lastPage);
-        return;
-      }
+      setLeaderboardNext(result.nextCursor);
+      if (result.players.length === 0) setLeaderboardCursors(cursors.slice(0, -1));
     }).catch(() => {
       if (request !== leaderboardRequest) return;
       setLeaderboard([]);
       setLeaderboardTotal(0);
       setLeaderboardRecordings(undefined);
       setLeaderboardIndexedRecordings(undefined);
+      setLeaderboardNext(undefined);
       setLeaderboardFailed(true);
     }).finally(() => {
       if (request === leaderboardRequest) setLeaderboardLoading(false);
@@ -220,7 +222,7 @@ export function PlayersPage(): JSX.Element {
     setSearch(value);
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => batch(() => {
-      setLeaderboardPage(0);
+      setLeaderboardCursors([]);
       setQuery(value.trim());
     }), PLAYER_SEARCH_DEBOUNCE_MS);
   };
@@ -231,12 +233,12 @@ export function PlayersPage(): JSX.Element {
   };
 
   const toggleTag = (tag: string) => batch(() => {
-    setLeaderboardPage(0);
+    setLeaderboardCursors([]);
     setSelectedTags((current) => current.includes(tag) ? current.filter((value) => value !== tag) : [...current, tag]);
   });
 
   const sortBy = (sort: LeaderboardSort) => batch(() => {
-    setLeaderboardPage(0);
+    setLeaderboardCursors([]);
     if (effectiveLeaderboardSort() === sort) {
       setLeaderboardDir((direction) => direction === "asc" ? "desc" : "asc");
       return;
@@ -318,7 +320,8 @@ export function PlayersPage(): JSX.Element {
             total={leaderboardTotal()}
             recordings={leaderboardRecordings()}
             indexedRecordings={leaderboardIndexedRecordings()}
-            page={leaderboardPage()}
+            page={leaderboardCursors().length}
+            next={leaderboardNext()}
             loading={leaderboardLoading()}
             failed={leaderboardFailed()}
             tags={recordingTags()}
@@ -328,7 +331,8 @@ export function PlayersPage(): JSX.Element {
             onSelect={selectPlayer}
             onSort={sortBy}
             onToggleTag={toggleTag}
-            onPage={setLeaderboardPage}
+            onPrevious={() => setLeaderboardCursors((cursors) => cursors.slice(0, -1))}
+            onNext={(cursor) => setLeaderboardCursors((cursors) => [...cursors, cursor])}
             hideKillCount={hideKillCount()}
           />}>
             <Match when={profile()?.status === "loading"}>
@@ -356,6 +360,7 @@ function PlayerRoster(props: {
   recordings?: number;
   indexedRecordings?: number;
   page: number;
+  next?: string;
   loading: boolean;
   failed: boolean;
   tags: string[];
@@ -365,11 +370,11 @@ function PlayerRoster(props: {
   onSelect: (player: PlayerSummary) => void;
   onSort: (sort: LeaderboardSort) => void;
   onToggleTag: (tag: string) => void;
-  onPage: (page: number) => void;
+  onPrevious: () => void;
+  onNext: (cursor: string) => void;
   hideKillCount: boolean;
 }): JSX.Element {
   const { t, locale } = useI18n();
-  const pageCount = () => Math.max(1, Math.ceil(props.total / LEADERBOARD_PAGE_SIZE));
   const number = (value?: number, digits = 0) => value == null
     ? t("player_metric_unavailable")
     : new Intl.NumberFormat(locale(), { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(value);
@@ -474,11 +479,11 @@ function PlayerRoster(props: {
         </div>
       </Show>
       <div class={styles.pagination} aria-label={t("player_leaderboard")}>
-        <button type="button" class={styles.pageButton} disabled={props.page === 0 || props.loading} onClick={() => props.onPage(Math.max(0, props.page - 1))}>
+        <button type="button" class={styles.pageButton} disabled={props.page === 0 || props.loading} onClick={() => props.onPrevious()}>
           {t("player_previous_page")}
         </button>
         <span aria-live="polite">{t("player_page_summary", { start: start(), end: end(), total: number(props.total) })}</span>
-        <button type="button" class={styles.pageButton} disabled={props.page + 1 >= pageCount() || props.loading} onClick={() => props.onPage(props.page + 1)}>
+        <button type="button" class={styles.pageButton} disabled={!props.next || props.loading} onClick={() => props.onNext(props.next!)}>
           {t("player_next_page")}
         </button>
       </div>

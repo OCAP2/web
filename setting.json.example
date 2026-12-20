@@ -65,6 +65,7 @@
 		"adminKeys": [],
 		"viewerKeys": [],
 		"publicURL": "",
+		"mapImportDir": "",
 		"rateLimit": {
 			"perMinute": 120,
 			"expensivePerMinute": 20
