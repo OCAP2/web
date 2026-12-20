@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -588,9 +587,11 @@ func (failingReaderAt) ReadAt([]byte, int64) (int, error) {
 // A handler without a database, as the file tests use one, has no
 // replacements to look out for.
 func TestPublicationStateWithoutARepository(t *testing.T) {
-	state, err := (&Handler{}).settledPublication(context.Background(), replayName)
+	state, err := (&Handler{}).settledPublication(httptest.NewRequest(http.MethodGet, "/", nil), replayName)
 	require.NoError(t, err)
 	assert.Equal(t, publication{}, state)
+	_, err = (&Handler{}).settledPublication(httptest.NewRequest(http.MethodGet, "/?id=1", nil), replayName)
+	require.ErrorIs(t, err, errRetiredRecording, "and no recording a request could be bound to")
 }
 
 func TestWarmReplayCacheAfterPublication(t *testing.T) {
@@ -620,4 +621,41 @@ func TestWarmReplayCacheAfterPublication(t *testing.T) {
 			assert.Contains(t, fetch(req), part+" ", name)
 		}
 	}
+}
+
+// A replacement that commits while a bound request is answered retires it.
+func TestBoundRequestIsRetiredMidway(t *testing.T) {
+	retire := func(t *testing.T, s *replayServer, name string) {
+		_, err := s.repo.db.Exec(`UPDATE operations SET id = id + 100 WHERE filename = ?`, name)
+		require.NoError(t, err)
+	}
+	t.Run("stored file", func(t *testing.T) {
+		s := newReplayServer(t, t.TempDir())
+		bound := dataRequest{fmt.Sprintf("%s/manifest.pb?id=%d", replayName, s.op.ID), ""}
+		require.Equal(t, http.StatusOK, s.ask(t, bound).Code)
+		t.Cleanup(func() { publicationTestHooks.afterOpen = nil })
+		publicationTestHooks.afterOpen = func() { retire(t, s, replayName) }
+		assert.Equal(t, http.StatusNotFound, s.ask(t, bound).Code)
+	})
+	t.Run("native export", func(t *testing.T) {
+		s := newReplayServer(t, t.TempDir())
+		native := Operation{Filename: "native", WorldName: "altis", MissionName: "Native", StorageFormat: "protobuf",
+			SchemaVersion: uint32(storage.SchemaVersionV2), ConversionStatus: ConversionStatusCompleted}
+		require.NoError(t, s.repo.Store(t.Context(), &native))
+		manifest, err := proto.Marshal(&pbv2.Manifest{Version: uint32(storage.SchemaVersionV2), FrameCount: 1, Mission: &pbv2.MissionMeta{MissionName: "Native"}})
+		require.NoError(t, err)
+		require.NoError(t, os.MkdirAll(filepath.Join(s.dataDir, "native", "chunks"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(s.dataDir, "native", "manifest.pb"), manifest, 0o644))
+		bound := dataRequest{fmt.Sprintf("native.json.gz?id=%d", native.ID), "gzip"}
+		require.Equal(t, http.StatusOK, s.ask(t, bound).Code)
+
+		t.Cleanup(func() { v2DownloadTestHooks.beforeExport = nil })
+		v2DownloadTestHooks.beforeExport = func() { retire(t, s, "native") }
+		assert.Equal(t, http.StatusNotFound, s.ask(t, bound).Code, "replaced while it was exported")
+		// Replaced after the file was looked for and before the export began.
+		rec := httptest.NewRecorder()
+		h := &Handler{repoOperation: s.repo, setting: Setting{Data: s.dataDir}}
+		require.True(t, h.serveV2AsV1Download(rec, httptest.NewRequest(http.MethodHead, "/ocap/data/"+bound.name, nil), "/native.json.gz"))
+		assert.Equal(t, http.StatusNotFound, rec.Code)
+	})
 }

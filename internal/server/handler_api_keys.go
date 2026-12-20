@@ -58,7 +58,10 @@ type CreatedAPIKey struct {
 // AuditPage is a page of the audit log.
 type AuditPage struct {
 	Entries []auditEntry `json:"entries"`
-	Total   int          `json:"total"`
+	// Total counts the matching entries of every page.
+	Total int `json:"total"`
+	// NextBeforeID is the beforeId of the next page; absent on the last.
+	NextBeforeID int64 `json:"nextBeforeId,omitempty"`
 }
 
 // ListAPIKeys returns the managed keys and what the admin page needs to make
@@ -136,18 +139,14 @@ func (h *Handler) ListAuditLog(c ContextNoBody) (*AuditPage, error) {
 	if limit == 0 {
 		limit = defaultAuditPage
 	}
-	offset, err := queryInt(c, "offset", math.MaxInt32)
+	before, err := queryInt(c, "beforeId", math.MaxInt)
 	if err != nil {
 		return nil, fuego.BadRequestError{Err: err, Detail: err.Error()}
 	}
-	entries, total, err := h.repoOperation.ListAudit(c.Context(), auditFilter{
+	return h.repoOperation.ListAudit(c.Context(), auditFilter{
 		Subject: strings.TrimSpace(c.QueryParam("subject")), Action: strings.TrimSpace(c.QueryParam("action")),
-		Failed: c.QueryParam("failed") == "true", Limit: limit, Offset: offset,
+		Failed: c.QueryParam("failed") == "true", Limit: limit, Before: int64(before),
 	})
-	if err != nil {
-		return nil, err
-	}
-	return &AuditPage{Entries: entries, Total: total}, nil
 }
 
 // createAPIKey validates and makes a key, for the admin page and the agent

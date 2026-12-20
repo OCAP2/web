@@ -431,7 +431,7 @@ func TestStartupCannotSweepActiveConversion(t *testing.T) {
 	require.NoError(t, err)
 	defer reopened.Close()
 	assert.FileExists(t, filepath.Join(dir, op.Filename, "chunks", "0000.pb"))
-	broken := &RepoOperation{dbPath: filepath.Join(dir, "missing", "test.db")}
+	broken := &RepoOperation{dbFile: filepath.Join(dir, "missing", "test.db")}
 	_, err = broken.reserveStages(true)
 	require.ErrorContains(t, err, "lock recording publication")
 }

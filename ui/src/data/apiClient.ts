@@ -89,12 +89,15 @@ export interface AuditQuery {
   action?: string;
   failed?: boolean;
   limit?: number;
-  offset?: number;
+  /** Reads the entries older than this one. */
+  beforeId?: number;
 }
 
 export interface AuditPage {
   entries: AuditEntry[];
   total: number;
+  /** The `beforeId` of the next older page; absent on the last one. */
+  nextBeforeId?: number;
 }
 
 export interface CustomizeConfig {
@@ -851,7 +854,7 @@ export class ApiClient {
     if (query.action) params.set("action", query.action);
     if (query.failed) params.set("failed", "true");
     if (query.limit) params.set("limit", String(query.limit));
-    if (query.offset) params.set("offset", String(query.offset));
+    if (query.beforeId) params.set("beforeId", String(query.beforeId));
     const qs = params.toString();
     return this.fetchJsonAuth<AuditPage>(
       `${this.baseUrl}/api/v1/admin/audit${qs ? `?${qs}` : ""}`,

@@ -71,7 +71,7 @@ type Auth struct {
 	SteamAPIKey   string        `json:"steamApiKey" yaml:"steamApiKey"`
 	Password      string        `json:"password" yaml:"password"`
 	// SessionSecret signs login tokens. Empty: the server generates a key
-	// and keeps it in its database. It must differ from the producer
+	// and keeps it in a private file next to its database. It must differ from the producer
 	// secret, the viewer password, and configured viewer API keys.
 	SessionSecret string `json:"sessionSecret" yaml:"sessionSecret"`
 }

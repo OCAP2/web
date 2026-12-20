@@ -22,7 +22,7 @@ func TestReadJSONFrameStates(t *testing.T) {
 		"entities": [
 			{"id": 2, "type": "unit", "startFrameNum": 1, "positions": [
 				[[10, 20, 1], 90, 1, 0, "Alice", 1, 0, "Alpha", "WEST"],
-				[[11, 21, 1], 95, 2, 7, "Alice", 1, 0, "Alpha", "WEST"]
+				[[11, 21, 1], 95, 2, 7, "Alice", 1, "Pilot", "Alpha", "WEST"]
 			]},
 			{"id": 7, "type": "vehicle", "startFrameNum": 0, "positions": [
 				[[30, 40, 0], 180, 1, [2], [0, 4]]
@@ -35,7 +35,7 @@ func TestReadJSONFrameStates(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, states, 2, "an entity without a state at the frame is left out")
 	assert.Equal(t, FrameState{EntityID: 2, X: 11, Y: 21, Z: 1, Bearing: 95, Alive: true, Unconscious: true, InVehicle: true,
-		VehicleID: 7, Name: "Alice", IsPlayer: true, HasPlayerFlag: true, Group: "Alpha", Side: "WEST"}, states[0])
+		VehicleID: 7, Name: "Alice", IsPlayer: true, HasPlayerFlag: true, Group: "Alpha", Side: "WEST", Role: "Pilot"}, states[0])
 	assert.Equal(t, FrameState{EntityID: 7, Vehicle: true, X: 30, Y: 40, Bearing: 180, Alive: true, CrewIDs: []uint32{2}}, states[1])
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -78,6 +78,14 @@ func TestReadProtobufFrameStatesV1(t *testing.T) {
 	states, err = ReadProtobufFrameStates(t.Context(), data, "op", m, 500)
 	require.NoError(t, err)
 	assert.Empty(t, states, "a frame past the last chunk reads the last chunk")
+
+	// An earlier conversion kept vehicle 1 as the mounted flag alone.
+	writeChunk(t, filepath.Join(data, "earlier"), 0, &pbv1.Chunk{FrameCount: 1, Frames: []*pbv1.Frame{
+		{Entities: []*pbv1.EntityState{{EntityId: 3, Alive: 1, IsInVehicle: true}}}}})
+	states, err = ReadProtobufFrameStates(t.Context(), data, "earlier", &Manifest{Version: 1, ChunkSize: 10, ChunkCount: 1}, 0)
+	require.NoError(t, err)
+	require.Len(t, states, 1)
+	assert.Equal(t, uint32(1), states[0].VehicleID)
 
 	m.ChunkSize = 0
 	states, err = ReadProtobufFrameStates(t.Context(), data, "op", m, 1)

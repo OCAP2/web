@@ -6,9 +6,11 @@ Build the SPA before deploying a server binary. The embed package can compile wi
 
 Use the [configuration and deployment guide](../README.md#configuration) for storage paths, proxy settings, and HTTP timeouts. For a release smoke on the intended platform, start with an isolated database, data directory and synthetic secret. Confirm the health and version endpoints, load the SPA and a hashed asset under the configured prefix, then stop the service. For a panel deployment, confirm the listener uses the assigned `SERVER_PORT` and the expected persistent paths. For reverse-proxied Steam sign-in, verify the external scheme, host and prefix through login and callback. Ensure a viewer can open a recording without acquiring admin access.
 
-Server startup takes an exclusive lock on `<database>.publication.lock` while recovering the archive. Conversion writers share that lock while staging and publishing. If startup reports an active publication, retry startup after the writer finishes. Leave the lock file in place.
+Server startup takes an exclusive lock on `<database>.publication.lock`, next to the database file with links and `file:` URIs resolved, while recovering the archive. Conversion writers share that lock while staging and publishing. If startup reports an active publication, retry startup after the writer finishes. Leave the lock file in place.
 
 If `convert --input` reports pending publication, wait for the active writer to finish. After an interrupted swap, restart the web server with the same database and data directory so startup recovery can restore the previous replay. Retry the conversion after recovery. Keep the staging directory and swap journal intact.
+
+Without `auth.sessionSecret`, the key that signs login tokens is in `<database>.session-key`. The server creates it for its own account only and replaces it when the file is damaged or other accounts can read it, which ends every session. On Windows the file takes its access from the database's folder, so restrict that folder. Treat a copy of the file as a credential. A database restored without it works, and users sign in again. If the server warns that it cannot store the key, sessions end at each restart until the folder is writable.
 
 ## Map import and recovery
 

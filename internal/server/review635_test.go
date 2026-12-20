@@ -218,7 +218,7 @@ func TestReview635_AdminJWTUploadWritesAuditEntry(t *testing.T) {
 
 	// Admin JWT upload is audited without secret or multipart bytes.
 	require.Equal(t, http.StatusOK, upload("Bearer "+adminTok, "").Code)
-	entries, total, err := a.repo.ListAudit(t.Context(), auditFilter{Action: "operations/add", Limit: 10})
+	entries, total, err := listAudit(t, a.repo, auditFilter{Action: "operations/add", Limit: 10})
 	require.NoError(t, err)
 	require.Equal(t, 1, total)
 	assert.Equal(t, "login:ops-admin", entries[0].Subject)
@@ -230,7 +230,7 @@ func TestReview635_AdminJWTUploadWritesAuditEntry(t *testing.T) {
 
 	// Producer-secret upload is not an admin audit entry.
 	require.Equal(t, http.StatusOK, upload("", a.h.setting.Secret).Code)
-	_, total, err = a.repo.ListAudit(t.Context(), auditFilter{Action: "operations/add", Limit: 10})
+	_, total, err = listAudit(t, a.repo, auditFilter{Action: "operations/add", Limit: 10})
 	require.NoError(t, err)
 	assert.Equal(t, 1, total)
 }

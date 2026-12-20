@@ -118,7 +118,7 @@ func TestAgentSearchRecordings(t *testing.T) {
 	assert.Equal(t, "1h 02m", alpha.Duration)
 	assert.Equal(t, "http://example.com/ocap/recording/"+idOf(f.alpha)+"/alpha", alpha.Links.Playback)
 	assert.Equal(t, "http://example.com/ocap/statistics?mission="+idOf(f.alpha), alpha.Links.Statistics)
-	assert.Equal(t, "http://example.com/ocap/data/alpha.json.gz", alpha.Links.Download)
+	assert.Equal(t, "http://example.com/ocap/data/alpha.json.gz?id="+idOf(f.alpha), alpha.Links.Download)
 	assert.Equal(t, "http://example.com/ocap/api/v1/operations/"+idOf(f.alpha), alpha.Links.API)
 
 	status, env = a.call("search_recordings", "", map[string]any{"query": "island", "limit": 2, "cursor": first.NextCursor})
@@ -464,11 +464,11 @@ func TestAgentDownloadRecording(t *testing.T) {
 	stored := data[map[string]any](t, env)
 	assert.Equal(t, true, stored["available"])
 	assert.EqualValues(t, len("synthetic gzip bytes"), stored["sizeBytes"])
-	assert.Equal(t, "http://example.com/ocap/data/alpha.json.gz", stored["url"])
+	assert.Equal(t, "http://example.com/ocap/data/alpha.json.gz?id="+idOf(f.alpha), stored["url"])
 	assert.Equal(t, map[string]any{"Authorization": "Bearer <viewer or admin login token or unrestricted API key>"}, stored["headers"])
 	assert.Equal(t, true, stored["requiresUnscopedRESTCredential"])
 	assert.Equal(t, false, stored["requiresSeparateCredential"])
-	assert.Equal(t, "Download \"Operation Alpha\" from http://example.com/ocap/data/alpha.json.gz.", env.Summary)
+	assert.Equal(t, "Download \"Operation Alpha\" from http://example.com/ocap/data/alpha.json.gz?id="+idOf(f.alpha)+".", env.Summary)
 
 	status, env = a.get("download_recording", "?id="+idOf(f.native), testViewerKey)
 	require.Equal(t, http.StatusOK, status)

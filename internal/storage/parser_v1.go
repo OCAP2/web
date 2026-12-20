@@ -586,14 +586,13 @@ func (p *ParserV1) visitEntityPositions(positions []interface{}, startFrame uint
 
 		// Parse type-specific fields
 		if entityType == "unit" {
-			// Unit format: [[x, y, z], direction, alive, isInVehicle, "name", isPlayer]
+			// Unit format: [[x, y, z], direction, alive, vehicleId, "name", isPlayer, role, group, side]
 			if len(posArr) > 3 {
-				// isInVehicle can be: 0, 1, or vehicleId
-				v := toFloat64(posArr[3])
-				if v > 1 {
+				// 0 outside a vehicle, else the vehicle's id. 1 is an id too,
+				// as playback reads it: only the recording's entities tell it
+				// from the plain flag of recordings without vehicle ids.
+				if v := toFloat64(posArr[3]); v >= 1 {
 					pos.VehicleID = uint32(v)
-					pos.IsInVehicle = true
-				} else if v == 1 {
 					pos.IsInVehicle = true
 				}
 			}
@@ -609,6 +608,9 @@ func (p *ParserV1) visitEntityPositions(positions []interface{}, startFrame uint
 					pos.HasPlayerFlag = true
 					pos.IsPlayer = flag
 				}
+			}
+			if len(posArr) > 6 {
+				pos.Role = toString(posArr[6])
 			}
 			if len(posArr) > 7 {
 				pos.GroupName = toString(posArr[7])

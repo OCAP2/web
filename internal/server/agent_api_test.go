@@ -453,18 +453,19 @@ func TestProducerSecretAuthorizesNoAdminOperation(t *testing.T) {
 	// Without a configured session secret the server signs with a key it
 	// generates and keeps: sessions survive a restart, and it is not the
 	// producer secret.
-	key, err := a.repo.SessionKey(t.Context())
+	key, err := a.repo.SessionKey()
 	require.NoError(t, err)
 	assert.Len(t, key, 32)
-	again, err := a.repo.SessionKey(t.Context())
+	again, err := a.repo.SessionKey()
 	require.NoError(t, err)
 	assert.Equal(t, key, again)
 	assert.Equal(t, key, sessionSigningKey(a.repo, ""))
 	assert.Equal(t, []byte("configured"), sessionSigningKey(a.repo, "configured"))
 	assert.Len(t, sessionSigningKey(nil, ""), 32, "without a database, a key for this process")
-	broken := newTestRepo(t)
-	breakQueries(t, broken, `DROP TABLE server_secrets`)
-	assert.Len(t, sessionSigningKey(broken, ""), 32, "an unreadable key falls back to one for this process")
+	memory, err := NewRepoOperation(":memory:")
+	require.NoError(t, err)
+	defer memory.Close()
+	assert.Len(t, sessionSigningKey(memory, ""), 32, "without a database file, a key for this process")
 }
 
 func TestAgentToolsCheckTheRole(t *testing.T) {

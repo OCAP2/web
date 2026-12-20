@@ -129,7 +129,7 @@ The configuration file is called `setting.json`. All settings can also be set vi
 
 | Setting | Env Var | Description | Default |
 |---------|---------|-------------|---------|
-| `db` | `OCAP_DB` | Path to the private SQLite database. Keep it outside directories served over HTTP, including `data` and `maps` | `data.db` |
+| `db` | `OCAP_DB` | Path to the private SQLite database, or an SQLite `file:` URI. Keep it outside directories served over HTTP, including `data` and `maps` | `data.db` |
 | `data` | `OCAP_DATA` | Path to recording storage | `data` |
 | `maps` | `OCAP_MAPS` | Path to map tiles | `maps` |
 | `markers` | `OCAP_MARKERS` | Path to marker icons | `assets/markers` |
@@ -146,7 +146,7 @@ Admin access uses Steam OpenID — no passwords. Admins authenticate via their S
 | Setting | Env Var | Description | Default |
 |---------|---------|-------------|---------|
 | `auth.sessionTTL` | `OCAP_AUTH_SESSIONTTL` | How long admin sessions last | `24h` |
-| `auth.sessionSecret` | `OCAP_AUTH_SESSIONSECRET` | Signs login tokens. Use a dedicated secret distinct from producer and viewer credentials. When empty, the server generates a key and stores it in SQLite | `""` |
+| `auth.sessionSecret` | `OCAP_AUTH_SESSIONSECRET` | Signs login tokens. Use a dedicated secret distinct from producer and viewer credentials. When empty, the server generates a key and stores it in `<database>.session-key`, readable only by its own account | `""` |
 | `auth.adminSteamIds` | `OCAP_AUTH_ADMINSTEAMIDS` | Steam64 IDs authorized for admin access (comma-separated, no brackets, in env var) | `[]` |
 | `auth.steamApiKey` | `OCAP_AUTH_STEAMAPIKEY` | Steam Web API key for fetching display names and avatars ([get one here](https://steamcommunity.com/dev/apikey)) | `""` |
 

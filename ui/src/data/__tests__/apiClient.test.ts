@@ -1722,9 +1722,9 @@ describe("ApiClient", () => {
       const client = new ApiClient();
       await client.getAuditLog();
       expect(fetch).toHaveBeenLastCalledWith("/api/v1/admin/audit", expect.objectContaining({ method: "GET" }));
-      await client.getAuditLog({ subject: "key:bot", action: "edit", failed: true, limit: 50, offset: 100 });
+      await client.getAuditLog({ subject: "key:bot", action: "edit", failed: true, limit: 50, beforeId: 100 });
       expect(fetch).toHaveBeenLastCalledWith(
-        "/api/v1/admin/audit?subject=key%3Abot&action=edit&failed=true&limit=50&offset=100",
+        "/api/v1/admin/audit?subject=key%3Abot&action=edit&failed=true&limit=50&beforeId=100",
         expect.objectContaining({ method: "GET" }),
       );
     });

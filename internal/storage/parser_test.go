@@ -546,6 +546,12 @@ func TestParserV1_Parse_EntityPositions(t *testing.T) {
 	pos = unitPos.Positions[1]
 	assert.True(t, pos.IsInVehicle)
 	assert.Equal(t, uint32(5), pos.VehicleID)
+	_ = p.visitEntityPositions([]any{[]any{[]any{1.0, 2.0}, 0.0, 1.0, 1.0, "A", 1.0, "Pilot"}}, 0, "unit", func(pos EntityPosition) error {
+		assert.True(t, pos.IsInVehicle)
+		assert.Equal(t, uint32(1), pos.VehicleID, "1 is an id, as playback reads it")
+		assert.Equal(t, "Pilot", pos.Role)
+		return nil
+	})
 
 	// Third position (dead)
 	pos = unitPos.Positions[2]

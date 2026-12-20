@@ -1,7 +1,7 @@
 package testkit
 
 // Bump this when case inputs or expected behavior change.
-const fixtureVersion = "ocap-local-v22"
+const fixtureVersion = "ocap-local-v23"
 
 type testStep struct {
 	target string
@@ -24,7 +24,7 @@ var cases = []testCase{
 		{"./internal/server", []string{"TestIntegration_UploadSameFilenameReplaces", "TestIntegration_FailedReuploadPreservesExisting", "TestIntegration_UploadWriteFailureLeavesNoRow", "TestIntegration_ServeLegacyRawJSONAsGz", "TestUploadIsPublishedAfterACheckRewritingTheRecordingItReplaces", "TestRecordingFilesChangeOnlyUnderTheCheckLock", "TestUploadCleanupPreservesNeighboringRecordings", "TestInterruptedUploadRecovery", "TestUploadRecoveryWaitsForArtifactsToBeRestorable", "TestUploadRollbackReservesNeighborConversionOutput", "TestDeleteRejectsRecordingWithPendingUploadRecovery"}},
 	}},
 	{"route-access", "Registered recording routes grant viewer reads, deny admin writes, and expose paging to other origins", []testStep{
-		{"./internal/server", []string{"TestRecordingRouteAccess", "TestStoreOperation_WrongSecret", "TestHandleStream_WrongSecret", "TestRecordingListPagingHeadersAreExposedCrossOrigin"}},
+		{"./internal/server", []string{"TestRecordingRouteAccess", "TestStoreOperation_WrongSecret", "TestHandleStream_WrongSecret", "TestRecordingListPagingHeadersAreExposedCrossOrigin", "TestAuditPagesMoveForwardWhileTheLogGrows"}},
 		{"./internal/server", []string{"TestDatabaseFilesUnavailableThroughRegisteredRoutes", "TestMalformedKeyRestrictionsDoNotGrantStoredAuthority", "TestScopedDownloadRequiresSeparateCredentialOnPrivateMux"}},
 	}},
 	{"steam-boundary", "Verified identity, denied allowlist access, and optional profile failures", []testStep{
@@ -53,12 +53,12 @@ var cases = []testCase{
 	}},
 	{"conversion-recovery", "Recover interrupted conversions and backfill stored formats", []testStep{
 		{"./internal/conversion", []string{"TestRecoveryDoesNotRequeueACompletedConversion", "TestRetryAndRecoveryPreserveConvertedV1WithoutAUsableSource"}},
-		{"./internal/server", []string{"TestConversionPublicationRecoversSwapAfterReopen", "TestAgentConvertPendingResetsOnlyWithinTheLimit"}},
+		{"./internal/server", []string{"TestConversionPublicationRecoversSwapAfterReopen", "TestDatabaseSpellingsShareThePublicationLock", "TestAgentConvertPendingResetsOnlyWithinTheLimit"}},
 		{"./internal/conversion", []string{"TestWorker_CleanupInterrupted", "TestWorker_CleanupInterrupted_RetryFailed", "TestWorker_CleanupInterrupted_LeavesStreaming", "TestConvertOperation_UpdateStorageFormatError", "TestNativeV2SurvivesLegacyConversionAndStatsBackfill", "TestUploadWithConverterPreservesNeighboringPlainJSON", "TestConvertOperation_RefusedOutputPathKeepsReadableJSON", "TestBackfillPlayerIndexFallsBackToPlainJSONForSteamUIDs", "TestNativeFirstBackfillRejectsTruncatedSparseChunkThenRestores", "TestFirstBackfillRetriesArtifactsAfterRestart", "TestFirstBackfillRepairsRestoredManifestAfterRestart", "TestFirstBackfillRepairsCombinedNativeArtifactRestore", "TestFirstBackfillRepairsSameSizeCompressedArtifactAfterRestart", "TestFirstBackfillRetriesConvertedV1WhenSourceReturns", "TestFirstBackfillRetriesPlainJSONWhenGzipReturns", "TestBackfillRepairsNativeCompletionWithLivePlayerCount", "TestBackfillIndexesHistoricalV1ProtobufOnlyRecording", "TestNativeBackfillDistinguishesUnidentifiedKillerFromSoldierZero"}},
 		{"./internal/server", []string{"TestRetryConversion", "TestRetryConversion_NotFailed", "TestHandlerAdmin_RetryV2AndDeleteLocked", "TestRetryConversionRespectsUploadRollbackForNativeOnlyRecording", "TestStalePlayerIndexJobWritesNothing", "TestDeleteRemovesTheRecordingAndItsIndexTogether"}},
 	}},
 	{"playback-delivery", "Negotiated recording artifacts and UI compatibility with stored formats", []testStep{
-		{"./internal/conversion", []string{"TestAgentCachesFollowSameMetadataChunkRepair", "TestAgentCachesFollowSameMetadataManifestRepair", "TestAgentPositionsRejectTruncatedV1ChunkAndAcceptHistoricalBounds", "TestAgentTimelineUsesStatisticsPlayerIdentities"}},
+		{"./internal/conversion", []string{"TestAgentCachesFollowSameMetadataChunkRepair", "TestAgentCachesFollowSameMetadataManifestRepair", "TestAgentPositionsRejectTruncatedV1ChunkAndAcceptHistoricalBounds", "TestAgentTimelineUsesStatisticsPlayerIdentities", "TestAgentPositionsFollowJSONPlayback", "TestAgentDownloadURLStaysWithItsRecording"}},
 		{"./internal/server", []string{"TestIntegration_ConversionAndStaticServing", "TestIntegration_PrecompressedArtifactServing", "TestStoredPasswordsNeverLeaveTheServer", "TestStaleSidecarAfterAFailedMaskIsNotServed", "TestReplacingUploadIsMaskedBeforeItIsPublished", "TestStagedUploadIsNeverServed", "TestStoredRecordingIsNotServedByAnotherName", "TestADamagedPartKeepsOnlyItselfFromBeingServed", "TestSidecarWithoutItsManifestIsNotServed", "TestCopiesNoCheckReadsAreNotServed", "TestFilesStoredUnderAnotherSpellingAreNotServed", "TestSidecarWrittenAfterTheCheckIsServedOnlyIfItMatches"}},
 		{"./internal/storage", []string{"TestWriteArtifact_RemovesStaleSidecarsWhenPayloadShrinks", "TestReplaceArtifactNeverLeavesOldSidecars", "TestConvertKeepsChat", "TestDecodesTo", "TestJSONEngineFallsBackFromBrokenGzipToPlainJSON", "TestConvertedV1ProtobufPreservesPlayerUIDAcrossRespawnGroups"}},
 		{"./internal/ingestion", []string{"TestExportV2AsV1JSONMatchesSessionConversion", "TestExportV2AsV1JSONErrorsAndCancellation", "TestExportV2AsV1JSONRepairsHistoricalReconnectBounds", "TestRedactStoredChatMasksV2ManifestAndCopy", "TestRedactStoredChatRewritesStaleSidecars", "TestRedactStoredChatStreamsLargeRecordings", "TestMaskJSONChatRefusesWhatIsNotJSON", "TestRedactStoredChatChecksSidecarsWithoutAManifest", "TestRedactJSONFileReadsToTheEnd"}},
@@ -85,7 +85,7 @@ var cases = []testCase{
 		{"ui", []string{"src/data/__tests__/apiClient.test.ts", "src/pages/map-manager/__tests__/useMapToolEvents.test.ts"}},
 	}},
 	{"startup", "Config and dependency failures, plus startup and shutdown wiring with fakes", []testStep{
-		{"./internal/server", []string{"TestSettingsKeepSQLiteOutsideServedDirectories", "TestSessionSecretCannotReuseViewerCredentials", "TestAgentShutdownWaitsForOutstandingAdmissions"}},
-		{"./cmd/ocap-webserver", []string{"TestRunApp_EarlyErrors", "TestRunApp_FullPaths", "TestRunApp_RecoversInterruptedConversionWithoutTheLoop", "TestRunApp_RecoversInterruptedConversionBeforeServingWithTheLoop", "TestRunApp_DrainsCompletingAgentJob"}},
+		{"./internal/server", []string{"TestSettingsKeepSQLiteOutsideServedDirectories", "TestGeneratedSigningKeyStaysOutOfTheDatabase", "TestSigningKeyStoredInTheDatabaseIsRetired", "TestUntrustedSigningKeyFileIsReplaced", "TestSessionSecretCannotReuseViewerCredentials", "TestAgentShutdownWaitsForOutstandingAdmissions"}},
+		{"./cmd/ocap-webserver", []string{"TestRunApp_EarlyErrors", "TestRunApp_FullPaths", "TestRunApp_RecoversInterruptedConversionWithoutTheLoop", "TestRunApp_RecoversInterruptedConversionBeforeServingWithTheLoop", "TestRunApp_DrainsCompletingAgentJob", "TestRunApp_StartsFromAnSQLiteURI"}},
 	}},
 }

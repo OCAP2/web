@@ -91,10 +91,26 @@ func resolvePathAllowMissing(name string) (string, error) {
 	return filepath.Join(resolved, base), err
 }
 
+// canonicalDatabaseFile is the absolute path of the database file dsn names,
+// with links resolved, or "" when it names no file.
+func canonicalDatabaseFile(dsn string) (string, error) {
+	name, err := sqliteFilePath(dsn)
+	if err != nil || name == "" {
+		return "", err
+	}
+	// Absolute first: the working directory can itself be reached by a link.
+	if name, err = settingAbs(name); err != nil {
+		return "", err
+	}
+	return resolvePathAllowMissing(name)
+}
+
+// sqliteFiles lists what no route may serve: the databases, the sidecars
+// SQLite keeps next to them, and the login signing key.
 func sqliteFiles(paths []string) []string {
-	files := make([]string, 0, len(paths)*4)
+	files := make([]string, 0, len(paths)*5)
 	for _, path := range paths {
-		files = append(files, path, path+"-journal", path+"-wal", path+"-shm")
+		files = append(files, path, path+"-journal", path+"-wal", path+"-shm", path+sessionKeySuffix)
 	}
 	return files
 }
@@ -141,7 +157,8 @@ func (s Setting) validateDatabaseLocation(db string) error {
 type databaseFiles []string
 
 // ProtectedDatabaseFile returns a predicate reporting whether path refers to
-// the SQLite database file or one of its sidecars (-journal, -wal, -shm).
+// the SQLite database file, one of its sidecars (-journal, -wal, -shm) or the
+// login signing key.
 func ProtectedDatabaseFile(dsn string) func(string) bool {
 	return protectedDatabaseFiles(dsn).blocks
 }

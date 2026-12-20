@@ -187,7 +187,7 @@ func TestSQLiteUnresolvableLocations(t *testing.T) {
 			t.Cleanup(func() { assert.NoError(t, os.Remove(test.path)) })
 			require.ErrorContains(t, test.setting.validateDatabaseLocation(db), test.errorText)
 			if db == test.path {
-				assert.Equal(t, databaseFiles{db, db + "-journal", db + "-wal", db + "-shm"}, protectedDatabaseFiles(db))
+				assert.Equal(t, databaseFiles{db, db + "-journal", db + "-wal", db + "-shm", db + sessionKeySuffix}, protectedDatabaseFiles(db))
 			}
 		})
 	}
@@ -483,7 +483,7 @@ func TestScopedDownloadRequiresSeparateCredentialOnPrivateMux(t *testing.T) {
 	assert.True(t, download.RequiresUnscopedRESTCredential)
 	assert.True(t, download.RequiresSeparateCredential)
 	assert.Contains(t, env.Summary, "Use a separate")
-	assert.Equal(t, "http://example.com/ocap/data/alpha.json.gz", download.URL)
+	assert.Equal(t, "http://example.com/ocap/data/alpha.json.gz?id="+idOf(f.alpha), download.URL)
 
 	denied := a.serve(http.MethodGet, download.URL, key.Secret, "")
 	require.Equal(t, http.StatusUnauthorized, denied.Code)

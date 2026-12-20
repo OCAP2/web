@@ -115,7 +115,7 @@ func (h *Handler) agentTools() []*agentTool {
 		},
 		{
 			Name: "download_recording", Title: "Download a recording", Access: roleViewer,
-			Description: "The download URL of a recording as gzip-compressed OCAP JSON, the format the classic tools read, and whether it can be served. Native v2 recordings are exported on request. On private servers, the URL requires a viewer or admin login token or an API key with unrestricted REST access. A tool-scoped API key needs a separate credential for downloads.",
+			Description: "The download URL of a recording as gzip-compressed OCAP JSON, the format the classic tools read, and whether it can be served. The URL serves this recording only, and answers 404 once it is replaced or deleted. Native v2 recordings are exported on request. On private servers, the URL requires a viewer or admin login token or an API key with unrestricted REST access. A tool-scoped API key needs a separate credential for downloads.",
 			Params:      []agentParam{recordingIDParam},
 			Example:     map[string]any{"id": "42"},
 			Run:         h.toolDownloadRecording,
@@ -609,7 +609,7 @@ func (h *Handler) toolDownloadRecording(ctx context.Context, call *agentCall) (*
 		return nil, err
 	}
 	files := h.recordingFiles(op.Filename)
-	downloadURL := h.absoluteURL(call.r, "/data/"+url.PathEscape(op.Filename)+".json.gz")
+	downloadURL := h.recordingDownloadURL(call.r, *op)
 	data := map[string]any{
 		"recording": h.recordingView(call.r, *op),
 		"url":       downloadURL,
@@ -794,10 +794,16 @@ func (h *Handler) recordingView(r *http.Request, op Operation) agentRecording {
 		Links: recordingLinks{
 			Playback:   h.absoluteURL(r, "/recording/"+id+"/"+url.PathEscape(op.Filename)),
 			Statistics: h.absoluteURL(r, "/statistics?mission="+id),
-			Download:   h.absoluteURL(r, "/data/"+url.PathEscape(op.Filename)+".json.gz"),
+			Download:   h.recordingDownloadURL(r, op),
 			API:        h.absoluteURL(r, "/api/v1/operations/"+id),
 		},
 	}
+}
+
+// recordingDownloadURL is the address of op's OCAP JSON, and of no other
+// recording's that takes its filename later.
+func (h *Handler) recordingDownloadURL(r *http.Request, op Operation) string {
+	return h.absoluteURL(r, "/data/"+url.PathEscape(op.Filename)+".json.gz?"+recordingIDQuery+"="+strconv.FormatInt(op.ID, 10))
 }
 
 // recordingFiles is what is stored on disk for a recording.

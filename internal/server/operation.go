@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -198,8 +197,12 @@ func decodeCursor(encoded string) (pageCursor, error) {
 var escapeLike = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace
 
 type RepoOperation struct {
-	db      *sql.DB
-	dbPath  string
+	db     *sql.DB
+	dbPath string // as configured: a filename or a SQLite URI
+	// dbFile is the absolute path of the database file with links resolved,
+	// so every spelling of one database names the same files next to it. It
+	// is empty for an in-memory database.
+	dbFile  string
 	dataDir string
 	// publicationLocks are held by work that needs a recording to stay the
 	// one it started on, for as long as a conversion takes. artifactLocks are
@@ -301,6 +304,12 @@ func NewRepoOperationWithDataDir(pathDB, dataDir string) (*RepoOperation, error)
 	if err := r.migration(); err != nil {
 		db.Close()
 		return nil, err
+	}
+	// Resolved once the file exists: until then a link to it, or on Windows
+	// another case of its name, could not be followed to the end.
+	if r.dbFile, err = canonicalDatabaseFile(pathDB); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("resolve database path: %w", err)
 	}
 	if dataDir != "" {
 		if err := r.recoverUploadSwaps(context.Background()); err != nil {
@@ -715,8 +724,7 @@ func (r *RepoOperation) migration() (err error) {
 		}
 	}
 	if version < 28 {
-		// Keys the server generates for itself, such as the one signing login
-		// tokens, which must not be the producer secret.
+		// Held the login-token signing key until migration 30.
 		if err = r.runMigration(28, `CREATE TABLE IF NOT EXISTS server_secrets (
 			name TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL
 		)`); err != nil {
@@ -732,6 +740,14 @@ func (r *RepoOperation) migration() (err error) {
 			return err
 		}
 	}
+	if version < 30 {
+		// The key signing login tokens was kept here, readable by whoever can
+		// read the database. SessionKey generates another one in a private
+		// file, so the copies left in old pages and backups sign nothing.
+		if err = r.runMigration(30, `DROP TABLE IF EXISTS server_secrets`); err != nil {
+			return err
+		}
+	}
 
 	return nil
 }
@@ -744,25 +760,6 @@ func (r *RepoOperation) NextCounter(ctx context.Context, name string) (int64, er
 		ON CONFLICT (name) DO UPDATE SET value = server_counters.value + 1
 		RETURNING value`, name).Scan(&n)
 	return n, err
-}
-
-// sessionKeyName names the generated login-token signing key.
-const sessionKeyName = "session_signing_key"
-
-// SessionKey returns the key that signs login tokens when auth.sessionSecret
-// is not configured: generated once, then kept, so sessions survive a
-// restart. It is never the producer secret, so a producer cannot sign itself
-// an admin session.
-func (r *RepoOperation) SessionKey(ctx context.Context) ([]byte, error) {
-	// crypto/rand.Read never fails; the conflict clause keeps the stored key
-	// and still returns it.
-	generated := make([]byte, 32)
-	_, _ = rand.Read(generated)
-	var key []byte
-	err := r.db.QueryRowContext(ctx, `INSERT INTO server_secrets (name, value) VALUES (?, ?)
-		ON CONFLICT (name) DO UPDATE SET value = server_secrets.value
-		RETURNING value`, sessionKeyName, generated).Scan(&key)
-	return key, err
 }
 
 // SetStreamMission records the producer mission a streamed operation belongs to.

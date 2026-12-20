@@ -109,6 +109,7 @@ type EntityPosition struct {
 	IsPlayer       bool
 	HasPlayerFlag  bool
 	hasCoordinates bool
+	Role           string
 	GroupName      string
 	Side           string
 }

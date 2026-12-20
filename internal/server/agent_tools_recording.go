@@ -423,6 +423,9 @@ func (h *Handler) toolRecordingEvents(ctx context.Context, call *agentCall) (*ag
 	}
 	if offset+limit < len(matched) {
 		next := maps.Clone(call.args)
+		// The page continues this recording, also when it was asked for by a
+		// filename another one may take.
+		next["id"] = strconv.FormatInt(op.ID, 10)
 		next["offset"] = offset + limit
 		result.Next = []agentNext{{Tool: "recording_events", Arguments: next, Reason: "the next page"}}
 	}
@@ -565,7 +568,9 @@ func (h *Handler) toolPositionsAt(ctx context.Context, call *agentCall) (*agentR
 			isPlayer = def.IsPlayer
 		}
 		view.Group, view.Role, view.Player = firstNonEmpty(s.Group, def.Group), firstNonEmpty(s.Role, def.Role), isPlayer
-		if s.InVehicle && (s.VehicleID != 0 || byID[0].Type == "vehicle") {
+		// In recordings without vehicle ids, 1 only marks a mounted unit, so it
+		// is taken for a vehicle's id when the recording has that vehicle.
+		if s.InVehicle && (s.VehicleID > 1 || byID[s.VehicleID].Type == "vehicle") {
 			view.Vehicle = entityName(byID, s.VehicleID)
 		}
 		if view.Side != "" {

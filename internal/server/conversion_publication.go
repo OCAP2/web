@@ -24,8 +24,14 @@ const (
 // Startup needs an exclusive view from the journal scan through stage cleanup.
 // Writers share this OS lock from before stage creation through rollback or
 // commit. A crashed process releases its lock without removing the journal.
+// The lock file is next to the resolved database file, not the configured
+// name: the server and the CLI may spell the same database differently. No
+// other process can open an in-memory database, so it needs no lock.
 func (r *RepoOperation) reserveStages(recovering bool) (func(), error) {
-	lock := flock.New(r.dbPath + ".publication.lock")
+	if r.dbFile == "" {
+		return func() {}, nil
+	}
+	lock := flock.New(r.dbFile + ".publication.lock")
 	acquire := lock.TryRLock
 	if recovering {
 		acquire = lock.TryLock

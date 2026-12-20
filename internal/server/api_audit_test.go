@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -26,6 +27,77 @@ func (a *agentHarness) auditPage(args map[string]any) (int, []auditEntry) {
 		Total   int          `json:"total"`
 	}](a.t, env)
 	return page.Total, page.Entries
+}
+
+// listAudit returns a page of the log and the number of matching entries.
+func listAudit(t *testing.T, repo *RepoOperation, filter auditFilter) ([]auditEntry, int, error) {
+	t.Helper()
+	page, err := repo.ListAudit(t.Context(), filter)
+	if err != nil {
+		return nil, 0, err
+	}
+	return page.Entries, page.Total, nil
+}
+
+// Reading the log with the tool adds to it, so pages continue from an entry.
+func TestAuditPagesMoveForwardWhileTheLogGrows(t *testing.T) {
+	a := newAgentHarness(t, "password")
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	for _, action := range []string{"first", "second", "third"} {
+		a.h.recordAudit(req, principal{role: roleAdmin, subject: "synthetic"}, action, nil, http.StatusOK, "", time.Now())
+	}
+	var read []string
+	args := map[string]any{"limit": 1, "subject": "synthetic"}
+	for args != nil {
+		status, env := a.call("audit_log", testAdminKey, args)
+		require.Equal(t, http.StatusOK, status, env.Error)
+		page := data[AuditPage](t, env)
+		require.Len(t, page.Entries, 1)
+		assert.Equal(t, 3, page.Total)
+		read = append(read, page.Entries[0].Action)
+		args = nil
+		if len(env.Next) > 0 {
+			args = env.Next[0].Arguments
+			assert.EqualValues(t, page.NextBeforeID, args["beforeId"])
+		}
+	}
+	assert.Equal(t, []string{"third", "second", "first"}, read)
+
+	// Unfiltered, each call sees its predecessors at the top and still moves on.
+	before, seen := int64(0), map[int64]bool{}
+	for range 5 {
+		query := fmt.Sprintf("?limit=1&beforeId=%d", before)
+		if before == 0 {
+			query = "?limit=1"
+		}
+		status, env := a.get("audit_log", query, testAdminKey)
+		require.Equal(t, http.StatusOK, status, env.Error)
+		page := data[AuditPage](t, env)
+		require.Len(t, page.Entries, 1)
+		require.False(t, seen[page.Entries[0].ID], "entry %d came twice", page.Entries[0].ID)
+		seen[page.Entries[0].ID] = true
+		before = page.NextBeforeID
+	}
+
+	status, env := a.call("audit_log", testAdminKey, map[string]any{"offset": 1})
+	assert.Equal(t, http.StatusBadRequest, status)
+	assert.Equal(t, "unknown_argument", env.Error.Code)
+
+	// The admin page's route pages the same way while tools are called.
+	var page AuditPage
+	query := "?limit=2&subject=synthetic"
+	rec := a.serve(http.MethodGet, "/ocap/api/v1/admin/audit"+query, testAdminKey, "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page))
+	a.h.recordAudit(req, principal{role: roleAdmin, subject: "synthetic"}, "fourth", nil, http.StatusOK, "", time.Now())
+	rec = a.serve(http.MethodGet, fmt.Sprintf("/ocap/api/v1/admin/audit%s&beforeId=%d", query, page.NextBeforeID), testAdminKey, "")
+	page = AuditPage{}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page))
+	require.Len(t, page.Entries, 1)
+	assert.Equal(t, "first", page.Entries[0].Action)
+	assert.Zero(t, page.NextBeforeID)
+	rec = a.serve(http.MethodGet, "/ocap/api/v1/admin/audit?beforeId=x", testAdminKey, "")
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
 }
 
 func TestAuditRecordsAdminAndMutatingCalls(t *testing.T) {
@@ -69,7 +141,7 @@ func TestAuditRecordsAdminAndMutatingCalls(t *testing.T) {
 	assert.Equal(t, 1, total, "filters match a part, in any case")
 	total, _ = a.auditPage(map[string]any{"action": "%"})
 	assert.Equal(t, 0, total, "a wildcard character is matched literally")
-	total, entries = a.auditPage(map[string]any{"limit": 1, "offset": 1})
+	total, entries = a.auditPage(map[string]any{"limit": 1, "beforeId": entries[0].ID})
 	// The audit_log calls above were recorded too: they are admin tools.
 	assert.Equal(t, 6, total)
 	require.Len(t, entries, 1)
@@ -107,7 +179,7 @@ func TestAuditRecordsAdminRESTWrites(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page))
 	assert.Len(t, page.Entries, 3, "the default page holds them all")
 
-	for _, query := range []string{"?limit=500", "?limit=x", "?offset=-1"} {
+	for _, query := range []string{"?limit=500", "?limit=x", "?beforeId=-1"} {
 		assert.Equal(t, http.StatusBadRequest, a.serve(http.MethodGet, "/ocap/api/v1/admin/audit"+query, testAdminKey, "").Code, query)
 	}
 	assert.Equal(t, http.StatusUnauthorized, a.serve(http.MethodGet, "/ocap/api/v1/admin/audit", testViewerKey, "").Code)
@@ -185,7 +257,7 @@ func TestAuditPrunesOldEntries(t *testing.T) {
 	now = now.Add(48 * time.Hour)
 	a.h.auditWrites.Store(auditPruneEvery - 1)
 	a.h.recordAudit(req, p, "new", nil, http.StatusOK, "", now)
-	entries, total, err := a.repo.ListAudit(t.Context(), auditFilter{Limit: 10})
+	entries, total, err := listAudit(t, a.repo, auditFilter{Limit: 10})
 	require.NoError(t, err)
 	require.Equal(t, 1, total, "the hundredth write prunes the entries past retention")
 	assert.Equal(t, "new", entries[0].Action)
@@ -196,7 +268,7 @@ func TestAuditPrunesOldEntries(t *testing.T) {
 	a.h.auditWrites.Store(auditPruneEvery - 1)
 	now = now.Add(480 * time.Hour)
 	a.h.recordAudit(req, p, "newer", nil, http.StatusOK, "", now)
-	_, total, err = a.repo.ListAudit(t.Context(), auditFilter{Limit: 10})
+	_, total, err = listAudit(t, a.repo, auditFilter{Limit: 10})
 	require.NoError(t, err)
 	assert.Equal(t, 2, total)
 
@@ -205,14 +277,14 @@ func TestAuditPrunesOldEntries(t *testing.T) {
 	a.h.auditWrites.Store(auditPruneEvery - 1)
 	breakQueries(t, a.repo, `CREATE TRIGGER no_delete BEFORE DELETE ON api_audit BEGIN SELECT RAISE(ABORT, 'kept'); END`)
 	a.h.recordAudit(req, p, "kept", nil, http.StatusOK, "", now)
-	_, total, err = a.repo.ListAudit(t.Context(), auditFilter{Limit: 10})
+	_, total, err = listAudit(t, a.repo, auditFilter{Limit: 10})
 	require.NoError(t, err)
 	assert.Equal(t, 3, total)
 
 	// A write that fails is logged; the call it describes stands.
 	breakQueries(t, a.repo, `CREATE TRIGGER no_insert BEFORE INSERT ON api_audit BEGIN SELECT RAISE(ABORT, 'full'); END`)
 	a.h.recordAudit(req, p, "lost", nil, http.StatusOK, "", now)
-	_, total, err = a.repo.ListAudit(t.Context(), auditFilter{Limit: 10})
+	_, total, err = listAudit(t, a.repo, auditFilter{Limit: 10})
 	require.NoError(t, err)
 	assert.Equal(t, 3, total)
 }
@@ -220,15 +292,15 @@ func TestAuditPrunesOldEntries(t *testing.T) {
 func TestAuditRepositoryFailures(t *testing.T) {
 	repo := newTestRepo(t)
 	breakQueries(t, repo, `CREATE TEMP VIEW api_audit AS SELECT 1 AS x`)
-	_, _, err := repo.ListAudit(t.Context(), auditFilter{Limit: 10, Subject: "x"})
+	_, err := repo.ListAudit(t.Context(), auditFilter{Limit: 10, Subject: "x"})
 	require.Error(t, err, "the count fails")
 	breakQueries(t, repo, `DROP VIEW temp.api_audit`, `CREATE TEMP VIEW api_audit AS SELECT 0 AS ok, '' AS subject, '' AS action`)
-	_, _, err = repo.ListAudit(t.Context(), auditFilter{Limit: 10})
+	_, err = repo.ListAudit(t.Context(), auditFilter{Limit: 10})
 	require.Error(t, err, "the page query fails after the count")
 
 	breakQueries(t, repo, `DROP VIEW temp.api_audit`, `CREATE TEMP VIEW api_audit AS SELECT 'x' AS id, '' AS at, '' AS subject, '' AS role,
 		'' AS action, '{}' AS arguments, 200 AS status, 1 AS ok, '' AS error_code, 0 AS duration_ms, '' AS client_ip`)
-	_, _, err = repo.ListAudit(t.Context(), auditFilter{Limit: 10})
+	_, err = repo.ListAudit(t.Context(), auditFilter{Limit: 10})
 	require.Error(t, err, "a row that does not scan fails the list")
 
 	require.NoError(t, repo.Close())
@@ -259,7 +331,7 @@ func TestAuditBoundsRefusedCalls(t *testing.T) {
 		}
 	}
 	entries := func() []auditEntry {
-		stored, _, err := a.repo.ListAudit(t.Context(), auditFilter{Limit: 1000})
+		stored, _, err := listAudit(t, a.repo, auditFilter{Limit: 1000})
 		require.NoError(t, err)
 		return stored
 	}
@@ -286,7 +358,7 @@ func TestAuditStoresValidatedArgumentsOnly(t *testing.T) {
 	a := newAgentHarness(t, "public")
 	f := a.seedArchive()
 	latest := func() auditEntry {
-		stored, _, err := a.repo.ListAudit(t.Context(), auditFilter{Limit: 1})
+		stored, _, err := listAudit(t, a.repo, auditFilter{Limit: 1})
 		require.NoError(t, err)
 		require.Len(t, stored, 1)
 		return stored[0]
@@ -317,7 +389,7 @@ func TestAuditRetentionWithoutNewWrites(t *testing.T) {
 	h.setting.API.AuditRetention = 2 * time.Hour
 	h.startAuditRetention()
 	count := func() int {
-		_, n, err := repo.ListAudit(t.Context(), auditFilter{Limit: 10})
+		_, n, err := listAudit(t, repo, auditFilter{Limit: 10})
 		require.NoError(t, err)
 		return n
 	}

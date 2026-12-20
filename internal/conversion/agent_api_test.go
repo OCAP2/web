@@ -987,3 +987,124 @@ func TestConversionRejectsTwoDamagedCopies(t *testing.T) {
 	require.ErrorContains(t, a.worker.ConvertOne(t.Context(), op.ID, op.Filename), "no readable JSON copy")
 	assert.NoDirExists(t, filepath.Join(a.data, op.Filename))
 }
+
+// JSON playback reads vehicle id 1 and the role of each frame, so the tool
+// does, from either stored copy and after a conversion.
+func TestAgentPositionsFollowJSONPlayback(t *testing.T) {
+	const recording = `{"worldName":"altis","missionName":"Mounted","captureDelay":1,"endFrame":2,"events":[],"entities":[
+		{"id":0,"type":"vehicle","name":"Jeep","class":"car","startFrameNum":0,"positions":[[[1,1,0],0,1,[],[0,2]]]},
+		{"id":1,"type":"%s","name":"Truck","class":"truck","startFrameNum":0,"positions":[[[5,5,0],0,1,[2],[0,2]]]},
+		{"id":2,"type":"unit","name":"Alice","side":"WEST","group":"Alpha","role":"Rifleman","isPlayer":1,"startFrameNum":0,"positions":[
+			[[1,2,0],0,1,0,"Alice",1,"Rifleman","Alpha","WEST"],
+			[[2,3,0],0,1,1,"Alice",1,"Driver","Alpha","WEST"],
+			[[3,4,0],0,1,0,"Alice",1,"","Alpha","WEST"]]}]}`
+	for _, gzipped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("gzip %t", gzipped), func(t *testing.T) {
+			a := newAgentServer(t)
+			write := func(name, text string) server.Operation {
+				content, path := []byte(text), filepath.Join(a.data, name+".json")
+				if gzipped {
+					var packed bytes.Buffer
+					zw := gzip.NewWriter(&packed)
+					_, err := zw.Write(content)
+					require.NoError(t, err)
+					require.NoError(t, zw.Close())
+					content, path = packed.Bytes(), path+".gz"
+				}
+				require.NoError(t, os.WriteFile(path, content, 0o644))
+				return a.store(server.Operation{WorldName: "altis", MissionName: "Mounted", Filename: name, Date: "2026-01-01",
+					StorageFormat: "json", ConversionStatus: server.ConversionStatusPending})
+			}
+			type unit struct{ Role, Vehicle string }
+			at := func(op server.Operation, frame int) unit {
+				t.Helper()
+				status, answer := a.call("positions_at", map[string]any{"id": op.ID, "frame": frame, "player": "Alice"})
+				require.Equal(t, http.StatusOK, status, answer.Error)
+				var got struct{ Units []unit }
+				require.NoError(t, json.Unmarshal(answer.Data, &got))
+				require.Len(t, got.Units, 1)
+				return got.Units[0]
+			}
+			op := write("mounted", fmt.Sprintf(recording, "vehicle"))
+			assert.Equal(t, unit{Role: "Rifleman"}, at(op, 0))
+			assert.Equal(t, unit{Role: "Driver", Vehicle: "Truck"}, at(op, 1))
+			assert.Equal(t, unit{Role: "Rifleman"}, at(op, 2), "a frame without a role has the unit's")
+
+			// The converted copy holds no role per frame, in playback either.
+			converted, err := a.worker.ConvertPending(t.Context(), op.ID, op.Filename, false)
+			require.NoError(t, err)
+			require.True(t, converted)
+			for _, extension := range []string{".json", ".json.gz"} {
+				_ = os.Remove(filepath.Join(a.data, op.Filename+extension))
+			}
+			assert.Equal(t, unit{Role: "Rifleman"}, at(op, 0))
+			assert.Equal(t, unit{Role: "Rifleman", Vehicle: "Truck"}, at(op, 1))
+
+			// Where entity 1 is no vehicle, 1 says only that the unit is mounted.
+			flagged := write("flagged", fmt.Sprintf(recording, "unit"))
+			assert.Equal(t, unit{Role: "Driver"}, at(flagged, 1))
+		})
+	}
+}
+
+// A URL handed out for a recording serves that recording or nothing, also
+// once an upload of the same name has taken its place.
+func TestAgentDownloadURLStaysWithItsRecording(t *testing.T) {
+	a := newAgentServer(t)
+	fetch := func(method, target string, headers ...string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, nil)
+		for i := 0; i < len(headers); i += 2 {
+			req.Header.Set(headers[i], headers[i+1])
+		}
+		rec := httptest.NewRecorder()
+		a.mux.ServeHTTP(rec, req)
+		return rec
+	}
+	urls := func(op server.Operation) []string {
+		status, answer := a.call("download_recording", map[string]any{"id": op.ID})
+		require.Equal(t, http.StatusOK, status, answer.Error)
+		var download struct {
+			URL       string
+			Recording struct{ Links struct{ Download string } }
+		}
+		require.NoError(t, json.Unmarshal(answer.Data, &download))
+		return []string{download.URL, download.Recording.Links.Download}
+	}
+	replaced := a.upload("same name")
+	old := urls(replaced)
+	var tag string
+	for _, target := range old {
+		rec := fetch(http.MethodGet, target)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		tag = rec.Header().Get("Etag")
+	}
+
+	current := a.upload("same name")
+	require.NotEqual(t, replaced.ID, current.ID)
+	retired := func(targets []string) {
+		t.Helper()
+		for _, target := range targets {
+			for _, rec := range []*httptest.ResponseRecorder{
+				fetch(http.MethodGet, target), fetch(http.MethodHead, target),
+				fetch(http.MethodGet, target, "Range", "bytes=0-3"), fetch(http.MethodGet, target, "If-None-Match", tag),
+			} {
+				assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+				assert.Equal(t, "private, no-store", rec.Header().Get("Cache-Control"))
+				assert.Empty(t, rec.Header().Get("Etag"))
+			}
+		}
+	}
+	retired(old)
+	latest := urls(current)
+	for _, target := range append(latest, "/ocap/data/same%20name.json.gz") {
+		rec := fetch(http.MethodGet, target)
+		assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	}
+	retired([]string{"/ocap/data/same%20name.json.gz?id=", "/ocap/data/same%20name.json.gz?id=x"})
+
+	status, answer := a.call("delete_recordings", map[string]any{"filenames": []string{"same name"}, "dryRun": false})
+	require.Equal(t, http.StatusOK, status, answer.Error)
+	_, err := a.repo.GetByFilename(t.Context(), "same name")
+	require.Error(t, err)
+	retired(latest)
+}

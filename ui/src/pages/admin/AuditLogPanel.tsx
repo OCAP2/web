@@ -1,5 +1,5 @@
 import type { JSX } from "solid-js";
-import { createMemo, createResource, createSignal, For, Show } from "solid-js";
+import { batch, createMemo, createResource, createSignal, For, Show } from "solid-js";
 import { ApiClient, type AuditEntry } from "../../data/apiClient";
 import { useI18n } from "../../hooks/useLocale";
 import { RefreshCwIcon } from "../../components/Icons";
@@ -12,25 +12,33 @@ const api = new ApiClient();
 /** The number of audit entries on a page. */
 export const AUDIT_PAGE_SIZE = 50;
 
+/** An older page: the entries before `beforeId`, out of the newest page's total. */
+interface AuditCursor {
+  beforeId: number;
+  total: number;
+}
+
 /** AuditLogPanel pages through the audit log, newest first. */
 export function AuditLogPanel(props: AdminPanelProps): JSX.Element {
   const { t } = useI18n();
   const [subject, setSubject] = createSignal("");
   const [action, setAction] = createSignal("");
   const [failed, setFailed] = createSignal(false);
-  const [offset, setOffset] = createSignal(0);
+  // The cursors that lead to the shown page; empty on the newest one.
+  const [cursors, setCursors] = createSignal<AuditCursor[]>([]);
 
   const query = createMemo(() => ({
     subject: subject().trim(),
     action: action().trim(),
     failed: failed(),
-    limit: AUDIT_PAGE_SIZE,
-    offset: offset(),
+    cursors: cursors(),
   }));
 
-  const [page, { refetch }] = createResource(query, async (q) => {
+  const [page, { refetch }] = createResource(query, async ({ cursors: path, ...filters }) => {
+    const cursor = path[path.length - 1] as AuditCursor | undefined;
     try {
-      return { value: await api.getAuditLog(q) };
+      const value = await api.getAuditLog({ ...filters, limit: AUDIT_PAGE_SIZE, beforeId: cursor?.beforeId });
+      return { value, start: path.length * AUDIT_PAGE_SIZE, total: cursor?.total ?? value.total };
     } catch (err) {
       const error = props.describeError(err);
       props.notify("error", error);
@@ -39,11 +47,15 @@ export function AuditLogPanel(props: AdminPanelProps): JSX.Element {
   });
 
   const entries = createMemo(() => page.latest?.value?.entries ?? []);
-  const total = createMemo(() => page.latest?.value?.total ?? 0);
+  const total = createMemo(() => page.latest?.total ?? 0);
+  const start = createMemo(() => page.latest?.start ?? 0);
+  const older = createMemo(() => page.latest?.value?.nextBeforeId);
 
-  function filter(set: (value: string) => void, value: string): void {
-    set(value);
-    setOffset(0);
+  function filter<T>(set: (value: T) => void, value: T): void {
+    batch(() => {
+      set(value);
+      setCursors([]);
+    });
   }
 
   return (
@@ -56,7 +68,7 @@ export function AuditLogPanel(props: AdminPanelProps): JSX.Element {
           </div>
           <div class={styles.panelSubtitle}>{t("admin_audit_subtitle")}</div>
         </div>
-        <button class={styles.bulkCancel} onClick={() => void refetch()} type="button" title={t("admin_audit_refresh")}>
+        <button class={styles.bulkCancel} onClick={() => setCursors([])} type="button" title={t("admin_audit_refresh")}>
           <RefreshCwIcon size={12} /> {t("admin_audit_refresh")}
         </button>
       </div>
@@ -78,16 +90,13 @@ export function AuditLogPanel(props: AdminPanelProps): JSX.Element {
           <input
             type="checkbox"
             checked={failed()}
-            onChange={(e) => {
-              setFailed(e.currentTarget.checked);
-              setOffset(0);
-            }}
+            onChange={(e) => filter(setFailed, e.currentTarget.checked)}
           />
           <span>{t("admin_audit_failed_only")}</span>
         </label>
       </div>
 
-      <div class={styles.rowList}>
+      <div class={`${styles.rowList} ${panel.tableScroll}`}>
         <Show when={page()?.error} keyed>
           {(error) => (
             <div role="alert" class={styles.noMatches}>
@@ -118,23 +127,21 @@ export function AuditLogPanel(props: AdminPanelProps): JSX.Element {
         <div class={panel.pager}>
           <button
             class={styles.bulkCancel}
-            disabled={offset() === 0}
-            onClick={() => setOffset((o) => Math.max(0, o - AUDIT_PAGE_SIZE))}
+            disabled={page.loading || start() === 0}
+            onClick={() => setCursors((path) => path.slice(0, -1))}
             type="button"
           >
             {t("admin_audit_prev")}
           </button>
           <span class={panel.meta}>
-            {t("admin_audit_page", {
-              from: offset() + 1,
-              to: Math.min(offset() + AUDIT_PAGE_SIZE, total()),
-              total: total(),
-            })}
+            <Show when={entries().length > 0}>
+              {t("admin_audit_page", { from: start() + 1, to: start() + entries().length, total: total() })}
+            </Show>
           </span>
           <button
             class={styles.bulkCancel}
-            disabled={offset() + AUDIT_PAGE_SIZE >= total()}
-            onClick={() => setOffset((o) => o + AUDIT_PAGE_SIZE)}
+            disabled={page.loading || !older()}
+            onClick={() => setCursors((path) => [...path, { beforeId: older()!, total: total() }])}
             type="button"
           >
             {t("admin_audit_next")}

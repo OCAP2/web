@@ -2,7 +2,7 @@ import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { render, cleanup, fireEvent, waitFor } from "@solidjs/testing-library";
 import { I18nProvider } from "../../../hooks/useLocale";
 import { AuditLogPanel, AUDIT_PAGE_SIZE } from "../AuditLogPanel";
-import type { AuditEntry } from "../../../data/apiClient";
+import type { AuditEntry, AuditQuery } from "../../../data/apiClient";
 
 const { mockGetAuditLog } = vi.hoisted(() => ({ mockGetAuditLog: vi.fn() }));
 
@@ -84,30 +84,87 @@ describe("AuditLogPanel", () => {
     expect((screen.getByText("Older") as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it("filters, pages and refreshes", async () => {
-    mockGetAuditLog.mockResolvedValue({ total: AUDIT_PAGE_SIZE + 20, entries: [entry()] });
+  /** Answers like the server: newest first, `beforeId` exclusive. */
+  function serveLog(ids: number[]): void {
+    mockGetAuditLog.mockImplementation(async (query: AuditQuery) => {
+      const matching = ids.filter((id) => query.beforeId === undefined || id < query.beforeId);
+      const shown = matching.slice(0, AUDIT_PAGE_SIZE);
+      return {
+        total: ids.length,
+        entries: shown.map((id) => entry({ id, subject: `key:${id}` })),
+        nextBeforeId: matching.length > shown.length ? shown[shown.length - 1] : undefined,
+      };
+    });
+  }
+
+  function descending(from: number): number[] {
+    return Array.from({ length: from }, (_, i) => from - i);
+  }
+
+  const button = (screen: ReturnType<typeof render>, name: string): HTMLButtonElement =>
+    screen.getByText(name) as HTMLButtonElement;
+
+  it("pages from an entry, so a growing log repeats and skips nothing", async () => {
+    const ids = descending(AUDIT_PAGE_SIZE * 2 + 20);
+    serveLog(ids);
     const { screen } = renderPanel();
-    await screen.findByText("key:stats-bot");
-    expect(lastQuery()).toEqual({ subject: "", action: "", failed: false, limit: AUDIT_PAGE_SIZE, offset: 0 });
+    await screen.findByText("1–50 of 120");
+    expect(lastQuery()).toEqual({ subject: "", action: "", failed: false, limit: AUDIT_PAGE_SIZE, beforeId: undefined });
+    expect(button(screen, "Newer").disabled).toBe(true);
 
-    fireEvent.click(screen.getByText("Older"));
-    await waitFor(() => expect(lastQuery()).toMatchObject({ offset: AUDIT_PAGE_SIZE }));
-    expect(await screen.findByText(`51–70 of 70`)).toBeTruthy();
-    expect((screen.getByText("Older") as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.click(screen.getByText("Newer"));
-    await waitFor(() => expect(lastQuery()).toMatchObject({ offset: 0 }));
+    ids.unshift(123, 122, 121);
+    fireEvent.click(button(screen, "Older"));
+    expect(button(screen, "Older").disabled).toBe(true);
+    await screen.findByText("51–100 of 120");
+    expect(lastQuery()).toMatchObject({ beforeId: 71 });
+    expect(screen.queryByText("key:71")).toBeNull();
+    expect(screen.getByText("key:70")).toBeTruthy();
 
-    fireEvent.click(screen.getByText("Older"));
-    await waitFor(() => expect(lastQuery()).toMatchObject({ offset: AUDIT_PAGE_SIZE }));
+    fireEvent.click(button(screen, "Older"));
+    await screen.findByText("101–120 of 120");
+    expect(lastQuery()).toMatchObject({ beforeId: 21 });
+    expect(button(screen, "Older").disabled).toBe(true);
+
+    fireEvent.click(button(screen, "Newer"));
+    await screen.findByText("51–100 of 120");
+    expect(lastQuery()).toMatchObject({ beforeId: 71 });
+
+    fireEvent.click(screen.getByTitle("Refresh"));
+    await screen.findByText("1–50 of 123");
+    expect(screen.getByText("key:123")).toBeTruthy();
+  });
+
+  it("returns to the newest page when a filter changes", async () => {
+    serveLog(descending(AUDIT_PAGE_SIZE + 20));
+    const { screen } = renderPanel();
+    await screen.findByText("1–50 of 70");
+    fireEvent.click(button(screen, "Older"));
+    await screen.findByText("51–70 of 70");
+    const calls = mockGetAuditLog.mock.calls.length;
     fireEvent.input(screen.getByPlaceholderText(/Who/), { target: { value: " key:bot " } });
-    await waitFor(() => expect(lastQuery()).toMatchObject({ subject: "key:bot", offset: 0 }));
+    await screen.findByText("1–50 of 70");
+    expect(lastQuery()).toMatchObject({ subject: "key:bot", beforeId: undefined });
+    expect(mockGetAuditLog.mock.calls.length).toBe(calls + 1);
     fireEvent.input(screen.getByPlaceholderText(/Action/), { target: { value: "edit" } });
     await waitFor(() => expect(lastQuery()).toMatchObject({ action: "edit" }));
     fireEvent.change(screen.getByLabelText("Failed only"), { target: { checked: true } });
     await waitFor(() => expect(lastQuery()).toMatchObject({ failed: true }));
+  });
 
-    const calls = mockGetAuditLog.mock.calls.length;
-    fireEvent.click(screen.getByTitle("Refresh"));
-    await waitFor(() => expect(mockGetAuditLog.mock.calls.length).toBe(calls + 1));
+  it("retries the page that failed and can leave an older page that has emptied", async () => {
+    const ids = descending(AUDIT_PAGE_SIZE + 20);
+    serveLog(ids);
+    const { screen } = renderPanel();
+    await screen.findByText("1–50 of 70");
+    mockGetAuditLog.mockRejectedValueOnce(new Error("offline"));
+    fireEvent.click(button(screen, "Older"));
+    await screen.findByRole("alert");
+    ids.length = AUDIT_PAGE_SIZE;
+    fireEvent.click(screen.getByText("Retry"));
+    await screen.findByText("No entries match.");
+    expect(lastQuery()).toMatchObject({ beforeId: 21 });
+    expect(screen.queryByText(/ of 70/)).toBeNull();
+    fireEvent.click(button(screen, "Newer"));
+    await screen.findByText("1–50 of 50");
   });
 });

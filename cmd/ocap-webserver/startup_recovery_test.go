@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -71,4 +72,50 @@ func TestRunApp_RecoversInterruptedConversionBeforeServingWithTheLoop(t *testing
 		return nil
 	}
 	require.NoError(t, runApp(deps))
+}
+
+func TestRunApp_StartsFromAnSQLiteURI(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	paths := baseTestSetting(t, dir)
+	for name, value := range map[string]string{
+		"OCAP_DB":        "file:///" + strings.TrimPrefix(filepath.ToSlash(paths.DB), "/") + "?_busy_timeout=1000",
+		"OCAP_DATA":      paths.Data,
+		"OCAP_MARKERS":   paths.Markers,
+		"OCAP_AMMO":      paths.Ammo,
+		"OCAP_MAPS":      paths.Maps,
+		"OCAP_PREFIXURL": "/ocap",
+		"OCAP_SECRET":    "synthetic-upload-secret",
+		"OCAP_LOGGER":    "false",
+	} {
+		t.Setenv(name, value)
+	}
+	served := 0
+	deps := testAppDeps(t, dir, paths)
+	deps.newSetting = server.NewSetting
+	deps.notifySignal = func(chan<- os.Signal, ...os.Signal) {}
+	deps.runServer = func(s *fuego.Server) error {
+		res := httptest.NewRecorder()
+		s.Mux.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/ocap/api/healthcheck", nil))
+		require.Equal(t, http.StatusOK, res.Code, res.Body.String())
+		served++
+		return nil
+	}
+	require.NoError(t, runApp(deps))
+	require.FileExists(t, paths.DB)
+
+	// Another process names the database by its path and is converting.
+	repo, err := server.NewRepoOperation(paths.DB)
+	require.NoError(t, err)
+	defer repo.Close()
+	op := &server.Operation{Filename: "active", MissionName: "Synthetic", WorldName: "altis", ConversionStatus: server.ConversionStatusConverting, StorageFormat: "json"}
+	require.NoError(t, repo.Store(t.Context(), op))
+	stopped := errors.New("stop before the swap")
+	require.ErrorIs(t, repo.PublishConversion(t.Context(), paths.Data, op.ID, op.Filename, func(string) error {
+		require.ErrorContains(t, runApp(deps), "recovery is active")
+		return stopped
+	}), stopped)
+	require.Equal(t, 1, served)
+	require.NoError(t, runApp(deps))
+	require.Equal(t, 2, served)
 }

@@ -65,7 +65,7 @@ func ReadJSONFrameStates(ctx context.Context, path string, frame uint32) ([]Fram
 				EntityID: id, Vehicle: entityType == "vehicle",
 				X: float64(pos.PosX), Y: float64(pos.PosY), Z: float64(pos.PosZ), Bearing: pos.Direction,
 				Alive: pos.Alive > 0, Unconscious: pos.Alive == 2, InVehicle: pos.IsInVehicle, VehicleID: pos.VehicleID,
-				Name: pos.Name, IsPlayer: pos.IsPlayer, HasPlayerFlag: pos.HasPlayerFlag, Group: pos.GroupName, Side: pos.Side, CrewIDs: pos.CrewIDs,
+				Name: pos.Name, IsPlayer: pos.IsPlayer, HasPlayerFlag: pos.HasPlayerFlag, Group: pos.GroupName, Side: pos.Side, Role: pos.Role, CrewIDs: pos.CrewIDs,
 			})
 			return errFrameFound
 		}))
@@ -149,11 +149,16 @@ func readV1FrameStates(read func(uint32) ([]byte, error), manifest *Manifest, fr
 				continue
 			}
 			def := entities[s.EntityId]
+			vehicleID := s.VehicleId
+			if s.IsInVehicle && vehicleID == 0 {
+				// Earlier conversions kept the JSON's 1 as the flag alone.
+				vehicleID = 1
+			}
 			hasFlag := s.IsPlayer || (def.PlayerControlRecorded && !s.PlayerFlagMissing)
 			states = append(states, FrameState{
 				EntityID: s.EntityId, Vehicle: vehicles[s.EntityId],
 				X: float64(s.PosX), Y: float64(s.PosY), Z: float64(s.PosZ), Bearing: s.Direction,
-				Alive: s.Alive > 0, Unconscious: s.Alive == 2, InVehicle: s.IsInVehicle, VehicleID: s.VehicleId,
+				Alive: s.Alive > 0, Unconscious: s.Alive == 2, InVehicle: s.IsInVehicle, VehicleID: vehicleID,
 				Name: s.Name, IsPlayer: s.IsPlayer, HasPlayerFlag: hasFlag, Group: s.GroupName, Side: s.Side, CrewIDs: s.CrewIds,
 			})
 		}

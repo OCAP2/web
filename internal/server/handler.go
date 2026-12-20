@@ -209,19 +209,20 @@ func NewHandler(
 }
 
 // sessionSigningKey is the key login tokens are signed with: the configured
-// session secret, else the key the database keeps. It is never the producer
-// secret. Without a database, or when it cannot be read, a key for this
-// process alone is used: sessions then end at a restart.
+// session secret, else the key kept next to the database. It is never the
+// producer secret. Without a database on disk, or when no private file can be
+// kept there, a key for this process alone is used: sessions then end at a
+// restart.
 func sessionSigningKey(repo *RepoOperation, configured string) []byte {
 	if configured != "" {
 		return []byte(configured)
 	}
 	if repo != nil {
-		key, err := repo.SessionKey(context.Background())
+		key, err := repo.SessionKey()
 		if err == nil {
 			return key
 		}
-		slog.Warn("login tokens are signed with a key for this process only", "error", err)
+		slog.Warn("login sessions end when the server stops; set auth.sessionSecret to keep them", "error", err)
 	}
 	key := make([]byte, 32)
 	_, _ = rand.Read(key)
@@ -778,11 +779,11 @@ func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {
 	if holdsChat {
 		recording, part = chat.recording, &chat.part
 	}
-	f, info, err := h.openPublished(r.Context(), recording, artifact, part)
+	f, info, err := h.openPublished(r, recording, artifact, part)
 	if errors.Is(err, fs.ErrNotExist) && coding != "" && !holdsChat {
 		// Some archives keep only the compressed copy of a chunk.
 		artifact, coding = absolutePath, ""
-		f, info, err = h.openPublished(r.Context(), recording, artifact, part)
+		f, info, err = h.openPublished(r, recording, artifact, part)
 	}
 	if errors.Is(err, errNoDataFile) && chat.part == ingestion.ChatJSONGzip && holdsChat && h.serveV2AsV1Download(w, r, relativePath) {
 		return

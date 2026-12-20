@@ -619,3 +619,57 @@ func TestInputAfterInterruptedSwap(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "original", string(got))
 }
+
+// The server names its database by path and the CLI by URI. Both must see the
+// other's active conversion.
+func TestRun_URIDatabaseSharesThePublicationLock(t *testing.T) {
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	require.NoError(t, os.Mkdir(dataDir, 0o755))
+	db := filepath.Join(dir, "archive.db")
+	running, err := server.NewRepoOperationWithDataDir(db, dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = running.Close() })
+	for _, name := range []string{"active", "waiting"} {
+		writeGzipJSON(t, filepath.Join(dataDir, name+".json.gz"), simpleTestJSON)
+		require.NoError(t, running.Store(t.Context(), &server.Operation{
+			WorldName: "altis", MissionName: name, Filename: name, StorageFormat: "json", ConversionStatus: server.ConversionStatusPending,
+		}))
+	}
+	active, err := running.GetByFilename(t.Context(), "active")
+	require.NoError(t, err)
+
+	var stdout, stderr bytes.Buffer
+	d := defaultDeps()
+	d.stdout, d.stderr = &stdout, &stderr
+	d.loadSettings = func() (server.Setting, error) {
+		uri := "file:///" + strings.TrimPrefix(filepath.ToSlash(db), "/") + "?_busy_timeout=1000"
+		return server.Setting{DB: uri, Data: dataDir}, nil
+	}
+	open := d.newRepo
+	d.newRepo = func(dsn string) (convertRepo, error) {
+		repo, err := open(dsn)
+		if err == nil {
+			t.Cleanup(func() { _ = repo.(*server.RepoOperation).Close() })
+		}
+		return repo, err
+	}
+
+	stopped := errors.New("stop before the swap")
+	require.ErrorIs(t, running.PublishConversion(t.Context(), dataDir, active.ID, active.Filename, func(string) error {
+		// Conversions share the lock, so the CLI works beside the server's.
+		assert.Equal(t, 0, run([]string{"--input", filepath.Join(dataDir, "waiting.json.gz")}, d), stderr.String())
+		return stopped
+	}), stopped)
+	converted, err := running.GetByFilename(t.Context(), "waiting")
+	require.NoError(t, err)
+	assert.Equal(t, server.ConversionStatusCompleted, converted.ConversionStatus)
+
+	repo, err := d.newRepo("file:///" + strings.TrimPrefix(filepath.ToSlash(db), "/") + "?_busy_timeout=1000")
+	require.NoError(t, err)
+	require.ErrorIs(t, repo.PublishConversion(t.Context(), dataDir, active.ID, active.Filename, func(string) error {
+		_, err := server.NewRepoOperationWithDataDir(db, dataDir)
+		assert.ErrorContains(t, err, "recovery is active", "startup must not sweep the CLI's stage")
+		return stopped
+	}), stopped)
+}

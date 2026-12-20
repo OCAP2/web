@@ -46,7 +46,10 @@ type auditFilter struct {
 	Action  string
 	Failed  bool
 	Limit   int
-	Offset  int
+	// Before continues after the entry with this id; 0 starts at the newest.
+	// Entries are added at the top, also by whoever reads the log with the
+	// audit_log tool, so a count of entries to skip would repeat some.
+	Before int64
 }
 
 func newRejectedAuditBudget() *rate.Limiter {
@@ -168,9 +171,8 @@ func (r *RepoOperation) InsertAudit(ctx context.Context, e auditEntry) error {
 	return err
 }
 
-// ListAudit returns a page of matching entries, newest first, and how many
-// match in all.
-func (r *RepoOperation) ListAudit(ctx context.Context, f auditFilter) ([]auditEntry, int, error) {
+// ListAudit returns a page of matching entries, newest first.
+func (r *RepoOperation) ListAudit(ctx context.Context, f auditFilter) (*AuditPage, error) {
 	var clauses []string
 	var args []any
 	if f.Subject != "" {
@@ -188,30 +190,39 @@ func (r *RepoOperation) ListAudit(ctx context.Context, f auditFilter) ([]auditEn
 	if len(clauses) > 0 {
 		where = " WHERE " + strings.Join(clauses, " AND ")
 	}
-	var total int
-	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM api_audit`+where, args...).Scan(&total); err != nil {
-		return nil, 0, err
+	page := &AuditPage{Entries: []auditEntry{}}
+	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM api_audit`+where, args...).Scan(&page.Total); err != nil {
+		return nil, err
 	}
+	if f.Before > 0 {
+		clauses = append(clauses, `id < ?`)
+		args = append(args, f.Before)
+		where = " WHERE " + strings.Join(clauses, " AND ")
+	}
+	// One entry past the page tells whether another page follows.
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT id, at, subject, role, action, arguments, status, ok, error_code, duration_ms, client_ip
-		 FROM api_audit`+where+` ORDER BY id DESC LIMIT ? OFFSET ?`, append(args, f.Limit, f.Offset)...)
+		 FROM api_audit`+where+` ORDER BY id DESC LIMIT ?`, append(args, f.Limit+1)...)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	defer rows.Close()
-	entries := []auditEntry{}
 	for rows.Next() {
 		var e auditEntry
 		var at, arguments string
 		var ok int
 		if err := rows.Scan(&e.ID, &at, &e.Subject, &e.Role, &e.Action, &arguments, &e.Status, &ok, &e.ErrorCode, &e.DurationMs, &e.ClientIP); err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		e.At, e.OK = parseTime(at), ok == 1
 		_ = json.Unmarshal([]byte(arguments), &e.Arguments) // written by InsertAudit
-		entries = append(entries, e)
+		page.Entries = append(page.Entries, e)
 	}
-	return entries, total, rows.Err()
+	if len(page.Entries) > f.Limit {
+		page.Entries = page.Entries[:f.Limit]
+		page.NextBeforeID = page.Entries[f.Limit-1].ID
+	}
+	return page, rows.Err()
 }
 
 // PruneAudit deletes the entries recorded before before.

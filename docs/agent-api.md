@@ -85,7 +85,7 @@ On a private server, `download_recording` reports `requiresUnscopedRESTCredentia
 | `api.adminKeys` | `OCAP_API_ADMINKEYS` | Keys that act as admin (comma-separated in the env var) | `[]` |
 | `api.viewerKeys` | `OCAP_API_VIEWERKEYS` | Keys that act as viewer (comma-separated in the env var) | `[]` |
 
-Startup fails when a key is shorter than 16 characters, contains whitespace, equals `secret`, or is listed twice. Generate keys randomly, for example with `openssl rand -hex 32`. The `secret` remains the recording producers' credential for `POST /api/v1/operations/add` and the streaming endpoint, and no agent tool accepts it. Login tokens are signed with `auth.sessionSecret`, or, when that is empty, with a key the server generates and keeps in its database, so the producer secret cannot sign an admin session.
+Startup fails when a key is shorter than 16 characters, contains whitespace, equals `secret`, or is listed twice. Generate keys randomly, for example with `openssl rand -hex 32`. The `secret` remains the recording producers' credential for `POST /api/v1/operations/add` and the streaming endpoint, and no agent tool accepts it. Login tokens are signed with `auth.sessionSecret`, or, when that is empty, with a key the server generates and keeps in an owner-only file next to its database, so the producer secret cannot sign an admin session.
 
 ### Managed keys
 
@@ -115,7 +115,7 @@ Viewer tools:
 | `lookup_recordings` | Resolve filenames to recordings and report their publication state |
 | `analyze_recording` | How a mission went: roster, kills and friendly fire, player deaths, connections and mass disconnects, server FPS, Zeus activity and data integrity |
 | `recording_statistics` | Per-player, weapon and asset results of one recording from the player index |
-| `download_recording` | The gzip JSON download URL. Native recordings are exported on request. Outside public mode, fetching the URL requires a viewer or admin session or a key with REST access |
+| `download_recording` | The gzip JSON download URL of this recording. Its `id` query makes it answer `404` once the recording is deleted or another upload replaces it under the same filename. Native recordings are exported on request. Outside public mode, fetching the URL requires a viewer or admin session or a key with REST access |
 | `search_players` | Find players by name or Steam UID |
 | `player_profile` | A player's record across all recordings |
 | `player_leaderboard` | Rank players, optionally within mission tags |
@@ -153,11 +153,11 @@ Admin tools:
 | `list_api_keys` | | Managed API keys and their state |
 | `create_api_key` | | Make a managed key, optionally expiring and limited to tools |
 | `revoke_api_key` | | Revoke a managed key |
-| `audit_log` | | Who called which state-changing tool or admin route, and how it ended |
+| `audit_log` | | Who called which state-changing tool or admin route, and how it ended, newest first. Call it again with the answer's `next` arguments for older entries |
 
 `convert_recording`, `convert_pending`, `reindex_recording`, `precompress` and `cleanup_archive` with `dryRun: false` start a background job and return its id. `list_jobs` reports its progress and result. Only one job of each kind runs at a time. During graceful shutdown the server stops accepting jobs, cancels running work and waits for job outcomes to reach SQLite before closing the database. On restart, jobs still marked as running are marked `interrupted`. The server keeps the newest 500 jobs. Manual conversion accepts both `.json.gz` and `.json`, preferring a readable gzip copy. During optional conversion of a completed JSON recording, the original stays playable until publication commits. Check the job for failure or interruption even when the recording still shows as completed.
 
-`positions_at` leaves out a unit or vehicle that has no recorded position at that moment. For converted v1 recordings, a chunk missing a declared frame is unreadable. Historical chunks that use an exclusive end bound remain supported.
+`positions_at` leaves out a unit or vehicle that has no recorded position at that moment. A unit's role is the one it had then, when the recording stores it per frame. Converted v1 protobuf recordings store only the role it joined with. For converted v1 recordings, a chunk missing a declared frame is unreadable. Historical chunks that use an exclusive end bound remain supported.
 
 `mission_history` uses the stored `playerKills` count for every run. It counts kills sourced from player-defined units, including vehicle targets and periods of AI control. A successful analysis also returns `killsByPlayers` for unit kills credited to players under the reported attribution method.
 
@@ -230,7 +230,7 @@ A delivery carries `X-OCAP-Event` with the type, `X-OCAP-Delivery` with the even
 
 ## Audit log
 
-Every call to an admin tool or a tool that changes state, and every state-changing request to an admin REST route, is recorded with its time, caller, role, client address, arguments, HTTP status, error code and duration. A tool call records only the declared arguments it sent that passed validation. Arguments whose names contain `password`, `secret` or `token` are recorded as `[redacted]`. A call refused before its arguments are read, for its credential or the rate limit, is recorded without them, and at most 30 of those a minute are kept. The admin page shows the log under **Audit log**, `GET /api/v1/admin/audit` serves it, and `audit_log` searches it. The server prunes entries older than `api.auditRetention` at startup, at least hourly while running, and every 100 writes. `0` keeps them all.
+Every call to an admin tool or a tool that changes state, and every state-changing request to an admin REST route, is recorded with its time, caller, role, client address, arguments, HTTP status, error code and duration. A tool call records only the declared arguments it sent that passed validation. Arguments whose names contain `password`, `secret` or `token` are recorded as `[redacted]`. A call refused before its arguments are read, for its credential or the rate limit, is recorded without them, and at most 30 of those a minute are kept. The admin page shows the log under **Audit log**, `GET /api/v1/admin/audit` serves it, and `audit_log` searches it. Both page by entry: `nextBeforeId` in an answer, passed as `beforeId`, continues with the entries older than the last one shown, so calls logged in between repeat and skip nothing. The last page has no `nextBeforeId`. The server prunes entries older than `api.auditRetention` at startup, at least hourly while running, and every 100 writes. `0` keeps them all.
 
 ## MCP adapter
 

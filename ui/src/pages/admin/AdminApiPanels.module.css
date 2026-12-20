@@ -184,6 +184,11 @@
   white-space: nowrap;
 }
 
+/* .panel clips its content, so a table wider than the panel scrolls on its own. */
+.tableScroll {
+  overflow-x: auto;
+}
+
 .table {
   width: 100%;
   border-collapse: collapse;

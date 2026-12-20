@@ -116,13 +116,13 @@ func (h *Handler) opsAgentTools() []*agentTool {
 		},
 		{
 			Name: "audit_log", Title: "Audit log", Access: roleAdmin,
-			Description: "Who called which admin or state-changing tool or admin route, with which arguments and how it ended, newest first.",
+			Description: "Who called which admin or state-changing tool or admin route, with which arguments and how it ended, newest first; page with beforeId.",
 			Params: []agentParam{
 				{Name: "subject", Type: paramString, Description: "Caller contains, such as key:discord-bot or login:"},
 				{Name: "action", Type: paramString, Description: "Tool name or route contains"},
 				{Name: "failed", Type: paramBoolean, Default: false, Description: "Only calls that failed or were refused"},
 				{Name: "limit", Type: paramInteger, Minimum: intPtr(1), Maximum: intPtr(maxAuditPage), Default: defaultAuditLog, Description: "Entries to return"},
-				{Name: "offset", Type: paramInteger, Minimum: intPtr(0), Default: 0, Description: "Entries to skip"},
+				{Name: "beforeId", Type: paramInteger, Minimum: intPtr(1), Description: "Only entries older than this id: nextBeforeId of the previous page"},
 			},
 			Run: h.toolAuditLog,
 		},
@@ -379,15 +379,20 @@ func (h *Handler) toolRevokeAPIKey(ctx context.Context, call *agentCall) (*agent
 }
 
 func (h *Handler) toolAuditLog(ctx context.Context, call *agentCall) (*agentResult, error) {
-	entries, total, err := h.repoOperation.ListAudit(ctx, auditFilter{
+	page, err := h.repoOperation.ListAudit(ctx, auditFilter{
 		Subject: call.str("subject"), Action: call.str("action"), Failed: call.boolean("failed"),
-		Limit: call.integer("limit"), Offset: call.integer("offset"),
+		Limit: call.integer("limit"), Before: int64(call.integer("beforeId")),
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &agentResult{Summary: fmt.Sprintf("%d of %d audit entries.", len(entries), total),
-		Data: map[string]any{"entries": entries, "total": total}}, nil
+	var next []agentNext
+	if page.NextBeforeID != 0 {
+		args := maps.Clone(call.args)
+		args["beforeId"] = page.NextBeforeID
+		next = append(next, agentNext{Tool: "audit_log", Arguments: args, Reason: "older entries"})
+	}
+	return &agentResult{Summary: fmt.Sprintf("%d of %d audit entries.", len(page.Entries), page.Total), Data: page, Next: next}, nil
 }
 
 // archiveItem is a recording check_archive reports.

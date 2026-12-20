@@ -33,6 +33,10 @@ func (h *Handler) serveV2AsV1Download(w http.ResponseWriter, r *http.Request, ur
 	if err != nil || op.StorageFormat != "protobuf" || op.SchemaVersion != uint32(storage.SchemaVersionV2) || op.ConversionStatus != ConversionStatusCompleted {
 		return false
 	}
+	if id := requestedRecording(r); id != nil && *id != op.ID {
+		dataUnavailable(w, filename, errRetiredRecording)
+		return true
+	}
 
 	recordingDir := filepath.Join(h.setting.Data, filename)
 	manifest := filepath.Join(recordingDir, manifestName)
@@ -66,7 +70,7 @@ func (h *Handler) serveV2AsV1Download(w http.ResponseWriter, r *http.Request, ur
 	release()
 	<-v2DownloadSlots
 	// A replacement may have committed while the download waited for its slot.
-	if _, stateErr := h.settledPublication(r.Context(), filename); stateErr != nil || !stillNames(manifest, source.info) {
+	if _, stateErr := h.settledPublication(r, filename); stateErr != nil || !stillNames(manifest, source.info) {
 		dataUnavailable(w, filename, errors.Join(errReplacedWhileRead, stateErr, err))
 		return true
 	}

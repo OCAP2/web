@@ -1,7 +1,9 @@
 /* ─── Layout ─────────────────────────────────────────────────────────── */
+/* The document itself does not scroll (base.css), so .page is bounded and .main scrolls. */
 .page {
   width: 100%;
-  min-height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
   background: var(--bg-dark);
   color: var(--text-primary);
   font-family: var(--font-heading);
