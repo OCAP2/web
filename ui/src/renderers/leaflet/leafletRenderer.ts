@@ -26,6 +26,11 @@ import type { StyleCandidate } from "./leafletControls";
 import { createGridLayer } from "./leafletGrid";
 import { loadMaplibre } from "./maplibreLoader";
 import {
+  basemapSourcesFromMap,
+  leafletMinZoomForBasemapSources,
+  mapLibreLeafletZoomRange,
+} from "./mapLibreZoom";
+import {
   ensureDefs,
   nextPatternId,
   createStripePattern,
@@ -160,6 +165,7 @@ export class LeafletRenderer implements MapRenderer {
   private svgRenderer!: L.SVG;
   private svgDefs!: SVGDefsElement;
   private maplibreLayer: any = null;
+  private mapLibreResyncFrame = 0;
 
   // Grid and MapLibre toggle layers for overlay control
   protected gridLayer: L.LayerGroup | null = null;
@@ -261,6 +267,10 @@ export class LeafletRenderer implements MapRenderer {
       this.refreshPopupVisibility();
       this.refreshBriefingLabelVisibility();
       this.fireEvent("zoom", this.map.getZoom());
+      this.scheduleMapLibreResync();
+    });
+    this.map.on("moveend", () => {
+      this.scheduleMapLibreResync();
     });
     this.map.on("dragstart", () => {
       this.fireEvent("dragstart");
@@ -272,18 +282,22 @@ export class LeafletRenderer implements MapRenderer {
 
   private initMapLibreMode(container: HTMLElement, world: WorldConfig): void {
     const worldSizeDeg = world.worldSize / METERS_PER_DEGREE;
+    // Below a source's minimum MapLibre paints nothing, and its camera zoom
+    // is one below Leaflet's, so the limits come from the tile pyramid.
+    const zoomRange = mapLibreLeafletZoomRange(world);
 
     this.map = L.map(container, {
       center: [worldSizeDeg / 2, worldSizeDeg / 2],
-      zoom: 12,
-      // 22 is MapLibre GL's own max zoom; going past it would desync the
-      // vector basemap from the Leaflet overlay panes.
-      maxZoom: 22,
-      minZoom: 10,
+      zoom: zoomRange.minZoom,
+      maxZoom: zoomRange.maxZoom,
+      minZoom: zoomRange.minZoom,
       zoomControl: false,
       keyboard: false,
       scrollWheelZoom: true,
-      zoomAnimation: true,
+      // The GL overlay scales its canvas during Leaflet's zoom animation and
+      // that scale can stick, leaving the basemap shifted or blank while the
+      // markers stay put. The camera is jumped to the settled view instead.
+      zoomAnimation: false,
       fadeAnimation: true,
       crs: L.CRS.EPSG3857,
       attributionControl: false,
@@ -401,6 +415,13 @@ export class LeafletRenderer implements MapRenderer {
         });
         mlLayer.addTo(this.map);
         this.maplibreLayer = mlLayer;
+        const glMapForZoom = mlLayer.getMaplibreMap?.();
+        if (glMapForZoom) {
+          const raiseFloor = () => this.raiseBasemapZoomFloor(glMapForZoom);
+          glMapForZoom.on?.("sourcedata", raiseFloor);
+          glMapForZoom.on?.("load", raiseFloor);
+        }
+        this.scheduleMapLibreResync();
 
         // Overlay control (added before style switcher so switcher appears
         // above in Leaflet's bottom corner, which prepends new controls)
@@ -683,6 +704,10 @@ export class LeafletRenderer implements MapRenderer {
   }
 
   dispose(): void {
+    if (this.mapLibreResyncFrame) {
+      cancelAnimationFrame(this.mapLibreResyncFrame);
+      this.mapLibreResyncFrame = 0;
+    }
     if (!this.map) return;
 
     // Remove all layer groups
@@ -717,6 +742,53 @@ export class LeafletRenderer implements MapRenderer {
 
     this.listeners.clear();
     this.map.remove();
+  }
+
+  /**
+   * Archives report a higher minimum than map.json once their header loads.
+   * Raising the camera floor keeps that zoom from drawing an empty background.
+   */
+  private raiseBasemapZoomFloor(glMap: Parameters<typeof basemapSourcesFromMap>[0]): void {
+    if (!this.map) return;
+    const required = leafletMinZoomForBasemapSources(basemapSourcesFromMap(glMap));
+    if (required <= this.map.getMinZoom()) return;
+    this.map.setMinZoom(required);
+    if (this.map.getZoom() < required) {
+      this.map.setZoom(required, { animate: false });
+    }
+  }
+
+  private scheduleMapLibreResync(): void {
+    if (!this.useMapLibreMode) return;
+    if (this.mapLibreResyncFrame) cancelAnimationFrame(this.mapLibreResyncFrame);
+    this.mapLibreResyncFrame = requestAnimationFrame(() => {
+      this.mapLibreResyncFrame = 0;
+      this.resyncMapLibreBasemap();
+    });
+  }
+
+  /** Put the GL camera back on the Leaflet view and drop a stuck zoom-animation scale. */
+  private resyncMapLibreBasemap(): void {
+    if (!this.useMapLibreMode || !this.map || !this.maplibreLayer) return;
+    const gl = this.maplibreLayer.getMaplibreMap?.();
+    if (!gl?.jumpTo) return;
+    try {
+      gl.resize?.();
+    } catch {
+      return;
+    }
+    let canvas: HTMLElement | undefined;
+    try {
+      canvas = gl.getCanvas?.();
+    } catch {
+      canvas = undefined;
+    }
+    if (canvas) L.DomUtil.setTransform(canvas, L.point(0, 0), 1);
+    const center = this.map.getCenter();
+    gl.jumpTo({
+      center: [center.lng, center.lat],
+      zoom: this.map.getZoom() - 1,
+    });
   }
 
   // ==================== Coordinate conversion ====================

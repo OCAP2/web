@@ -77,8 +77,9 @@ func NewGenerateColorReliefStage(tools ToolSet) Stage {
 
 			// Convert to MBTiles → PMTiles
 			mbtilesPath := filepath.Join(job.TempDir, "color-relief.mbtiles")
+			minZ, maxZ := RasterZoomRange(job.WorldSize, job.ImageSize)
 			if err := RasterToMBTiles(ctx, gdalTranslate.Path, colorReliefTif, mbtilesPath,
-				"color-relief", 8, 18, "PNG", "AVERAGE"); err != nil {
+				"color-relief", minZ, maxZ, "PNG", "AVERAGE"); err != nil {
 				return err
 			}
 

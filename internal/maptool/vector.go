@@ -349,6 +349,11 @@ func NewGradMehVectorTilesStage(tools ToolSet) Stage {
 			}
 
 			// Per-layer tippecanoe in parallel, then tile-join to merge.
+			// Vectors start one zoom below the raster overview so the widest
+			// camera zoom still has land and sea to draw.
+			vectorMin, vectorMax := VectorTileZoom(job.MinZoom)
+			minZoomArg := fmt.Sprintf("--minimum-zoom=%d", vectorMin)
+			maxZoomArg := fmt.Sprintf("--maximum-zoom=%d", vectorMax)
 			var (
 				mu           sync.Mutex
 				mbtilesFiles []string
@@ -361,8 +366,8 @@ func NewGradMehVectorTilesStage(tools ToolSet) Stage {
 					args := []string{
 						"-o", mbPath,
 						"-f",
-						"--minimum-zoom=8",
-						"--maximum-zoom=17",
+						minZoomArg,
+						maxZoomArg,
 					}
 					if categorizeLayer(lf.Name) == "icons" {
 						args = append(args, "-r1", "--no-feature-limit", "--no-tile-size-limit")
@@ -390,8 +395,8 @@ func NewGradMehVectorTilesStage(tools ToolSet) Stage {
 				"-pk", "-pC",
 				"--force",
 				"-n", "features",
-				"--minimum-zoom=8",
-				"--maximum-zoom=17",
+				minZoomArg,
+				maxZoomArg,
 				"-o", mergedMbtiles,
 			}
 			joinArgs = append(joinArgs, mbtilesFiles...)

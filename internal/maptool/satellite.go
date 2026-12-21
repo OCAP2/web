@@ -194,8 +194,7 @@ func NewGenerateSatellitePMTilesStage(tools ToolSet) Stage {
 				return fmt.Errorf("pmtiles not found")
 			}
 
-			_, job.MaxZoom = MercatorZoomForWorld(job.WorldSize, job.ImageSize)
-			job.MinZoom = 8 // match Python: always start at z8
+			job.MinZoom, job.MaxZoom = RasterZoomRange(job.WorldSize, job.ImageSize)
 
 			if err := os.MkdirAll(job.TilesOutputDir(), 0755); err != nil {
 				return fmt.Errorf("create tiles dir: %w", err)
