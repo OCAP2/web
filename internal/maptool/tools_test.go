@@ -10,12 +10,12 @@ func TestDetectTools(t *testing.T) {
 	tools := DetectTools()
 
 	// Should always return a result for each known tool
-	assert.Len(t, tools, 10)
+	assert.Len(t, tools, 11)
 
 	expectedNames := []string{
 		"pmtiles", "tippecanoe",
 		"gdal_translate", "gdaldem", "gdal_contour", "gdal_calc.py",
-		"gdaladdo", "gdalbuildvrt", "tile-join", "gdal_fillnodata.py",
+		"gdaladdo", "gdalinfo", "gdalbuildvrt", "tile-join", "gdal_fillnodata.py",
 	}
 	for i, tool := range tools {
 		assert.NotEmpty(t, tool.Name)

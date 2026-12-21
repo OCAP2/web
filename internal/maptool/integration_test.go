@@ -9,9 +9,13 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"io"
+	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -190,7 +194,7 @@ func requiredToolsAvailable() (skipReason string, tools ToolSet) {
 		}
 		return fmt.Sprintf("required tools not found: %s", strings.Join(names, ", ")), tools
 	}
-	for _, name := range []string{"gdal_translate", "tile-join"} {
+	for _, name := range []string{"gdal_translate", "gdalinfo", "gdaladdo", "gdaldem", "tile-join"} {
 		if _, ok := tools.FindTool(name); !ok {
 			return fmt.Sprintf("%s not found", name), tools
 		}
@@ -237,7 +241,14 @@ func TestIntegration_FullPipeline(t *testing.T) {
 	assert.Equal(t, "testworld", mapDoc.Name)
 	assert.Equal(t, 256, mapDoc.WorldSize)
 	assert.True(t, mapDoc.Maplibre)
-	assert.Greater(t, mapDoc.MaxZoom, 0)
+	wantMin, wantMax := RasterZoomRange(mapDoc.WorldSize, mapDoc.ImageSize)
+	assert.Equal(t, wantMin, mapDoc.MinZoom)
+	assert.Equal(t, wantMax, mapDoc.MaxZoom)
+	pmtilesBin, ok := tools.FindTool("pmtiles")
+	require.True(t, ok)
+	for _, name := range []string{"satellite.pmtiles", "color-relief.pmtiles"} {
+		assertRasterPyramid(t, pmtilesBin.Path, filepath.Join(outputDir, "tiles", name), mapDoc.WorldSize, mapDoc.MinZoom)
+	}
 
 	// Verify meta.json
 	var metaDoc worldMetaJSON
@@ -416,6 +427,50 @@ func readJSON(t *testing.T, path string, v any) {
 	data, err := os.ReadFile(path)
 	require.NoError(t, err, "read %s", filepath.Base(path))
 	require.NoError(t, json.Unmarshal(data, v), "parse %s", filepath.Base(path))
+}
+
+// assertRasterPyramid checks that a PMTiles archive actually contains the
+// overview floor map.json advertises, and that a tile at that zoom decodes
+// as an image. gdal_translate alone only writes the native zoom.
+func assertRasterPyramid(t *testing.T, pmtilesBin, path string, worldSize, floor int) {
+	t.Helper()
+	minZ, maxZ := readPMTilesZoom(t, path)
+	assert.LessOrEqual(t, minZ, floor, "%s min zoom %d is above the advertised floor %d", filepath.Base(path), minZ, floor)
+	assert.Greater(t, maxZ, minZ, "%s should contain more than one zoom level", filepath.Base(path))
+
+	x, y := worldOverviewTile(worldSize, minZ)
+	cmd := exec.Command(pmtilesBin, "tile", path, strconv.Itoa(minZ), strconv.Itoa(x), strconv.Itoa(y))
+	out, err := cmd.Output()
+	require.NoError(t, err, "read overview tile %s z%d/%d/%d", filepath.Base(path), minZ, x, y)
+	isPNG := bytes.HasPrefix(out, []byte{0x89, 'P', 'N', 'G'})
+	isJPEG := len(out) > 2 && out[0] == 0xff && out[1] == 0xd8
+	assert.True(t, isPNG || isJPEG, "overview tile should be a PNG or JPEG, got %d bytes", len(out))
+}
+
+func readPMTilesZoom(t *testing.T, path string) (int, int) {
+	t.Helper()
+	f, err := os.Open(path)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, f.Close()) }()
+	buf := make([]byte, 127)
+	_, err = io.ReadFull(f, buf)
+	require.NoError(t, err)
+	require.Equal(t, "PMTiles", string(buf[:7]))
+	require.Equal(t, byte(3), buf[7])
+	return int(buf[100]), int(buf[101])
+}
+
+// worldOverviewTile is the XYZ tile containing the center of a world placed at
+// the equator with its north-west corner at longitude 0, latitude worldSizeDeg.
+func worldOverviewTile(worldSize, zoom int) (int, int) {
+	worldDeg := float64(worldSize) / float64(metersPerDegree)
+	lon := worldDeg / 2
+	lat := worldDeg / 2
+	n := float64(int(1) << zoom)
+	x := int(math.Floor((lon + 180) / 360 * n))
+	latRad := lat * math.Pi / 180
+	y := int(math.Floor((1 - math.Log(math.Tan(latRad)+1/math.Cos(latRad))/math.Pi) / 2 * n))
+	return x, y
 }
 
 func assertFileExists(t *testing.T, path string) {

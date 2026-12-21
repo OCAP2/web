@@ -47,11 +47,18 @@ func NewGenerateColorReliefStage(tools ToolSet) Stage {
 			if !ok {
 				return fmt.Errorf("gdal_translate not found")
 			}
+			gdalInfo, ok := tools.FindTool("gdalinfo")
+			if !ok {
+				return fmt.Errorf("gdalinfo not found")
+			}
+			gdalAddo, ok := tools.FindTool("gdaladdo")
+			if !ok {
+				return fmt.Errorf("gdaladdo not found")
+			}
 			pmtilesBin, ok := tools.FindTool("pmtiles")
 			if !ok {
 				return fmt.Errorf("pmtiles not found")
 			}
-			gdalAddo, hasAddo := tools.FindTool("gdaladdo")
 
 			// Write color guide to temp file
 			guidePath := filepath.Join(job.TempDir, "color-relief-guide.txt")
@@ -76,24 +83,13 @@ func NewGenerateColorReliefStage(tools ToolSet) Stage {
 			}
 
 			// Convert to MBTiles → PMTiles
+			minZ, _ := RasterZoomRange(job.WorldSize, job.ImageSize)
 			mbtilesPath := filepath.Join(job.TempDir, "color-relief.mbtiles")
-			minZ, maxZ := RasterZoomRange(job.WorldSize, job.ImageSize)
-			if err := RasterToMBTiles(ctx, gdalTranslate.Path, colorReliefTif, mbtilesPath,
-				"color-relief", minZ, maxZ, "PNG", "AVERAGE"); err != nil {
-				return err
-			}
-
-			if hasAddo {
-				if err := AddOverviews(ctx, gdalAddo.Path, mbtilesPath); err != nil {
-					log.Printf("WARNING: gdaladdo failed: %v", err)
-				}
-			}
-
 			outputPath := filepath.Join(job.TilesOutputDir(), "color-relief.pmtiles")
-			if err := MBTilesToPMTiles(ctx, pmtilesBin.Path, mbtilesPath, outputPath); err != nil {
+			if err := RasterToPMTiles(ctx, gdalTranslate.Path, gdalInfo.Path, gdalAddo.Path, pmtilesBin.Path,
+				colorReliefTif, mbtilesPath, outputPath, "color-relief", "PNG", "AVERAGE", minZ); err != nil {
 				return err
 			}
-			os.Remove(mbtilesPath)
 
 			job.HasColorRelief = true
 			log.Printf("Generated %s", outputPath)

@@ -26,8 +26,7 @@ import type { StyleCandidate } from "./leafletControls";
 import { createGridLayer } from "./leafletGrid";
 import { loadMaplibre } from "./maplibreLoader";
 import {
-  basemapSourcesFromMap,
-  leafletMinZoomForBasemapSources,
+  leafletMinZoomForVisibleGround,
   mapLibreLeafletZoomRange,
 } from "./mapLibreZoom";
 import {
@@ -166,6 +165,8 @@ export class LeafletRenderer implements MapRenderer {
   private svgDefs!: SVGDefsElement;
   private maplibreLayer: any = null;
   private mapLibreResyncFrame = 0;
+  /** Lowest Leaflet zoom map.json allows before a style asks for more. */
+  private configuredMinZoom = 0;
 
   // Grid and MapLibre toggle layers for overlay control
   protected gridLayer: L.LayerGroup | null = null;
@@ -285,6 +286,7 @@ export class LeafletRenderer implements MapRenderer {
     // Below a source's minimum MapLibre paints nothing, and its camera zoom
     // is one below Leaflet's, so the limits come from the tile pyramid.
     const zoomRange = mapLibreLeafletZoomRange(world);
+    this.configuredMinZoom = zoomRange.minZoom;
 
     this.map = L.map(container, {
       center: [worldSizeDeg / 2, worldSizeDeg / 2],
@@ -417,9 +419,10 @@ export class LeafletRenderer implements MapRenderer {
         this.maplibreLayer = mlLayer;
         const glMapForZoom = mlLayer.getMaplibreMap?.();
         if (glMapForZoom) {
-          const raiseFloor = () => this.raiseBasemapZoomFloor(glMapForZoom);
-          glMapForZoom.on?.("sourcedata", raiseFloor);
-          glMapForZoom.on?.("load", raiseFloor);
+          const syncFloor = () => this.syncBasemapZoomFloor(glMapForZoom);
+          glMapForZoom.on?.("sourcedata", syncFloor);
+          glMapForZoom.on?.("load", syncFloor);
+          glMapForZoom.on?.("styledata", syncFloor);
         }
         this.scheduleMapLibreResync();
 
@@ -745,16 +748,19 @@ export class LeafletRenderer implements MapRenderer {
   }
 
   /**
-   * Archives report a higher minimum than map.json once their header loads.
-   * Raising the camera floor keeps that zoom from drawing an empty background.
+   * Match the camera floor to the ground layers of the active style.
+   * The floor can fall when a style change no longer needs the previous
+   * archive, otherwise a hidden satellite header would leave the view stuck
+   * too close in after switching back to Topo.
    */
-  private raiseBasemapZoomFloor(glMap: Parameters<typeof basemapSourcesFromMap>[0]): void {
+  private syncBasemapZoomFloor(glMap: Parameters<typeof leafletMinZoomForVisibleGround>[0]): void {
     if (!this.map) return;
-    const required = leafletMinZoomForBasemapSources(basemapSourcesFromMap(glMap));
-    if (required <= this.map.getMinZoom()) return;
-    this.map.setMinZoom(required);
-    if (this.map.getZoom() < required) {
-      this.map.setZoom(required, { animate: false });
+    const floor = Math.max(this.configuredMinZoom, leafletMinZoomForVisibleGround(glMap));
+    if (floor !== this.map.getMinZoom()) {
+      this.map.setMinZoom(floor);
+    }
+    if (this.map.getZoom() < floor) {
+      this.map.setZoom(floor, { animate: false });
     }
   }
 

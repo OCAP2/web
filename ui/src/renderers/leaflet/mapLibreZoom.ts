@@ -28,6 +28,12 @@ export interface BasemapSourceZoom {
   tileSize?: number;
 }
 
+export interface GroundLayer {
+  type?: string;
+  source?: string;
+  layout?: { visibility?: string };
+}
+
 function positiveZoom(value: number | undefined, fallback: number): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return fallback;
   return Math.round(value);
@@ -50,6 +56,23 @@ export function mapLibreLeafletZoomRange(world: {
     Math.max(minZoom, nativeMax + 4),
   );
   return { minZoom, maxZoom };
+}
+
+/**
+ * Source ids of raster and fill layers that are actually drawn. A hidden
+ * satellite layer still has metadata, but it must not decide the camera floor.
+ */
+export function visibleGroundSourceIDs(layers: readonly GroundLayer[] | undefined): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const layer of layers ?? []) {
+    if (layer.layout?.visibility === "none") continue;
+    if (layer.type !== "raster" && layer.type !== "fill") continue;
+    if (!layer.source || seen.has(layer.source)) continue;
+    seen.add(layer.source);
+    ids.push(layer.source);
+  }
+  return ids;
 }
 
 /**
@@ -78,19 +101,31 @@ export function leafletMinZoomForBasemapSources(
   return Math.max(0, ...floors);
 }
 
-/** Read zoom metadata off a MapLibre map, preferring the loaded source over the style JSON. */
-export function basemapSourcesFromMap(glMap: {
-  getStyle?: () => { sources?: Record<string, BasemapSourceZoom> } | undefined;
+export interface BasemapZoomMap {
+  getStyle?: () => {
+    layers?: GroundLayer[];
+    sources?: Record<string, BasemapSourceZoom>;
+  } | undefined;
   getSource?: (id: string) => BasemapSourceZoom | undefined;
-}): BasemapSourceZoom[] {
-  const spec = glMap.getStyle?.()?.sources ?? {};
-  return Object.keys(spec).map((id) => {
+}
+
+/**
+ * Floor for the layers the active style paints. Sources that are hidden or
+ * not loaded yet are left out, so a satellite header cannot pin the camera
+ * before the relief archive, and switching to Topo can lower the floor again.
+ */
+export function leafletMinZoomForVisibleGround(glMap: BasemapZoomMap): number {
+  const style = glMap.getStyle?.();
+  const ids = visibleGroundSourceIDs(style?.layers);
+  if (ids.length === 0) return 0;
+  const sources = ids.map((id) => {
     const runtime = glMap.getSource?.(id);
-    const declared = spec[id];
+    const declared = style?.sources?.[id];
     return {
       type: runtime?.type ?? declared?.type,
       minzoom: runtime?.minzoom ?? declared?.minzoom,
       tileSize: runtime?.tileSize ?? declared?.tileSize,
     };
   });
+  return leafletMinZoomForBasemapSources(sources);
 }

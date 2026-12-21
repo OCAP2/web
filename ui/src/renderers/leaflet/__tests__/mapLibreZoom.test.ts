@@ -1,10 +1,23 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import L from "leaflet";
+import { METERS_PER_DEGREE } from "../../../utils/coordinates";
 import { LeafletRenderer } from "../leafletRenderer";
 import {
-  basemapSourcesFromMap,
   leafletMinZoomForBasemapSources,
+  leafletMinZoomForVisibleGround,
   mapLibreLeafletZoomRange,
+  visibleGroundSourceIDs,
 } from "../mapLibreZoom";
+
+vi.mock("@maplibre/maplibre-gl-leaflet", () => ({}));
+vi.mock("../maplibreLoader", () => ({
+  loadMaplibre: vi.fn(async () => ({
+    addProtocol: vi.fn(),
+    getWorkerUrl: () => "",
+    setWorkerUrl: () => {},
+    Map: class {},
+  })),
+}));
 
 describe("mapLibreLeafletZoomRange", () => {
   it("keeps an Altis-sized pyramid inside MapLibre's camera and the vector floor", () => {
@@ -89,33 +102,61 @@ describe("leafletMinZoomForBasemapSources", () => {
   });
 });
 
-describe("basemapSourcesFromMap", () => {
-  it("prefers the loaded source over the style document", () => {
-    const sources = basemapSourcesFromMap({
-      getStyle: () => ({
-        sources: {
-          relief: { type: "raster", minzoom: 0, tileSize: 256 },
-        },
-      }),
-      getSource: () => ({ type: "raster", minzoom: 12, tileSize: 256 }),
-    });
-    expect(sources).toEqual([{ type: "raster", minzoom: 12, tileSize: 256 }]);
+describe("visible ground zoom floor", () => {
+  const colorRelief = {
+    layers: [
+      { id: "color-relief", type: "raster", source: "color-relief" },
+      { id: "satellite", type: "raster", source: "satellite", layout: { visibility: "none" } },
+      { id: "land", type: "fill", source: "features" },
+      { id: "roads", type: "line", source: "features" },
+    ],
+    sources: {
+      "color-relief": { type: "raster", tileSize: 256 },
+      satellite: { type: "raster", tileSize: 256 },
+      features: { type: "vector" },
+    },
+  };
+
+  it("ignores hidden layers, lines, and duplicate sources", () => {
+    expect(visibleGroundSourceIDs(colorRelief.layers)).toEqual(["color-relief", "features"]);
+    expect(visibleGroundSourceIDs(undefined)).toEqual([]);
   });
 
-  it("falls back to the style document when the source is not loaded yet", () => {
-    const sources = basemapSourcesFromMap({
+  it("does not use a hidden satellite header that arrives before relief", () => {
+    const floor = leafletMinZoomForVisibleGround({
+      getStyle: () => colorRelief,
+      getSource: (id) =>
+        id === "satellite" ? { type: "raster", minzoom: 17, tileSize: 256 } : undefined,
+    });
+    expect(floor).toBe(0);
+  });
+
+  it("uses the visible relief once it has loaded, not the hidden satellite", () => {
+    const floor = leafletMinZoomForVisibleGround({
+      getStyle: () => colorRelief,
+      getSource: (id) => {
+        if (id === "satellite") return { type: "raster", minzoom: 17, tileSize: 256 };
+        if (id === "color-relief") return { type: "raster", minzoom: 13, tileSize: 256 };
+        if (id === "features") return { type: "vector", minzoom: 8, tileSize: 512 };
+        return undefined;
+      },
+    });
+    expect(floor).toBe(13);
+  });
+
+  it("falls back to vector land when the style has no raster", () => {
+    const floor = leafletMinZoomForVisibleGround({
       getStyle: () => ({
+        layers: [{ id: "land", type: "fill", source: "features" }],
         sources: { features: { type: "vector", minzoom: 8 } },
       }),
-      getSource: () => undefined,
     });
-    expect(sources).toEqual([{ type: "vector", minzoom: 8, tileSize: undefined }]);
+    expect(floor).toBe(9);
   });
 
-  it("returns nothing when the style has not loaded", () => {
-    expect(basemapSourcesFromMap({})).toEqual([]);
-    expect(basemapSourcesFromMap({ getStyle: () => undefined })).toEqual([]);
-    expect(basemapSourcesFromMap({ getStyle: () => ({}) })).toEqual([]);
+  it("returns zero without a style", () => {
+    expect(leafletMinZoomForVisibleGround({})).toBe(0);
+    expect(leafletMinZoomForVisibleGround({ getStyle: () => undefined })).toBe(0);
   });
 });
 
@@ -126,6 +167,9 @@ describe("LeafletRenderer MapLibre zoom", () => {
   afterEach(() => {
     renderer?.dispose();
     container?.remove();
+    localStorage.removeItem("ocap-maplibre-style");
+    delete (window as any)._pmtilesRegistered;
+    delete (L as any).maplibreGL;
     vi.unstubAllGlobals();
   });
 
@@ -157,26 +201,33 @@ describe("LeafletRenderer MapLibre zoom", () => {
   it("raises the floor when the loaded archive starts above map.json", () => {
     const map = (mount({ minZoom: 8, maxZoom: 18 }) as any).map;
     expect(map.getMinZoom()).toBe(9);
-    (renderer as any).raiseBasemapZoomFloor({
+    (renderer as any).syncBasemapZoomFloor({
       getStyle: () => ({
-        sources: {
-          relief: { type: "raster" },
-          features: { type: "vector" },
-        },
+        layers: [{ id: "relief", type: "raster", source: "relief" }],
+        sources: { relief: { type: "raster" } },
       }),
-      getSource: (id: string) =>
-        id === "relief"
-          ? { type: "raster", minzoom: 14, tileSize: 256 }
-          : { type: "vector", minzoom: 8, tileSize: 512 },
+      getSource: () => ({ type: "raster", minzoom: 14, tileSize: 256 }),
     });
     expect(map.getMinZoom()).toBe(14);
     expect(map.getZoom()).toBeGreaterThanOrEqual(14);
+
+    (renderer as any).syncBasemapZoomFloor({
+      getStyle: () => ({
+        layers: [{ id: "land", type: "fill", source: "features" }],
+        sources: { features: { type: "vector" } },
+      }),
+      getSource: () => ({ type: "vector", minzoom: 8, tileSize: 512 }),
+    });
+    expect(map.getMinZoom()).toBe(9);
   });
 
   it("leaves the floor alone when the archive does not ask for a higher one", () => {
     const map = (mount() as any).map;
-    (renderer as any).raiseBasemapZoomFloor({
-      getStyle: () => ({ sources: { relief: { type: "raster", minzoom: 8, tileSize: 256 } } }),
+    (renderer as any).syncBasemapZoomFloor({
+      getStyle: () => ({
+        layers: [{ id: "relief", type: "raster", source: "relief" }],
+        sources: { relief: { type: "raster", minzoom: 8, tileSize: 256 } },
+      }),
     });
     expect(map.getMinZoom()).toBe(10);
   });
@@ -262,5 +313,93 @@ describe("LeafletRenderer MapLibre zoom", () => {
     renderer.dispose();
     expect(cancel).toHaveBeenCalled();
     renderer = undefined as unknown as LeafletRenderer;
+  });
+
+  it("keeps a hidden satellite from pinning the camera and lets Topo zoom back out", async () => {
+    const handlers = new Map<string, Array<() => void>>();
+    const sources: Record<string, { type: string; minzoom: number; tileSize: number }> = {};
+    let style: {
+      layers: Array<{ id: string; type: string; source: string; layout?: { visibility: string } }>;
+      sources: Record<string, { type: string }>;
+    } = {
+      layers: [
+        { id: "color-relief", type: "raster", source: "color-relief" },
+        { id: "satellite", type: "raster", source: "satellite", layout: { visibility: "none" } },
+        { id: "land", type: "fill", source: "features" },
+      ],
+      sources: {
+        "color-relief": { type: "raster" },
+        satellite: { type: "raster" },
+        features: { type: "vector" },
+      },
+    };
+    const gl = {
+      on(event: string, fn: () => void) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      emit(event: string) {
+        for (const fn of handlers.get(event) ?? []) fn();
+      },
+      getStyle: () => style,
+      getSource: (id: string) => sources[id],
+      jumpTo() {},
+      resize() {},
+      getCanvas: () => document.createElement("canvas"),
+    };
+    (L as any).maplibreGL = () => ({
+      addTo() {
+        return this;
+      },
+      getMaplibreMap: () => gl,
+    });
+    (window as any)._pmtilesRegistered = true;
+    localStorage.setItem("ocap-maplibre-style", "2");
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (init?.method === "HEAD") return new Response(null, { status: 200 });
+      return new Response(JSON.stringify(style), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    const worldSize = 4000;
+    const map = (mount({
+      worldSize,
+      minZoom: 8,
+      maxZoom: 18,
+      tileBaseUrl: "http://tiles.test/maps/altis",
+    }) as any).map;
+    await vi.waitFor(() => {
+      expect(handlers.get("sourcedata")?.length).toBeGreaterThan(0);
+      expect(handlers.get("load")?.length).toBeGreaterThan(0);
+      expect(handlers.get("styledata")?.length).toBeGreaterThan(0);
+    });
+    const fitted = map.getZoom();
+    expect(fitted).toBeLessThan(17);
+    expect(map.getMinZoom()).toBe(9);
+
+    sources.satellite = { type: "raster", minzoom: 17, tileSize: 256 };
+    gl.emit("sourcedata");
+    expect(map.getMinZoom()).toBe(9);
+    expect(map.getZoom()).toBe(fitted);
+
+    sources["color-relief"] = { type: "raster", minzoom: 13, tileSize: 256 };
+    sources.features = { type: "vector", minzoom: 8, tileSize: 512 };
+    gl.emit("load");
+    expect(map.getMinZoom()).toBe(13);
+    expect(map.getZoom()).toBe(fitted);
+
+    style = {
+      layers: [{ id: "land", type: "fill", source: "features" }],
+      sources: { features: { type: "vector" } },
+    };
+    gl.emit("styledata");
+    expect(map.getMinZoom()).toBe(9);
+    const deg = worldSize / METERS_PER_DEGREE;
+    map.fitBounds(L.latLngBounds([0, 0], [deg, deg]), { animate: false });
+    expect(map.getZoom()).toBe(fitted);
+    expect(map.getZoom()).toBeLessThan(17);
   });
 });

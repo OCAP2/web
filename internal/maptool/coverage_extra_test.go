@@ -35,7 +35,7 @@ func (e errWriteCloser) Close() error { return e.closeErr }
 
 func allFakeTools() ToolSet {
 	names := []string{
-		"gdal_translate", "gdaldem", "gdal_contour", "gdaladdo", "gdalbuildvrt",
+		"gdal_translate", "gdaldem", "gdal_contour", "gdaladdo", "gdalinfo", "gdalbuildvrt",
 		"gdal_calc.py", "gdal_fillnodata.py", "tippecanoe", "tile-join", "pmtiles",
 	}
 	ts := make(ToolSet, 0, len(names))
@@ -206,17 +206,17 @@ func TestStages_ErrorBranches(t *testing.T) {
 	assert.Error(t, NewGenerateContoursStage(allTools).Run(ctx, demJob))
 	assert.Error(t, NewGradMehVectorTilesStage(allTools).Run(ctx, demJob))
 
-	// rasterToPMTiles: gdaladdo warning (only gdaladdo fails, rest succeed)
+	// A failed overview build must not leave a single-zoom archive behind.
 	runCmdHook = func(_ context.Context, _ string, name string, _ ...string) error {
 		if strings.Contains(name, "gdaladdo") {
 			return errors.New("addo warn")
 		}
 		return nil
 	}
-	assert.NoError(t, NewGenerateHeightmapStage(allTools).Run(ctx, demJob))
-	assert.NoError(t, NewGenerateColorReliefStage(allTools).Run(ctx, demJob))
-	assert.NoError(t, NewGenerateBathymetryStage(allTools).Run(ctx, demJob))
-	assert.NoError(t, NewGenerateHillshadeStage(allTools).Run(ctx, demJob))
+	assert.Error(t, NewGenerateHeightmapStage(allTools).Run(ctx, demJob))
+	assert.Error(t, NewGenerateColorReliefStage(allTools).Run(ctx, demJob))
+	assert.Error(t, NewGenerateBathymetryStage(allTools).Run(ctx, demJob))
+	assert.Error(t, NewGenerateHillshadeStage(allTools).Run(ctx, demJob))
 }
 
 type failAfterWriter struct {
@@ -308,6 +308,8 @@ func TestMaptool_RemainingBranches(t *testing.T) {
 		{Name: "gdaldem", Found: true, Path: "gd"},
 		{Name: "pmtiles", Found: true, Path: "pm"},
 		{Name: "gdalbuildvrt", Found: true, Path: "gv"},
+		{Name: "gdaladdo", Found: true, Path: "gdaladdo"},
+		{Name: "gdalinfo", Found: true, Path: "gdalinfo"},
 	}
 	assert.NoError(t, NewGenerateHillshadeStage(noCalcTools).Run(ctx, demJob))
 

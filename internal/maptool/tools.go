@@ -47,6 +47,7 @@ var knownTools = []struct {
 	{"gdal_contour", []string{"gdal_contour"}, false},
 	{"gdal_calc.py", []string{"gdal_calc.py", "gdal_calc"}, false},
 	{"gdaladdo", []string{"gdaladdo"}, false},
+	{"gdalinfo", []string{"gdalinfo"}, false},
 	{"gdalbuildvrt", []string{"gdalbuildvrt"}, false},
 	{"tile-join", []string{"tile-join"}, false},
 	{"gdal_fillnodata.py", []string{"gdal_fillnodata.py", "gdal_fillnodata"}, false},
