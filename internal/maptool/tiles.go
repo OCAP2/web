@@ -34,9 +34,12 @@ func RasterZoomRange(worldSize, imageSize int) (minZoom, maxZoom int) {
 		imageSize = worldSize
 	}
 	mercatorMin, maxZoom := MercatorZoomForWorld(worldSize, imageSize)
+	// A world wider than 360° would ask for a negative overview zoom.
 	if mercatorMin < 0 {
 		mercatorMin = 0
 	}
+	// A tiny source image is coarser than the overview tile, so the native
+	// zoom would otherwise sit below the minimum.
 	if maxZoom < mercatorMin {
 		maxZoom = mercatorMin
 	}
@@ -46,9 +49,6 @@ func RasterZoomRange(worldSize, imageSize int) (minZoom, maxZoom int) {
 	minZoom = mercatorMin
 	if minZoom > 8 {
 		minZoom = 8
-	}
-	if minZoom > maxZoom {
-		minZoom = maxZoom
 	}
 	return minZoom, maxZoom
 }
@@ -65,9 +65,6 @@ func VectorTileZoom(rasterMin int) (minZoom, maxZoom int) {
 		return 8, maxZoom
 	}
 	minZoom = rasterMin - 1
-	if minZoom < 0 {
-		minZoom = 0
-	}
 	if minZoom > maxZoom {
 		minZoom = maxZoom
 	}

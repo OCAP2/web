@@ -48,6 +48,16 @@ func TestRasterZoomRange(t *testing.T) {
 	minZ, maxZ = RasterZoomRange(30720, 30720*64)
 	assert.Equal(t, 8, minZ)
 	assert.Equal(t, 22, maxZ)
+
+	// Wider than 360°: the mercator overview would be negative.
+	minZ, maxZ = RasterZoomRange(50_000_000, 50_000_000)
+	assert.Equal(t, 0, minZ)
+	assert.Equal(t, 18, maxZ)
+
+	// One-pixel source on a 1° world: native zoom is coarser than the overview.
+	minZ, maxZ = RasterZoomRange(111320, 1)
+	assert.Equal(t, 8, minZ)
+	assert.Equal(t, 8, maxZ)
 }
 
 func TestVectorTileZoom(t *testing.T) {
