@@ -8,7 +8,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -23,7 +22,7 @@ import (
 var v2DownloadSlots = make(chan struct{}, 1)
 
 // v2DownloadTestHooks.beforeWait runs before a download waits for an export slot.
-var v2DownloadTestHooks struct{ beforeWait func() }
+var v2DownloadTestHooks struct{ beforeWait, beforeExport func() }
 
 func (h *Handler) serveV2AsV1Download(w http.ResponseWriter, r *http.Request, urlPath string) bool {
 	filename := strings.TrimSuffix(strings.TrimPrefix(urlPath, "/"), ".json.gz")
@@ -34,9 +33,16 @@ func (h *Handler) serveV2AsV1Download(w http.ResponseWriter, r *http.Request, ur
 	if err != nil || op.StorageFormat != "protobuf" || op.SchemaVersion != uint32(storage.SchemaVersionV2) || op.ConversionStatus != ConversionStatusCompleted {
 		return false
 	}
+	if id := requestedRecording(r); id != nil && *id != op.ID {
+		dataUnavailable(w, filename, errRetiredRecording)
+		return true
+	}
 
 	recordingDir := filepath.Join(h.setting.Data, filename)
-	if _, err := os.Stat(filepath.Join(recordingDir, "manifest.pb")); err != nil {
+	manifest := filepath.Join(recordingDir, manifestName)
+	source := openFile(manifest)
+	source.file.Close()
+	if source.err != nil {
 		return false
 	}
 	if r.Method == http.MethodHead {
@@ -54,15 +60,28 @@ func (h *Handler) serveV2AsV1Download(w http.ResponseWriter, r *http.Request, ur
 	case <-r.Context().Done():
 		return true // the client is gone
 	}
+	// A rollback can restore the same manifest inode after briefly hiding
+	// optional snapshots. Keep the directory in place for all file reads.
+	release := h.holdRecording(filename)
+	if hook := v2DownloadTestHooks.beforeExport; hook != nil {
+		hook()
+	}
 	compressed, err := exportV2AsV1Gzip(r, recordingDir)
+	release()
 	<-v2DownloadSlots
+	// A replacement may have committed while the download waited for its slot.
+	if _, stateErr := h.settledPublication(r, filename); stateErr != nil || !stillNames(manifest, source.info) {
+		dataUnavailable(w, filename, errors.Join(errReplacedWhileRead, stateErr, err))
+		return true
+	}
 	if err != nil {
 		slog.Warn("cannot generate recording download", "recording", filename, "error", err)
-		http.Error(w, "recording download unavailable", http.StatusInternalServerError)
+		dataFailed(w, "recording download unavailable", http.StatusInternalServerError)
 		return true
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Content-Encoding", "gzip")
+	w.Header().Set("Etag", etagFor(compressed))
 	http.ServeContent(w, r, filename+".json.gz", time.Time{}, bytes.NewReader(compressed))
 	return true
 }

@@ -207,7 +207,7 @@ func TestStream_LongDisplayNameSavesV1CopyThroughPrefixedMux(t *testing.T) {
 		PrefixURL: "/ocap",
 		Secret:    streamSecret,
 		Data:      dataDir,
-		Auth:      Auth{SessionTTL: time.Hour},
+		Auth:      Auth{SessionTTL: time.Hour, SessionSecret: testSessionSecret},
 		Streaming: Streaming{Enabled: true, ProtobufOnly: false},
 	}
 	fuegoSrv := fuego.NewServer(fuego.WithoutStartupMessages(), fuego.WithoutAutoGroupTags(), fuego.WithSecurity(OpenAPISecuritySchemes))
@@ -273,7 +273,7 @@ func TestStream_LongDisplayNameSavesV1CopyThroughPrefixedMux(t *testing.T) {
 	assert.Equal(t, longTitle, legacy.MissionName)
 
 	// Confirm the prefixed operations list endpoint serves the full display title.
-	viewerToken, err := NewJWTManager(setting.Secret, setting.Auth.SessionTTL).Create("synthetic-viewer", WithRole("viewer"))
+	viewerToken, err := NewJWTManager(setting.Auth.SessionSecret, setting.Auth.SessionTTL).Create("synthetic-viewer", WithRole("viewer"))
 	require.NoError(t, err)
 	listReq, err := http.NewRequest(http.MethodGet, srv.URL+"/ocap/api/v1/operations", nil)
 	require.NoError(t, err)

@@ -677,6 +677,34 @@ func TestNewSetting_AuthPasswordMode(t *testing.T) {
 	assert.Equal(t, "hunter2", setting.Auth.Password)
 }
 
+// The session secret signs login tokens, so it cannot be the secret that
+// recording producers hold.
+func TestNewSetting_SessionSecret(t *testing.T) {
+	defer viper.Reset()
+	for _, tc := range []struct{ session, wantErr string }{
+		{"synthetic-session-secret", ""},
+		{"", ""},
+		{"test-secret-value", "auth.sessionSecret must differ from secret"},
+	} {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "setting.json"), []byte(`{
+			"secret": "test-secret-value",
+			"data": "`+filepath.ToSlash(filepath.Join(dir, "data"))+`",
+			"maps": "`+filepath.ToSlash(filepath.Join(dir, "maps"))+`",
+			"auth": {"sessionSecret": "`+tc.session+`"}
+		}`), 0o644))
+		viper.Reset()
+		viper.AddConfigPath(dir)
+		setting, err := NewSetting()
+		if tc.wantErr != "" {
+			assert.ErrorContains(t, err, tc.wantErr)
+			continue
+		}
+		require.NoError(t, err)
+		assert.Equal(t, tc.session, setting.Auth.SessionSecret)
+	}
+}
+
 func TestNewSetting_LoggingAndProxies(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "setting.json"), []byte(`{"secret": "base-secret"}`), 0644))

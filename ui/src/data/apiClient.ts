@@ -1,3 +1,4 @@
+import { rejectKeySession } from "./newKeySecret";
 import type {
   ArchiveStatistics,
   MissionStatistics,
@@ -28,6 +29,75 @@ export interface AdminAuthConfig {
   adminSteamIds: string[];
   steamApiKeyConfigured: boolean;
   sessionTtl: string;
+}
+
+export interface ApiKeyRecord {
+  id: number;
+  name: string;
+  role: string;
+  prefix: string;
+  tools: string[];
+  createdAt: string;
+  createdBy: string;
+  expiresAt?: string;
+  lastUsedAt?: string;
+  revokedAt?: string;
+  status: "active" | "expired" | "revoked" | string;
+}
+
+export interface ApiKeyTool {
+  name: string;
+  title: string;
+  access: string;
+}
+
+export interface ApiKeyList {
+  keys: ApiKeyRecord[];
+  configKeys: { admin: number; viewer: number };
+  tools: ApiKeyTool[];
+}
+
+export interface NewApiKey {
+  name: string;
+  role: string;
+  tools: string[];
+  /** RFC 3339 time; empty never expires. */
+  expiresAt: string;
+}
+
+export interface CreatedApiKey {
+  key: ApiKeyRecord;
+  secret: string;
+}
+
+export interface AuditEntry {
+  id: number;
+  at: string;
+  subject: string;
+  role: string;
+  action: string;
+  arguments: Record<string, unknown> | null;
+  status: number;
+  ok: boolean;
+  errorCode?: string;
+  durationMs: number;
+  clientIp?: string;
+}
+
+export interface AuditQuery {
+  subject?: string;
+  action?: string;
+  failed?: boolean;
+  limit?: number;
+  /** Reads the entries older than this one. */
+  beforeId?: number;
+}
+
+export interface AuditPage {
+  entries: AuditEntry[];
+  total: number;
+  /** The `beforeId` of the next older page; absent on the last one. */
+  nextBeforeId?: number;
 }
 
 export interface CustomizeConfig {
@@ -359,7 +429,7 @@ export class ApiClient {
     if (query.sort) params.set("sort", query.sort);
     if (query.dir) params.set("dir", query.dir);
     if (query.limit != null) params.set("limit", String(query.limit));
-    if (query.offset != null) params.set("offset", String(query.offset));
+    if (query.after) params.set("after", query.after);
     return this.fetchJson<PlayerLeaderboardPage>(`${this.baseUrl}/api/v1/players/leaderboard?${params}`);
   }
 
@@ -760,6 +830,37 @@ export class ApiClient {
     );
   }
 
+  // ─── API keys and audit log (admin) ───
+
+  async getApiKeys(): Promise<ApiKeyList> {
+    return this.fetchJsonAuth<ApiKeyList>(`${this.baseUrl}/api/v1/admin/api-keys`);
+  }
+
+  async createApiKey(key: NewApiKey): Promise<CreatedApiKey> {
+    return this.requestJson<CreatedApiKey>(`${this.baseUrl}/api/v1/admin/api-keys`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(key),
+    });
+  }
+
+  async revokeApiKey(id: number): Promise<void> {
+    await this.request(`${this.baseUrl}/api/v1/admin/api-keys/${id}`, { method: "DELETE" });
+  }
+
+  async getAuditLog(query: AuditQuery = {}): Promise<AuditPage> {
+    const params = new URLSearchParams();
+    if (query.subject) params.set("subject", query.subject);
+    if (query.action) params.set("action", query.action);
+    if (query.failed) params.set("failed", "true");
+    if (query.limit) params.set("limit", String(query.limit));
+    if (query.beforeId) params.set("beforeId", String(query.beforeId));
+    const qs = params.toString();
+    return this.fetchJsonAuth<AuditPage>(
+      `${this.baseUrl}/api/v1/admin/audit${qs ? `?${qs}` : ""}`,
+    );
+  }
+
   // ─── MapTool methods ───
 
   async getMapToolHealth(): Promise<HealthCheck[]> {
@@ -802,6 +903,7 @@ export class ApiClient {
         if (xhr.status >= 200 && xhr.status < 300) {
           resolve(JSON.parse(xhr.responseText) as JobInfo);
         } else {
+          if (xhr.status === 401) rejectKeySession(token);
           let msg = `${xhr.status} ${xhr.statusText}`;
           try {
             const body = JSON.parse(xhr.responseText) as { detail?: string; error?: string };
@@ -855,7 +957,11 @@ export class ApiClient {
   private async request(url: string, init?: RequestInit): Promise<Response> {
     const initHeaders = (init?.headers ?? {}) as Record<string, string>;
     const headers: Record<string, string> = { ...authHeaders(), ...initHeaders };
+    const session = getAuthToken();
     const response = await fetch(url, { ...init, headers });
+    // Clear pending issuance before reading the error body, even if the
+    // admin switched panels while the request was in flight.
+    if (response.status === 401) rejectKeySession(session);
     if (!response.ok) {
       const method = init?.method ?? "GET";
       throw await apiErrorFromResponse(response, `${method} ${url} failed`);

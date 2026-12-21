@@ -3,13 +3,14 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"log/slog"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -86,26 +87,43 @@ func (h *Handler) getMapToolMaps(c ContextNoBody) ([]maptool.MapInfo, error) {
 	return maps, nil
 }
 
-// removeMapDir deletes a map directory; tests replace it to simulate failure.
-var removeMapDir = os.RemoveAll
+// removeMapDir deletes the map directory name inside root, which keeps the
+// deletion inside the maps directory; tests replace it to simulate failure.
+var removeMapDir = func(root *os.Root, name string) error { return root.RemoveAll(name) }
 
 // deleteMapToolMap removes a map directory.
 func (h *Handler) deleteMapToolMap(c ContextNoBody) (any, error) {
-	name := c.PathParam("name")
-	if name == "" {
-		return nil, fuego.BadRequestError{Detail: "invalid map name"}
-	}
-	dir := filepath.Join(h.maptoolCfg.mapsDir, filepath.Clean(name))
-	absDir, _ := filepath.Abs(dir)
-	absMaps, _ := filepath.Abs(h.maptoolCfg.mapsDir)
-	if !strings.HasPrefix(absDir, absMaps+string(filepath.Separator)) {
-		return nil, fuego.BadRequestError{Detail: "invalid map name"}
-	}
-	if err := removeMapDir(dir); err != nil {
-		return nil, fuego.InternalServerError{Err: err, Detail: "failed to delete map"}
+	if err := h.deleteMap(c.PathParam("name")); err != nil {
+		return nil, err
 	}
 	c.SetStatus(http.StatusNoContent)
 	return nil, nil
+}
+
+// deleteMap removes an installed map: a directory directly inside the maps
+// directory, as the map list shows it. A nested path, a link or any other
+// file is refused, and the removal runs inside the maps directory, so it
+// cannot reach past it through a link.
+func (h *Handler) deleteMap(name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\:`) {
+		return fuego.BadRequestError{Detail: "invalid map name"}
+	}
+	root, err := os.OpenRoot(h.maptoolCfg.mapsDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fuego.NotFoundError{Err: err, Detail: "map not found"}
+		}
+		return fuego.InternalServerError{Err: err, Detail: "failed to open maps directory"}
+	}
+	defer root.Close()
+	info, err := root.Lstat(name)
+	if err != nil || !info.IsDir() {
+		return fuego.NotFoundError{Err: err, Detail: "map not found"}
+	}
+	if err := removeMapDir(root, name); err != nil {
+		return fuego.InternalServerError{Err: err, Detail: "failed to delete map"}
+	}
+	return nil
 }
 
 // importMapToolZip handles ZIP upload, extraction, and pipeline submission.
@@ -143,35 +161,69 @@ func (h *Handler) importMapToolZip(c ContextNoBody) (maptool.JobInfo, error) {
 		return maptool.JobInfo{}, fuego.InternalServerError{Err: err, Detail: "failed to save upload"}
 	}
 
+	snap, err := h.importMapZip(tmpPath)
+	if err != nil {
+		return maptool.JobInfo{}, err
+	}
+	c.SetStatus(http.StatusAccepted)
+	return snap, nil
+}
+
+// importMapZip extracts a grad_meh export ZIP and submits its import job.
+func (h *Handler) importMapZip(zipPath string) (maptool.JobInfo, error) {
 	extractDir, err := mtMkdirTemp("", "ocap-maptool-uploads-")
 	if err != nil {
 		return maptool.JobInfo{}, fuego.InternalServerError{Err: err, Detail: "failed to create extraction dir"}
 	}
 
-	if err := maptool.ExtractZip(tmpPath, extractDir); err != nil {
+	if err := maptool.ExtractZip(zipPath, extractDir); err != nil {
 		os.RemoveAll(extractDir)
 		return maptool.JobInfo{}, fuego.BadRequestError{Detail: fmt.Sprintf("failed to extract zip: %v", err)}
 	}
-
-	gradMehDir, err := maptool.FindGradMehDir(extractDir)
+	snap, err := h.importMapDir(extractDir, extractDir)
 	if err != nil {
 		os.RemoveAll(extractDir)
+	}
+	return snap, err
+}
+
+// importMapDir submits the import job of the grad_meh export under dir.
+// cleanupDir, when set, is removed once the job ends.
+func (h *Handler) importMapDir(dir, cleanupDir string) (maptool.JobInfo, error) {
+	gradMehDir, err := maptool.FindGradMehDir(dir)
+	if err != nil {
 		return maptool.JobInfo{}, fuego.BadRequestError{Detail: fmt.Sprintf("not a valid grad_meh export: %v", err)}
 	}
 
 	meta, err := maptool.ReadGradMehMeta(gradMehDir)
 	if err != nil {
-		os.RemoveAll(extractDir)
 		return maptool.JobInfo{}, fuego.BadRequestError{Detail: fmt.Sprintf("invalid grad_meh meta.json: %v", err)}
 	}
-	snap, _ := h.maptoolMgr.SubmitWithCleanup(gradMehDir, meta.WorldName, extractDir)
+	if cleanupDir == "" {
+		return maptoolSubmitError(h.maptoolMgr.Submit(gradMehDir, meta.WorldName))
+	}
+	return maptoolSubmitError(h.maptoolMgr.SubmitWithCleanup(gradMehDir, meta.WorldName, cleanupDir))
+}
 
-	c.SetStatus(http.StatusAccepted)
-	return snap, nil
+func maptoolSubmitError(snap maptool.JobInfo, err error) (maptool.JobInfo, error) {
+	if errors.Is(err, maptool.ErrShuttingDown) {
+		return maptool.JobInfo{}, fuego.HTTPError{Status: http.StatusServiceUnavailable, Err: err, Detail: err.Error()}
+	}
+	return snap, err
 }
 
 // restyleMapToolAll restyles all existing maps.
 func (h *Handler) restyleMapToolAll(c ContextNoBody) (maptool.JobInfo, error) {
+	snap, err := h.startRestyleAll()
+	if err != nil {
+		return maptool.JobInfo{}, err
+	}
+	c.SetStatus(http.StatusAccepted)
+	return snap, nil
+}
+
+// startRestyleAll submits a job that restyles every installed map.
+func (h *Handler) startRestyleAll() (maptool.JobInfo, error) {
 	maps, err := maptool.ScanMaps(h.maptoolCfg.mapsDir)
 	if err != nil {
 		return maptool.JobInfo{}, fuego.InternalServerError{Err: err, Detail: "failed to scan maps"}
@@ -180,8 +232,7 @@ func (h *Handler) restyleMapToolAll(c ContextNoBody) (maptool.JobInfo, error) {
 		return maptool.JobInfo{}, fuego.BadRequestError{Detail: "no maps found"}
 	}
 
-	id := fmt.Sprintf("restyle-%d", time.Now().UnixMilli())
-	snap, _ := h.maptoolMgr.SubmitFunc(id, "restyle-all", func(ctx context.Context, job *maptool.Job) error {
+	return maptoolSubmitError(h.maptoolMgr.SubmitFunc(h.maptoolMgr.NewID("restyle"), "restyle-all", func(ctx context.Context, job *maptool.Job) error {
 		var errs []error
 		for i, m := range maps {
 			if err := ctx.Err(); err != nil {
@@ -199,10 +250,7 @@ func (h *Handler) restyleMapToolAll(c ContextNoBody) (maptool.JobInfo, error) {
 			return fmt.Errorf("failed to restyle %d map(s)", len(errs))
 		}
 		return nil
-	})
-
-	c.SetStatus(http.StatusAccepted)
-	return snap, nil
+	}))
 }
 
 // getMapToolJobs returns all job snapshots.
@@ -227,8 +275,13 @@ func (h *Handler) mapToolEventStream(w http.ResponseWriter, r *http.Request) {
 	if token == "" {
 		token = r.URL.Query().Get("token")
 	}
-	if token == "" || h.jwt.Validate(token) != nil {
+	claims := h.jwt.Claims(token)
+	if token == "" || claims == nil {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if claims.Role != roleAdmin {
+		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
 	}
 

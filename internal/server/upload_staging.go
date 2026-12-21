@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -28,11 +27,18 @@ const (
 	uploadStagedGzip = "recording.json.gz"
 )
 
-// makeUploadStage creates a directory of its own for one upload in the
-// staging area, named at random so no other request can find or share it.
 func makeUploadStage(dataDir string) (string, error) {
-	dir := filepath.Join(dataDir, uploadStagingDir, "upload-"+rand.Text())
-	return dir, os.MkdirAll(dir, 0o700)
+	return makeRecordingStage(dataDir, "upload-")
+}
+
+// makeRecordingStage creates a directory of its own in the staging area,
+// named at random so no other request can find or share it.
+func makeRecordingStage(dataDir, prefix string) (string, error) {
+	staging := filepath.Join(dataDir, uploadStagingDir)
+	if err := os.MkdirAll(staging, 0o700); err != nil {
+		return "", err
+	}
+	return os.MkdirTemp(staging, prefix)
 }
 
 // Match Windows aliases as well as exact names. On a case-sensitive filesystem
@@ -124,8 +130,14 @@ func uploadArtifacts(dataDir, stageDir, filename string) []uploadArtifact {
 }
 
 func clearUploadSwap(ctx context.Context, ex execer, filename, stage string) error {
-	_, err := ex.ExecContext(ctx, `DELETE FROM upload_swaps WHERE filename = ? AND stage = ?`, filename, stage)
-	return err
+	result, err := ex.ExecContext(ctx, `DELETE FROM upload_swaps WHERE filename = ? AND stage = ?`, filename, stage)
+	if err != nil {
+		return err
+	}
+	if rows, err := result.RowsAffected(); err != nil || rows != 1 {
+		return fmt.Errorf("swap journal entry was not cleared for %q", filename)
+	}
+	return nil
 }
 
 func (r *RepoOperation) uploadSwapPending(ctx context.Context, filename string) (bool, error) {
@@ -139,21 +151,25 @@ func (r *RepoOperation) uploadSwapPending(ctx context.Context, filename string) 
 // files overlap the restored paths, then releases the journal reservation in
 // the same transaction. The restored files will be checked before serving.
 func (r *RepoOperation) finishUploadSwapRecovery(ctx context.Context, filename, stage string) error {
-	paths := publicationPaths(filename)
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	_, err = tx.ExecContext(ctx, `UPDATE operations SET chat_redaction_revision = 0
-		WHERE `+overlappingRecordingPaths, paths[0], paths[1], paths[2])
-	if err != nil {
+	if err := invalidateUploadSwapRedaction(ctx, tx, filename); err != nil {
 		return err
 	}
 	if err := clearUploadSwap(ctx, tx, filename, stage); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func invalidateUploadSwapRedaction(ctx context.Context, ex execer, filename string) error {
+	paths := publicationPaths(filename)
+	_, err := ex.ExecContext(ctx, `UPDATE operations SET chat_redaction_revision = 0
+		WHERE `+overlappingRecordingPaths, paths[0], paths[1], paths[2])
+	return err
 }
 
 // restoreUploadSwap is repeatable after an interruption during recovery. The
@@ -200,6 +216,11 @@ func (r *RepoOperation) restoreUploadSwap(ctx context.Context, dataDir, filename
 }
 
 func (r *RepoOperation) recoverUploadSwaps(ctx context.Context) error {
+	release, err := r.reserveStages(true)
+	if err != nil {
+		return err
+	}
+	defer release()
 	rows, err := r.db.QueryContext(ctx, `SELECT filename, stage FROM upload_swaps`)
 	if err != nil {
 		return err
@@ -217,13 +238,39 @@ func (r *RepoOperation) recoverUploadSwaps(ctx context.Context) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	journaled := make(map[string]bool, len(pending))
 	for _, swap := range pending {
-		if err := r.restoreUploadSwap(ctx, r.dataDir, swap.filename, swap.stage); err != nil {
+		journaled[swap.stage] = true
+		restore := r.restoreUploadSwap
+		if strings.HasPrefix(swap.stage, conversionStagePrefix) {
+			restore = r.restoreConversionSwap
+		}
+		if err := restore(ctx, r.dataDir, swap.filename, swap.stage); err != nil {
 			return fmt.Errorf("%q: %w", swap.filename, err)
 		}
 		cleanUploadStage(filepath.Join(r.dataDir, uploadStagingDir, swap.stage))
 	}
+	cleanAbandonedConversionStages(r.dataDir, journaled)
 	return nil
+}
+
+// cleanAbandonedConversionStages removes conversion stage directories left
+// behind before PublishConversion inserted a swap journal row (for example,
+// after an abrupt exit mid-conversion). Startup calls this after journaled
+// swaps are recovered and before new conversions are admitted.
+func cleanAbandonedConversionStages(dataDir string, journaled map[string]bool) {
+	stagingDir := filepath.Join(dataDir, uploadStagingDir)
+	entries, err := os.ReadDir(stagingDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, conversionStagePrefix) || journaled[name] {
+			continue
+		}
+		cleanUploadStage(filepath.Join(stagingDir, name))
+	}
 }
 
 func cleanUploadStage(stageDir string) {

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -25,7 +26,12 @@ const operationsDriver = "sqlite3_ocap"
 func init() {
 	sql.Register(operationsDriver, &sqlite3.SQLiteDriver{
 		ConnectHook: func(conn *sqlite3.SQLiteConn) error {
-			return conn.RegisterFunc("ocap_fold", foldText, true)
+			return errors.Join(
+				conn.RegisterFunc("ocap_fold", foldText, true),
+				conn.RegisterFunc("ocap_name_equals", func(stored, name string) bool {
+					return strings.EqualFold(strings.TrimSpace(stored), name)
+				}, true),
+			)
 		},
 	})
 }
@@ -38,7 +44,7 @@ func foldText(text string) string {
 
 // Conversion status constants for operations.
 const (
-	ConversionStatusStreaming   = "streaming"
+	ConversionStatusStreaming  = "streaming"
 	ConversionStatusPending    = "pending"
 	ConversionStatusConverting = "converting"
 	ConversionStatusCompleted  = "completed"
@@ -100,6 +106,7 @@ type Filter struct {
 	Worlds    []string `query:"world" description:"Recorded on one of these worlds; repeat or comma-separate"`
 	Player    string   `query:"player" description:"Recordings a player of this in-game name, any case, took part in"`
 	PlayerUID string   `query:"playerUid" description:"Recordings the player with this Steam UID took part in"`
+	SinceID   int64    `query:"sinceId" description:"Only recordings with an id above this, to pick up recordings added since a previous check"`
 	Sort      string   `query:"sort" description:"date, name or duration; omitted keeps id order"`
 	Dir       string   `query:"dir" description:"asc (default) or desc"`
 	Limit     int      `query:"limit" description:"Page size, at most 500; omitted or 0 returns every match"`
@@ -110,6 +117,9 @@ type Filter struct {
 	// names live in the maps directory, not the database, so the handler
 	// resolves them.
 	queryWorlds []string
+	// nameExact matches a whole mission name by Unicode simple case folding,
+	// before paging, for the mission history tool.
+	nameExact *string
 }
 
 // operationSort is how one Filter.Sort value orders recordings, by an
@@ -188,32 +198,62 @@ func decodeCursor(encoded string) (pageCursor, error) {
 var escapeLike = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace
 
 type RepoOperation struct {
-	db                *sql.DB
-	dataDir           string
-	publicationLocks [64]sync.Mutex
+	db     *sql.DB
+	dbPath string // as configured: a filename or a SQLite URI
+	// dbFile is the absolute path of the database file with links resolved,
+	// so every spelling of one database names the same files next to it. It
+	// is empty for an in-memory database.
+	dbFile  string
+	dataDir string
+	// publicationLocks are held by work that needs a recording to stay the
+	// one it started on, for as long as a conversion takes. artifactLocks are
+	// held only while files are moved, rewritten or removed, so a replay is
+	// never kept waiting for a conversion. Whoever needs both takes the
+	// publication lock first.
+	publicationLocks pathLocks
+	artifactLocks    pathLocks
 }
 
-func (r *RepoOperation) publicationStripe(path string) int {
+// pathLocks guards the paths recordings store their files at. Recordings share
+// a fixed set of locks, so the names requests ask for cannot grow it.
+type pathLocks [64]sync.Mutex
+
+func (l *pathLocks) stripe(path string) int {
 	hash := fnv.New32a()
 	hash.Write([]byte(path))
-	return int(hash.Sum32() % uint32(len(r.publicationLocks)))
+	return int(hash.Sum32() % uint32(len(l)))
 }
 
-func (r *RepoOperation) holdPublication(filename string) func() {
+// hold takes the locks of every path the recording's files can be at and
+// returns their release.
+func (l *pathLocks) hold(filename string) func() {
 	paths := publicationPaths(filename)
-	stripes := []int{r.publicationStripe(paths[0]), r.publicationStripe(paths[1]), r.publicationStripe(paths[2])}
+	stripes := []int{l.stripe(paths[0]), l.stripe(paths[1]), l.stripe(paths[2])}
 	// An upload's JSON path can be another recording's native output path.
 	// Acquire each shared stripe once, in the same order for every recording.
 	slices.Sort(stripes)
 	stripes = slices.Compact(stripes)
 	for _, stripe := range stripes {
-		r.publicationLocks[stripe].Lock()
+		l[stripe].Lock()
 	}
 	return func() {
 		for _, stripe := range stripes {
-			r.publicationLocks[stripe].Unlock()
+			l[stripe].Unlock()
 		}
 	}
+}
+
+// holdPublication reserves a recording for work that reads or replaces it.
+func (r *RepoOperation) holdPublication(filename string) func() {
+	return r.publicationLocks.hold(filename)
+}
+
+// holdArtifacts keeps a recording's files where and as they are. A chat check
+// holds it from reading a file to renaming its masked copy into place, so
+// whatever replaces, rewrites or removes the files holds it too: otherwise
+// that copy of the old file could land on top of the new one.
+func (r *RepoOperation) holdArtifacts(filename string) func() {
+	return r.artifactLocks.hold(filename)
 }
 
 // WithCurrentRecording runs work while the recording's artifact paths are
@@ -258,12 +298,19 @@ func NewRepoOperationWithDataDir(pathDB, dataDir string) (*RepoOperation, error)
 
 	r := &RepoOperation{
 		db:      db,
+		dbPath:  pathDB,
 		dataDir: dataDir,
 	}
 
 	if err := r.migration(); err != nil {
 		db.Close()
 		return nil, err
+	}
+	// Resolved once the file exists: until then a link to it, or on Windows
+	// another case of its name, could not be followed to the end.
+	if r.dbFile, err = canonicalDatabaseFile(pathDB); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("resolve database path: %w", err)
 	}
 	if dataDir != "" {
 		if err := r.recoverUploadSwaps(context.Background()); err != nil {
@@ -629,8 +676,91 @@ func (r *RepoOperation) migration() (err error) {
 			return err
 		}
 	}
+	if version < 27 {
+		// The agent API's managed keys, its audit trail of admin calls, and
+		// the background jobs its admin tools start, so their outcome
+		// outlives a restart.
+		if err = r.runMigration(27,
+			`CREATE TABLE IF NOT EXISTS api_keys (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				name TEXT NOT NULL UNIQUE,
+				role TEXT NOT NULL,
+				key_hash TEXT NOT NULL UNIQUE,
+				key_prefix TEXT NOT NULL,
+				tools TEXT NOT NULL DEFAULT '[]',
+				created_at TEXT NOT NULL,
+				created_by TEXT NOT NULL DEFAULT '',
+				expires_at TEXT,
+				last_used_at TEXT,
+				revoked_at TEXT
+			)`,
+			`CREATE TABLE IF NOT EXISTS api_audit (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				at TEXT NOT NULL,
+				subject TEXT NOT NULL,
+				role TEXT NOT NULL,
+				action TEXT NOT NULL,
+				arguments TEXT NOT NULL DEFAULT '{}',
+				status INTEGER NOT NULL,
+				ok INTEGER NOT NULL,
+				error_code TEXT NOT NULL DEFAULT '',
+				duration_ms INTEGER NOT NULL DEFAULT 0,
+				client_ip TEXT NOT NULL DEFAULT ''
+			)`,
+			`CREATE INDEX IF NOT EXISTS api_audit_at ON api_audit (at)`,
+			`CREATE TABLE IF NOT EXISTS agent_jobs (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				kind TEXT NOT NULL,
+				status TEXT NOT NULL,
+				arguments TEXT NOT NULL DEFAULT '{}',
+				started_by TEXT NOT NULL DEFAULT '',
+				started_at TEXT NOT NULL,
+				finished_at TEXT,
+				progress TEXT NOT NULL DEFAULT '',
+				result TEXT,
+				error TEXT NOT NULL DEFAULT ''
+			)`,
+		); err != nil {
+			return err
+		}
+	}
+	if version < 28 {
+		// Held the login-token signing key until migration 30.
+		if err = r.runMigration(28, `CREATE TABLE IF NOT EXISTS server_secrets (
+			name TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL
+		)`); err != nil {
+			return err
+		}
+	}
+	if version < 29 {
+		// Counters that outlive a restart, such as the run number recording
+		// event ids are numbered from.
+		if err = r.runMigration(29, `CREATE TABLE IF NOT EXISTS server_counters (
+			name TEXT PRIMARY KEY NOT NULL, value INTEGER NOT NULL
+		)`); err != nil {
+			return err
+		}
+	}
+	if version < 30 {
+		// The key signing login tokens was kept here, readable by whoever can
+		// read the database. SessionKey generates another one in a private
+		// file, so the copies left in old pages and backups sign nothing.
+		if err = r.runMigration(30, `DROP TABLE IF EXISTS server_secrets`); err != nil {
+			return err
+		}
+	}
 
 	return nil
+}
+
+// NextCounter increments the counter name, which starts at 0, and returns
+// its new value.
+func (r *RepoOperation) NextCounter(ctx context.Context, name string) (int64, error) {
+	var n int64
+	err := r.db.QueryRowContext(ctx, `INSERT INTO server_counters (name, value) VALUES (?, 1)
+		ON CONFLICT (name) DO UPDATE SET value = server_counters.value + 1
+		RETURNING value`, name).Scan(&n)
+	return n, err
 }
 
 // SetStreamMission records the producer mission a streamed operation belongs to.
@@ -742,9 +872,9 @@ func (r *RepoOperation) migrateDecodeFilenames(version int) error {
 	}
 
 	type rename struct {
-		id       int64
-		oldName  string
-		newName  string
+		id      int64
+		oldName string
+		newName string
 	}
 	var renames []rename
 	for rows.Next() {
@@ -1046,6 +1176,11 @@ func (f Filter) where() (string, []any) {
 	}
 	args := []any{f.Name, older, newer, f.Tag}
 
+	if f.nameExact != nil {
+		clauses = append(clauses, `ocap_name_equals(mission_name, ?)`)
+		args = append(args, *f.nameExact)
+	}
+
 	if f.Query != "" {
 		match := `instr(ocap_fold(mission_name), ?) > 0 OR instr(ocap_fold(world_name), ?) > 0 OR instr(ocap_fold(mission_author), ?) > 0`
 		q := foldText(f.Query)
@@ -1079,6 +1214,10 @@ func (f Filter) where() (string, []any) {
 	if f.PlayerUID != "" {
 		clauses = append(clauses, `id IN (SELECT operation_id FROM operation_players WHERE player_key = ?)`)
 		args = append(args, PlayerKey(f.PlayerUID, ""))
+	}
+	if f.SinceID > 0 {
+		clauses = append(clauses, `id > ?`)
+		args = append(args, f.SinceID)
 	}
 
 	return strings.Join(clauses, " AND "), args
@@ -1133,9 +1272,13 @@ func (*RepoOperation) scan(ctx context.Context, rows *sql.Rows) ([]Operation, er
 // GetByID retrieves a single operation by its ID
 func (r *RepoOperation) GetByID(ctx context.Context, id string) (*Operation, error) {
 	row := r.db.QueryRowContext(ctx,
-		`SELECT ` + operationColumns + `
+		`SELECT `+operationColumns+`
 		 FROM operations WHERE id = ?`, id)
 
+	return scanOperationRow(row)
+}
+
+func scanOperationRow(row *sql.Row) (*Operation, error) {
 	var op Operation
 	var sideRaw string
 	err := row.Scan(&op.ID, &op.WorldName, &op.MissionName, &op.MissionDuration,
@@ -1152,7 +1295,7 @@ func (r *RepoOperation) GetByID(ctx context.Context, id string) (*Operation, err
 // GetByFilename retrieves a single operation by its filename
 func (r *RepoOperation) GetByFilename(ctx context.Context, filename string) (*Operation, error) {
 	row := r.db.QueryRowContext(ctx,
-		`SELECT ` + operationColumns + `
+		`SELECT `+operationColumns+`
 		 FROM operations WHERE filename = ?`, filename)
 
 	var op Operation
@@ -1170,12 +1313,17 @@ func (r *RepoOperation) GetByFilename(ctx context.Context, filename string) (*Op
 
 // SelectPending returns operations with pending conversion status
 func (r *RepoOperation) SelectPending(ctx context.Context, limit int) ([]Operation, error) {
+	return r.SelectPendingAfter(ctx, 0, limit)
+}
+
+// SelectPendingAfter returns pending operations with id greater than afterID.
+func (r *RepoOperation) SelectPendingAfter(ctx context.Context, afterID int64, limit int) ([]Operation, error) {
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT ` + operationColumns + `
+		`SELECT `+operationColumns+`
 		 FROM operations
-		 WHERE conversion_status = 'pending'
+		 WHERE conversion_status = 'pending' AND id > ?
 		 ORDER BY id ASC
-		 LIMIT ?`, limit)
+		 LIMIT ?`, afterID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1187,7 +1335,7 @@ func (r *RepoOperation) SelectPending(ctx context.Context, limit int) ([]Operati
 // SelectAll returns all operations for conversion
 func (r *RepoOperation) SelectAll(ctx context.Context) ([]Operation, error) {
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT ` + operationColumns + `
+		`SELECT `+operationColumns+`
 		 FROM operations
 		 ORDER BY id ASC`)
 	if err != nil {
@@ -1201,7 +1349,7 @@ func (r *RepoOperation) SelectAll(ctx context.Context) ([]Operation, error) {
 // SelectByStatus returns operations with a specific conversion status
 func (r *RepoOperation) SelectByStatus(ctx context.Context, status string) ([]Operation, error) {
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT ` + operationColumns + `
+		`SELECT `+operationColumns+`
 		 FROM operations
 		 WHERE conversion_status = ?
 		 ORDER BY id ASC`, status)
@@ -1253,12 +1401,49 @@ func (r *RepoOperation) Delete(ctx context.Context, id int64) error {
 	return tx.Commit()
 }
 
-// UpdateOperation updates the editable metadata fields of an operation.
-func (r *RepoOperation) UpdateOperation(ctx context.Context, id int64, missionName, tag, date string, focusStart, focusEnd *int64) error {
-	_, err := r.db.ExecContext(ctx,
-		`UPDATE operations SET mission_name = ?, tag = ?, date = ?, focus_start = ?, focus_end = ? WHERE id = ?`,
-		missionName, tag, date, focusStart, focusEnd, id)
-	return err
+// focusEdit changes one end of the focus range when Set; a nil Frame clears it.
+type focusEdit struct {
+	Set   bool
+	Frame *int64
+}
+
+// operationEdit names the metadata to change. A nil field stays as it is.
+type operationEdit struct {
+	MissionName, Tag, Date *string
+	FocusStart, FocusEnd   focusEdit
+}
+
+// errFocusRange refuses an edit that would leave half or an inverted range.
+var errFocusRange = errors.New("invalid focus range")
+
+// EditOperation applies edit and returns the recording as it then is, or
+// sql.ErrNoRows when there is none. Only the named columns are written, so two
+// edits of different fields both last. The range is checked after the write,
+// in the same transaction: one end may come from another edit.
+func (r *RepoOperation) EditOperation(ctx context.Context, id int64, edit operationEdit) (*Operation, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	op, err := scanOperationRow(tx.QueryRowContext(ctx, `UPDATE operations SET
+			mission_name = COALESCE(?1, mission_name), tag = COALESCE(?2, tag), date = COALESCE(?3, date),
+			focus_start = CASE WHEN ?4 THEN ?5 ELSE focus_start END,
+			focus_end = CASE WHEN ?6 THEN ?7 ELSE focus_end END
+		WHERE id = ?8 RETURNING `+operationColumns,
+		edit.MissionName, edit.Tag, edit.Date, edit.FocusStart.Set, edit.FocusStart.Frame, edit.FocusEnd.Set, edit.FocusEnd.Frame, id))
+	if err != nil {
+		return nil, err
+	}
+	if edit.FocusStart.Set || edit.FocusEnd.Set {
+		if (op.FocusStart == nil) != (op.FocusEnd == nil) {
+			return nil, fmt.Errorf("%w: focusStart and focusEnd must both be present or both absent", errFocusRange)
+		}
+		if op.FocusStart != nil && *op.FocusStart >= *op.FocusEnd {
+			return nil, fmt.Errorf("%w: focusStart must be less than focusEnd", errFocusRange)
+		}
+	}
+	return op, tx.Commit()
 }
 
 // UpdateConversionStatus updates the conversion status for an operation
@@ -1268,11 +1453,73 @@ func (r *RepoOperation) UpdateConversionStatus(ctx context.Context, id int64, st
 	return err
 }
 
+// TransitionConversionStatus changes the state only if it still matches the
+// state the caller observed.
+func (r *RepoOperation) TransitionConversionStatus(ctx context.Context, id int64, fromStatus, toStatus string) error {
+	_, err := r.db.ExecContext(ctx, `UPDATE operations SET conversion_status = ? WHERE id = ? AND conversion_status = ?`, toStatus, id, fromStatus)
+	return err
+}
+
+// ClaimConversion marks a pending recording as being converted. With
+// allowCompletedJSON it also lets a completed JSON recording through, whose
+// status it leaves alone: the recording stays ready to play from that copy
+// until the conversion commits, and after one that fails or is interrupted. The
+// publication reservation the caller holds keeps a second converter out. It
+// reports false when another converter has claimed or converted the row.
+func (r *RepoOperation) ClaimConversion(ctx context.Context, id int64, allowCompletedJSON bool) (bool, error) {
+	res, err := r.db.ExecContext(ctx,
+		`UPDATE operations SET conversion_status = CASE conversion_status WHEN ?1 THEN ?1 ELSE ?2 END WHERE id = ?3
+		 AND (conversion_status IN (?4, '') OR (?5 AND conversion_status = ?1 AND storage_format = 'json'))`,
+		ConversionStatusCompleted, ConversionStatusConverting, id, ConversionStatusPending, allowCompletedJSON)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// MarkConverting marks a recording as being converted unless it is ready to
+// play or still being recorded: a conversion of one that is ready is optional
+// and does not take it out of the recording list, whatever becomes of it.
+func (r *RepoOperation) MarkConverting(ctx context.Context, id int64) error {
+	_, err := r.db.ExecContext(ctx, `UPDATE operations SET conversion_status = ? WHERE id = ? AND conversion_status NOT IN (?, ?)`,
+		ConversionStatusConverting, id, ConversionStatusCompleted, ConversionStatusStreaming)
+	return err
+}
+
 // UpdateStorageFormat updates the storage format for an operation
 func (r *RepoOperation) UpdateStorageFormat(ctx context.Context, id int64, format string) error {
 	_, err := r.db.ExecContext(ctx,
 		`UPDATE operations SET storage_format = ? WHERE id = ?`, format, id)
 	return err
+}
+
+// ErrRecordingBusy refuses a change to a recording that is being streamed,
+// converted or replaced.
+var ErrRecordingBusy = errors.New("the recording is being recorded, converted or replaced; retry when that has finished")
+
+// SetStorageFormat records the format an admin says a recording is stored in
+// and returns the recording, or sql.ErrNoRows when there is none. The
+// reservation waits for a conversion in this process. The conditions are part
+// of the write because the convert CLI runs beside the server.
+func (r *RepoOperation) SetStorageFormat(ctx context.Context, id int64, format string) (*Operation, error) {
+	idText := strconv.FormatInt(id, 10)
+	op, err := r.GetByID(ctx, idText)
+	if err != nil {
+		return nil, err
+	}
+	defer r.holdPublication(op.Filename)()
+	paths := publicationPaths(op.Filename)
+	updated, err := scanOperationRow(r.db.QueryRowContext(ctx, `UPDATE operations SET storage_format = ?4
+		WHERE id = ?5 AND conversion_status NOT IN (?6, ?7) AND NOT `+overlappingUploadSwap+` RETURNING `+operationColumns,
+		paths[0], paths[1], paths[2], format, id, ConversionStatusStreaming, ConversionStatusConverting))
+	if !errors.Is(err, sql.ErrNoRows) {
+		return updated, err
+	}
+	if _, err := r.GetByID(ctx, idText); err != nil {
+		return nil, err // an upload replaced the recording while this waited
+	}
+	return nil, ErrRecordingBusy
 }
 
 // UpdateSchemaVersion updates the schema version for an operation
@@ -1402,7 +1649,7 @@ func (r *RepoOperation) SaveFinalizedStream(ctx context.Context, op *Operation, 
 // a player_count (they would otherwise keep the pre-VIRTUAL composition forever).
 func (r *RepoOperation) SelectStatsBackfill(ctx context.Context) ([]Operation, error) {
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT ` + operationColumns + `
+		`SELECT `+operationColumns+`
 		 FROM operations
 		 WHERE conversion_status = 'completed' AND stats_revision < ?
 		 ORDER BY id ASC`, CurrentStatsRevision)
@@ -1413,4 +1660,3 @@ func (r *RepoOperation) SelectStatsBackfill(ctx context.Context) ([]Operation, e
 
 	return r.scan(ctx, rows)
 }
-

@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"math"
+	"slices"
 	"strings"
 
+	"github.com/OCAP2/web/internal/redact"
 	pb "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
 	"google.golang.org/protobuf/proto"
 )
@@ -26,14 +28,21 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 	// Chat redaction can rewrite the manifest of a historical recording while
 	// leaving every input to the index unchanged. Compare its parsed manifest
 	// without chat text so that rewrite does not invalidate a repair baseline.
+	// The text is kept aside first, with #login passwords masked.
+	var chatEvents []Event
 	for _, event := range p.Events {
 		if chat := event.GetChat(); chat != nil {
+			payload, _ := json.Marshal(ChatPayload{ // strings always encode
+				Message: redact.LoginCommand(chat.Message), FromName: chat.FromName, Channel: chat.Channel,
+			})
+			chatEvents = append(chatEvents, Event{FrameNum: event.FrameNum, Type: "chat", Message: string(payload)})
 			chat.Message = ""
 		}
 	}
 	canonical, _ := proto.MarshalOptions{Deterministic: true}.Marshal(&p) // the decoded message is already valid
 	diskSum := sha256.Sum256(data)
 	m.indexManifestBytes, m.manifestDiskLength, m.manifestDiskSHA256 = canonical, len(data), diskSum[:]
+	m.ChatEvents = chatEvents
 	soldierIDs := make(map[uint32]struct{}, len(p.Soldiers))
 	fireLines := make(map[nativeFireLine]int)
 	projectileHits := collectProjectileHits(p.Events)
@@ -126,6 +135,14 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 				evt.Type = "connected"
 			}
 			evt.Message = c.UnitName
+		case e.GetTelemetry() != nil:
+			// Kept aside: the player index and its repair evidence read events,
+			// and telemetry is a metric, not a gameplay event.
+			// A NaN or infinite average does not encode and is skipped as an
+			// unreadable sample.
+			fps, _ := json.Marshal(map[string]float32{"fps": e.GetTelemetry().FpsAverage})
+			m.TelemetryFPS = append(m.TelemetryFPS, Event{FrameNum: e.FrameNum, Type: "serverFps", Message: string(fps)})
+			continue
 		case e.GetEndMission() != nil:
 			k := e.GetEndMission()
 			evt.Type = "endMission"
@@ -137,6 +154,18 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 		m.Events = append(m.Events, evt)
 	}
 	return m, nil
+}
+
+// WithChat returns the manifest with its chat among its events, in frame
+// order, for readers of the whole event log. m itself is unchanged.
+func (m *Manifest) WithChat() *Manifest {
+	if len(m.ChatEvents) == 0 {
+		return m
+	}
+	view := *m
+	view.Events = append(slices.Clone(m.Events), m.ChatEvents...)
+	slices.SortStableFunc(view.Events, func(a, b Event) int { return cmp.Compare(a.FrameNum, b.FrameNum) })
+	return &view
 }
 
 func killSourceID(kill *pb.KillEvent, soldierIDs map[uint32]struct{}) uint32 {

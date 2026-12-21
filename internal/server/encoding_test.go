@@ -63,83 +63,130 @@ func protoPayload() []byte {
 	return bytes.Repeat([]byte("entity frame state "), 4096)
 }
 
+// getData asks the handler for a file under /data, without a server around it.
+func getData(h *Handler, urlPath, accept string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, "/data/"+urlPath, nil)
+	req.SetPathValue("path", urlPath)
+	if accept != "" {
+		req.Header.Set("Accept-Encoding", accept)
+	}
+	rec := httptest.NewRecorder()
+	h.GetData(rec, req)
+	return rec
+}
+
 func TestServePrecompressed_PrefersZstd(t *testing.T) {
 	dir := t.TempDir()
-	path := writeArtifactWithSidecars(t, dir, "manifest.pb", protoPayload())
+	writeArtifactWithSidecars(t, dir, "chunk.pb", protoPayload())
 
-	req := httptest.NewRequest(http.MethodGet, "/data/x/manifest.pb", nil)
-	req.Header.Set("Accept-Encoding", "gzip, zstd")
-	rec := httptest.NewRecorder()
-
-	assert.True(t, servePrecompressed(rec, req, path, "application/x-protobuf"))
+	rec := getData(&Handler{setting: Setting{Data: dir}}, "chunk.pb", "gzip, zstd")
+	require.Equal(t, http.StatusOK, rec.Code)
 	assert.Equal(t, "zstd", rec.Header().Get("Content-Encoding"))
 	assert.Equal(t, "application/x-protobuf", rec.Header().Get("Content-Type"))
 	assert.Less(t, rec.Body.Len(), len(protoPayload()), "compressed body is served")
+	assert.Equal(t, protoPayload(), responseBody(t, rec))
 }
 
 func TestServePrecompressed_FallsBackToGzip(t *testing.T) {
 	dir := t.TempDir()
-	path := writeArtifactWithSidecars(t, dir, "manifest.pb", protoPayload())
+	writeArtifactWithSidecars(t, dir, "chunk.pb", protoPayload())
 
-	req := httptest.NewRequest(http.MethodGet, "/data/x/manifest.pb", nil)
-	req.Header.Set("Accept-Encoding", "gzip")
-	rec := httptest.NewRecorder()
-
-	assert.True(t, servePrecompressed(rec, req, path, "application/x-protobuf"))
+	rec := getData(&Handler{setting: Setting{Data: dir}}, "chunk.pb", "gzip")
 	assert.Equal(t, "gzip", rec.Header().Get("Content-Encoding"))
+	assert.Equal(t, protoPayload(), responseBody(t, rec))
 }
 
-func TestServePrecompressed_DeclinesWithoutAcceptEncoding(t *testing.T) {
+func TestServePrecompressed_ServesRawWithoutAnAcceptedCoding(t *testing.T) {
 	dir := t.TempDir()
-	path := writeArtifactWithSidecars(t, dir, "manifest.pb", protoPayload())
+	writeArtifactWithSidecars(t, dir, "chunk.pb", protoPayload())
 
-	req := httptest.NewRequest(http.MethodGet, "/data/x/manifest.pb", nil)
-	rec := httptest.NewRecorder()
-
-	assert.False(t, servePrecompressed(rec, req, path, "application/x-protobuf"))
-	assert.Empty(t, rec.Header().Get("Content-Encoding"))
-	assert.Zero(t, rec.Body.Len(), "response is left untouched for the caller")
+	for _, accept := range []string{"", "br", "zstd;q=0, gzip;q=0"} {
+		rec := getData(&Handler{setting: Setting{Data: dir}}, "chunk.pb", accept)
+		require.Equal(t, http.StatusOK, rec.Code, accept)
+		assert.Empty(t, rec.Header().Get("Content-Encoding"), accept)
+		assert.Equal(t, "Accept-Encoding", rec.Header().Get("Vary"), accept)
+		assert.Equal(t, protoPayload(), rec.Body.Bytes(), accept)
+	}
 }
 
-func TestServePrecompressed_DeclinesWhenNoSidecarExists(t *testing.T) {
+func TestServePrecompressed_ServesRawWhenNoSidecarExists(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "legacy.pb")
-	require.NoError(t, os.WriteFile(path, protoPayload(), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "legacy.pb"), protoPayload(), 0644))
 
-	req := httptest.NewRequest(http.MethodGet, "/data/x/legacy.pb", nil)
-	req.Header.Set("Accept-Encoding", "gzip, zstd")
-	rec := httptest.NewRecorder()
-
-	assert.False(t, servePrecompressed(rec, req, path, "application/x-protobuf"),
-		"a recording converted before sidecars existed still serves raw")
+	rec := getData(&Handler{setting: Setting{Data: dir}}, "legacy.pb", "gzip, zstd")
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Empty(t, rec.Header().Get("Content-Encoding"), "a recording converted before sidecars existed still serves raw")
+	assert.Equal(t, protoPayload(), rec.Body.Bytes())
 }
 
 // A sidecar left over from an earlier conversion must never be served in place
-// of an artifact that has since been rewritten.
+// of an artifact that has since been rewritten, whichever of them looks newer.
 func TestServePrecompressed_IgnoresStaleSidecar(t *testing.T) {
-	dir := t.TempDir()
-	path := writeArtifactWithSidecars(t, dir, "manifest.pb", protoPayload())
+	for name, age := range map[string]time.Duration{"older": -time.Hour, "newer": time.Hour} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := writeArtifactWithSidecars(t, dir, "chunk.pb", protoPayload())
+			rewritten := append([]byte("rewritten "), protoPayload()...)
+			require.NoError(t, os.WriteFile(path, rewritten, 0o644))
+			stamp := time.Now().Add(age)
+			for _, coding := range storage.PrecompressEncodings {
+				require.NoError(t, os.Chtimes(path+storage.PrecompressSuffix[coding], stamp, stamp))
+			}
 
-	// Age both sidecars behind the artifact.
-	stale := time.Now().Add(-time.Hour)
-	for _, coding := range storage.PrecompressEncodings {
-		require.NoError(t, os.Chtimes(path+storage.PrecompressSuffix[coding], stale, stale))
+			rec := getData(&Handler{setting: Setting{Data: dir}}, "chunk.pb", "gzip, zstd")
+			require.Equal(t, http.StatusOK, rec.Code)
+			assert.Empty(t, rec.Header().Get("Content-Encoding"))
+			assert.Equal(t, rewritten, rec.Body.Bytes())
+			for _, coding := range storage.PrecompressEncodings {
+				assert.Equal(t, http.StatusNotFound, getData(&Handler{setting: Setting{Data: dir}}, "chunk.pb"+storage.PrecompressSuffix[coding], "").Code,
+					"nor by its own name")
+			}
+		})
 	}
-
-	req := httptest.NewRequest(http.MethodGet, "/data/x/manifest.pb", nil)
-	req.Header.Set("Accept-Encoding", "gzip, zstd")
-	rec := httptest.NewRecorder()
-
-	assert.False(t, servePrecompressed(rec, req, path, "application/x-protobuf"))
 }
 
-func TestServePrecompressed_HonoursRefusal(t *testing.T) {
-	dir := t.TempDir()
-	path := writeArtifactWithSidecars(t, dir, "manifest.pb", protoPayload())
+func TestNegotiatedPlaybackAfterOrdinarySidecarRepair(t *testing.T) {
+	a := newAgentHarness(t, "public")
+	a.store(Operation{Filename: "repaired", ConversionStatus: ConversionStatusCompleted})
+	chunk := filepath.Join(a.data, "repaired", "chunks", "0000.pb")
+	require.NoError(t, os.MkdirAll(filepath.Dir(chunk), 0o755))
+	stamp := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	oldBytes := bytes.Repeat([]byte("OLD!"), 512)
+	newBytes := bytes.Repeat([]byte("NEW!"), 512)
 
-	req := httptest.NewRequest(http.MethodGet, "/data/x/manifest.pb", nil)
-	req.Header.Set("Accept-Encoding", "zstd;q=0, gzip;q=0")
-	rec := httptest.NewRecorder()
+	require.NoError(t, os.WriteFile(chunk, oldBytes, 0o644))
+	require.NoError(t, os.Chtimes(chunk, stamp, stamp))
+	// The ordinary conversion writer dates the sidecars when it writes them.
+	require.NoError(t, storage.WriteSidecars(chunk, oldBytes))
+	for _, coding := range storage.PrecompressEncodings {
+		info, err := os.Stat(chunk + storage.PrecompressSuffix[coding])
+		require.NoError(t, err)
+		require.True(t, info.ModTime().After(stamp))
+	}
 
-	assert.False(t, servePrecompressed(rec, req, path, "application/x-protobuf"))
+	request := func(encoding string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/ocap/data/repaired/chunks/0000.pb", nil)
+		req.Header.Set("Accept-Encoding", encoding)
+		rec := httptest.NewRecorder()
+		a.srv.Mux.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+		return rec
+	}
+	before := request("gzip")
+	require.Equal(t, "gzip", before.Header().Get("Content-Encoding"))
+	assert.Equal(t, oldBytes, decodeGzip(t, before.Body.Bytes()))
+
+	require.NoError(t, os.WriteFile(chunk, newBytes, 0o644))
+	require.NoError(t, os.Chtimes(chunk, stamp, stamp))
+	for _, encoding := range []string{"", "gzip", "zstd", "gzip, zstd"} {
+		after := request(encoding)
+		assert.Empty(t, after.Header().Get("Content-Encoding"), encoding)
+		assert.Equal(t, newBytes, after.Body.Bytes(), encoding)
+	}
+
+	// Fresh sidecars for the repaired chunk are usable again.
+	require.NoError(t, storage.WriteSidecars(chunk, newBytes))
+	after := request("gzip")
+	require.Equal(t, "gzip", after.Header().Get("Content-Encoding"))
+	assert.Equal(t, newBytes, decodeGzip(t, after.Body.Bytes()))
 }

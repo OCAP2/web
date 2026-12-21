@@ -23,11 +23,13 @@ const [date, setDate] = createSignal(isoToLocalInput(props.rec.date));
 
   const handleSubmit = (e: Event) => {
     e.preventDefault();
-    props.onSave(props.rec.id, {
-      missionName: name(),
-      tag: tag() || undefined,
-      date: localInputToIso(date()),
-    });
+    // Send only what was changed: another edit may have saved the rest since
+    // the dialog opened, and the date input drops seconds.
+    const data: { missionName?: string; tag?: string; date?: string } = {};
+    if (name() !== props.rec.missionName) data.missionName = name();
+    if (tag() !== (props.rec.tag ?? "")) data.tag = tag();
+    if (date() !== isoToLocalInput(props.rec.date)) data.date = localInputToIso(date());
+    props.onSave(props.rec.id, data);
   };
 
   return (

@@ -16,6 +16,7 @@ import (
 // independent extension workers need not deliver entity types in frame order.
 // It is owned by the WebSocket read goroutine.
 type ChunkFlusher struct {
+	guardWrite    func(func() error) error
 	chunksDir     string
 	chunkSize     uint32
 	current       *pbv2.Chunk
@@ -33,6 +34,10 @@ func NewChunkFlusher(outputDir string, chunkSize uint32) (*ChunkFlusher, error) 
 	}
 	return &ChunkFlusher{chunksDir: dir, chunkSize: chunkSize, chunkSHA256: make(map[uint32][]byte)}, nil
 }
+
+// GuardWrites reserves the live recording for each disk write, including
+// late updates to flushed chunks. Finalization already holds that reservation.
+func (cf *ChunkFlusher) GuardWrites(guard func(func() error) error) { cf.guardWrite = guard }
 
 func (cf *ChunkFlusher) ChunkSize() uint32  { return cf.chunkSize }
 func (cf *ChunkFlusher) ChunkCount() uint32 { return cf.flushedChunks }
@@ -185,7 +190,13 @@ func (cf *ChunkFlusher) writeChunk(chunk *pbv2.Chunk) error {
 	if err != nil {
 		return err
 	}
-	if err := writeAtomic(cf.chunkPath(chunk.Index), data); err != nil {
+	write := func() error { return writeAtomic(cf.chunkPath(chunk.Index), data) }
+	if cf.guardWrite != nil {
+		err = cf.guardWrite(write)
+	} else {
+		err = write()
+	}
+	if err != nil {
 		return err
 	}
 	digest := sha256.Sum256(data)

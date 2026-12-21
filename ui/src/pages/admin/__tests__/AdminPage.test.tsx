@@ -3,13 +3,22 @@ import { render, cleanup, fireEvent, waitFor } from "@solidjs/testing-library";
 import { Router, Route } from "@solidjs/router";
 import { I18nProvider } from "../../../hooks/useLocale";
 import { AdminPage } from "../AdminPage";
-import type { AdminAuthConfig } from "../../../data/apiClient";
+import { ApiError, type AdminAuthConfig } from "../../../data/apiClient";
 
-const { mockGetAdminAuthConfig, mockGetAllowlist, mockAddToAllowlist, mockRemoveFromAllowlist } = vi.hoisted(() => ({
+const {
+  mockGetAdminAuthConfig,
+  mockGetAllowlist,
+  mockAddToAllowlist,
+  mockRemoveFromAllowlist,
+  mockGetApiKeys,
+  mockGetAuditLog,
+} = vi.hoisted(() => ({
   mockGetAdminAuthConfig: vi.fn(),
   mockGetAllowlist: vi.fn(),
   mockAddToAllowlist: vi.fn(),
   mockRemoveFromAllowlist: vi.fn(),
+  mockGetApiKeys: vi.fn(),
+  mockGetAuditLog: vi.fn(),
 }));
 
 vi.mock("../../../data/apiClient", async () => {
@@ -21,6 +30,8 @@ vi.mock("../../../data/apiClient", async () => {
       getAllowlist = mockGetAllowlist;
       addToAllowlist = mockAddToAllowlist;
       removeFromAllowlist = mockRemoveFromAllowlist;
+      getApiKeys = mockGetApiKeys;
+      getAuditLog = mockGetAuditLog;
     },
   };
 });
@@ -53,6 +64,29 @@ describe("AdminPage", () => {
     mockRemoveFromAllowlist.mockReset();
   });
   afterEach(() => cleanup());
+
+  it("switches between the allowlist, API keys and audit log sections", async () => {
+    mockGetAdminAuthConfig.mockResolvedValue(configFixture());
+    mockGetAllowlist.mockResolvedValue([]);
+    mockGetApiKeys.mockRejectedValue(new ApiError("GET failed", 503, "Service Unavailable"));
+    mockGetAuditLog.mockResolvedValue({ entries: [], total: 0 });
+
+    const screen = renderPage();
+    await screen.findByText("Nobody on the allowlist yet");
+
+    fireEvent.click(screen.getByText("API keys"));
+    await screen.findByText(/Keys for scripts, bots and AI assistants/);
+    expect(screen.queryByText("Nobody on the allowlist yet")).toBeNull();
+    await screen.findByText("503 Service Unavailable");
+    expect(screen.getByRole("button", { name: /API keys/ }).getAttribute("aria-current")).toBe("page");
+
+    fireEvent.click(screen.getByText("Audit log"));
+    await screen.findByText("No entries match.");
+    expect(mockGetAuditLog).toHaveBeenCalled();
+
+    fireEvent.click(screen.getByText("Allowlist"));
+    await screen.findByText("Nobody on the allowlist yet");
+  });
 
   it("renders allowlist rows fetched from the server", async () => {
     mockGetAdminAuthConfig.mockResolvedValue(configFixture());

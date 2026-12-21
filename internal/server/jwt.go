@@ -22,10 +22,12 @@ type SteamClaims struct {
 }
 
 func NewJWTManager(secret string, ttl time.Duration) *JWTManager {
-	return &JWTManager{
-		secret: []byte(secret),
-		ttl:    ttl,
-	}
+	return NewJWTManagerKey([]byte(secret), ttl)
+}
+
+// NewJWTManagerKey signs with a binary key.
+func NewJWTManagerKey(key []byte, ttl time.Duration) *JWTManager {
+	return &JWTManager{secret: key, ttl: ttl}
 }
 
 // Create signs a new token with an expiry claim, optional subject, and optional Steam profile data.

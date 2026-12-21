@@ -86,7 +86,9 @@ cannot read to the end is refused with 400, and the recording it would replace
 is left as it was. A check holds its recording's lock from reading a file to
 renaming the masked copy into place, and publishing an upload, deleting a
 recording and removing a stream segment hold it too, so that copy never lands
-on the files that replaced or removed the ones it read. Publishing an upload
+on the files that replaced or removed the ones it read. Live chunk writes also
+hold this lock and check the recording ID before renaming a chunk, so an old
+connection cannot overwrite a replacement replay. Publishing an upload
 moves the previous recording's gzip, plain `.json` file, and protobuf directory
 into private staging before writing the new row, so the conversion worker
 cannot finish or index that row from the old native manifest. SQLite records
@@ -100,10 +102,8 @@ recovery and blocks deletion of an overlapping recording. Chat checks also
 wait for recovery, and restored paths are marked for sanitization before they
 can be served. Workers skip jobs queued for a replaced row. At the plain
 `.json` and protobuf paths, the upload moves only a regular file and a
-directory respectively, preserving neighboring recordings. Conversion and
-interrupted-conversion cleanup enforce
-the same directory-only guard on the protobuf output path: if a regular file
-already sits there, conversion refuses rather than replacing it. If the upload's
+directory respectively, preserving neighboring recordings. Conversion also
+preserves a regular file at the protobuf output path. If the upload's
 own JSON reads to the end, the recording stays `json`, its stats and players are
 read from that JSON, and it is marked `completed` so the recording list launches
 it as it does with conversion switched off; only an unreadable copy is marked
@@ -377,6 +377,25 @@ flowchart TD
 Run `go run ./cmd/ocap-testkit run playback-delivery` for the local checks, including equivalent full JSON snapshots and compact protobuf snapshot sidecars. [Testkit](testkit.md#cases)
 
 ## Conversion Flow
+
+Startup requeues interrupted conversions before starting workers or opening the
+HTTP routes. Recovery checks the row and its status under the same reservation
+used by uploads. Recovery and retry leave existing playback files in place.
+When a failed row already has a protobuf directory, retry verifies its
+`.json.gz` source through the end of the recording before resetting the row.
+
+The worker builds the new manifest and chunks in private staging on the same
+filesystem. When replacing an existing directory, it records the swap in
+`upload_swaps` before moving the old directory aside. If publication fails or
+the process exits during the swap, rollback or startup recovery restores the
+previous directory. Neither step moves the source JSON.
+
+A manual conversion of a completed JSON recording leaves its status completed
+until the replacement commits. A failed or interrupted job leaves the original
+playable. During a pending swap, replay requests return HTTP 503 with
+`Retry-After` and `no-store`. Successful responses use the opened file for
+the entire transfer. On-demand v2 downloads hold the artifact lock while reading snapshots and chunks so a rollback cannot hide medical events. Public recording URLs require cache revalidation on every request. Repairs can preserve modification times, so HTTP
+revalidation uses content ETags where available and ignores date validators.
 
 ```mermaid
 flowchart TD

@@ -737,7 +737,8 @@ export interface PlayerLeaderboardQuery {
   sort?: PlayerLeaderboardSort;
   dir?: "asc" | "desc";
   limit?: number;
-  offset?: number;
+  /** The previous page's nextCursor, with the same filters and order. */
+  after?: string;
 }
 
 export interface PlayerLeaderboardEntry extends PlayerSummary {
@@ -753,6 +754,8 @@ export interface PlayerLeaderboardPage {
   total: number;
   recordings?: number;
   indexedRecordings?: number;
+  /** The `after` of the next page; absent on the last one. */
+  nextCursor?: string;
 }
 
 /** Aggregate coverage of the player index across stored recordings. */

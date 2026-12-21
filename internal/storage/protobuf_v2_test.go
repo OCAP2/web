@@ -448,3 +448,22 @@ func TestGetManifestV2_UnmarshalFailure(t *testing.T) {
 	assert.NotContains(t, err.Error(), "unmarshal manifest:",
 		"must fail in readV2Manifest; the v1 reader wraps its error with this prefix")
 }
+
+// Telemetry FPS is kept beside the events, which it does not join, for the
+// readers that fall back to it.
+func TestGetManifestV2_TelemetryFPS(t *testing.T) {
+	dir := t.TempDir()
+	engine := writeV2Manifest(t, dir, "rec", &pbv2.Manifest{
+		Version: 2, FrameCount: 10,
+		Events: []*pbv2.Event{
+			{FrameNum: 2, Event: &pbv2.Event_Telemetry{Telemetry: &pbv2.TelemetryEvent{FpsAverage: 47.5, FpsMin: 30}}},
+			{FrameNum: 4, Event: &pbv2.Event_Telemetry{Telemetry: &pbv2.TelemetryEvent{FpsAverage: 50}}},
+		},
+	})
+	m := getV2(t, engine, "rec")
+	assert.Empty(t, m.Events)
+	assert.Equal(t, []Event{
+		{FrameNum: 2, Type: "serverFps", Message: `{"fps":47.5}`},
+		{FrameNum: 4, Type: "serverFps", Message: `{"fps":50}`},
+	}, m.TelemetryFPS)
+}

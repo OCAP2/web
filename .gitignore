@@ -11,6 +11,7 @@
 
 # Runtime data
 data.db
+data.db.*
 /data/
 /maps/
 setting.json

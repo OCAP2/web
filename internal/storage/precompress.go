@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -73,6 +74,7 @@ var (
 	precompressZstdEncoder = zstdEncoder
 	storageCreateTemp      = func(dir, pat string) (storageTempWriteCloser, error) { return os.CreateTemp(dir, pat) }
 	storageChmod           = os.Chmod
+	storageChtimes         = os.Chtimes
 )
 
 // compress encodes data with the given coding.
@@ -222,6 +224,15 @@ func decompress(encoding string, data []byte) ([]byte, error) {
 // a directory from an older build) can never leave a stale compressed copy for
 // the server to serve in place of the current bytes.
 func WriteSidecars(path string, data []byte) error {
+	return WriteSidecarsAsOf(path, data, time.Time{})
+}
+
+// WriteSidecarsAsOf is WriteSidecars for data read from an artifact that may
+// be replaced meanwhile. asOf is the artifact's modification time from before
+// the read. Each sidecar carries it from the moment it appears, so one made
+// from replaced bytes is older than the artifact and the next precompress run
+// writes it again. A zero asOf leaves the time of writing.
+func WriteSidecarsAsOf(path string, data []byte, asOf time.Time) error {
 	if len(data) < precompressMinSize {
 		return removeSidecars(path)
 	}
@@ -240,7 +251,7 @@ func WriteSidecars(path string, data []byte) error {
 			}
 			continue
 		}
-		if err := writeFileAtomic(sidecar, encoded); err != nil {
+		if err := writeFileAtomicAt(sidecar, encoded, asOf); err != nil {
 			return err
 		}
 	}
@@ -256,6 +267,12 @@ func WriteSidecars(path string, data []byte) error {
 // back to the raw artifact, or sees a complete one. It can never read a
 // half-written compressed file and hand the browser truncated bytes.
 func writeFileAtomic(path string, data []byte) error {
+	return writeFileAtomicAt(path, data, time.Time{})
+}
+
+// writeFileAtomicAt is writeFileAtomic giving the file a modification time,
+// unless it is zero, before the file takes its name.
+func writeFileAtomicAt(path string, data []byte, modTime time.Time) error {
 	dir := filepath.Dir(path)
 	tmp, err := storageCreateTemp(dir, "."+filepath.Base(path)+".tmp*")
 	if err != nil {
@@ -279,6 +296,12 @@ func writeFileAtomic(path string, data []byte) error {
 	if err := storageChmod(tmpName, 0644); err != nil {
 		os.Remove(tmpName)
 		return fmt.Errorf("chmod %s: %w", tmpName, err)
+	}
+	if !modTime.IsZero() {
+		if err := storageChtimes(tmpName, modTime, modTime); err != nil {
+			os.Remove(tmpName)
+			return fmt.Errorf("set time of %s: %w", tmpName, err)
+		}
 	}
 	if err := os.Rename(tmpName, path); err != nil {
 		os.Remove(tmpName)

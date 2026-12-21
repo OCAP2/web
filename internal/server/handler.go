@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -22,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/OCAP2/web/internal/ingestion"
@@ -30,6 +32,7 @@ import (
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/go-fuego/fuego"
 	"github.com/yohcop/openid-go"
+	"golang.org/x/time/rate"
 )
 
 // ContextNoBody is the Fuego context type used by typed handlers that take no request body.
@@ -82,12 +85,12 @@ type Handler struct {
 	repoMarker        *RepoMarker
 	repoAmmo          *RepoAmmo
 	setting           Setting
+	databaseFiles     databaseFiles
 	jwt               *JWTManager
 	conversionTrigger ConversionTrigger   // optional, nil if conversion disabled
 	statsComputer     StatsComputer       // optional, set when conversion is disabled
 	playerIndexer     PlayerIndexer       // optional, nil leaves streamed recordings to the backfill
 	chatRedactor      *ChatRedactor       // masks #login passwords in stored files before serving them
-	manifestSidecars  manifestSidecars    // which manifest sidecars decode to their manifest
 	staticFS          fs.FS               // optional, nil disables static file serving
 	maptoolMgr        *maptool.JobManager // optional, nil if maptool disabled
 	maptoolCfg        *maptoolConfig      // optional, nil if maptool disabled
@@ -102,6 +105,21 @@ type Handler struct {
 
 	streamsOnce sync.Once
 	streams     *streamRegistry // resumable streaming sessions
+
+	backgroundCtx   context.Context                  // ends with the server; jobs run in it
+	recordingWorker RecordingWorker                  // optional, nil disables analysis and admin recording jobs
+	precompress     PrecompressFunc                  // optional, nil disables the precompress job
+	agentToolSet    *agentToolSet                    // the agent API's tools, nil while api.enabled is off
+	agentJobs       *agentJobs                       // background jobs the admin tools started
+	analyses        *analysisCache                   // recent recording analyses
+	manifests       *recentCache[*storage.Manifest]  // recent recording manifests
+	timelines       *recentCache[*RecordingTimeline] // recent manifests with their event resolution
+	apiKeys         *apiKeyStore                     // managed API keys, nil without a database
+	auditWrites     atomic.Int64                     // audit rows written, to prune every so often
+	rejectedAudits  *rate.Limiter                    // audit rows refused calls may still write
+	rateLimiter     *rateLimiter                     // per-caller agent API limits, nil when off
+	events          *eventHub                        // recording changes for the event stream and webhooks
+	now             func() time.Time                 // clock override for tests; nil uses time.Now
 }
 
 // HandlerOption configures the Handler
@@ -127,6 +145,29 @@ func WithStatsComputer(computer StatsComputer) HandlerOption {
 func WithPlayerIndexer(indexer PlayerIndexer) HandlerOption {
 	return func(h *Handler) {
 		h.playerIndexer = indexer
+	}
+}
+
+// WithRecordingWorker sets the worker the agent API analyzes recordings with
+// and runs the CLI's conversion and reindex commands through.
+func WithRecordingWorker(worker RecordingWorker) HandlerOption {
+	return func(h *Handler) {
+		h.recordingWorker = worker
+	}
+}
+
+// WithBackgroundContext sets the context background work started by a
+// request runs in, so shutting the server down cancels it.
+func WithBackgroundContext(ctx context.Context) HandlerOption {
+	return func(h *Handler) {
+		h.backgroundCtx = ctx
+	}
+}
+
+// WithPrecompress sets the sidecar backfill the precompress admin tool runs.
+func WithPrecompress(fn PrecompressFunc) HandlerOption {
+	return func(h *Handler) {
+		h.precompress = fn
 	}
 }
 
@@ -163,8 +204,41 @@ func NewHandler(
 	repoAmmo *RepoAmmo,
 	setting Setting,
 	opts ...HandlerOption,
-) {
-	hdlr := Handler{
+) *Handler {
+	return newHandler(s, repoOperation, repoMarker, repoAmmo, setting, opts...)
+}
+
+// sessionSigningKey is the key login tokens are signed with: the configured
+// session secret, else the key kept next to the database. It is never the
+// producer secret. Without a database on disk, or when no private file can be
+// kept there, a key for this process alone is used: sessions then end at a
+// restart.
+func sessionSigningKey(repo *RepoOperation, configured string) []byte {
+	if configured != "" {
+		return []byte(configured)
+	}
+	if repo != nil {
+		key, err := repo.SessionKey()
+		if err == nil {
+			return key
+		}
+		slog.Warn("login sessions end when the server stops; set auth.sessionSecret to keep them", "error", err)
+	}
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	return key
+}
+
+// newHandler registers the routes and returns the handler serving them.
+func newHandler(
+	s *fuego.Server,
+	repoOperation *RepoOperation,
+	repoMarker *RepoMarker,
+	repoAmmo *RepoAmmo,
+	setting Setting,
+	opts ...HandlerOption,
+) *Handler {
+	hdlr := &Handler{
 		repoOperation: repoOperation,
 		repoMarker:    repoMarker,
 		repoAmmo:      repoAmmo,
@@ -173,13 +247,22 @@ func NewHandler(
 
 	// Apply options
 	for _, opt := range opts {
-		opt(&hdlr)
+		opt(hdlr)
 	}
 	if hdlr.chatRedactor == nil {
 		hdlr.chatRedactor = NewChatRedactor(repoOperation, setting.Data)
 	}
+	if repoOperation != nil {
+		hdlr.apiKeys = newAPIKeyStore(repoOperation)
+		hdlr.databaseFiles = protectedDatabaseFiles(repoOperation.dbPath)
+	}
+	if len(hdlr.databaseFiles) == 0 {
+		hdlr.databaseFiles = protectedDatabaseFiles(setting.DB)
+	}
 
-	hdlr.jwt = NewJWTManager(setting.Secret, setting.Auth.SessionTTL)
+	hdlr.rejectedAudits = newRejectedAuditBudget()
+	hdlr.startAuditRetention()
+	hdlr.jwt = NewJWTManagerKey(sessionSigningKey(repoOperation, setting.Auth.SessionSecret), setting.Auth.SessionTTL)
 	hdlr.openIDCache = openid.NewSimpleDiscoveryCache()
 	hdlr.openIDNonceStore = openid.NewSimpleNonceStore()
 	hdlr.openIDVerifier = defaultOpenIDVerifier{}
@@ -223,7 +306,7 @@ func NewHandler(
 
 	// Assets (static file serving)
 	cacheMiddleware := hdlr.cacheControl(CacheDuration)
-	fuego.GetStd(viewer, "/data/{path...}", hdlr.GetData, fuego.OptionTags("Assets"), fuego.OptionMiddleware(cacheMiddleware))
+	fuego.GetStd(viewer, "/data/{path...}", hdlr.GetData, fuego.OptionTags("Assets"), fuego.OptionMiddleware(hdlr.recordingCacheControl()))
 	fuego.GetStd(g, "/images/markers/{name}/{color}", hdlr.GetMarker, fuego.OptionTags("Assets"), fuego.OptionMiddleware(cacheMiddleware))
 	fuego.GetStd(g, "/images/markers/magicons/{name}", hdlr.GetAmmo, fuego.OptionTags("Assets"), fuego.OptionMiddleware(cacheMiddleware))
 	fuego.GetStd(g, "/images/maps/fonts/{fontstack}/{range}", hdlr.GetFont, fuego.OptionTags("Assets"), fuego.OptionMiddleware(cacheMiddleware))
@@ -241,6 +324,7 @@ func NewHandler(
 	// Admin (require JWT)
 	admin := fuego.Group(g, "")
 	fuego.Use(admin, hdlr.requireAdmin)
+	fuego.Use(admin, hdlr.auditAdminWrites)
 	fuego.Patch(admin, "/api/v1/operations/{id}", hdlr.EditOperation, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
 	fuego.Delete(admin, "/api/v1/operations/{id}", hdlr.DeleteOperation, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
 	fuego.Post(admin, "/api/v1/operations/{id}/retry", hdlr.RetryConversion, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
@@ -250,6 +334,10 @@ func NewHandler(
 	fuego.Get(admin, "/api/v1/auth/allowlist", hdlr.GetAllowlist, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
 	fuego.Put(admin, "/api/v1/auth/allowlist/{steamId}", hdlr.AddToAllowlist, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
 	fuego.Delete(admin, "/api/v1/auth/allowlist/{steamId}", hdlr.RemoveFromAllowlist, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
+	fuego.Get(admin, "/api/v1/admin/api-keys", hdlr.ListAPIKeys, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
+	fuego.Post(admin, "/api/v1/admin/api-keys", hdlr.CreateAPIKey, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
+	fuego.Delete(admin, "/api/v1/admin/api-keys/{id}", hdlr.RevokeAPIKey, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
+	fuego.Get(admin, "/api/v1/admin/audit", hdlr.ListAuditLog, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
 
 	// MapTool (require admin JWT; SSE endpoint handles its own auth via query param)
 	if hdlr.maptoolMgr != nil {
@@ -266,12 +354,19 @@ func NewHandler(
 		fuego.GetStd(g, "/api/v1/maptool/events", hdlr.mapToolEventStream, fuego.OptionTags("MapTool"), fuego.OptionSecurity(bearerAuth))
 	}
 
+	// Agent API: viewer and admin tools for scripts and assistants. Each
+	// handler checks the role with requestRole, as the groups above do.
+	if hdlr.setting.API.Enabled {
+		hdlr.registerAgentAPI(g)
+	}
+
 	if hdlr.staticFS != nil {
 		// Serve the SPA frontend with fallback to index.html for client-side
 		// routing. Cache headers are set per path inside the handler, because
 		// the hashed bundles and the HTML shell need opposite policies.
-		fuego.Handle(g, "/{path...}", spaFileServer(hdlr.staticFS, prefixURL))
+		fuego.Handle(g, "/{path...}", spaFileServer(hdlr.databaseFiles.guard(hdlr.staticFS), prefixURL))
 	}
+	return hdlr
 }
 
 // The recording list's paging headers.
@@ -329,6 +424,21 @@ func (*Handler) cacheControl(duration time.Duration) func(http.Handler) http.Han
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", header)
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// Recording URLs survive replacements. Public caches must revalidate every
+// request, including lazy chunks and snapshots. Keep private recordings
+// out of shared caches since X-API-Key alone allows shared caching.
+func (h *Handler) recordingCacheControl() func(http.Handler) http.Handler {
+	if h.setting.Auth.Mode == "public" {
+		return h.cacheControl(0)
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "private, no-store")
 			next.ServeHTTP(w, r)
 		})
 	}
@@ -420,10 +530,28 @@ func isValidOperationDate(s string) bool {
 
 func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 	var (
-		ctx    = r.Context()
-		secret = r.FormValue("secret")
-		err    error
+		ctx             = r.Context()
+		secret          = r.FormValue("secret")
+		err             error
+		started         = h.clock()
+		adminAuthorized bool
+		actor           principal
 	)
+	rec := &statusRecorder{ResponseWriter: w}
+	w = rec
+	defer func() {
+		if !adminAuthorized {
+			return
+		}
+		code := rec.status
+		args := map[string]any{}
+		for _, field := range []string{"filename", "worldName", "missionName", "tag", "date"} {
+			if v := r.FormValue(field); v != "" {
+				args[field] = v
+			}
+		}
+		h.recordAudit(r, actor, "POST /api/v1/operations/add", args, code, "", started)
+	}()
 
 	if secret != h.setting.Secret {
 		// Fall back to JWT Bearer token auth (admin UI uploads)
@@ -447,6 +575,8 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		adminAuthorized = true
+		actor = principal{role: roleAdmin, subject: "login:" + claims.Subject}
 	}
 
 	filename := filepath.Base(r.FormValue("filename"))
@@ -602,7 +732,8 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 		// dash for the player count. Async so a large recording does not hold the
 		// upload response open; the row is already usable without it.
 		go func(op Operation) {
-			if err := h.statsComputer.ComputeStatsFor(context.Background(), op); err != nil {
+			// A recording replaced meanwhile is indexed by its replacement.
+			if err := h.statsComputer.ComputeStatsFor(context.Background(), op); err != nil && !errors.Is(err, ErrRecordingUnavailable) {
 				slog.Warn("failed to compute stats after upload", "operation_id", op.ID, "error", err)
 			}
 		}(op)
@@ -614,7 +745,7 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {
 	relativePath, err := paramPathFromRequest(r, "path")
 	if err != nil {
-		http.NotFound(w, r)
+		dataNotFound(w, r)
 		return
 	}
 	// An upload waits in the staging area until it is checked, a file being
@@ -623,86 +754,72 @@ func (h *Handler) GetData(w http.ResponseWriter, r *http.Request) {
 	// that go by name.
 	if inUploadStaging(h.setting.Data, relativePath) || isTemporaryFile(path.Base(relativePath)) ||
 		!namedAsStored(h.setting.Data, relativePath) {
-		http.NotFound(w, r)
+		dataNotFound(w, r)
 		return
 	}
 	absolutePath := filepath.Join(h.setting.Data, relativePath)
+	// A precompressed sidecar asked for by name is served only while it
+	// decodes to its artifact, so the artifact is what is opened and checked.
+	// It must not bypass the protection of its source either.
+	artifact, coding := sidecarOf(absolutePath)
+	chat, holdsChat := chatFileAt(relativePath)
+	if holdsChat && !chat.checked || h.databaseFiles.blocks(absolutePath) || coding != "" && h.databaseFiles.blocks(artifact) {
+		dataNotFound(w, r)
+		return
+	}
 
 	// A recording stored before chat was masked may still hold a #login
 	// password; mask it before any of its chat leaves the server. A file that
 	// can hold chat is served once the check of its part has read it and found
 	// it clean: neither a file of no recording nor one no check reads is
 	// served, and a part that cannot be checked keeps only itself from being
-	// served. Only the manifest's own sidecars may stand in for it, and only
-	// while they decode to it.
-	sidecars := true
-	if file, ok := chatFileAt(relativePath); ok {
-		if !file.checked {
-			http.NotFound(w, r)
-			return
-		}
-		if h.chatRedactor != nil {
-			if err := h.chatRedactor.Ensure(r.Context(), file.recording, file.part); errors.Is(err, ErrNotFound) {
-				http.NotFound(w, r)
-				return
-			} else if err != nil {
-				slog.Error("not serving a recording file that could not be checked for #login passwords", "filename", file.recording, "error", err)
-				http.Error(w, "recording temporarily unavailable", http.StatusServiceUnavailable)
-				return
-			}
-		}
-		if file.part == ingestion.ChatManifest {
-			h.serveManifest(w, r, absolutePath, file.encoding)
-			return
-		}
-		sidecars = false
+	// served.
+	recording, _, _ := strings.Cut(strings.TrimPrefix(relativePath, "/"), "/")
+	var part *ingestion.ChatPart
+	if holdsChat {
+		recording, part = chat.recording, &chat.part
 	}
+	f, info, err := h.openPublished(r, recording, artifact, part)
+	if errors.Is(err, fs.ErrNotExist) && coding != "" && !holdsChat {
+		// Some archives keep only the compressed copy of a chunk.
+		artifact, coding = absolutePath, ""
+		f, info, err = h.openPublished(r, recording, artifact, part)
+	}
+	if errors.Is(err, errNoDataFile) && chat.part == ingestion.ChatJSONGzip && holdsChat && h.serveV2AsV1Download(w, r, relativePath) {
+		return
+	}
+	if errors.Is(err, errNoDataFile) || errors.Is(err, ErrNotFound) {
+		dataNotFound(w, r)
+		return
+	}
+	if err != nil {
+		dataUnavailable(w, recording, err)
+		return
+	}
+	defer f.Close()
 
-	// For .json.gz files, check if the content is actually gzipped
-	// before setting Content-Encoding. Legacy uploads may have stored
-	// raw JSON with a .json.gz extension.
-	if strings.HasSuffix(relativePath, ".json.gz") {
-		f, err := os.Open(absolutePath)
-		if err != nil {
-			if os.IsNotExist(err) && h.serveV2AsV1Download(w, r, relativePath) {
-				return
-			}
-			http.NotFound(w, r)
-			return
-		}
-		defer f.Close()
+	switch {
+	case h.databaseFiles.sameFile(info), holdsChat && info.IsDir():
+		dataNotFound(w, r)
+	case info.IsDir():
+		h.databaseFiles.serve(w, withoutDates(r), absolutePath)
+	case strings.HasSuffix(relativePath, ".json.gz"):
+		// Check if the content is actually gzipped before setting
+		// Content-Encoding. Legacy uploads may have stored raw JSON with a
+		// .json.gz extension.
 		var magic [2]byte
-		_, err = io.ReadFull(f, magic[:])
-		if err != nil {
-			http.NotFound(w, r)
+		if _, err := f.ReadAt(magic[:], 0); err != nil {
+			dataNotFound(w, r)
 			return
 		}
-
 		w.Header().Set("Content-Type", "application/json")
 		if magic[0] == 0x1f && magic[1] == 0x8b {
 			w.Header().Set("Content-Encoding", "gzip")
 		}
-		http.ServeFile(w, r, absolutePath)
-		return
+		serveDataContent(w, r, path.Base(relativePath), f, info)
+	default:
+		h.serveArtifact(w, r, f, info, artifact, coding)
 	}
-
-	if _, err := os.Stat(absolutePath); err != nil {
-		http.NotFound(w, r)
-		return
-	}
-
-	// Converted artifacts carry precompressed sidecars. Either branch varies on
-	// Accept-Encoding, so caches have to key on it whichever one answers.
-	w.Header().Add("Vary", "Accept-Encoding")
-	contentType := dataContentType(relativePath)
-	if sidecars && servePrecompressed(w, r, absolutePath, contentType) {
-		return
-	}
-	if contentType != "" {
-		w.Header().Set("Content-Type", contentType)
-	}
-
-	http.ServeFile(w, r, absolutePath)
 }
 
 func (h *Handler) GetMarker(w http.ResponseWriter, r *http.Request) {
@@ -723,7 +840,7 @@ func (h *Handler) GetMarker(w http.ResponseWriter, r *http.Request) {
 		color = color[:pos]
 	}
 
-	img, ct, err := h.repoMarker.Get(ctx, filepath.Base(name), color)
+	img, ct, err := h.repoMarker.get(ctx, filepath.Base(name), color, h.databaseFiles)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			http.NotFound(w, r)
@@ -767,7 +884,7 @@ func (h *Handler) GetFont(w http.ResponseWriter, r *http.Request) {
 
 	absolutePath := filepath.Join(h.setting.Fonts, fontstack, rangeParam)
 
-	http.ServeFile(w, r, absolutePath)
+	h.databaseFiles.serve(w, r, absolutePath)
 }
 
 func (h *Handler) GetMapTile(w http.ResponseWriter, r *http.Request) {
@@ -779,7 +896,7 @@ func (h *Handler) GetMapTile(w http.ResponseWriter, r *http.Request) {
 
 	absolutePath := filepath.Join(h.setting.Maps, relativePath)
 
-	http.ServeFile(w, r, absolutePath)
+	h.databaseFiles.serve(w, r, absolutePath)
 }
 
 // hashedAssetPrefix is the directory the frontend build emits content-hashed
@@ -828,6 +945,11 @@ func buildETags(fsys fs.FS) map[string]string {
 // etagFor returns a strong, quoted ETag for a body.
 func etagFor(data []byte) string {
 	sum := sha256.Sum256(data)
+	return quoteETag(sum[:])
+}
+
+// quoteETag returns the strong, quoted ETag of a body's SHA-256 sum.
+func quoteETag(sum []byte) string {
 	return `"` + hex.EncodeToString(sum[:16]) + `"`
 }
 
@@ -929,7 +1051,7 @@ func (h *Handler) GetAmmo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	http.ServeFile(w, r, upath)
+	h.databaseFiles.serve(w, r, upath)
 }
 
 func paramPathFromRequest(r *http.Request, param string) (string, error) {

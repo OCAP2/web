@@ -82,11 +82,6 @@ func TestBlacklist_ScanError(t *testing.T) {
 func TestEncoding_ExtraBranches(t *testing.T) {
 	got := acceptedEncodings(", ;q=1, zstd")
 	assert.Equal(t, map[string]float64{"zstd": 1}, got)
-
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("Accept-Encoding", "zstd")
-	assert.False(t, servePrecompressed(rec, req, filepath.Join(t.TempDir(), "missing.pb"), "application/octet-stream"))
 }
 
 func TestRealIP_RemoteAddrWithoutPort(t *testing.T) {
@@ -166,7 +161,7 @@ func TestHandlerAdmin_RetryV2AndDeleteLocked(t *testing.T) {
 	repoAmmo, err := NewRepoAmmo(ammoDir)
 	require.NoError(t, err)
 
-	setting := Setting{Secret: "test-secret", Data: dataDir, Auth: Auth{Mode: "public", SessionTTL: time.Hour}}
+	setting := Setting{Secret: "test-secret", Data: dataDir, Auth: Auth{Mode: "public", SessionTTL: time.Hour, SessionSecret: testSessionSecret}}
 	s := fuego.NewServer(fuego.WithSecurity(OpenAPISecuritySchemes))
 	NewHandler(s, repoOp, repoMarker, repoAmmo, setting)
 
@@ -182,7 +177,7 @@ func TestHandlerAdmin_RetryV2AndDeleteLocked(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(dataDir, "v2fail"), 0755))
 	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "v2fail", "manifest.pb"), []byte{0x08, 0x02}, 0644))
 
-	jwtMgr := NewJWTManager(setting.Secret, time.Hour)
+	jwtMgr := NewJWTManager(setting.Auth.SessionSecret, time.Hour)
 	token, err := jwtMgr.Create("76561198000000000", WithRole("admin"))
 	require.NoError(t, err)
 
@@ -193,7 +188,7 @@ func TestHandlerAdmin_RetryV2AndDeleteLocked(t *testing.T) {
 	assert.Equal(t, http.StatusConflict, rec.Code)
 
 	assert.NotPanics(t, func() {
-		removeRecordingArtifacts(testfs.InvalidPath(t), "recording")
+		removeRecordingArtifacts(t.Context(), nil, testfs.InvalidPath(t), "recording")
 	})
 }
 
@@ -219,12 +214,12 @@ func TestHandlerMapTool_ExtraBranches(t *testing.T) {
 		Secret: "test-secret",
 		Data:   dataDir,
 		Maps:   mapsDir,
-		Auth:   Auth{Mode: "steam", SessionTTL: time.Hour},
+		Auth:   Auth{Mode: "steam", SessionTTL: time.Hour, SessionSecret: testSessionSecret},
 	}
 	s := fuego.NewServer(fuego.WithSecurity(OpenAPISecuritySchemes))
 	NewHandler(s, repoOp, repoMarker, repoAmmo, setting, WithMapTool(jm, nil, mapsDir))
 
-	jwtMgr := NewJWTManager(setting.Secret, time.Hour)
+	jwtMgr := NewJWTManager(setting.Auth.SessionSecret, time.Hour)
 	token, err := jwtMgr.Create("76561198000000000", WithRole("admin"))
 	require.NoError(t, err)
 
@@ -488,7 +483,12 @@ func TestServer_SmallHelpers100(t *testing.T) {
 
 	origAbs := settingAbs
 	defer func() { settingAbs = origAbs }()
-	settingAbs = func(string) (string, error) { return "", errors.New("abs fail") }
+	settingAbs = func(path string) (string, error) {
+		if path == "reltmp" {
+			return "", errors.New("abs fail")
+		}
+		return origAbs(path)
+	}
 	t.Setenv("OCAP_SECRET", "s")
 	t.Setenv("OCAP_DATA", t.TempDir())
 	t.Setenv("OCAP_DB", filepath.Join(t.TempDir(), "x.db"))
@@ -516,7 +516,7 @@ func TestHandlerAndAuthAndMaptool_100(t *testing.T) {
 		Secret: "test-secret",
 		Data:   dataDir,
 		Maps:   t.TempDir(),
-		Auth:   Auth{Mode: "password", Password: "pw", SessionTTL: time.Hour},
+		Auth:   Auth{Mode: "password", Password: "pw", SessionTTL: time.Hour, SessionSecret: testSessionSecret},
 	}
 	s := fuego.NewServer(fuego.WithSecurity(OpenAPISecuritySchemes))
 	NewHandler(s, repoOp, repoMarker, repoAmmo, setting)
@@ -525,7 +525,7 @@ func TestHandlerAndAuthAndMaptool_100(t *testing.T) {
 		repoMarker:     repoMarker,
 		repoAmmo:       repoAmmo,
 		setting:        setting,
-		jwt:            NewJWTManager(setting.Secret, setting.Auth.SessionTTL),
+		jwt:            NewJWTManager(setting.Auth.SessionSecret, setting.Auth.SessionTTL),
 		openIDVerifier: defaultOpenIDVerifier{},
 	}
 
@@ -621,7 +621,7 @@ func TestHandlerAndAuthAndMaptool_100(t *testing.T) {
 	h2 := &Handler{
 		repoOperation:  repoOp,
 		setting:        setting,
-		jwt:            NewJWTManager(setting.Secret, setting.Auth.SessionTTL),
+		jwt:            NewJWTManager(setting.Auth.SessionSecret, setting.Auth.SessionTTL),
 		openIDVerifier: mockVerifier{claimedID: "https://steamcommunity.com/openid/id/76561198000000001"},
 	}
 	require.NoError(t, repoOp.AddToAllowlist(ctx, "76561198000000001"))
@@ -674,9 +674,9 @@ func TestHandlerAndAuthAndMaptool_100(t *testing.T) {
 		Secret: "s",
 		Data:   dataDir,
 		Maps:   mapsDir,
-		Auth:   Auth{Mode: "steam", SessionTTL: time.Hour, AdminSteamIDs: []string{"76561198000000001"}},
+		Auth:   Auth{Mode: "steam", SessionTTL: time.Hour, AdminSteamIDs: []string{"76561198000000001"}, SessionSecret: testSessionSecret},
 	}
-	jwtMT := NewJWTManager(mtSet.Secret, time.Hour)
+	jwtMT := NewJWTManager(mtSet.Auth.SessionSecret, time.Hour)
 	adminTok, err := jwtMT.Create("76561198000000001", WithRole("admin"))
 	require.NoError(t, err)
 	NewHandler(mtSrv, repoOp, repoMarker, repoAmmo, mtSet, WithMapTool(jmBlock, maptool.ToolSet{}, mapsDir))

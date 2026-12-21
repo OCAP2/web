@@ -268,6 +268,11 @@ const (
 // be indexed again once that copy can be read.
 var ErrPlayerIndexKept = errors.New("player index kept until a better copy of the recording can be read")
 
+// ErrPlayerIndexIncomplete means the recording needs another indexing pass.
+// Missing telemetry keeps the old rows. Missing medical snapshots allow
+// provisional rows while preserving previously indexed measurements.
+var ErrPlayerIndexIncomplete = errors.New("player index incomplete")
+
 // ReplaceOperationPlayers replaces the player index rows of an operation and
 // marks it indexed at CurrentPlayerIndexRevision. It returns ErrNotFound, and
 // writes nothing, when the operation is gone: a job that read a recording

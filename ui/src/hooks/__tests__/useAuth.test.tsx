@@ -2,7 +2,8 @@ import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { render, cleanup } from "@solidjs/testing-library";
 import { AuthProvider, useAuth } from "../useAuth";
 import type { Auth } from "../useAuth";
-import { setAuthToken } from "../../data/apiClient";
+import { setAuthToken, type CreatedApiKey } from "../../data/apiClient";
+import { issueKey, newKeySecret } from "../../data/newKeySecret";
 
 // ─── Mock ApiClient ───
 
@@ -232,6 +233,7 @@ describe("useAuth", () => {
 
   it("logout clears steamName and steamAvatar", async () => {
     setAuthToken("stored-jwt");
+    await issueKey(async () => ({ secret: "ocap_synthetic_secret" }) as CreatedApiKey);
     mockGetMe.mockResolvedValue({
       authenticated: true,
       steamId: "76561198012345678",
@@ -250,6 +252,7 @@ describe("useAuth", () => {
     expect(authRef.steamAvatar()).toBe("https://avatars.steamstatic.com/abc.jpg");
 
     await authRef.logout();
+    expect(newKeySecret()).toBeNull(); // the secret ends with the session
     expect(authRef.authenticated()).toBe(false);
     expect(authRef.steamName()).toBeNull();
     expect(authRef.steamAvatar()).toBeNull();

@@ -24,8 +24,11 @@ type OperationRepo interface {
 	SelectPending(ctx context.Context, limit int) ([]server.Operation, error)
 	SelectByStatus(ctx context.Context, status string) ([]server.Operation, error)
 	SelectStatsBackfill(ctx context.Context) ([]server.Operation, error)
-	ResetConversionStatus(ctx context.Context, fromStatus, toStatus string) (int64, error)
+	GetByID(ctx context.Context, id string) (*server.Operation, error)
+	TransitionConversionStatus(ctx context.Context, id int64, fromStatus, toStatus string) error
+	MarkConverting(ctx context.Context, id int64) error
 	UpdateConversionStatus(ctx context.Context, id int64, status string) error
+	PublishConversion(ctx context.Context, dataDir string, id int64, filename string, write func(string) error) error
 	UpdateStorageFormat(ctx context.Context, id int64, format string) error
 	UpdateMissionDuration(ctx context.Context, id int64, duration float64) error
 	UpdateSchemaVersion(ctx context.Context, id int64, version uint32) error
@@ -89,73 +92,46 @@ func NewWorker(repo OperationRepo, cfg Config) *Worker {
 	}
 }
 
-// cleanupInterrupted resets interrupted conversions and removes partial output files.
-// This should be called once at startup before the background loop.
-//
-// Streaming sessions interrupted by a shutdown are handled by
-// server.FailInterruptedStreams: they have no JSON source to convert.
-func (w *Worker) cleanupInterrupted(ctx context.Context) {
-	// Always reset 'converting' status (these were interrupted by shutdown)
-	ops, err := w.repo.SelectByStatus(ctx, server.ConversionStatusConverting)
-	if err != nil {
-		slog.Error("failed to select converting operations", "error", err)
-	} else {
-		for _, op := range ops {
-			if err := w.withCurrentRecording(ctx, op, func() error {
-				if m, err := w.engine.GetManifest(ctx, op.Filename); err == nil && m.Version >= 2 {
-					return nil
-				}
-				outputPath := filepath.Join(w.dataDir, op.Filename)
-				removed, err := removeOutputDir(outputPath)
-				if removed && err == nil {
-					slog.Info("removed partial conversion", "path", outputPath)
-				}
-				return err
-			}); err != nil {
-				slog.Warn("failed to remove partial conversion", "filename", op.Filename, "error", err)
-			}
-		}
-		if count, err := w.repo.ResetConversionStatus(ctx, server.ConversionStatusConverting, server.ConversionStatusPending); err != nil {
-			slog.Error("failed to reset converting status", "error", err)
-		} else if count > 0 {
-			slog.Info("reset interrupted conversions", "count", count)
-		}
-	}
-
-	// Optionally reset 'failed' status
+// RecoverInterrupted requeues conversions interrupted by a shutdown. Call it
+// before admitting work or starting the background loop. Copies in the output
+// directory stay in place until a converter has built their replacement.
+func (w *Worker) RecoverInterrupted(ctx context.Context) {
+	w.requeueConversions(ctx, server.ConversionStatusConverting)
 	if w.retryFailed {
-		if count, err := w.repo.ResetConversionStatus(ctx, server.ConversionStatusFailed, server.ConversionStatusPending); err != nil {
-			slog.Error("failed to reset failed status", "error", err)
-		} else if count > 0 {
-			slog.Info("reset failed conversions for retry", "count", count)
-		}
+		w.requeueConversions(ctx, server.ConversionStatusFailed)
 	}
 }
 
-// removeOutputDir removes path only when it is a directory, returning whether
-// a directory existed at path and any error stating or removing it. Missing
-// paths and non-directories (such as a neighboring recording's plain .json
-// file) are left untouched.
-func removeOutputDir(path string) (bool, error) {
-	info, err := os.Lstat(path)
+func (w *Worker) requeueConversions(ctx context.Context, status string) {
+	ops, err := w.repo.SelectByStatus(ctx, status)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return false, nil
+		slog.Error("failed to select operations for conversion recovery", "status", status, "error", err)
+		return
+	}
+	for _, op := range ops {
+		if err := w.withCurrentRecording(ctx, op, func() error {
+			if status == server.ConversionStatusFailed {
+				current, err := w.repo.GetByID(ctx, strconv.FormatInt(op.ID, 10))
+				if err != nil {
+					return err
+				}
+				if current.ConversionStatus != status {
+					return nil
+				}
+				if err := server.CheckLegacyConversionRetry(w.dataDir, *current); err != nil {
+					return err
+				}
+			}
+			return w.repo.TransitionConversionStatus(ctx, op.ID, status, server.ConversionStatusPending)
+		}); err != nil {
+			slog.Warn("failed to requeue conversion", "filename", op.Filename, "error", err)
 		}
-		return false, err
 	}
-	if !info.IsDir() {
-		return false, nil
-	}
-	return true, os.RemoveAll(path)
 }
 
 // Start begins the background conversion loop
 func (w *Worker) Start(ctx context.Context) {
 	slog.Info("conversion worker started", "interval", w.interval, "batch", w.batchSize)
-
-	// Clean up any interrupted conversions from previous run
-	w.cleanupInterrupted(ctx)
 
 	// Backfill stats for existing completed operations
 	w.BackfillStats(ctx)
@@ -205,18 +181,77 @@ func (w *Worker) processOnce(ctx context.Context) {
 		default:
 		}
 
-		if err := w.convertOperation(ctx, op); err != nil {
+		if _, err := w.convertPending(ctx, op, false); err != nil && !errors.Is(err, errKeptAsJSON) {
 			slog.Error("conversion failed", "operation_id", op.ID, "filename", op.Filename, "error", err)
-			if err := w.repo.UpdateConversionStatus(ctx, op.ID, server.ConversionStatusFailed); err != nil {
-				slog.Error("failed to update status", "operation_id", op.ID, "error", err)
-			}
 		}
 	}
 }
 
+// conversionClaimer takes a recording for one converter.
+type conversionClaimer interface {
+	ClaimConversion(ctx context.Context, id int64, allowCompletedJSON bool) (bool, error)
+}
+
+// convertPending converts op if it is still waiting for conversion, and
+// reports whether it did: the background loop, an upload and the agent API
+// can all reach the same row. The claim and the conversion share the
+// publication reservation.
+func (w *Worker) convertPending(ctx context.Context, op server.Operation, allowCompletedJSON bool) (converted bool, err error) {
+	err = w.withCurrentRecording(ctx, op, func() error {
+		if allowCompletedJSON {
+			current, err := w.repo.GetByID(ctx, strconv.FormatInt(op.ID, 10))
+			if err != nil {
+				return err
+			}
+			if current.ConversionStatus == server.ConversionStatusCompleted && current.StorageFormat == "json" {
+				// Recheck the native and source safeguards while holding the
+				// reservation, before converting a completed recording.
+				if err := server.CheckLegacyConversionRetry(w.dataDir, *current); err != nil {
+					return err
+				}
+			}
+		}
+		if repo, ok := w.repo.(conversionClaimer); ok {
+			claimed, err := repo.ClaimConversion(ctx, op.ID, allowCompletedJSON)
+			if err != nil {
+				return fmt.Errorf("claim conversion: %w", err)
+			}
+			if !claimed {
+				return nil
+			}
+		}
+		converted = true
+		return w.convertAndRecordFailure(ctx, op)
+	})
+	return converted, err
+}
+
+// ConvertPending converts one recording for the agent API, unless it stopped
+// waiting for conversion since the call was accepted. An individually selected
+// completed JSON recording can also be claimed. A recording that had to be kept
+// as JSON is an error here: whoever asked for the conversion did not get one.
+func (w *Worker) ConvertPending(ctx context.Context, id int64, filename string, allowCompletedJSON bool) (bool, error) {
+	return w.convertPending(ctx, server.Operation{ID: id, Filename: filename}, allowCompletedJSON)
+}
+
 // convertOperation converts a single operation from JSON to protobuf format
 func (w *Worker) convertOperation(ctx context.Context, op server.Operation) error {
-	return w.withCurrentRecording(ctx, op, func() error { return w.convertCurrentOperation(ctx, op) })
+	err := w.readCurrentRecording(ctx, op, func() error { return w.convertAndRecordFailure(ctx, op) })
+	if errors.Is(err, server.ErrRecordingUnavailable) {
+		return fmt.Errorf("%w: wait for publication or restart the web server to recover an interrupted swap before retrying", err)
+	}
+	if errors.Is(err, errKeptAsJSON) {
+		return nil
+	}
+	return err
+}
+
+func (w *Worker) convertAndRecordFailure(ctx context.Context, op server.Operation) error {
+	err := w.convertCurrentOperation(ctx, op)
+	if err != nil && ctx.Err() == nil && !errors.Is(err, errKeptAsJSON) {
+		return errors.Join(err, w.repo.TransitionConversionStatus(ctx, op.ID, server.ConversionStatusConverting, server.ConversionStatusFailed))
+	}
+	return err
 }
 
 func (w *Worker) withCurrentRecording(ctx context.Context, op server.Operation, work func() error) error {
@@ -233,43 +268,40 @@ func (w *Worker) convertCurrentOperation(ctx context.Context, op server.Operatio
 	}
 	slog.Info("converting", "operation_id", op.ID, "filename", op.Filename)
 
-	// Update status to converting
-	if err := w.repo.UpdateConversionStatus(ctx, op.ID, server.ConversionStatusConverting); err != nil {
+	// A recording that is ready to play stays listed as ready until the
+	// replacement commits, and after a conversion that fails.
+	if err := w.repo.MarkConverting(ctx, op.ID); err != nil {
 		return fmt.Errorf("update status to converting: %w", err)
 	}
 
-	// Determine paths
-	jsonPath := filepath.Join(w.dataDir, op.Filename+".json.gz")
-	outputPath := filepath.Join(w.dataDir, op.Filename)
-
-	// Check if JSON file exists
-	if _, err := os.Stat(jsonPath); os.IsNotExist(err) {
-		return fmt.Errorf("JSON file not found: %s", jsonPath)
+	jsonPath, err := storage.NewJSONEngine(w.dataDir).ConversionSource(op.Filename, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("JSON file not found: %s", op.Filename)
+	}
+	if err != nil {
+		return fmt.Errorf("conversion failed: %w", err)
 	}
 
 	// Run conversion using the storage engine
-	if err := w.engine.Convert(ctx, jsonPath, outputPath); err != nil {
+	if err := w.repo.PublishConversion(ctx, w.dataDir, op.ID, op.Filename, func(outputPath string) error {
+		return w.engine.Convert(ctx, jsonPath, outputPath)
+	}); err != nil {
 		if errors.Is(err, storage.ErrOutputNotDirectory) {
 			return w.keepAsJSON(ctx, op, err)
 		}
 		return fmt.Errorf("conversion failed: %w", err)
 	}
 
-	// Read manifest to get duration info and compute stats
+	// Playback metadata committed with the publication. Derived stats and the
+	// player index can be rebuilt separately if a write fails.
 	manifest, err := w.engine.GetManifest(ctx, op.Filename)
 	if err != nil {
-		slog.Warn("failed to read manifest for duration", "error", err)
+		slog.Warn("failed to read manifest for stats", "error", err)
 	} else {
-		// Calculate duration: (endFrame + 1) * captureDelayMs / 1000 (to seconds)
-		durationSeconds := recordingDuration(manifest)
-		if err := w.repo.UpdateMissionDuration(ctx, op.ID, durationSeconds); err != nil {
-			slog.Warn("failed to update mission duration", "error", err)
-		} else {
-			op.MissionDuration = durationSeconds
-		}
-		if err := w.repo.UpdateChunkCount(ctx, op.ID, int(manifest.ChunkCount)); err != nil {
-			slog.Warn("failed to update chunk count", "error", err)
-		}
+		op.MissionDuration = recordingDuration(manifest)
+		op.ChunkCount = int(manifest.ChunkCount)
+		op.SchemaVersion = manifest.Version
+		op.StorageFormat = "protobuf"
 
 		// Compute and store operation stats
 		playerCount, killCount, playerKillCount, sides := computeStats(manifest)
@@ -283,23 +315,20 @@ func (w *Worker) convertCurrentOperation(ctx context.Context, op server.Operatio
 		}
 	}
 
-	// Update database format
-	if err := w.repo.UpdateStorageFormat(ctx, op.ID, "protobuf"); err != nil {
-		return fmt.Errorf("update storage format: %w", err)
-	}
-	if err := w.repo.UpdateConversionStatus(ctx, op.ID, server.ConversionStatusCompleted); err != nil {
-		return fmt.Errorf("update status to completed: %w", err)
-	}
-
 	slog.Info("conversion completed", "operation_id", op.ID, "filename", op.Filename)
 	return nil
 }
+
+// errKeptAsJSON reports a conversion that was refused and left the recording
+// ready to play from its JSON copy.
+var errKeptAsJSON = errors.New("conversion refused, the recording is kept as JSON and can be played")
 
 // keepAsJSON finishes an operation whose conversion was refused because a
 // neighboring recording's regular file holds its protobuf output path.
 // Conversion is optional: the recording list only launches completed rows, so
 // a JSON copy that reads to the end is listed as completed, as with conversion
-// switched off. Only a copy that cannot be read leaves the operation failed.
+// switched off, and the error is errKeptAsJSON. Only a copy that cannot be read
+// leaves the operation failed.
 func (w *Worker) keepAsJSON(ctx context.Context, op server.Operation, refused error) error {
 	manifest, jsonPath, err := storage.NewJSONEngine(w.dataDir).StreamManifestWithPath(ctx, op.Filename)
 	if err != nil {
@@ -316,7 +345,7 @@ func (w *Worker) keepAsJSON(ctx context.Context, op server.Operation, refused er
 	if err := w.repo.UpdateConversionStatus(ctx, op.ID, server.ConversionStatusCompleted); err != nil {
 		return fmt.Errorf("update status to completed: %w", err)
 	}
-	return nil
+	return fmt.Errorf("%w: %w", errKeptAsJSON, refused)
 }
 
 // ConvertOne converts a single operation by ID (for CLI/manual use)
@@ -433,6 +462,10 @@ type playerRoster struct {
 	owners   map[uint32]*server.OperationPlayer
 	unitSide map[uint32]string
 	vehicles map[uint32]bool
+
+	identities server.RecordingPlayerIdentities
+	byKey      map[string]*server.OperationPlayer // identities.Key -> player
+	units      map[*server.OperationPlayer]int    // how many units each player had
 }
 
 func computePlayersWithOwners(manifest *storage.Manifest) ([]server.OperationPlayer, map[uint32]*server.OperationPlayer) {
@@ -456,57 +489,10 @@ func buildPlayerRoster(manifest *storage.Manifest) playerRoster {
 		return p
 	}
 
-	// Player units, connections and Zeus slots each may carry the Steam UID.
-	// A name seen with a single UID anywhere in the recording takes it, so a
-	// unit or Zeus slot recorded without one still joins its player. A name
-	// two UIDs share stays ambiguous and is kept by name.
-	uids := make(map[string]string)
-	ambiguous := make(map[string]bool)
-	learn := func(name, uid string) {
-		key, uid := server.NameKey(name), strings.TrimSpace(uid)
-		if key == "" || uid == "" {
-			return
-		}
-		if known, ok := uids[key]; ok && known != uid {
-			ambiguous[key] = true
-		}
-		uids[key] = uid
-	}
-	uidOf := func(name, uid string) string {
-		if uid = strings.TrimSpace(uid); uid != "" {
-			return uid
-		}
-		key := server.NameKey(name)
-		if ambiguous[key] {
-			return ""
-		}
-		return uids[key]
-	}
-
-	type zeusSlot struct{ name, uid string }
-	var zeus []zeusSlot
-	for _, ent := range manifest.Entities {
-		if ent.Type == "unit" && ent.IsPlayer {
-			learn(ent.Name, ent.PlayerUID)
-		}
-	}
-	for _, evt := range manifest.Events {
-		switch evt.Type {
-		case "connected", "disconnected":
-			learn(evt.Message, evt.PlayerUID)
-		case "zeusEntity":
-			var payload struct {
-				Name      string `json:"name"`
-				PlayerUID string `json:"playerUid"`
-			}
-			if json.Unmarshal([]byte(evt.Message), &payload) == nil && server.NameKey(payload.Name) != "" {
-				learn(payload.Name, payload.PlayerUID)
-				zeus = append(zeus, zeusSlot{payload.Name, payload.PlayerUID})
-			}
-		}
-	}
+	identities := server.ResolveRecordingPlayerIdentities(manifest)
 
 	owner := make(map[uint32]*server.OperationPlayer) // player unit id -> player
+	units := make(map[*server.OperationPlayer]int)
 	unitSide := make(map[uint32]string)
 	vehicles := make(map[uint32]bool)
 	for _, ent := range manifest.Entities {
@@ -516,8 +502,9 @@ func buildPlayerRoster(manifest *storage.Manifest) playerRoster {
 		}
 		unitSide[ent.ID] = ent.Side
 		if ent.IsPlayer && server.NameKey(ent.Name) != "" {
-			assigned := player(uidOf(ent.Name, ent.PlayerUID), ent.Name, ent.Side, ent.Role, ent.Group)
+			assigned := player(identities.UID(ent.Name, ent.PlayerUID), ent.Name, ent.Side, ent.Role, ent.Group)
 			owner[ent.ID] = assigned
+			units[assigned]++
 			if isCommanderRole(ent.Role) {
 				if assigned.Participation == nil {
 					assigned.Participation = &server.PlayerParticipation{}
@@ -526,21 +513,22 @@ func buildPlayerRoster(manifest *storage.Manifest) playerRoster {
 			}
 		}
 	}
-	for _, slot := range zeus {
-		player(uidOf(slot.name, slot.uid), slot.name, "VIRTUAL", "Zeus", "")
+	for _, slot := range identities.Zeus {
+		player(identities.UID(slot.Name, slot.UID), slot.Name, "VIRTUAL", "Zeus", "")
 	}
 	// A connection can carry another name of a player who took part. It adds
 	// that name, but takes no part on its own: a connection alone is an
 	// observer, or someone who left before taking a slot.
 	for _, evt := range manifest.Events {
 		if evt.Type == "connected" || evt.Type == "disconnected" {
-			if p := byKey[server.PlayerKey(uidOf(evt.Message, evt.PlayerUID), evt.Message)]; p != nil {
+			if p := byKey[identities.Key(evt.Message, evt.PlayerUID)]; p != nil {
 				p.AddName(evt.Message)
 			}
 		}
 	}
 
-	return playerRoster{players: players, owners: owner, unitSide: unitSide, vehicles: vehicles}
+	return playerRoster{players: players, owners: owner, unitSide: unitSide, vehicles: vehicles,
+		identities: identities, byKey: byKey, units: units}
 }
 
 // applyPlayerStats credits each player with what their units did under player
@@ -684,6 +672,13 @@ func (w *Worker) readManifest(ctx context.Context, op server.Operation) (recordi
 	return recordingCopy{manifest: manifest, source: server.PlayerIndexSourceConvertedProtobuf}, nil
 }
 
+// NativeManifestAvailable makes the same native-copy decision as readManifest
+// without opening the potentially recording-sized JSON fallback.
+func (w *Worker) NativeManifestAvailable(ctx context.Context, op server.Operation) bool {
+	manifest, err := w.engine.GetManifest(ctx, op.Filename)
+	return err == nil && manifest.Version >= 2 && w.completeManifest(op, manifest)
+}
+
 // completeManifest reports whether a decoded Protobuf manifest of either
 // schema is a whole copy of the saved operation's recording. A manifest
 // truncated at a field boundary still decodes.
@@ -777,8 +772,12 @@ var errStatsFromFallback = errors.New("operation stats not stored from a fallbac
 //
 // This also works on unconverted recordings so deployments with conversion
 // switched off still get dashboard statistics and player profiles.
+//
+// A row replaced since it was read, or one whose upload is being rolled
+// back, is not reindexed and returns server.ErrRecordingUnavailable: nothing
+// was rebuilt, which a nil would claim.
 func (w *Worker) ComputeStatsFor(ctx context.Context, op server.Operation) error {
-	return w.withCurrentRecording(ctx, op, func() error { return w.computeCurrentStats(ctx, op) })
+	return w.readCurrentRecording(ctx, op, func() error { return w.computeCurrentStats(ctx, op) })
 }
 
 func (w *Worker) computeCurrentStats(ctx context.Context, op server.Operation) error {
@@ -812,8 +811,16 @@ func (w *Worker) indexCurrentPlayers(ctx context.Context, op server.Operation) e
 	if err != nil {
 		return errors.Join(fmt.Errorf("read manifest for players: %w", err), w.repo.MarkPlayerIndexIncomplete(ctx, op.ID))
 	}
-	return w.storePlayerIndex(ctx, op, src)
+	err = w.storePlayerIndex(ctx, op, src)
+	// A background index pass may commit provisional statistics. The row
+	// stays eligible for backfill until all declared snapshots are readable.
+	if err == errProvisionalIndex {
+		return nil
+	}
+	return err
 }
+
+var errProvisionalIndex = fmt.Errorf("%w: missing or unreadable medical snapshots", server.ErrPlayerIndexIncomplete)
 
 func recordingDuration(manifest *storage.Manifest) float64 {
 	return (float64(manifest.EndFrame) + 1) * float64(manifest.CaptureDelayMs) / 1000
@@ -874,9 +881,11 @@ func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, src 
 			return ctx.Err()
 		}
 		// Missing telemetry can change which combat events are attributed to
-		// players as well as movement totals. Keep the existing rows for the retry.
+		// players as well as movement totals. Keep the existing rows for the
+		// retry, and say so: a reindex did not rebuild anything.
 		slog.Debug("skipping player index with unavailable telemetry", "filename", filename, "error", telemetryErr)
-		return w.repo.MarkPlayerIndexIncomplete(ctx, op.ID)
+		return errors.Join(server.ErrPlayerIndexIncomplete, fmt.Errorf("read control and position data: %w", telemetryErr),
+			w.repo.MarkPlayerIndexIncomplete(ctx, op.ID))
 	}
 	players := applyPlayerStats(manifest, roster, telemetry)
 	for _, player := range roster.owners {
@@ -938,6 +947,9 @@ func (w *Worker) storePlayerIndex(ctx context.Context, op server.Operation, src 
 	}
 	if err := w.repo.ReplaceOperationPlayers(ctx, op.ID, manifest.MissionAuthor, options, statistics, players); err != nil {
 		return fmt.Errorf("index players: %w", err)
+	}
+	if incomplete {
+		return errProvisionalIndex
 	}
 	return nil
 }
@@ -1069,11 +1081,8 @@ func (w *Worker) backfillStats(ctx context.Context) {
 func (w *Worker) TriggerConversion(id int64, filename string) {
 	go func() {
 		ctx := context.Background()
-		if err := w.convertOperation(ctx, server.Operation{ID: id, Filename: filename}); err != nil {
+		if _, err := w.convertPending(ctx, server.Operation{ID: id, Filename: filename}, false); err != nil {
 			slog.Error("async conversion failed", "operation_id", id, "filename", filename, "error", err)
-			if err := w.repo.UpdateConversionStatus(ctx, id, server.ConversionStatusFailed); err != nil {
-				slog.Error("failed to update status", "operation_id", id, "error", err)
-			}
 		}
 	}()
 }

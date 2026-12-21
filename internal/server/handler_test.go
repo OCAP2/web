@@ -2564,3 +2564,14 @@ func TestStoreOperation_EmptyFile(t *testing.T) {
 	h.StoreOperation(rec, req)
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
 }
+
+// Public recordings stay cacheable; restricted ones are never stored.
+func TestRecordingCacheControl(t *testing.T) {
+	for mode, want := range map[string]string{"public": "no-cache", "password": "private, no-store", "steam": "private, no-store"} {
+		h := &Handler{setting: Setting{Auth: Auth{Mode: mode}}}
+		response := httptest.NewRecorder()
+		h.recordingCacheControl()(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).
+			ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/data/x.json.gz", nil))
+		assert.Equal(t, want, response.Header().Get("Cache-Control"), mode)
+	}
+}

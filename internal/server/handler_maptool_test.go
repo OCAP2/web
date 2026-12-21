@@ -367,8 +367,44 @@ func TestDeleteMapToolMap_Nonexistent(t *testing.T) {
 	ctx.PathParams = map[string]string{"name": "does-not-exist"}
 
 	_, err := hdlr.deleteMapToolMap(ctx)
-	require.NoError(t, err)
-	// RemoveAll on a non-existent path succeeds silently
+	assert.IsType(t, fuego.NotFoundError{}, err, "only an installed map is deleted")
+}
+
+// A map name is one installed world: a nested path, a file or a link in the
+// maps directory is refused, and nothing outside it is removed.
+func TestDeleteMapToolMap_ConfinedToInstalledWorlds(t *testing.T) {
+	hdlr, mapsDir := setupMaptoolTest(t)
+	outside := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "keep.txt"), []byte("synthetic"), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(mapsDir, "altis", "tiles"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(mapsDir, "notes.txt"), []byte("synthetic"), 0o644))
+	linked := os.Symlink(outside, filepath.Join(mapsDir, "linked")) == nil
+
+	del := func(name string) error {
+		ctx := fuego.NewMockContextNoBody()
+		ctx.PathParams = map[string]string{"name": name}
+		_, err := hdlr.deleteMapToolMap(ctx)
+		return err
+	}
+	for _, name := range []string{"altis/tiles", `altis\tiles`, "linked/keep.txt", ".", "C:altis"} {
+		assert.IsType(t, fuego.BadRequestError{}, del(name), name)
+	}
+	assert.IsType(t, fuego.NotFoundError{}, del("notes.txt"), "a file is not a map")
+	assert.DirExists(t, filepath.Join(mapsDir, "altis", "tiles"))
+	if linked {
+		assert.IsType(t, fuego.NotFoundError{}, del("linked"), "a link is not a map")
+		assert.FileExists(t, filepath.Join(outside, "keep.txt"))
+	}
+
+	missing := &Handler{maptoolCfg: &maptoolConfig{mapsDir: filepath.Join(mapsDir, "absent")}}
+	ctx := fuego.NewMockContextNoBody()
+	ctx.PathParams = map[string]string{"name": "altis"}
+	_, err := missing.deleteMapToolMap(ctx)
+	assert.IsType(t, fuego.NotFoundError{}, err, "no maps directory, no map")
+
+	broken := &Handler{maptoolCfg: &maptoolConfig{mapsDir: filepath.Join(mapsDir, "notes.txt")}}
+	_, err = broken.deleteMapToolMap(ctx)
+	assert.IsType(t, fuego.InternalServerError{}, err, "a maps path that is not a directory")
 }
 
 func TestImportMapToolZip_BadExtract(t *testing.T) {
@@ -495,8 +531,9 @@ func TestDeleteMapToolMap_RemoveError(t *testing.T) {
 	// state makes RemoveAll fail on every OS, so fail the call itself.
 	mapDir := filepath.Join(mapsDir, "locked")
 	require.NoError(t, os.MkdirAll(mapDir, 0755))
-	removeMapDir = func(string) error { return errors.New("remove failed") }
-	t.Cleanup(func() { removeMapDir = os.RemoveAll })
+	original := removeMapDir
+	removeMapDir = func(*os.Root, string) error { return errors.New("remove failed") }
+	t.Cleanup(func() { removeMapDir = original })
 
 	ctx := fuego.NewMockContextNoBody()
 	ctx.PathParams = map[string]string{"name": "locked"}
@@ -580,7 +617,7 @@ func TestMapToolEventStream_QueryToken(t *testing.T) {
 	t.Cleanup(func() { cancel(); <-done })
 
 	jwt := NewJWTManager("test-secret", time.Hour)
-	token, err := jwt.Create("")
+	token, err := jwt.Create("", WithRole(roleAdmin))
 	require.NoError(t, err)
 
 	hdlr := &Handler{
@@ -656,7 +693,7 @@ func TestMapToolEventStream_BearerToken(t *testing.T) {
 	t.Cleanup(func() { cancel(); <-done })
 
 	jwt := NewJWTManager("test-secret", time.Hour)
-	token, err := jwt.Create("")
+	token, err := jwt.Create("", WithRole(roleAdmin))
 	require.NoError(t, err)
 
 	hdlr := &Handler{
@@ -754,7 +791,7 @@ func TestMapToolEventStream_ChannelClosed(t *testing.T) {
 	t.Cleanup(func() { cancel(); <-done })
 
 	jwt := NewJWTManager("test-secret", time.Hour)
-	token, err := jwt.Create("")
+	token, err := jwt.Create("", WithRole(roleAdmin))
 	require.NoError(t, err)
 
 	hdlr := &Handler{
@@ -812,7 +849,7 @@ func TestMapToolEventStream_FlusherNotSupported(t *testing.T) {
 	t.Cleanup(func() { cancel(); <-done })
 
 	jwt := NewJWTManager("test-secret", time.Hour)
-	token, err := jwt.Create("")
+	token, err := jwt.Create("", WithRole(roleAdmin))
 	require.NoError(t, err)
 
 	hdlr := &Handler{
@@ -837,7 +874,9 @@ type nonFlushableWriter struct {
 	code   int
 }
 
-func (w *nonFlushableWriter) Header() http.Header         { return w.header }
-func (w *nonFlushableWriter) Write(b []byte) (int, error)  { w.body = append(w.body, b...); return len(b), nil }
-func (w *nonFlushableWriter) WriteHeader(code int)         { w.code = code }
-
+func (w *nonFlushableWriter) Header() http.Header { return w.header }
+func (w *nonFlushableWriter) Write(b []byte) (int, error) {
+	w.body = append(w.body, b...)
+	return len(b), nil
+}
+func (w *nonFlushableWriter) WriteHeader(code int) { w.code = code }

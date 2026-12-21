@@ -351,6 +351,11 @@ func (h *Handler) startStream(envelope streaming.Envelope, conn *streamConn) (*s
 	session := ingestion.NewSession()
 	session.SetFrameBase(framing.FrameBase)
 	session.SetMission(payload.Mission, payload.World)
+	cf.GuardWrites(func(write func() error) error {
+		// A same-name upload can retire this row while the socket stays open.
+		// Hold the reservation through rename so a stale flush cannot land later.
+		return h.repoOperation.WithCurrentRecording(context.Background(), op.ID, op.Filename, write)
+	})
 	session.SetChunkFlusher(cf)
 
 	ss := &streamSession{session: session, outputDir: output, opID: op.ID, counts: map[string]int{}, owner: conn}
@@ -528,7 +533,9 @@ func (h *Handler) endStream(ss *streamSession, conn *streamConn, envelope stream
 		// recording is not kept, as on grace expiry.
 		slog.Info("stream: dropping interrupted mission that recorded nothing", "missionId", ss.missionID)
 		ss.done = true
-		h.dropEmptySession(ss, true)
+		// A row that cannot be removed is marked failed: no longer live,
+		// and the mission is still over for the producer.
+		_ = h.dropEmptySession(ss, true)
 		if envelope.Seq > ss.lastSeq.Load() {
 			ss.lastSeq.Store(envelope.Seq)
 		}
@@ -619,22 +626,30 @@ func (h *Handler) discardStream(ss *streamSession, conn *streamConn, envelope st
 	return endSaved
 }
 
+// errEmptyNotRemoved reports that a session that recorded nothing was
+// ended, but its row could not be removed and is marked failed instead.
+var errEmptyNotRemoved = errors.New("the empty recording could not be removed")
+
 // dropEmptySession removes a session that received nothing after its start
 // instead of saving an empty recording, and releases it; finished remembers
-// the mission id as finished for resume. Caller holds ss.mu and has set
-// ss.done.
-func (h *Handler) dropEmptySession(ss *streamSession, finished bool) {
+// the mission id as finished for resume. A row it cannot remove is marked
+// failed and the error, wrapping errEmptyNotRemoved, returned. Caller holds
+// ss.mu and has set ss.done.
+func (h *Handler) dropEmptySession(ss *streamSession, finished bool) error {
 	ctx := context.Background()
-	if err := h.removeStreamOperation(ctx, ss.opID, filepath.Base(ss.outputDir)); err != nil {
+	err := h.removeStreamOperation(ctx, ss.opID, filepath.Base(ss.outputDir))
+	if err != nil {
 		slog.Error("stream: cannot remove empty mission", "missionId", ss.missionID, "id", ss.opID, "error", err)
 		if ss.opID > 0 {
 			h.repoOperation.UpdateConversionStatus(ctx, ss.opID, ConversionStatusFailed)
 		}
+		err = errors.Join(errEmptyNotRemoved, err)
 	}
 	h.streamRegistry().release()
 	if ss.resumable() {
 		h.streamRegistry().remove(ss, finished)
 	}
+	return err
 }
 
 // dropSession removes a discarded session's recording and earlier unended
@@ -808,7 +823,8 @@ func (h *Handler) removeStreamOperation(ctx context.Context, id int64, filename 
 			return err
 		}
 	}
-	removeRecordingArtifacts(h.setting.Data, filename)
+	// The row is gone, so the files go even if the request has ended.
+	removeRecordingArtifacts(context.WithoutCancel(ctx), h.repoOperation, h.setting.Data, filename)
 	return nil
 }
 
@@ -868,6 +884,19 @@ func (h *Handler) expireStream(ss *streamSession, gen uint64) {
 		// the spool is not superseded (see byProducer).
 		return
 	}
+	reason := "resume grace expired"
+	if gen == 0 {
+		reason = "superseded by a new mission"
+	}
+	h.abandonStream(ss, reason)
+}
+
+// abandonStream ends a session its producer will not finish: what it
+// recorded is saved as partial, and a session that recorded nothing is
+// dropped. It reports whether it was saved, and why a save or the drop
+// failed: the row is then marked failed. Caller must hold ss.mu and have checked that it is not
+// done.
+func (h *Handler) abandonStream(ss *streamSession, reason string) (saved bool, err error) {
 	if ss.owner != nil {
 		ss.owner.kick()
 		ss.owner = nil
@@ -876,21 +905,30 @@ func (h *Handler) expireStream(ss *streamSession, gen uint64) {
 		ss.grace.Stop()
 		ss.grace = nil
 	}
-	reason := "resume grace expired"
-	if gen == 0 {
-		reason = "superseded by a new mission"
-	}
 	ss.done = true
 	if len(ss.counts) == 0 {
 		// Nothing was received after the start, for example a start the
 		// producer gave up waiting for.
 		slog.Info("stream: dropping abandoned mission that recorded nothing", "missionId", ss.missionID, "reason", reason)
-		h.dropEmptySession(ss, false)
-		return
+		return false, h.dropEmptySession(ss, false)
 	}
 	slog.Warn("stream: saving abandoned mission as partial", "missionId", ss.missionID, "reason", reason)
-	_ = h.saveStream(ss, "partial")
+	err = h.saveStream(ss, "partial")
 	h.streamRegistry().remove(ss, false)
+	return err == nil, err
+}
+
+// finishStreamNow saves a session as partial on an admin's request, whether
+// or not its producer is connected. It reports false when the session was
+// already finalized.
+func (h *Handler) finishStreamNow(ss *streamSession) (done, saved bool, err error) {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if ss.done {
+		return false, false, nil
+	}
+	saved, err = h.abandonStream(ss, "finalized by an admin")
+	return true, saved, err
 }
 
 // saveStream finalizes the session, marking the row failed on error. Caller
@@ -1007,6 +1045,8 @@ func (h *Handler) finalizeSession(session *ingestion.Session, tag string, v2Outp
 
 		// Write v2 protobuf (manifest + finalize chunks).
 		if hasV2 {
+			// We now own the publication lock through the final flush.
+			session.ChunkFlusher().GuardWrites(nil)
 			session.SetManifestJSON(!opts.ProtobufOnly)
 			if err := session.Finalize(v2OutputDir); err != nil {
 				if opts.DisableV1Fallback {
@@ -1036,6 +1076,10 @@ func (h *Handler) finalizeSession(session *ingestion.Session, tag string, v2Outp
 			storageFormat = "protobuf"
 			schemaVersion = uint32(storage.SchemaVersionV2)
 			conversionStatus = ConversionStatusCompleted // v2 is already in final format
+		} else if h.conversionTrigger == nil {
+			// With automatic conversion disabled the v1 copy is ready as soon
+			// as the row is visible, matching StoreOperation.
+			conversionStatus = ConversionStatusCompleted
 		}
 
 		op = Operation{
@@ -1086,15 +1130,10 @@ func (h *Handler) finalizeSession(session *ingestion.Session, tag string, v2Outp
 		"duration", duration,
 		"tag", tag)
 
-	// Only trigger conversion for v1 JSON (v2 is already complete).
-	if !hasV2 {
-		if h.conversionTrigger != nil {
-			h.conversionTrigger.TriggerConversion(op.ID, op.Filename)
-		} else {
-			if err := h.repoOperation.UpdateConversionStatus(ctx, op.ID, ConversionStatusCompleted); err != nil {
-				slog.Error("stream: failed to mark completed", "error", err)
-			}
-		}
+	// Only trigger conversion for v1 JSON (v2 and conversion-disabled v1 are
+	// already committed as completed).
+	if !hasV2 && h.conversionTrigger != nil {
+		h.conversionTrigger.TriggerConversion(op.ID, op.Filename)
 	}
 
 	return nil

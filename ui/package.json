@@ -12,7 +12,8 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:coverage": "vitest run --coverage"
+    "test:coverage": "vitest run --coverage",
+    "test:browser": "node browser/admin-scroll.mjs"
   },
   "dependencies": {
     "@bufbuild/protobuf": "^2.17.0",

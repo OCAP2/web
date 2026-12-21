@@ -18,6 +18,7 @@ docs/
 
 # Runtime data
 data.db
+data.db.*
 data/
 maps/
 *.log

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -502,11 +503,11 @@ func (e *errConvertRepo) SelectAll(ctx context.Context) ([]server.Operation, err
 	return e.convertRepo.SelectAll(ctx)
 }
 
-func (e *errConvertRepo) UpdateStorageFormat(ctx context.Context, id int64, format string) error {
+func (e *errConvertRepo) SetStorageFormat(ctx context.Context, id int64, format string) (*server.Operation, error) {
 	if e.updateFormatErr != nil {
-		return e.updateFormatErr
+		return nil, e.updateFormatErr
 	}
-	return e.convertRepo.UpdateStorageFormat(ctx, id, format)
+	return e.convertRepo.SetStorageFormat(ctx, id, format)
 }
 
 func TestRun_Status_Error(t *testing.T) {
@@ -529,6 +530,15 @@ func TestRun_SetFormat_UpdateErrorAndStatusError(t *testing.T) {
 	}
 	assert.Equal(t, 1, run([]string{"--set-format", "protobuf", "--id", "1"}, d1))
 	assert.Contains(t, stderr1.String(), "update failed")
+
+	d, _, stderr := testDeps(t, repo, t.TempDir())
+	assert.Equal(t, 1, run([]string{"--set-format", "protobuf", "--id", "1"}, d), "there is no recording 1")
+	assert.Contains(t, stderr.String(), "update format")
+	op := server.Operation{MissionName: "Live", Filename: "live", StorageFormat: "json", ConversionStatus: server.ConversionStatusStreaming}
+	require.NoError(t, repo.Store(t.Context(), &op))
+	assert.Equal(t, 1, run([]string{"--set-format", "protobuf", "--id", "1"}, d), "it is being recorded")
+	assert.Contains(t, stderr.String(), server.ErrRecordingBusy.Error())
+	require.NoError(t, repo.UpdateConversionStatus(t.Context(), op.ID, server.ConversionStatusCompleted))
 
 	d2, _, stderr2 := testDeps(t, repo, t.TempDir())
 	d2.newRepo = func(_ string) (convertRepo, error) {
@@ -582,4 +592,93 @@ func TestDefaultDeps_NewRepo(t *testing.T) {
 
 func TestRun_EntryPoint(t *testing.T) {
 	assert.Equal(t, 2, Run([]string{"--unknown-flag-for-test"}))
+}
+
+func TestInputAfterInterruptedSwap(t *testing.T) {
+	repo, dir := newTempRepo(t)
+	dbPath := filepath.Join(dir, "test.db")
+	op := server.Operation{Filename: "mission", MissionName: "Synthetic", StorageFormat: "json", ConversionStatus: server.ConversionStatusCompleted}
+	require.NoError(t, repo.Store(t.Context(), &op))
+	require.NoError(t, repo.Close())
+	input := filepath.Join(dir, "mission.json.gz")
+	writeGzipJSON(t, input, simpleTestJSON)
+	parked := filepath.Join(dir, ".upload-staging", "conversion-fixture", "previous-protobuf")
+	require.NoError(t, os.MkdirAll(parked, 0755))
+	previous := filepath.Join(parked, "manifest.pb")
+	require.NoError(t, os.WriteFile(previous, []byte("original"), 0600))
+	db, err := sql.Open("sqlite3", dbPath)
+	require.NoError(t, err)
+	_, err = db.Exec("INSERT INTO upload_swaps(filename,stage) VALUES ('mission','conversion-fixture')")
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	d := defaultDeps()
+	open := d.newRepo
+	d.newRepo = func(path string) (convertRepo, error) {
+		reopened, err := open(path)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, reopened.(*server.RepoOperation).Close()) })
+		return reopened, nil
+	}
+	d.loadSettings = func() (server.Setting, error) { return server.Setting{DB: dbPath, Data: dir}, nil }
+	var stderr bytes.Buffer
+	d.stderr = &stderr
+	require.Equal(t, 1, run([]string{"--input", input}, d))
+	assert.Contains(t, stderr.String(), "restart the web server")
+	got, err := os.ReadFile(previous)
+	require.NoError(t, err)
+	assert.Equal(t, "original", string(got))
+}
+
+// The server names its database by path and the CLI by URI. Both must see the
+// other's active conversion.
+func TestRun_URIDatabaseSharesThePublicationLock(t *testing.T) {
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	require.NoError(t, os.Mkdir(dataDir, 0o755))
+	db := filepath.Join(dir, "archive.db")
+	running, err := server.NewRepoOperationWithDataDir(db, dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = running.Close() })
+	for _, name := range []string{"active", "waiting"} {
+		writeGzipJSON(t, filepath.Join(dataDir, name+".json.gz"), simpleTestJSON)
+		require.NoError(t, running.Store(t.Context(), &server.Operation{
+			WorldName: "altis", MissionName: name, Filename: name, StorageFormat: "json", ConversionStatus: server.ConversionStatusPending,
+		}))
+	}
+	active, err := running.GetByFilename(t.Context(), "active")
+	require.NoError(t, err)
+
+	var stdout, stderr bytes.Buffer
+	d := defaultDeps()
+	d.stdout, d.stderr = &stdout, &stderr
+	d.loadSettings = func() (server.Setting, error) {
+		uri := "file:///" + strings.TrimPrefix(filepath.ToSlash(db), "/") + "?_busy_timeout=1000"
+		return server.Setting{DB: uri, Data: dataDir}, nil
+	}
+	open := d.newRepo
+	d.newRepo = func(dsn string) (convertRepo, error) {
+		repo, err := open(dsn)
+		if err == nil {
+			t.Cleanup(func() { _ = repo.(*server.RepoOperation).Close() })
+		}
+		return repo, err
+	}
+
+	stopped := errors.New("stop before the swap")
+	require.ErrorIs(t, running.PublishConversion(t.Context(), dataDir, active.ID, active.Filename, func(string) error {
+		// Conversions share the lock, so the CLI works beside the server's.
+		assert.Equal(t, 0, run([]string{"--input", filepath.Join(dataDir, "waiting.json.gz")}, d), stderr.String())
+		return stopped
+	}), stopped)
+	converted, err := running.GetByFilename(t.Context(), "waiting")
+	require.NoError(t, err)
+	assert.Equal(t, server.ConversionStatusCompleted, converted.ConversionStatus)
+
+	repo, err := d.newRepo("file:///" + strings.TrimPrefix(filepath.ToSlash(db), "/") + "?_busy_timeout=1000")
+	require.NoError(t, err)
+	require.ErrorIs(t, repo.PublishConversion(t.Context(), dataDir, active.ID, active.Filename, func(string) error {
+		_, err := server.NewRepoOperationWithDataDir(db, dataDir)
+		assert.ErrorContains(t, err, "recovery is active", "startup must not sweep the CLI's stage")
+		return stopped
+	}), stopped)
 }
