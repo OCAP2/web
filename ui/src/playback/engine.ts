@@ -491,8 +491,10 @@ export class PlaybackEngine {
   }
 
   private resolveCombatReferences(): void {
-    this.eventManager.resolveReferences(this.entityManager, (id, frame) =>
-      this.getEventSideAt(id, frame),
+    this.eventManager.resolveReferences(
+      this.entityManager,
+      (id, frame) => this.getEventSideAt(id, frame),
+      this.eventSides?.killedStateAt,
     );
     this._setEventReferencesVersion((version) => version + 1);
   }

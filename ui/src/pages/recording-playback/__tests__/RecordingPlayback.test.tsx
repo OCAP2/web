@@ -304,6 +304,12 @@ describe("RecordingPlayback", () => {
     await vi.waitFor(() => {
       expect(screen.queryByText("Units")).toBeNull();
     });
+    const edge = screen.getByRole("button", { name: "Toggle side panel" });
+    fireEvent.click(edge);
+    expect(screen.getByText("Units")).toBeTruthy();
+    const frame = window.location.search;
+    fireEvent.keyDown(screen.getByRole("separator", { name: "Resize side panel" }), { key: "ArrowRight" });
+    expect(window.location.search).toBe(frame);
   });
 
   it("loadRecording callback sets intermediate worldConfig", async () => {

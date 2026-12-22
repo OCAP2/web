@@ -30,7 +30,7 @@ export interface TopBarProps {
  *
  * Three-column layout:
  *   Left   - logo mark + mission info
- *   Center - per-side force indicators (alive / dead / total)
+ *   Center - per-side force indicators (alive / bodies / deaths / spawned)
  *   Right  - layer toggle, download, share, info buttons
  */
 export function TopBar(props: TopBarProps): JSX.Element {
@@ -124,11 +124,15 @@ export function TopBar(props: TopBarProps): JSX.Element {
                     <span class={`${styles.forceMetric} ${styles.forceAlive}`} title={`${t("alive")}: ${counts().alive}`}>
                       <span aria-hidden="true"><ActivityIcon size={12} /></span>{counts().alive}
                     </span>
-                    <span class={`${styles.forceMetric} ${styles.forceDead}`} title={`${t("dead")}: ${counts().dead}`}>
-                      <span aria-hidden="true"><SkullIcon size={12} /></span>{counts().dead}
+                    <span class={`${styles.forceMetric} ${styles.forceDead}`}>
+                      <span class={styles.forceMetric} title={`${t("bodies_present")}: ${counts().dead}`}>
+                        <span aria-hidden="true"><SkullIcon size={12} /></span>{counts().dead}
+                      </span>
+                      <span aria-hidden="true">/</span>
+                      <span title={`${t("deaths_label")}: ${counts().deaths}`}>{counts().deaths}</span>
                     </span>
-                    <span class={styles.forceMetric} title={`${t("total")}: ${counts().alive + counts().dead}`}>
-                      <span aria-hidden="true"><UsersIcon size={12} /></span>{counts().alive + counts().dead}
+                    <span class={styles.forceMetric} title={`${t("units_spawned")}: ${counts().spawned}`}>
+                      <span aria-hidden="true"><UsersIcon size={12} /></span>{counts().spawned}
                     </span>
                   </span>
                 </div>

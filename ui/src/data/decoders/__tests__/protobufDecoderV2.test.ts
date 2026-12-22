@@ -689,6 +689,7 @@ describe("DecoderStrategy interface", () => {
           { id: 4, side: "CIV" },
           { id: 5, side: "CIVILIAN" },
           { id: 6, side: "UNKNOWN" },
+          { id: 7, side: "INVALID" },
         ],
       }],
     });
@@ -698,7 +699,8 @@ describe("DecoderStrategy interface", () => {
     expect(chunk.entities.get(3)![0].side).toBe("GUER");
     expect(chunk.entities.get(4)![0].side).toBe("CIV");
     expect(chunk.entities.get(5)![0].side).toBe("CIV");
-    expect(chunk.entities.get(6)![0].side).toBe("CIV");
+    expect(chunk.entities.get(6)![0].side).toBeUndefined();
+    expect(chunk.entities.get(7)![0].side).toBe("CIV");
   });
 });
 

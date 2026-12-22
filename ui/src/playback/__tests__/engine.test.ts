@@ -97,6 +97,41 @@ describe("PlaybackEngine", () => {
   // on a JSON recording and returns nothing on a chunked one, which reads as
   // "this player never moved" rather than as an error.
 
+  it.each([0, 1, 2])("matches crew self-deaths to the same-frame attacker for format %i", (version) => {
+    const state = { position: [1, 2] as [number, number], direction: 0, alive: 0 as const };
+    const crew = { ...state, isInVehicle: true };
+    const car = { ...state, crewIds: [1, 3] };
+    const entities = [
+      makeEntityDef({ id: 1, positions: [crew] }),
+      makeEntityDef({ id: 2, side: "EAST" }),
+      makeEntityDef({ id: 3, positions: [crew] }),
+      makeEntityDef({ id: 4, type: "car", positions: [car] }),
+    ];
+    const chunks = version ? makeMockChunkManager() : null;
+    engine.loadRecording(makeManifest({
+      version, entities: chunks ? entities.map(e => ({ ...e, positions: undefined })) : entities,
+      events: [
+        { type: "killed", frameNum: 0, victimId: 1, causedById: 1, weapon: "Turret", distance: 0 },
+        { type: "killed", frameNum: 0, victimId: 3, causedById: 1, weapon: "Other", distance: 2 },
+        { type: "killed", frameNum: 0, victimId: 4, causedById: 2, weapon: "AT", distance: 90 },
+      ],
+    }), chunks);
+    if (chunks) {
+      expect(engine.eventManager.getKillDeathCounts(0).kills.has(2)).toBe(false);
+      const chunk = makeChunkData(new Map([[1, [crew]], [4, [car]], [3, [crew]]]));
+      vi.mocked(chunks.getChunkForFrame).mockReturnValue(chunk);
+      const loaded = vi.mocked(chunks.setCallbacks).mock.calls[0][0].onChunkLoaded!;
+      loaded(0);
+      vi.mocked(chunks.getChunkForFrame).mockReturnValue(null);
+      engine.seekTo(1);
+    }
+    expect(engine.eventManager.getAll()[0]).toMatchObject({ causedById: 2, weapon: "AT", distance: 90, causerSide: "EAST" });
+    const counts = engine.eventManager.getKillDeathCounts(0);
+    expect(counts.kills.get(2)).toBe(1);
+    expect(counts.vehicleKills.get(2)).toBe(1);
+    expect(counts.teamKills.get(1)).toBe(1);
+  });
+
   it("reports no snapshots before a recording is loaded", async () => {
     expect(engine.hasPlayerSnapshots(7)).toBe(false);
     const visit = vi.fn();

@@ -1988,6 +1988,10 @@ export const translations: Record<string, Record<Locale, string>> = {
     fi: "Ei tapahtumia näytettävänä",
     uk: "Немає подій для відображення",
   },
+  bodies_present: { en: "Bodies present", cs: "Přítomná těla", de: "Vorhandene Leichen", ru: "Тел на карте", it: "Corpi presenti", fr: "Corps présents", fi: "Ruumiit kartalla", uk: "Тіл на мапі" },
+  units_spawned: { en: "Units spawned", cs: "Vytvořené jednotky", de: "Erzeugte Einheiten", ru: "Создано юнитов", it: "Unità generate", fr: "Unités créées", fi: "Luodut yksiköt", uk: "Створено юнітів" },
+  vehicle_loss: { en: "Vehicle lost", cs: "Ztráta vozidla", de: "Fahrzeug verloren", ru: "Потеря техники", it: "Veicolo perso", fr: "Véhicule perdu", fi: "Ajoneuvo menetetty", uk: "Втрата техніки" },
+  died_in_vehicle: { en: "Died in vehicle", cs: "Zemřel ve vozidle", de: "Im Fahrzeug gestorben", ru: "Погиб в технике", it: "Morto nel veicolo", fr: "Mort à bord", fi: "Kuoli ajoneuvossa", uk: "Загинув у техніці" },
   suicide: {
     ru: "самоубийство",
     en: "suicide",
@@ -2343,6 +2347,8 @@ export const translations: Record<string, Record<Locale, string>> = {
     fi: "Toista / Tauko",
     uk: "Відтворення / Пауза",
   },
+  resize_sidebar: { en: "Resize side panel", cs: "Změnit šířku bočního panelu", de: "Breite des Seitenbereichs ändern", ru: "Изменить ширину боковой панели", it: "Ridimensiona pannello laterale", fr: "Redimensionner le panneau latéral", fi: "Muuta sivupaneelin leveyttä", uk: "Змінити ширину бічної панелі" },
+  resize_measurement: { en: "Resize measurement panel", cs: "Změnit šířku panelu měření", de: "Breite des Messbereichs ändern", ru: "Изменить ширину панели измерений", it: "Ridimensiona pannello di misura", fr: "Redimensionner le panneau de mesure", fi: "Muuta mittauspaneelin leveyttä", uk: "Змінити ширину панелі вимірювань" },
   shortcut_toggle_panel: {
     ru: "Показать/скрыть панель",
     en: "Toggle side panel",

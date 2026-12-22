@@ -147,7 +147,8 @@
 .forceMetric { gap: 3px; font-size: var(--font-size-md); }
 .forceMetric svg { display: block; }
 .forceAlive { color: var(--accent-success); }
-.forceDead { color: var(--accent-danger); }
+.forceDead { color: var(--accent-danger); gap: 2px; }
+.forceDead > span:nth-child(2) { opacity: 0.65; }
 
 .forceDot {
   width: 6px;

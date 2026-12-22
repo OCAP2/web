@@ -9,6 +9,7 @@ import {
   TestProviders,
   unitDef,
   vehicleDef,
+  killedEvent,
   makeManifest,
 } from "./testHelpers";
 
@@ -95,9 +96,9 @@ describe("TopBar", () => {
       </TestProviders>
     ));
 
-    const assertCounts = (side: string, living: number, deceased: number) => {
+    const assertCounts = (side: string, living: number, deceased: number, spawned = living + deceased) => {
       const group = within(screen.getByRole("group", { name: side }));
-      for (const [label, count] of [["Alive", living], ["Dead", deceased], ["Total", living + deceased]]) {
+      for (const [label, count] of [["Alive", living], ["Bodies present", deceased], ["Units spawned", spawned]]) {
         const metric = group.getByTitle(`${label}: ${count}`);
         expect(metric.textContent).toBe(String(count));
         expect(metric.querySelector("svg")).not.toBeNull();
@@ -109,12 +110,34 @@ describe("TopBar", () => {
     expect(screen.queryByRole("group", { name: "CIV" })).toBeNull();
 
     engine.seekTo(1);
-    assertCounts("BLUFOR", 1, 2);
-    assertCounts("OPFOR", 2, 0);
+    assertCounts("BLUFOR", 1, 2, 4);
+    assertCounts("OPFOR", 2, 0, 1);
 
     engine.seekTo(0);
     assertCounts("BLUFOR", 2, 1);
     assertCounts("OPFOR", 0, 0);
+  });
+
+  it("retains deaths and spawns after cleanup without counting live despawns as deaths", () => {
+    const { engine, renderer, props } = renderTopBar();
+    const alive = { position: [1, 2] as [number, number], direction: 0, alive: 1 as const };
+    engine.loadRecording(makeManifest([
+      unitDef({ id: 1, side: "EAST", endFrame: 1, positions: [alive, { ...alive, alive: 0 }] }),
+      unitDef({ id: 2, side: "EAST", endFrame: 0 }),
+      unitDef({ id: 3, side: "EAST", startFrame: 2 }),
+    ], [killedEvent(1, 1, 1), killedEvent(1, 1, 1)]));
+    render(() => <TestProviders engine={engine} renderer={renderer}><TopBar {...props} /></TestProviders>);
+    const opfor = within(screen.getByRole("group", { name: "OPFOR" }));
+    engine.seekTo(2);
+    expect(opfor.getByTitle("Deaths: 1")).toBeTruthy();
+    expect(opfor.getByTitle("Bodies present: 0")).toBeTruthy();
+    expect(opfor.getByTitle("Units spawned: 3")).toBeTruthy();
+    engine.seekTo(1);
+    expect(opfor.getByTitle("Bodies present: 1")).toBeTruthy();
+    expect(opfor.getByTitle("Deaths: 1")).toBeTruthy();
+    engine.seekTo(0);
+    expect(opfor.getByTitle("Deaths: 0")).toBeTruthy();
+    expect(opfor.getByTitle("Units spawned: 2")).toBeTruthy();
   });
 
   it("counts a Zeus camera separately from the unit it controls", () => {

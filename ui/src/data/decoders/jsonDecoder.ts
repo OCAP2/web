@@ -167,7 +167,7 @@ function convertUnitPosition(frame: unknown[]): EntityState {
   if (isPlayer !== undefined) state.isPlayer = isPlayer;
   if (role) state.role = role;
   if (groupName) state.groupName = groupName;
-  if (rawSide) state.side = mapSide(rawSide);
+  if (rawSide && rawSide !== "UNKNOWN") state.side = mapSide(rawSide);
   return state;
 }
 

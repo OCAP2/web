@@ -327,17 +327,17 @@ export function RecordingPlayback(): JSX.Element {
           onInfoClick={() => setAboutOpen(true)}
           onBack={() => navigate("/")}
         />
-        <Show when={leftPanelVisible()}>
-          <SidePanel
-            activeTab={activePanelTab}
-            onTabChange={setActivePanelTab}
-            blacklist={blacklist}
-            markerCounts={markerCounts}
-            isAdmin={authenticated}
-            onToggleBlacklist={toggleBlacklist}
-            onSeek={seekAnywhere}
-          />
-        </Show>
+        <SidePanel
+          visible={leftPanelVisible}
+          onToggle={() => setLeftPanelVisible((v) => !v)}
+          activeTab={activePanelTab}
+          onTabChange={setActivePanelTab}
+          blacklist={blacklist}
+          markerCounts={markerCounts}
+          isAdmin={authenticated}
+          onToggleBlacklist={toggleBlacklist}
+          onSeek={seekAnywhere}
+        />
         <BottomBar
           panelOpen={leftPanelVisible}
           onTogglePanel={() => setLeftPanelVisible((v) => !v)}

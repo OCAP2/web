@@ -14,6 +14,49 @@ afterEach(() => {
 });
 
 describe("MapControls", () => {
+  it("resizes from the left edge, stops on capture loss and resets on double-click", () => {
+    const { engine, renderer } = createTestEngine();
+    engine.loadRecording(makeManifest([]));
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <MapControls />
+      </TestProviders>
+    ));
+    const disconnect = vi.fn();
+    let updateSize!: () => void;
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: () => void) { updateSize = callback; }
+      observe() {}
+      disconnect = disconnect;
+    });
+    try {
+      fireEvent.click(screen.getByTitle("Measure distance"));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const handle = screen.getByRole("separator", { name: "Resize measurement panel" });
+    const panel = handle.parentElement!;
+    Object.defineProperty(panel, "offsetWidth", { value: 304 });
+    updateSize();
+    expect(handle.getAttribute("aria-valuenow")).toBe("304");
+    handle.setPointerCapture = vi.fn();
+    fireEvent.pointerDown(handle, { button: 2, pointerId: 1 });
+    expect(handle.setPointerCapture).not.toHaveBeenCalled();
+    fireEvent.pointerDown(handle, { button: 0, pointerId: 1, clientX: 500 });
+    fireEvent.pointerMove(handle, { pointerId: 2, clientX: 450 });
+    expect(panel.style.width).toBe("304px");
+    fireEvent.pointerMove(handle, { pointerId: 1, clientX: 400 });
+    expect(panel.style.width).toBe("404px");
+    fireEvent.lostPointerCapture(handle, { pointerId: 1 });
+    fireEvent.pointerMove(handle, { pointerId: 1, clientX: 350 });
+    fireEvent.keyDown(handle, { key: "Tab" });
+    expect(panel.style.width).toBe("404px");
+    fireEvent.dblClick(handle);
+    expect(panel.style.width).toBe("304px");
+    fireEvent.click(screen.getByTitle("Measure distance"));
+    expect(disconnect).toHaveBeenCalledOnce();
+  });
+
   it("renders zoom in and zoom out buttons", () => {
     const { engine, renderer } = createTestEngine();
     engine.loadRecording(makeManifest([]));

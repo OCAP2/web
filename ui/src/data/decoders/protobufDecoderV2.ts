@@ -134,7 +134,7 @@ function convertSoldierState(pb: PbSoldierState): AppEntityState {
   if (pb.inVehicle) state.isInVehicle = pb.inVehicle;
   if (pb.isPlayer) state.isPlayer = pb.isPlayer;
   if (pb.groupName) state.groupName = pb.groupName;
-  if (pb.side) state.side = mapSideString(pb.side);
+  if (pb.side && pb.side !== "UNKNOWN") state.side = mapSideString(pb.side);
   if (pb.role) state.role = pb.role;
   // v2 extensions
   if (pb.vehicleRole) state.vehicleRole = pb.vehicleRole;
@@ -164,7 +164,7 @@ function convertVehicleState(pb: PbVehicleState): AppEntityState {
     turretAzimuth:pb.turretAzimuth,turretElevation:pb.turretElevation,
   };
   if (pb.crewIds.length > 0) state.crewIds = [...pb.crewIds];
-  if (pb.side) state.side = mapSideString(pb.side);
+  if (pb.side && pb.side !== "UNKNOWN") state.side = mapSideString(pb.side);
   // v2 extensions
   if (pb.fuel !== 0) state.fuel = pb.fuel;
   if (pb.damage !== 0) state.damage = pb.damage;

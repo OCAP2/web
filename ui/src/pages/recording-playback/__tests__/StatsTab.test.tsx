@@ -189,7 +189,7 @@ describe("StatsTab", () => {
     expect(screen.getByText("Total")).toBeTruthy();
     expect(screen.getByText("Alive")).toBeTruthy();
     // alive=1 and total=2 appear as stat numbers
-    expect(screen.getByText("1")).toBeTruthy();
+    expect(screen.getAllByText("1")).toHaveLength(2);
     expect(screen.getByText("2")).toBeTruthy();
   });
 

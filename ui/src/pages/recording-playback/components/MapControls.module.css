@@ -38,20 +38,25 @@
 
 .measurementPanel {
   position: absolute;
-  top: 50%;
+  top: calc(50% + (var(--pb-top-height) - var(--pb-bottom-height)) / 2);
   right: 46px;
   transform: translateY(-50%);
-  width: min(268px, calc(100vw - 64px));
-  max-height: calc(100vh - var(--pb-top-height) - var(--pb-bottom-height) - 24px);
-  overflow: auto;
+  max-width: calc(100vw - 66px);
   border-radius: var(--radius-lg);
   border: var(--border-default);
   background: var(--bg-panel);
   backdrop-filter: blur(12px);
-  padding: 12px;
   box-shadow: var(--shadow-dropdown);
   color: var(--text-primary);
   font-size: var(--font-size-base);
+}
+
+.measurementContent {
+  max-height: calc(100dvh - var(--pb-top-height) - var(--pb-bottom-height) - 24px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  overflow-wrap: anywhere;
+  padding: 12px 14px;
 }
 
 .measurementHeader,
@@ -127,6 +132,7 @@
 
 .measurementTimes {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   margin-top: 12px;
   padding-top: 12px;
@@ -146,6 +152,7 @@
 
 .measurementCustomSpeed {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   margin-top: 12px;
   padding-top: 12px;
@@ -153,7 +160,8 @@
 }
 
 .measurementSpeedControls {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
   gap: 6px;
 }
 
@@ -169,7 +177,7 @@
 }
 
 .measurementSpeedControls input {
-  flex: 1;
+  width: 100%;
   font-family: var(--font-mono);
 }
 

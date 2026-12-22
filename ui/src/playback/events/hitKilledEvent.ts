@@ -1,3 +1,4 @@
+import type { Side } from "../../data/types";
 import { GameEvent } from "./gameEvent";
 
 /**
@@ -6,15 +7,36 @@ import { GameEvent } from "./gameEvent";
  */
 export class HitKilledEvent extends GameEvent {
   readonly victimId: number;
-  readonly causedById: number;
-  readonly distance: number;
-  readonly weapon: string;
+  readonly recordedCauser: number;
+  private readonly recordedDistance: number;
+  private readonly recordedWeapon: string;
+  vehicleLoss = false;
+  diedInVehicle = false;
+  vehicleAttack?: HitKilledEvent;
+
+  get unattributedVehicleDeath(): boolean {
+    return this.vehicleLoss || (this.diedInVehicle && !this.vehicleAttack);
+  }
+
+  get causedById(): number {
+    return this.vehicleAttack?.recordedCauser ?? this.recordedCauser;
+  }
+
+  get distance(): number {
+    if (this.unattributedVehicleDeath) return 0;
+    return this.vehicleAttack?.recordedDistance ?? this.recordedDistance;
+  }
+
+  get weapon(): string {
+    if (this.unattributedVehicleDeath) return "";
+    return this.vehicleAttack?.recordedWeapon ?? this.recordedWeapon;
+  }
 
   /** Resolved after entity manager is populated. */
   victimName?: string;
   causerName?: string;
-  victimSide?: string;
-  causerSide?: string;
+  victimSide?: Side;
+  causerSide?: Side;
   /** Causer's kill score at the time of this event: killCount - (teamKillCount * 2). */
   causerKillScore?: number;
   /** True if victim is a vehicle (no kill score shown for vehicle kills). */
@@ -31,9 +53,9 @@ export class HitKilledEvent extends GameEvent {
   ) {
     super(frameNum, type, id);
     this.victimId = victimId;
-    this.causedById = causedById;
-    this.distance = distance;
-    this.weapon = weapon;
+    this.recordedCauser = causedById;
+    this.recordedDistance = distance;
+    this.recordedWeapon = weapon;
   }
 
   /**

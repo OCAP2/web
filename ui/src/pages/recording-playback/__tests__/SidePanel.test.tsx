@@ -15,6 +15,37 @@ afterEach(() => {
 });
 
 describe("SidePanel", () => {
+  it("keeps separate normal and FPS widths when the edge toggle hides the panel", () => {
+    const { engine, renderer } = createTestEngine();
+    engine.loadRecording(makeManifest([unitDef()]));
+    const [activeTab, setActiveTab] = createSignal("units");
+    const [visible, setVisible] = createSignal(true);
+    const width = () => document.documentElement.style.getPropertyValue("--pb-panel-width");
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <SidePanel activeTab={activeTab} onTabChange={setActiveTab}
+          visible={visible} onToggle={() => setVisible(v => !v)} />
+      </TestProviders>
+    ));
+    const handle = () => screen.getByRole("separator", { name: "Resize side panel" });
+    const toggle = screen.getByRole("button", { name: "Toggle side panel" });
+    Object.defineProperty(handle().parentElement, "offsetWidth", { value: 500 });
+    fireEvent.keyDown(handle(), { key: "ArrowRight" });
+    expect(width()).toContain("516px");
+    fireEvent.click(toggle);
+    expect(width()).toBe("0px");
+    expect(screen.queryByText("Units")).toBeNull();
+    fireEvent.click(toggle);
+    expect(width()).toContain("516px");
+    fireEvent.click(screen.getByTitle("FPS"));
+    fireEvent.keyDown(handle(), { key: "ArrowLeft" });
+    expect(width()).toContain("288px");
+    fireEvent.click(screen.getByTitle("Units"));
+    expect(width()).toContain("516px");
+    fireEvent.keyDown(handle(), { key: "Enter" });
+    expect(width()).toBe("");
+  });
+
   it("renders every tab button", () => {
     const { engine, renderer } = createTestEngine();
     engine.loadRecording(makeManifest([unitDef()]));

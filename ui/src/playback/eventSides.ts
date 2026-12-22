@@ -1,11 +1,13 @@
-import type { ChunkData, EventDef, Manifest, Side } from "../data/types";
+import type { ChunkData, EntityState, EventDef, Manifest, Side } from "../data/types";
 import { chunkStateAt } from "./chunkState";
 
+export type KillState = Pick<EntityState, "crewIds" | "isInVehicle">;
 type FactionEvent = Extract<EventDef, { type: "hit" | "killed" | "radioTransmission" }>;
 
-/** Retain event-frame sides from chunks that normal playback or analysis has loaded. */
+/** Retain event-frame sides and vehicle occupancy from chunks that normal playback or analysis has loaded. */
 export class EventSideIndex {
   private readonly byChunk = new Map<number, FactionEvent[]>();
+  private readonly killedStates = new Map<number, Map<number, KillState>>();
   private readonly sampled = new Set<number>();
   private readonly sides = new Map<number, Map<number, Side>>();
   private readonly entities: Map<number, Manifest["entities"][number]>;
@@ -28,6 +30,8 @@ export class EventSideIndex {
 
   get chunkIndices(): IterableIterator<number> { return this.byChunk.keys(); }
 
+  killedStateAt = (id: number, frame: number) => this.killedStates.get(frame)?.get(id);
+
   sideAt = (id: number, frame: number): Side | undefined => this.sides.get(frame)?.get(id);
 
   /** No network I/O. Once sampled, classification survives eviction and repeated seeks. */
@@ -43,6 +47,11 @@ export class EventSideIndex {
         const entity = this.entities.get(id);
         if (!entity) continue;
         const state = chunkStateAt(chunk, entity, event.frameNum, index * this.chunkSize, this.version);
+        if (state && event.type === "killed" && id === event.victimId) {
+          const victims = this.killedStates.get(event.frameNum) ?? new Map<number, KillState>();
+          victims.set(id, { crewIds: state.crewIds, isInVehicle: state.isInVehicle });
+          this.killedStates.set(event.frameNum, victims);
+        }
         const withinDeclaredBounds = event.frameNum >= entity.startFrame && event.frameNum <= entity.endFrame;
         if (state || withinDeclaredBounds) {
           atFrame.set(id, state?.side ?? entity.side);
