@@ -134,6 +134,13 @@ export function latLngToArmaMapLibre(latlng: L.LatLng): ArmaCoord {
 
 // --------------- Renderer ---------------
 
+/** Marker names come from the recording, so they are never parsed as HTML. */
+function textLabel(text: string): HTMLSpanElement {
+  const span = document.createElement("span");
+  span.textContent = text;
+  return span;
+}
+
 export class LeafletRenderer implements MapRenderer {
   protected map!: L.Map;
   private world!: WorldConfig;
@@ -1000,7 +1007,7 @@ export class LeafletRenderer implements MapRenderer {
           className: def.textClass
             ? `marker-text-label ${def.textClass}`
             : "marker-text-label",
-          html: `<span>${def.text}</span>`,
+          html: textLabel(def.text),
           iconSize: [0, 0],
           iconAnchor: [-30, 0],
         }),
@@ -1035,7 +1042,7 @@ export class LeafletRenderer implements MapRenderer {
           closeButton: false,
           className: "leaflet-popup-unit",
         });
-        popup.setContent(def.text);
+        popup.setContent(textLabel(def.text));
         (layer as L.Marker).bindPopup(popup);
       }
     }

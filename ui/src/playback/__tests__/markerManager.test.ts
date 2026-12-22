@@ -1467,3 +1467,44 @@ describe("MarkerManager label changes", () => {
     expect(renderer.removeBriefingMarker).toHaveBeenCalledTimes(1);
   });
 });
+
+// ─── MarkerManager seeking across mixed entries ───
+
+describe("MarkerManager seeking across movement-only and styled entries", () => {
+  type Entry = MarkerDef["positions"][number];
+  const move = (frame: number): Entry => [frame, [frame, frame, 0], 0, 1];
+  const style = (frame: number, text: string, color: string, type: string, size: number, brush: string): Entry =>
+    [frame, [frame, frame, 0], 0, 1, text, color, [size, size], type, brush, "ICON"];
+
+  const def = () => makeDef("mil_dot", {
+    text: "moving", color: "FF0000", brush: "Solid", size: [1, 1], startFrame: 3,
+    positions: [
+      move(3), move(9),
+      style(12, "renamed", "00FF00", "hd_dot", 2, "Border"), move(15),
+      style(18, "", "00FF00", "hd_dot", 2, "Border"), move(21),
+    ],
+  });
+  const created = { text: "moving", color: "FF0000", type: "mil_dot", size: [1, 1], brush: "Solid" };
+  const renamed = { text: "renamed", color: "00FF00", type: "hd_dot", size: [2, 2], brush: "Border" };
+  const cleared = { ...renamed, text: undefined };
+  const expected: Record<number, object> = { 3: created, 9: created, 12: renamed, 15: renamed, 18: cleared, 21: cleared };
+  const frames = Object.keys(expected).map(Number);
+
+  it.each(frames.flatMap((from) => frames.map((to) => [from, to])))("shows the style of the target frame when seeking %i -> %i", (from, to) => {
+    const renderer = makeStubRenderer();
+    const mgr = new MarkerManager(renderer);
+    mgr.loadMarkers([def()]);
+    mgr.updateFrame(from);
+    mgr.updateFrame(to);
+    expect(renderer.createBriefingMarker).toHaveBeenLastCalledWith(expect.objectContaining(expected[to]));
+  });
+
+  it("keeps the marker across entries that do not change its style", () => {
+    const renderer = makeStubRenderer();
+    const mgr = new MarkerManager(renderer);
+    mgr.loadMarkers([def()]);
+    for (const frame of [3, 9, 12, 15]) mgr.updateFrame(frame);
+    expect(renderer.createBriefingMarker).toHaveBeenCalledTimes(2);
+    expect(renderer.removeBriefingMarker).toHaveBeenCalledTimes(1);
+  });
+});

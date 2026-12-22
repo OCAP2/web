@@ -77,15 +77,6 @@ function getCrewInfo(
   return { count: vehicle.crew.length, names };
 }
 
-/** The label is interpolated into a divIcon's HTML, and `name` comes from the game. */
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
 /** Marker colour for a ping, as the bare hex the marker image route expects. */
 function pingColor(side: string): string {
   const color = SIDE_COLORS_BRIGHT[side as Side] ?? "#ffcc00";
@@ -101,10 +92,10 @@ function pingLabel(
   group: ZeusPingGroup,
   format: (frame: number) => string,
 ): string {
-  const name = escapeHtml(group.name || `Unit ${group.unitId}`);
+  const name = group.name || `Unit ${group.unitId}`;
   return group.frames
-    .map((frame) => `[Zeus ping] - ${name} - ${escapeHtml(format(frame))}`)
-    .join("<br>");
+    .map((frame) => `[Zeus ping] - ${name} - ${format(frame)}`)
+    .join("\n");
 }
 
 function moduleColor(): string {
@@ -119,12 +110,11 @@ function moduleLabel(
   group: ZeusModuleGroup,
   format: (frame: number) => string,
 ): string {
-  const zeus = escapeHtml(group.curatorName || `Zeus ${group.curatorId}`);
-  const moduleName = escapeHtml(group.displayName);
-  const target = group.attachedName ? ` - ${escapeHtml(group.attachedName)}` : "";
+  const zeus = group.curatorName || `Zeus ${group.curatorId}`;
+  const target = group.attachedName ? ` - ${group.attachedName}` : "";
   return group.frames
-    .map((frame) => `[Zeus module] - ${zeus} - ${moduleName}${target} - ${escapeHtml(format(frame))}`)
-    .join("<br>");
+    .map((frame) => `[Zeus module] - ${zeus} - ${group.displayName}${target} - ${format(frame)}`)
+    .join("\n");
 }
 
 interface PingRender {

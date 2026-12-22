@@ -42,6 +42,22 @@ describe("marker label zoom visibility", () => {
     return labels;
   }
 
+  it.each([
+    ["text-only label", "Empty", "briefingMarkers", ".marker-text-label"],
+    ["icon popup", "hd_dot", "briefingMarkers", ".leaflet-popup-content"],
+    ["projectile popup", "mil_dot", "projectileMarkers", ".leaflet-popup-content"],
+  ] as const)("shows a recorded name literally in a %s", (_name, type, layer, selector) => {
+    zoom(5);
+    const text = `<img src=x onerror="alert(1)"> & <b>HQ</b> &amp;`;
+    renderer.createBriefingMarker({ shape: "ICON", type, color: "000000", side: "GLOBAL", text, layer });
+    // Leaflet renders popup content again whenever it is reopened.
+    for (const level of [5, 4, 5]) zoom(level);
+
+    const label = container.querySelector(selector)!;
+    expect(label.textContent).toBe(text);
+    expect(label.querySelector("img, b")).toBeNull();
+  });
+
   it.each([4, 5])("refreshes existing labels in both zoom directions after creation at zoom %s", (initialZoom) => {
     zoom(initialZoom);
     const labels = createLabels();

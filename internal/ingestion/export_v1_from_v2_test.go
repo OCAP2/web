@@ -63,6 +63,9 @@ func TestExportV2AsV1JSONMatchesSessionConversion(t *testing.T) {
 	sortMarkers(expected)
 	sortMarkers(got)
 	require.JSONEq(t, mustJSON(t, expected), mustJSON(t, got))
+
+	// Both sides above use markersToV1, so pin the renamed state on its own.
+	require.Contains(t, mustJSON(t, got["Markers"]), `[2,[11,21,0],0,1,"HQ North","00FF00",[2,3],"hd_flag","Solid","ICON"]`)
 }
 
 type cancelAfterManifestCheck struct {
