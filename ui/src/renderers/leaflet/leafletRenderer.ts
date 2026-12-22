@@ -23,7 +23,8 @@ import { entityIcon, hitIcon } from "./leafletIcons";
 import { createScaleControl } from "./leafletControls";
 import { basePath } from "../../data/basePath";
 import type { StyleCandidate } from "./leafletControls";
-import { DARK_TO_LIGHT_TOPO, FallbackTileLayer } from "./fallbackTileLayer";
+import { FallbackTileLayer } from "./fallbackTileLayer";
+import { topoReader, type TopoStyle } from "./tilePixels";
 import { createGridLayer } from "./leafletGrid";
 import { loadMaplibre } from "./maplibreLoader";
 import {
@@ -613,17 +614,26 @@ export class LeafletRenderer implements MapRenderer {
 
       // Styles that can stand in for a missing tile, closest look first.
       const standIns = [topoRelief, topo, colorRelief, topoDark].filter((style) => styles.includes(style));
-      const recolorsDark = world.worldNameOriginal === undefined;
+      const looks = new Map<unknown, TopoStyle>(
+        world.worldNameOriginal === undefined ? [[topo, "light"], [topoDark, "dark"], [topoRelief, "relief"]] : [],
+      );
       for (const style of styles) {
+        const to = looks.get(style);
         baseLayers.push(
           new FallbackTileLayer(style.url, {
             ...tileOpts,
             label: style.label,
             attribution: attr,
-            standIns: standIns.filter((other) => other !== style).map((other) => ({
-              url: other.url,
-              colorMatrix: style === topo && other === topoDark && recolorsDark ? DARK_TO_LIGHT_TOPO : undefined,
-            })),
+            reader: to && topoReader(to, to),
+            standIns: standIns.filter((other) => other !== style).map((other) => {
+              const from = looks.get(other);
+              return {
+                url: other.url,
+                convert: from && to && topoReader(from, to),
+                // Relief two zooms out is redrawn, which looks better than dark one zoom out.
+                handicap: from === "dark" ? 1.1 : 0,
+              };
+            }),
           }),
         );
       }
