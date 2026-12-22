@@ -7,7 +7,7 @@
  */
 import L from "leaflet";
 import type { ArmaCoord } from "../../utils/coordinates";
-import { getGridLevels, formatCoordLabel, computeGridLines } from "./gridUtils";
+import { getGridLevelsForScale, computeGridLines, visibleGridLabels } from "./gridUtils";
 
 // --------------- Types ---------------
 
@@ -29,8 +29,7 @@ export interface GridLayerOptions extends L.LayerOptions {
 export interface GridLayerConfig {
   /** Arma world size in meters */
   worldSize: number;
-  /** Whether the map is in MapLibre (EPSG:3857) mode */
-  useMapLibreMode: boolean;
+  renderer: L.Renderer;
   /** Convert Arma [x,y] to Leaflet LatLng */
   armaToLatLng: (coords: ArmaCoord) => L.LatLng;
   /** Convert Leaflet LatLng to Arma [x,y] */
@@ -40,9 +39,9 @@ export interface GridLayerConfig {
 // --------------- Default options ---------------
 
 const DEFAULT_OPTIONS: Required<GridLayerOptions> = {
-  lineColor: "rgba(255, 255, 255, 0.3)",
+  lineColor: "#fff",
   lineWeight: 1,
-  labelFontSize: 10,
+  labelFontSize: 13,
   labelColor: "#fff",
   labelBackgroundColor: "rgba(0, 0, 0, 0.6)",
   showLabels: true,
@@ -96,11 +95,11 @@ export class GridLayer extends L.LayerGroup {
     const map = (this as any)._map as L.Map | undefined;
     if (!map) return;
 
-    const { worldSize, useMapLibreMode, armaToLatLng, latLngToArma } = this._config;
+    const { worldSize, renderer, armaToLatLng, latLngToArma } = this._config;
 
     const bounds = map.getBounds();
-    const zoom = map.getZoom();
-    const { major, minor } = getGridLevels(zoom, useMapLibreMode);
+    const pixelsPerMeter = Math.abs(map.latLngToContainerPoint(armaToLatLng([10000, 0])).x - map.latLngToContainerPoint(armaToLatLng([0, 0])).x) / 10000;
+    const { major, minor } = getGridLevelsForScale(pixelsPerMeter);
 
     // Convert map bounds to Arma coordinates
     const sw = latLngToArma(bounds.getSouthWest());
@@ -113,18 +112,19 @@ export class GridLayer extends L.LayerGroup {
       minY: Math.max(0, Math.floor(sw[1] / finest) * finest),
       maxY: Math.min(worldSize, Math.ceil(ne[1] / finest) * finest),
     };
+    if (armaBounds.minX >= armaBounds.maxX || armaBounds.minY >= armaBounds.maxY) return;
 
     const minorWeight = Math.max(0.5, this._gridOpts.lineWeight * 0.5);
     const majorWeight = this._gridOpts.lineWeight;
 
     // --- Minor grid lines (thinner, no labels) ---
     if (minor) {
-      const minorLines = computeGridLines(armaBounds, minor);
+      const minorLines = computeGridLines(armaBounds, minor, worldSize);
       for (const x of minorLines.x) {
         if (x % major === 0) continue; // skip major positions
         const line = L.polyline(
           [armaToLatLng([x, armaBounds.minY]), armaToLatLng([x, armaBounds.maxY])],
-          { color: this._gridOpts.lineColor, weight: minorWeight, opacity: 0.4, interactive: false },
+          { renderer, color: this._gridOpts.lineColor, weight: minorWeight, opacity: 0.4, interactive: false },
         );
         this.addLayer(line);
         this._gridLines.push(line);
@@ -133,7 +133,7 @@ export class GridLayer extends L.LayerGroup {
         if (y % major === 0) continue;
         const line = L.polyline(
           [armaToLatLng([armaBounds.minX, y]), armaToLatLng([armaBounds.maxX, y])],
-          { color: this._gridOpts.lineColor, weight: minorWeight, opacity: 0.4, interactive: false },
+          { renderer, color: this._gridOpts.lineColor, weight: minorWeight, opacity: 0.4, interactive: false },
         );
         this.addLayer(line);
         this._gridLines.push(line);
@@ -147,37 +147,28 @@ export class GridLayer extends L.LayerGroup {
       minY: Math.max(0, Math.floor(sw[1] / major) * major),
       maxY: Math.min(worldSize, Math.ceil(ne[1] / major) * major),
     };
-    const majorLines = computeGridLines(majorBounds, major);
+    const majorLines = computeGridLines(majorBounds, major, worldSize);
 
     for (const x of majorLines.x) {
       const line = L.polyline(
         [armaToLatLng([x, armaBounds.minY]), armaToLatLng([x, armaBounds.maxY])],
-        { color: this._gridOpts.lineColor, weight: majorWeight, interactive: false },
+        { renderer, color: this._gridOpts.lineColor, weight: majorWeight, opacity: 0.75, interactive: false },
       );
       this.addLayer(line);
       this._gridLines.push(line);
-
-      if (this._gridOpts.showLabels) {
-        const label = this._createLabel(
-          formatCoordLabel(x, major), armaToLatLng([x, armaBounds.minY]), "bottom",
-        );
-        this.addLayer(label);
-        this._gridLabels.push(label);
-      }
     }
 
     for (const y of majorLines.y) {
       const line = L.polyline(
         [armaToLatLng([armaBounds.minX, y]), armaToLatLng([armaBounds.maxX, y])],
-        { color: this._gridOpts.lineColor, weight: majorWeight, interactive: false },
+        { renderer, color: this._gridOpts.lineColor, weight: majorWeight, opacity: 0.75, interactive: false },
       );
       this.addLayer(line);
       this._gridLines.push(line);
-
-      if (this._gridOpts.showLabels) {
-        const label = this._createLabel(
-          formatCoordLabel(y, major), armaToLatLng([armaBounds.minX, y]), "left",
-        );
+    }
+    if (this._gridOpts.showLabels) {
+      for (const item of visibleGridLabels({ minX: sw[0], maxX: ne[0], minY: sw[1], maxY: ne[1] }, finest, worldSize, pixelsPerMeter)) {
+        const label = this._createLabel(item.text, armaToLatLng(item.position));
         this.addLayer(label);
         this._gridLabels.push(label);
       }
@@ -187,15 +178,12 @@ export class GridLayer extends L.LayerGroup {
   private _createLabel(
     text: string,
     position: L.LatLng,
-    edge: "bottom" | "left",
   ): L.Marker {
-    const className = `grid-label grid-label-${edge}`;
-
     const icon = L.divIcon({
-      className,
+      className: "ocap-grid-label",
       html: `<span>${text}</span>`,
-      iconSize: [30, 14],
-      iconAnchor: edge === "left" ? [0, 7] : [15, 0],
+      iconSize: [80, 22],
+      iconAnchor: [40, 11],
     });
 
     return L.marker(position, {

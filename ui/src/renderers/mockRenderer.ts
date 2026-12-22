@@ -70,7 +70,7 @@ export class MockRenderer implements MapRenderer {
       entities: true,
       systemMarkers: true,
       projectileMarkers: true,
-      grid: false,
+      grid: true,
       mapIcons: true,
       buildings3D: true,
     });
@@ -107,6 +107,8 @@ export class MockRenderer implements MapRenderer {
   setMeasurementPath(_points: readonly ArmaCoord[], _drawing: boolean): void {
     // no-op
   }
+
+  setSelectedGrid(_cell: import("./leaflet/gridUtils").GridCell | null, _fit?: boolean): void {}
 
   createEntityMarker(_id: number, _opts: EntityMarkerOpts): MarkerHandle {
     return makeHandle<MarkerHandle>();

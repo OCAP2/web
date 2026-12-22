@@ -1100,8 +1100,28 @@ describe("EntityCanvasLayer — render paths", () => {
     layer.setGridVisible(true);
     render();
     expect(mockCtx.stroke).toHaveBeenCalled();
-    expect(mockCtx.strokeText).toHaveBeenCalled();
+    expect(mockCtx.roundRect).toHaveBeenCalled();
     expect(mockCtx.fillText).toHaveBeenCalled();
+  });
+
+  it.each([0.1, 1])("draws the finer grid and matching square labels at %s px/m", (scale) => {
+    vi.spyOn(mockMap, "latLngToContainerPoint").mockImplementation((value) => {
+      const ll = L.latLng(value);
+      return L.point(ll.lng * scale + 400, 300 - ll.lat * scale);
+    });
+    vi.spyOn(mockMap, "getBounds").mockReturnValue(L.latLngBounds([0, 0], [300 / scale, 400 / scale]));
+    layer.setGridVisible(true);
+    render();
+    expect(mockCtx.stroke.mock.calls.length).toBe(4);
+    expect(mockCtx.fillText).toHaveBeenCalledWith(scale === 1 ? "000 000" : "00 00", expect.any(Number), expect.any(Number));
+  });
+
+  it("does not draw a grid when the viewport is entirely outside the world", () => {
+    vi.spyOn(mockMap, "getBounds").mockReturnValue(L.latLngBounds([40000, 40000], [50000, 50000]));
+    layer.setGridVisible(true);
+    render();
+    expect(mockCtx.stroke).not.toHaveBeenCalled();
+    expect(mockCtx.fillText).not.toHaveBeenCalled();
   });
 
   // --- Affine projection ---

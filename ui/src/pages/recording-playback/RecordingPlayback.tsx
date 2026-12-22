@@ -1,4 +1,4 @@
-import { onMount, onCleanup, createSignal, createMemo, createEffect, Show } from "solid-js";
+import { onMount, onCleanup, createSignal, createMemo, createEffect, batch, Show } from "solid-js";
 import type { JSX } from "solid-js";
 import { useParams, useNavigate, useLocation } from "@solidjs/router";
 import type { WorldConfig } from "../../data/types";
@@ -22,6 +22,7 @@ import { TopBar } from "./components/TopBar";
 import { SidePanel } from "./components/SidePanel";
 import { BottomBar } from "./components/BottomBar";
 import { MapControls } from "./components/MapControls";
+import { GridSharePanel } from "./components/GridSharePanel";
 import { AboutModal } from "./components/AboutModal";
 import { CounterDisplay } from "./components/CounterDisplay";
 import { FollowIndicator } from "./components/FollowIndicator";
@@ -46,6 +47,7 @@ import {
   cancelThrottledDeepLink,
   readDeepLink,
   writeDeepLinkThrottled,
+  type GridShare,
 } from "./deepLink";
 import { loadRecording } from "./loadRecording";
 import { useRenderBridge } from "./useRenderBridge";
@@ -83,6 +85,8 @@ export function RecordingPlayback(): JSX.Element {
   const [markerCounts, setMarkerCounts] = createSignal<Map<number, number>>(new Map());
   const [timeMode, setTimeMode] = createSignal<TimeMode>("elapsed");
   const [focusRange, setFocusRange] = createSignal<FocusRange | null>(null);
+  const [sharedGrid, setSharedGrid] = createSignal<GridShare | null>(null);
+  const playbackRange = () => sharedGrid() ?? focusRange();
   const [editingFocus, setEditingFocus] = createSignal(false);
   const [focusDraft, setFocusDraft] = createSignal<FocusRange | null>(null);
   const [showFullTimeline, setShowFullTimeline] = createSignal(false);
@@ -139,13 +143,13 @@ export function RecordingPlayback(): JSX.Element {
 
   // Whether playback is held in the focus range (not editing, not full timeline)
   const focusConstrained = () =>
-    !editingFocus() && !showFullTimeline() && !!focusRange();
+    !editingFocus() && !showFullTimeline() && !!playbackRange();
 
   // Moves playback to any frame, for a shared link or a chat message. A frame
   // outside the saved focus implies FULL mode, restored before seeking so the
   // focus effect cannot move playback back into the range.
   const seekAnywhere = (frame: number) => {
-    const range = focusRange();
+    const range = playbackRange();
     if (range && focusConstrained() && (frame < range.inFrame || frame > range.outFrame)) {
       setShowFullTimeline(true);
     }
@@ -200,9 +204,21 @@ export function RecordingPlayback(): JSX.Element {
         const link = readDeepLink();
         if (link.tab) setActivePanelTab(link.tab);
         if (link.side) setActiveSide(link.side);
-        if (link.frame !== undefined) seekAnywhere(link.frame);
-        if (link.unit !== undefined && engine.entityManager.getEntity(link.unit)) {
-          engine.followEntity(link.unit);
+        const grid = link.grid;
+        if (grid && grid.cell.x < result.worldConfig.worldSize && grid.cell.y < result.worldConfig.worldSize && grid.inFrame <= engine.endFrame()) {
+          const share = { ...grid, outFrame: Math.min(grid.outFrame, engine.endFrame()) };
+          batch(() => {
+            setSharedGrid(share);
+            engine.unfollowEntity();
+            renderer.setLayerVisible("grid", true);
+            renderer.setSelectedGrid(share.cell, true);
+            seekAnywhere(link.frame ?? share.inFrame);
+          });
+        } else {
+          if (link.frame !== undefined) seekAnywhere(link.frame);
+          if (link.unit !== undefined && engine.entityManager.getEntity(link.unit)) {
+            engine.followEntity(link.unit);
+          }
         }
 
         // Fetch marker blacklist (non-fatal)
@@ -234,9 +250,10 @@ export function RecordingPlayback(): JSX.Element {
     const followed = engine.followTarget();
     writeDeepLinkThrottled({
       frame: engine.currentFrame(),
-      unit: followed === null ? undefined : followed,
+      unit: followed === null || sharedGrid() ? undefined : followed,
       tab: asDeepLinkTab(activePanelTab()),
       side: activeSide(),
+      grid: sharedGrid() ?? undefined,
     });
   });
 
@@ -266,7 +283,7 @@ export function RecordingPlayback(): JSX.Element {
   createEffect(() => {
     if (!focusConstrained()) return;
     const frame = engine.currentFrame();
-    const range = focusRange()!;
+    const range = playbackRange()!;
     if (frame >= range.outFrame && engine.isPlaying()) {
       engine.pause();
     }
@@ -342,14 +359,14 @@ export function RecordingPlayback(): JSX.Element {
           panelOpen={leftPanelVisible}
           onTogglePanel={() => setLeftPanelVisible((v) => !v)}
           timeMode={timeMode}
-          focusRange={focusRange}
+          focusRange={playbackRange}
           editingFocus={editingFocus}
           focusDraft={focusDraft}
           onDraftChange={setFocusDraft}
           showFullTimeline={showFullTimeline}
           onToggleFullTimeline={() => setShowFullTimeline((v) => !v)}
           constrainToFocus={focusConstrained}
-          isAdmin={authenticated}
+          isAdmin={() => authenticated() && !sharedGrid()}
           onStartFocusEdit={startFocusEdit}
           onSetIn={setFocusIn}
           onSetOut={setFocusOut}
@@ -358,6 +375,11 @@ export function RecordingPlayback(): JSX.Element {
           onSaveFocus={saveFocus}
         />
         <MapControls />
+        <GridSharePanel ready={() => !loading() && recordingId() !== null} shared={sharedGrid} onClear={() => {
+          setShowFullTimeline(true);
+          setSharedGrid(null);
+          renderer.setSelectedGrid(null);
+        }} />
         <CounterDisplay />
         <AboutModal
           open={aboutOpen}

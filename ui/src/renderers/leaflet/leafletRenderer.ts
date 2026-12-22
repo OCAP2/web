@@ -27,6 +27,7 @@ import type { StyleCandidate } from "./leafletControls";
 import { FallbackTileLayer } from "./fallbackTileLayer";
 import { topoReader, type TopoStyle } from "./tilePixels";
 import { createGridLayer } from "./leafletGrid";
+import { getGridLevelsForScale, gridCellAt, type GridCell } from "./gridUtils";
 import { loadMaplibre } from "./maplibreLoader";
 import {
   leafletMinZoomForVisibleGround,
@@ -189,6 +190,8 @@ export class LeafletRenderer implements MapRenderer {
 
   // Grid and MapLibre toggle layers for overlay control
   protected gridLayer: L.LayerGroup | null = null;
+  protected usesCanvasGrid = false;
+  private selectedGridLayer: L.Rectangle | null = null;
   private mapIconsLayer: L.LayerGroup | null = null;
   private buildings3DLayer: L.LayerGroup | null = null;
 
@@ -225,7 +228,7 @@ export class LeafletRenderer implements MapRenderer {
       entities: true,
       systemMarkers: true,
       projectileMarkers: true,
-      grid: false,
+      grid: true,
       mapIcons: true,
       buildings3D: true,
     });
@@ -247,14 +250,6 @@ export class LeafletRenderer implements MapRenderer {
     // native tile, so this only costs sharpness — +4 gives 16x over native.
     const maxZoom = this.maxNativeZoom + 4;
 
-    // Grid layer (created early for overlay control ordering; not added to map)
-    this.gridLayer = createGridLayer({
-      worldSize: world.worldSize,
-      useMapLibreMode: this.useMapLibreMode,
-      armaToLatLng: (c) => this.armaToLatLng(c),
-      latLngToArma: (ll) => this.latLngToArma(ll),
-    });
-
     if (this.useMapLibreMode) {
       this.initMapLibreMode(container, world);
     } else {
@@ -270,6 +265,16 @@ export class LeafletRenderer implements MapRenderer {
     this.svgRenderer.addTo(this.map);
     this.svgDefs = ensureDefs(this.svgRenderer);
     patchSVGUpdateStyle();
+
+    if (!this.usesCanvasGrid) {
+      this.gridLayer = createGridLayer({
+        worldSize: world.worldSize,
+        renderer: this.svgRenderer,
+        armaToLatLng: (c) => this.armaToLatLng(c),
+        latLngToArma: (ll) => this.latLngToArma(ll),
+      });
+      if (this.layerVisibility().grid) this.gridLayer.addTo(this.map);
+    }
 
     // Add layer groups to map
     for (const group of Object.values(this.layers)) {
@@ -297,6 +302,14 @@ export class LeafletRenderer implements MapRenderer {
     });
     this.map.on("click", (e: L.LeafletMouseEvent) => {
       this.fireEvent("click", this.latLngToArma(e.latlng));
+    });
+    this.map.on("contextmenu", (e: L.LeafletMouseEvent) => {
+      if (!this.layerVisibility().grid || container.classList.contains("ocap-measuring")) return;
+      const pixelsPerMeter = Math.abs(this.map.latLngToContainerPoint(this.armaToLatLng([10000, 0])).x - this.map.latLngToContainerPoint(this.armaToLatLng([0, 0])).x) / 10000;
+      const { major, minor } = getGridLevelsForScale(pixelsPerMeter);
+      const [x, y] = this.latLngToArma(e.latlng);
+      const cell = gridCellAt(x, y, minor ?? major, world.worldSize);
+      if (cell) this.fireEvent("gridcontext", cell, e.originalEvent.clientX, e.originalEvent.clientY);
     });
   }
 
@@ -737,6 +750,7 @@ export class LeafletRenderer implements MapRenderer {
       this.map.removeLayer(this.gridLayer);
     }
     this.gridLayer = null;
+    this.setSelectedGrid(null);
 
     if (this.mapIconsLayer && this.map.hasLayer(this.mapIconsLayer)) {
       this.map.removeLayer(this.mapIconsLayer);
@@ -861,6 +875,29 @@ export class LeafletRenderer implements MapRenderer {
 
   getCenter(): ArmaCoord {
     return this.latLngToArma(this.map.getCenter());
+  }
+
+  setSelectedGrid(cell: GridCell | null, fit = false): void {
+    if (!this.map) return;
+    this.selectedGridLayer?.remove();
+    this.selectedGridLayer = null;
+    if (!cell) return;
+    const sw: ArmaCoord = [cell.x, cell.y];
+    const ne: ArmaCoord = [Math.min(this.world.worldSize, cell.x + cell.size), Math.min(this.world.worldSize, cell.y + cell.size)];
+    const bounds = L.latLngBounds(this.armaToLatLng(sw), this.armaToLatLng(ne));
+    this.selectedGridLayer = L.rectangle(bounds, {
+      renderer: this.svgRenderer, color: "#ffbd50", weight: 5, fillOpacity: 0.12, interactive: false,
+    }).addTo(this.map);
+    if (fit) {
+      const size = this.map.getSize();
+      const leftControls = this.map.getContainer().querySelector(".leaflet-left");
+      const left = leftControls ? parseFloat(getComputedStyle(leftControls).left) || 0 : 0;
+      this.map.fitBounds(bounds, {
+        paddingTopLeft: [Math.min(left + 28, size.x * 2 / 3), Math.min(80, size.y / 4)],
+        paddingBottomRight: [Math.min(60, size.x / 6), Math.min(110, size.y / 4)],
+        animate: false,
+      });
+    }
   }
 
   setMeasurementPath(points: readonly ArmaCoord[], drawing: boolean): void {

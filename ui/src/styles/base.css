@@ -67,6 +67,22 @@ body {
   cursor: crosshair;
 }
 
+.ocap-grid-label {
+  color: #fff;
+  font: 600 14px monospace;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.ocap-grid-label span {
+  background: rgba(18, 24, 30, 0.8);
+  border-radius: 4px;
+  padding: 3px 5px;
+  white-space: nowrap;
+}
+
 .ocap-measuring .leaflet-pane .leaflet-interactive,
 .ocap-measuring .leaflet-popup {
   pointer-events: none;

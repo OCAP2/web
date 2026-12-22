@@ -65,4 +65,31 @@ export async function checkPlaybackPanels({ page, evaluate, until, base }) {
   }
   await until("Space to collapse the sidebar", () => evaluate(`${toggle}.ariaExpanded === "false"`));
   console.log("replay: both resize handles and the player profile are reachable");
+
+  // A real right-click must select the same square whose reference is visible
+  // in the map, and a copied link must restore the square and range on reload.
+  await page("Page.navigate", { url: base + "/recording/1/panels?renderer=dom" });
+  const labelPoint = await until("visible default grid label", () => evaluate(`(() => {
+    for (const label of document.querySelectorAll(".ocap-grid-label")) {
+      const box = label.getBoundingClientRect();
+      const x = box.x + box.width / 2, y = box.y + box.height / 2;
+      if (document.elementFromPoint(x, y)?.closest(".map-container")) return { x, y, text: label.textContent };
+    }
+    return null;
+  })()`));
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await page("Input.dispatchMouseEvent", { type, x: labelPoint.x, y: labelPoint.y, button: "right", clickCount: 1 });
+  }
+  const menu = 'document.querySelector(\'section[aria-label="Share grid"]\')';
+  await until("grid share menu", () => evaluate(`!!${menu}`));
+  assert.ok(await evaluate(`${menu}.textContent.includes(${JSON.stringify(labelPoint.text)})`));
+  await evaluate(`[...${menu}.querySelectorAll("button")].find(button => button.textContent === "Share grid").click()`);
+  const url = await until("grid share URL", () => evaluate(`${menu}?.querySelector('input[readonly]')?.value`));
+  const link = new URL(url);
+  assert.equal(link.pathname, new URL(base + "/recording/1/panels").pathname);
+  assert.equal(link.searchParams.get("grid").split(",").at(-2), "0");
+  assert.equal(link.searchParams.get("grid").split(",").at(-1), "9");
+  await page("Page.navigate", { url });
+  await until("restored grid", () => evaluate(`document.body.innerText.includes(${JSON.stringify(labelPoint.text)}) && document.body.innerText.includes("FOCUS")`));
+  console.log("replay: visible grid, context selection and shared timeframe round-trip");
 }

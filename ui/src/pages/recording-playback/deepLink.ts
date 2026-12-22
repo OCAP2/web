@@ -3,15 +3,16 @@
  *
  * The point is that "watch from 14:32, following Alpha-2" is a link you can
  * paste to someone. Only state that survives a reload is encoded: the frame, the
- * followed unit, the open panel tab and the side filter. Camera position is
- * deliberately left out — it is derived from the followed unit, and encoding a
- * pan the viewer immediately overrides is noise.
+ * followed unit, the open panel tab, the side filter and a shared grid range.
+ * The shared grid carries a world-space square so the recipient can fit it to
+ * their own viewport independently of the sender's zoom and renderer.
  *
  * Written with replaceState, not pushState: scrubbing must not fill the back
  * button with every frame you passed through.
  */
 
 import type { Side } from "../../data/types";
+import { isGridCell, type GridCell } from "../../renderers/leaflet/gridUtils";
 
 /** Panel tabs a link may select. Mirrors the tab ids in <SidePanel>. */
 export const DEEP_LINK_TABS = ["units", "events", "chat", "orbat", "comms", "stats", "fps"] as const;
@@ -25,6 +26,21 @@ export interface DeepLinkState {
   unit?: number;
   tab?: DeepLinkTab;
   side?: Side;
+  grid?: GridShare;
+}
+
+export interface GridShare {
+  cell: GridCell;
+  inFrame: number;
+  outFrame: number;
+}
+
+function readGridShare(raw: string | null): GridShare | undefined {
+  if (!raw || !/^\d+(,\d+){4}$/.test(raw)) return;
+  const [x, y, size, inFrame, outFrame] = raw.split(",").map(Number);
+  const cell = { x, y, size };
+  if (!isGridCell(cell) || !Number.isSafeInteger(inFrame) || !Number.isSafeInteger(outFrame) || outFrame < inFrame) return;
+  return { cell, inFrame, outFrame };
 }
 
 /**
@@ -86,6 +102,8 @@ export function readDeepLink(search: string = window.location.search): DeepLinkS
   if (side !== null && (DEEP_LINK_SIDES as readonly string[]).includes(side)) {
     state.side = side as Side;
   }
+  const grid = readGridShare(params.get("grid"));
+  if (grid) state.grid = grid;
 
   return state;
 }
@@ -110,6 +128,8 @@ export function buildDeepLinkSearch(
   set(PARAM_UNIT, state.unit);
   set(PARAM_TAB, state.tab);
   set(PARAM_SIDE, state.side);
+  const grid = state.grid;
+  set("grid", grid ? [grid.cell.x, grid.cell.y, grid.cell.size, grid.inFrame, grid.outFrame].join(",") : undefined);
 
   const query = params.toString();
   return query ? `?${query}` : "";
