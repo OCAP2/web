@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { enlarge, topoConverter, type Pixels } from "../tilePixels";
+import { enlarge, readTile, topoReader, type Pixels, type TopoStyle } from "../tilePixels";
 
 type Rgb = [number, number, number];
 const GROUND: Rgb = [255, 255, 255];
@@ -26,11 +26,14 @@ function at(tile: Pixels, x: number, y: number): number[] {
   return [...tile.data.subarray(i, i + 4)];
 }
 
+/** Converts a whole tile. */
+const topoConverter = (from: TopoStyle, to: TopoStyle) => (tile: Pixels) => topoReader(from, to)(tile).whole();
+
 function largestError(a: Pixels, b: Pixels): number {
   return a.data.reduce((worst, value, i) => Math.max(worst, Math.abs(value - b.data[i]!)), 0);
 }
 
-describe("topoConverter", () => {
+describe("topoReader", () => {
   it("leaves a style as it is when nothing changes", () => {
     const tile = paint(2, 2, () => FOREST);
     expect(topoConverter("light", "light")(tile)).toBe(tile);
@@ -66,7 +69,7 @@ describe("topoConverter", () => {
 
   it("does not take a steep dark slope for a building", () => {
     // A sharp drop in shade, too narrow to be the ground around it.
-    const relief = shaded(paint(48, 32, (x) => (x < 24 ? FOREST : GROUND)), (x) => (x === 12 ? 0.4 : x === 36 ? 0.6 : 0.7));
+    const relief = shaded(paint(48, 32, (x) => (x < 24 ? FOREST : GROUND)), (x) => (x === 12 ? 0.4 : x >= 35 && x < 38 ? 0.6 : 0.7));
     const light = topoConverter("relief", "light")(relief);
     expect(at(light, 12, 10).map((v, i) => Math.abs(v - [...FOREST, 255][i]!)).every((d) => d <= 3)).toBe(true);
     expect(at(light, 36, 10)).toEqual([255, 255, 255, 255]);
@@ -86,6 +89,37 @@ describe("topoConverter", () => {
     expect([relief.width, relief.height]).toEqual([1, 1]);
     expect(at(relief, 0, 0)).toEqual([178, 178, 178, 255]);
     expect(at(topoConverter("dark", "relief")(paint(1, 1, () => [15, 15, 15])), 0, 0)).toEqual([178, 178, 178, 255]);
+  });
+
+  it("finds a thin gray line in the shade, but keeps a gentle slope out", () => {
+    const line = shaded(paint(48, 32, (x) => (x === 24 ? [215, 215, 215] : GROUND)), () => 0.7);
+    expect(at(topoConverter("relief", "light")(line), 24, 16)[0]!).toBeLessThan(225);
+    const slope = shaded(paint(48, 32, () => GROUND), (x) => 0.7 - 0.012 * Math.max(0, 8 - Math.abs(x - 24)));
+    expect(at(topoConverter("relief", "light")(slope), 24, 16)[0]!).toBeGreaterThan(245);
+  });
+
+  it("redraws light topo from tiles two zooms out only", () => {
+    const whole = { x: 0, y: 0, size: 1 };
+    // Two thirds of an edge pixel is forest.
+    const tile = paint(16, 16, (x) => (x < 8 ? FOREST : x === 8 ? [205, 231, 154] : GROUND));
+    const isRedrawn = (from: TopoStyle, to: TopoStyle, detail: number) => {
+      const reader = topoReader(from, to)(tile);
+      const plain = enlarge(reader.whole(), whole, 64);
+      return largestError(reader.part(whole, 64, detail), plain) > 40;
+    };
+    expect(isRedrawn("light", "light", 4)).toBe(true);
+    expect(isRedrawn("light", "light", 2)).toBe(false);
+    expect(isRedrawn("light", "light", 8)).toBe(false);
+    expect(isRedrawn("dark", "light", 4)).toBe(false);
+    expect(isRedrawn("dark", "dark", 4)).toBe(false);
+    expect(isRedrawn("relief", "relief", 4)).toBe(false);
+  });
+
+  it("draws other styles in their own look", () => {
+    const tile = paint(4, 4, () => [1, 2, 3]);
+    expect(readTile(tile).whole()).toBe(tile);
+    expect(at(readTile(tile).part({ x: 0, y: 0, size: 1 }, 8, 4), 3, 3)).toEqual([1, 2, 3, 255]);
+    expect(topoReader("relief", "relief")(tile).whole()).toBe(tile);
   });
 
   it("does not change the tile it reads", () => {

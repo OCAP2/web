@@ -1,3 +1,5 @@
+import { drawTopo, findTopoFeatures, REDRAW_DETAIL, type TopoFeatures } from "./topoRedraw";
+
 /** RGBA pixels of a map tile. */
 export interface Pixels {
   data: Uint8ClampedArray;
@@ -6,7 +8,21 @@ export interface Pixels {
 }
 
 /** Turns the pixels of one map style into the colours of another. */
-export type PixelConverter = (tile: Pixels) => Pixels;
+type PixelConverter = (tile: Pixels) => Pixels;
+
+/** A tile that is ready to be drawn at any size. */
+export interface TileArt {
+  /** The whole tile at its own size. */
+  whole(): Pixels;
+  /**
+   * Part of the tile, enlarged to a square of `outSize` pixels. `detail` is how
+   * many pixels of the closest zoom fit along one pixel of the tile.
+   */
+  part(region: Region, outSize: number, detail: number): Pixels;
+}
+
+/** Reads a tile of one style to draw it in the look of another. */
+export type TileReader = (tile: Pixels) => TileArt;
 
 /** The part of a tile to enlarge, in fractions of the tile. */
 export interface Region {
@@ -22,6 +38,9 @@ const LEVEL_SHADE = 0.7;
 
 /** Furthest a dark feature may be from the open ground around it, in pixels. */
 const SHADE_RADIUS = 6;
+
+/** The same for thin gray lines. */
+const LINE_RADIUS = 1;
 
 /** Matching colours of tiles published in both topo styles, light then dark. */
 const TOPO_COLORS: ReadonlyArray<readonly [light: Rgb, dark: Rgb]> = [
@@ -50,17 +69,37 @@ const lightToDarkTopo = colorTable(TOPO_COLORS);
 /** Styles that are the same drawing in different colours. */
 export type TopoStyle = "light" | "dark" | "relief";
 
+/** Draws a tile of any style in its own look. */
+export const readTile: TileReader = (tile) => ({
+  whole: () => tile,
+  part: (region, outSize) => enlarge(tile, region, outSize),
+});
+
 /**
- * Converts between topo styles, by way of light topo. Fitted to tiles published
- * in all three. Only for worlds whose map.json has no `worldNameOriginal`; the
- * others are drawn in another palette.
+ * Draws topo tiles in the look of another topo style, by way of light topo, and
+ * redraws the features of those two zooms out. Dark topo is not redrawn: its
+ * thin lines are too close in colour to tell apart.
+ *
+ * Fitted to tiles published in all three styles. Only for worlds whose map.json
+ * has no `worldNameOriginal`; the others are drawn in another palette.
  */
-export function topoConverter(from: TopoStyle, to: TopoStyle): PixelConverter {
+export function topoReader(from: TopoStyle, to: TopoStyle): TileReader {
+  // Going by way of light topo and back would only lose the shade and colours.
+  if (from === to && from !== "light") return readTile;
   const toLight = { light: null, dark: darkToLightTopo, relief: reliefToLightTopo }[from];
   const fromLight = { light: null, dark: lightToDarkTopo, relief: lightTopoToRelief }[to];
+  const finish = (light: Pixels) => (fromLight ? fromLight(light) : light);
   return (tile) => {
     const light = toLight ? toLight(tile) : tile;
-    return fromLight ? fromLight(light) : light;
+    let features: TopoFeatures | null = null;
+    return {
+      whole: () => finish(light),
+      part(region, outSize, detail) {
+        if (from === "dark" || detail !== REDRAW_DETAIL) return finish(enlarge(light, region, outSize));
+        features ??= findTopoFeatures(light);
+        return finish(drawTopo(features, region, outSize));
+      },
+    };
   };
 }
 
@@ -87,16 +126,19 @@ function reliefToLightTopo(tile: Pixels): Pixels {
     level[i] = g + 0.325 * Math.max(0, g - data[i * 4 + 2]!);
   }
   // Closing removes anything darker than its surroundings and up to the radius wide.
-  const ground = smallest(largest(level, width, height, SHADE_RADIUS), width, height, SHADE_RADIUS);
+  const closed = (radius: number) => smallest(largest(level, width, height, radius), width, height, radius);
+  const ground = closed(SHADE_RADIUS);
+  const beside = closed(LINE_RADIUS);
 
   const isGround = new Float32Array(count);
   const groundLevel = new Float32Array(count);
   for (let i = 0; i < count; i++) {
     const r = data[i * 4]!, g = data[i * 4 + 1]!, b = data[i * 4 + 2]!;
     const forest = Math.abs(r - 0.887 * g) <= 2 && Math.abs(b - 0.665 * g) <= 2;
-    const gray = Math.max(r, g, b) - Math.min(r, g, b) <= 2;
-    // Buildings are gray too, but half as bright as open ground.
-    if (forest || level[i]! >= ground[i]! * (gray ? 0.8 : 0.9)) {
+    const gray = Math.max(r, g, b) - Math.min(r, g, b) <= 1;
+    // Buildings are gray too, but half as bright as open ground. A power line is
+    // only a little darker, but unlike a slope it has brighter ground right beside it.
+    if (forest || (gray && level[i]! >= ground[i]! * 0.8 && level[i]! >= beside[i]! * 0.97)) {
       isGround[i] = 1;
       groundLevel[i] = level[i]!;
     }
@@ -106,8 +148,8 @@ function reliefToLightTopo(tile: Pixels): Pixels {
 
   const out = new Uint8ClampedArray(data);
   for (let i = 0; i < count; i++) {
-    // The brightest pixel in reach is always ground, so there is some to average.
-    const shade = isGround[i] ? level[i]! : Math.max(level[i]!, nearLevel[i]! / near[i]!);
+    const around = near[i]! > 0 ? nearLevel[i]! / near[i]! : ground[i]!;
+    const shade = isGround[i] ? level[i]! : Math.max(level[i]!, around);
     const gain = 255 / Math.max(1, shade);
     for (let c = 0; c < 3; c++) out[i * 4 + c] = data[i * 4 + c]! * gain;
   }

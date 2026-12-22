@@ -24,7 +24,7 @@ import { createScaleControl } from "./leafletControls";
 import { basePath } from "../../data/basePath";
 import type { StyleCandidate } from "./leafletControls";
 import { FallbackTileLayer } from "./fallbackTileLayer";
-import { topoConverter, type TopoStyle } from "./tilePixels";
+import { topoReader, type TopoStyle } from "./tilePixels";
 import { createGridLayer } from "./leafletGrid";
 import { loadMaplibre } from "./maplibreLoader";
 import {
@@ -618,15 +618,21 @@ export class LeafletRenderer implements MapRenderer {
         world.worldNameOriginal === undefined ? [[topo, "light"], [topoDark, "dark"], [topoRelief, "relief"]] : [],
       );
       for (const style of styles) {
+        const to = looks.get(style);
         baseLayers.push(
           new FallbackTileLayer(style.url, {
             ...tileOpts,
             label: style.label,
             attribution: attr,
+            reader: to && topoReader(to, to),
             standIns: standIns.filter((other) => other !== style).map((other) => {
               const from = looks.get(other);
-              const to = looks.get(style);
-              return { url: other.url, convert: from && to && topoConverter(from, to) };
+              return {
+                url: other.url,
+                convert: from && to && topoReader(from, to),
+                // Relief two zooms out is redrawn, which looks better than dark one zoom out.
+                handicap: from === "dark" ? 1.1 : 0,
+              };
             }),
           }),
         );

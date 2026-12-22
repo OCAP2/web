@@ -2,11 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import L from "leaflet";
 import { FallbackTileLayer, type FallbackTileLayerOptions } from "../fallbackTileLayer";
 import { LeafletRenderer } from "../leafletRenderer";
-import type { Pixels } from "../tilePixels";
+import { readTile, type Pixels } from "../tilePixels";
 
 const TOPO = "/t/{z}/{x}/{y}.png";
 const RELIEF = "/r/{z}/{x}/{y}.png";
 const DARK = "/d/{z}/{x}/{y}.png";
+
+/** Side of a tile image, and the pixels of its neighbours read around it. */
+const TILE = 32;
+const MARGIN = 24;
 
 /** URLs that load; every other image fails, as a missing tile does. */
 let existing: Set<string>;
@@ -17,6 +21,8 @@ let held: Array<() => void> | null;
 let readable: boolean;
 /** URLs whose host does not allow other sites to read them. */
 let closed: Set<string>;
+/** What was copied to read a tile: image, then the source and target boxes. */
+let copied: Array<[url: string | null, ...boxes: number[]]>;
 
 beforeEach(() => {
   existing = new Set();
@@ -24,11 +30,12 @@ beforeEach(() => {
   held = null;
   readable = true;
   closed = new Set();
-  vi.spyOn(HTMLImageElement.prototype, "naturalWidth", "get").mockReturnValue(4);
-  vi.spyOn(HTMLImageElement.prototype, "naturalHeight", "get").mockReturnValue(4);
+  copied = [];
+  vi.spyOn(HTMLImageElement.prototype, "naturalWidth", "get").mockReturnValue(TILE);
+  vi.spyOn(HTMLImageElement.prototype, "naturalHeight", "get").mockReturnValue(TILE);
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (this: HTMLCanvasElement) {
     return {
-      drawImage: () => {},
+      drawImage: (img: HTMLImageElement, ...boxes: number[]) => copied.push([img.getAttribute("src"), ...boxes]),
       getImageData: (_x: number, _y: number, width: number, height: number) => {
         if (!readable) throw new DOMException("blocked", "SecurityError");
         return { data: new Uint8ClampedArray(width * height * 4).fill(100), width, height };
@@ -156,8 +163,17 @@ describe("FallbackTileLayer", () => {
     expect(patches(tile).map((p) => p.url)).toEqual(["/r/3/2/5.png"]);
   });
 
+  it("enlarges an unconverted stand-in in its own palette", async () => {
+    existing.add("/r/2/1/2.png");
+    const reader = vi.fn((tile: Pixels) => readTile({ ...tile, data: tile.data.map((v) => v * 2) }));
+    const { tile, error } = await load(makeLayer({ reader }), 3, 2, 5);
+    expect(error).toBeUndefined();
+    expect(layers(tile)).toEqual([{ paint: "256x256 100", box: WHOLE }]);
+    expect(reader).not.toHaveBeenCalled();
+  });
+
   describe("with a style converted to its colours", () => {
-    const convert = vi.fn((tile: Pixels) => ({ ...tile, data: tile.data.map((v) => v * 2) }));
+    const convert = vi.fn((tile: Pixels) => readTile({ ...tile, data: tile.data.map((v) => v * 2) }));
     const converting = { standIns: [{ url: RELIEF }, { url: DARK, convert }] };
 
     beforeEach(() => {
@@ -180,7 +196,27 @@ describe("FallbackTileLayer", () => {
     it("places converted finer tiles in their own part of the tile", async () => {
       existing = new Set(["/d/4/5/11.png"]);
       const { tile } = await load(makeLayer(converting), 3, 2, 5);
-      expect(layers(tile)).toEqual([{ paint: "4x4 200", box: [128, 128, 128, 128] }]);
+      expect(layers(tile)).toEqual([{ paint: "32x32 200", box: [128, 128, 128, 128] }]);
+    });
+
+    it("counts a less exact style as further away", async () => {
+      existing = new Set(["/t/2/1/2.png", "/d/3/2/5.png"]);
+      const painted = async (handicap: number) =>
+        layers((await load(makeLayer({ standIns: [{ url: DARK, convert, handicap }] }), 3, 2, 5)).tile)[0]!.paint;
+      expect(await painted(0.9)).toBe("32x32 200");
+      expect(await painted(1.1)).toBe("256x256 100");
+    });
+
+    it("tells the reader how far a tile is from the closest zoom", async () => {
+      existing = new Set(["/t/2/1/2.png"]);
+      const part = vi.fn((_region: unknown, outSize: number) => ({ data: new Uint8ClampedArray(outSize ** 2 * 4), width: outSize, height: outSize }));
+      const reader = () => ({ whole: vi.fn(), part });
+      await load(makeLayer({ reader }), 3, 2, 5);
+      const read = TILE + 2 * MARGIN;
+      expect(part).toHaveBeenLastCalledWith({ x: MARGIN / read, y: (MARGIN + TILE / 2) / read, size: TILE / 2 / read }, 256, 16);
+      existing = new Set(["/t/0/0/0.png"]);
+      await load(new FallbackTileLayer(TOPO, { reader }), 1, 0, 0);
+      expect(part).toHaveBeenLastCalledWith({ x: MARGIN / read, y: MARGIN / read, size: TILE / 2 / read }, 256, 1);
     });
 
     it("shows the style unconverted when its pixels cannot be read", async () => {
@@ -194,18 +230,18 @@ describe("FallbackTileLayer", () => {
     it("converts a tile once for neighbouring gaps, and again after many others", async () => {
       const layer = makeLayer({ ...converting, minNativeZoom: 8, maxNativeZoom: 9 });
       const gap = (i: number) => load(layer, 9, 2 * i, 0);
-      for (let i = 0; i <= 64; i++) existing.add(`/d/8/${i}/0.png`);
+      for (let i = 0; i <= 32; i++) existing.add(`/d/8/${i}/0.png`);
       await Promise.all([gap(0), load(layer, 9, 1, 0)]);
       expect(convert).toHaveBeenCalledTimes(1);
-      for (let i = 1; i < 64; i++) await gap(i);
+      for (let i = 1; i < 32; i++) await gap(i);
       await gap(0);
-      expect(convert).toHaveBeenCalledTimes(64);
+      expect(convert).toHaveBeenCalledTimes(32);
       // One more drops the tile used longest ago, which is no longer the first.
-      await gap(64);
+      await gap(32);
       await gap(0);
-      expect(convert).toHaveBeenCalledTimes(65);
+      expect(convert).toHaveBeenCalledTimes(33);
       await gap(1);
-      expect(convert).toHaveBeenCalledTimes(66);
+      expect(convert).toHaveBeenCalledTimes(34);
     });
   });
 
@@ -226,6 +262,25 @@ describe("FallbackTileLayer", () => {
     const layer = makeLayer({ standIns: [], maxNativeZoom: 3 });
     await Promise.all([load(layer, 3, 2, 5), load(layer, 3, 3, 5)]);
     expect(requested.filter((url) => url === "/t/2/1/2.png")).toHaveLength(1);
+  });
+
+  it("reads an enlarged tile with the edges of its neighbours, or its own where one is missing", async () => {
+    existing = new Set(["/t/1/0/1.png", "/t/1/1/1.png", "/t/1/0/0.png"]);
+    await load(makeLayer({ standIns: [], maxNativeZoom: 2 }), 2, 1, 2);
+    const far = MARGIN + TILE;
+    expect(copied).toEqual([
+      ["/t/1/0/1.png", MARGIN, MARGIN],
+      ["/t/1/0/1.png", 0, 0, 1, 1, 0, 0, MARGIN, MARGIN],
+      ["/t/1/0/0.png", 0, TILE - MARGIN, TILE, MARGIN, MARGIN, 0, TILE, MARGIN],
+      ["/t/1/0/1.png", TILE - 1, 0, 1, 1, far, 0, MARGIN, MARGIN],
+      ["/t/1/0/1.png", 0, 0, 1, TILE, 0, MARGIN, MARGIN, TILE],
+      ["/t/1/1/1.png", 0, 0, MARGIN, TILE, far, MARGIN, MARGIN, TILE],
+      ["/t/1/0/1.png", 0, TILE - 1, 1, 1, 0, far, MARGIN, MARGIN],
+      ["/t/1/0/1.png", 0, TILE - 1, TILE, 1, MARGIN, far, TILE, MARGIN],
+      ["/t/1/0/1.png", TILE - 1, TILE - 1, 1, 1, far, far, MARGIN, MARGIN],
+    ]);
+    // Nothing is asked for beyond the edge of the world.
+    expect(requested.filter((url) => /\/-|\/1\/2|\/2\.png/.test(url) && url !== "/t/2/1/2.png")).toEqual([]);
   });
 
   it("abandons a tile that leaves the view", async () => {

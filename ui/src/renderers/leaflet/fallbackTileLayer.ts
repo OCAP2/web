@@ -1,5 +1,5 @@
 import L from "leaflet";
-import { enlarge, type PixelConverter, type Pixels } from "./tilePixels";
+import { readTile, type Pixels, type TileArt, type TileReader } from "./tilePixels";
 
 /** How many zooms below a missing tile to look; each one asks for 4x the tiles. */
 const MAX_FINER_LEVELS = 2;
@@ -7,22 +7,33 @@ const MAX_FINER_LEVELS = 2;
 /** Cells per side used to track which parts of a missing tile are painted. */
 const CELLS = 2 ** MAX_FINER_LEVELS;
 
-/** Converted tiles kept for neighbouring gaps, a quarter of a megabyte each. */
-const MAX_KEPT_TILES = 64;
+/** Tiles kept ready for neighbouring gaps, up to about two megabytes each. */
+const MAX_KEPT_TILES = 32;
+
+/**
+ * Pixels of the neighbouring tiles read along with an enlarged tile, so that
+ * what crosses its edge comes out the same on both sides. As far as a pixel can
+ * affect others when a tile is redrawn.
+ */
+const NEIGHBOUR_MARGIN = 24;
 
 /** Another style of the same world. */
 export interface StandIn {
   url: string;
   /**
-   * Turns this style's colours into the layer's. A converted style blends in,
-   * so it is used as readily as the layer's own.
+   * Draws this style in the look of the layer. It blends in then, so it is used
+   * as readily as the layer's own.
    */
-  convert?: PixelConverter;
+  convert?: TileReader;
+  /** How many zooms further away this style counts as, for a less exact match. */
+  handicap?: number;
 }
 
 export interface FallbackTileLayerOptions extends L.GridLayerOptions {
   /** Other styles that may paint a missing tile, best match first. */
   standIns?: StandIn[];
+  /** Draws the layer's own tiles when they are enlarged to fill a gap. */
+  reader?: TileReader;
   label?: string;
 }
 
@@ -33,6 +44,14 @@ interface Patch {
   left: number;
   top: number;
   size: number;
+  /** Tile coordinates of the image. */
+  coords: TileCoords;
+}
+
+interface TileCoords {
+  x: number;
+  y: number;
+  z: number;
 }
 
 /**
@@ -50,7 +69,7 @@ export class FallbackTileLayer extends L.GridLayer {
   /** Styles tried together, by zoom distance, before moving to the next group. */
   private readonly groups: StandIn[][];
   private readonly available = new Map<string, Promise<boolean>>();
-  private readonly pixels = new Map<string, Promise<Pixels | null>>();
+  private readonly art = new Map<string, Promise<TileArt | null>>();
   private readonly unloaded = new WeakSet<HTMLElement>();
 
   constructor(url: string, options: FallbackTileLayerOptions = {}) {
@@ -74,8 +93,8 @@ export class FallbackTileLayer extends L.GridLayer {
   createTile(coords: L.Coords, done: L.DoneCallback): HTMLElement {
     const tile = document.createElement("div");
     tile.style.overflow = "hidden";
-    const url = tileUrl(this._url, coords.z, coords.x, coords.y);
-    const img = this.createImage({ source: this.own, url, left: 0, top: 0, size: 1 });
+    const url = tileUrl(this._url, coords);
+    const img = this.createImage({ source: this.own, url, left: 0, top: 0, size: 1, coords });
     img.onload = () => {
       if (!this.unloaded.has(tile)) done(undefined, tile);
     };
@@ -121,13 +140,19 @@ export class FallbackTileLayer extends L.GridLayer {
     levels.sort((a, b) => Math.abs(a - z) - Math.abs(b - z) || b - a);
 
     for (const group of this.groups) {
-      for (const [level, source] of levels.flatMap((l) => group.map((s) => [l, s] as const))) {
+      const options = levels.flatMap((level) => group.map((source) => ({
+        level, source, distance: Math.abs(level - z) + (source.handicap ?? 0),
+      })));
+      options.sort((a, b) => a.distance - b.distance);
+      for (const { level, source } of options) {
         if (source === this.own && level === z) continue;
         if (level <= z) {
           const span = 2 ** (z - level);
+          const coords = { x: Math.floor(x / span), y: Math.floor(y / span), z: level };
           yield [{
             source,
-            url: tileUrl(source.url, level, Math.floor(x / span), Math.floor(y / span)),
+            coords,
+            url: tileUrl(source.url, coords),
             left: -(x % span),
             top: -(y % span),
             size: span,
@@ -137,9 +162,11 @@ export class FallbackTileLayer extends L.GridLayer {
           yield Array.from({ length: parts * parts }, (_, i) => {
             const col = i % parts;
             const row = Math.floor(i / parts);
+            const coords = { x: x * parts + col, y: y * parts + row, z: level };
             return {
               source,
-              url: tileUrl(source.url, level, x * parts + col, y * parts + row),
+              coords,
+              url: tileUrl(source.url, coords),
               left: col / parts,
               top: row / parts,
               size: 1 / parts,
@@ -155,8 +182,9 @@ export class FallbackTileLayer extends L.GridLayer {
     const { convert } = patch.source;
     if (!await this.isAvailable(patch.url, convert !== undefined)) return null;
     if (!convert && patch.size <= 1) return this.createImage(patch);
-    const pixels = await this.readPixels(patch.url, convert);
-    if (pixels) return this.createCanvas(patch, pixels);
+    const reader = patch.source === this.own ? this.options.reader : convert;
+    const art = await this.readArt(patch, reader ?? readTile);
+    if (art) return this.createCanvas(patch, art);
     return convert ? null : this.createImage(patch);
   }
 
@@ -171,31 +199,58 @@ export class FallbackTileLayer extends L.GridLayer {
     return result;
   }
 
-  /** A tile's pixels in the layer's colours, or null when they cannot be read. */
-  private readPixels(url: string, convert?: PixelConverter): Promise<Pixels | null> {
-    let result = this.pixels.get(url);
+  /** A tile in the look of the layer, or null when its pixels cannot be read. */
+  private readArt(patch: Patch, read: TileReader): Promise<TileArt | null> {
+    // At its own size a tile meets its neighbours as it was published.
+    const enlarged = patch.size > 1;
+    const key = `${enlarged}:${patch.url}`;
+    let result = this.art.get(key);
     if (result) {
       // Map order is age: put it back as the newest.
-      this.pixels.delete(url);
+      this.art.delete(key);
     } else {
-      result = loadImage(url, true).then((img) => {
-        const pixels = img && imagePixels(img);
-        return pixels && convert ? convert(pixels) : pixels;
+      result = enlarged ? this.readEnlarged(patch, read) : loadImage(patch.url, true).then((img) => {
+        const pixels = img && imagePixels(img, [], 0);
+        return pixels && read(pixels);
       });
-      if (this.pixels.size >= MAX_KEPT_TILES) this.pixels.delete(this.pixels.keys().next().value!);
+      if (this.art.size >= MAX_KEPT_TILES) this.art.delete(this.art.keys().next().value!);
     }
-    this.pixels.set(url, result);
+    this.art.set(key, result);
     return result;
   }
 
-  /** Draws the visible part of a patch, sharpened when it is scaled up. */
-  private createCanvas({ left, top, size }: Patch, pixels: Pixels): HTMLCanvasElement {
+  /** Reads a tile together with the edges of the tiles around it. */
+  private async readEnlarged({ url, source, coords }: Patch, read: TileReader): Promise<TileArt | null> {
+    const img = await loadImage(url, true);
+    if (!img) return null;
+    const { x, y, z } = coords;
+    const neighbours = await Promise.all(AROUND.map(async ({ dx, dy }) => {
+      const beside = { x: x + dx, y: y + dy, z };
+      if (Math.min(beside.x, beside.y) < 0 || Math.max(beside.x, beside.y) >= 2 ** z) return null;
+      const besideUrl = tileUrl(source.url, beside);
+      return await this.isAvailable(besideUrl, true) ? loadImage(besideUrl, true) : null;
+    }));
+    const pixels = imagePixels(img, neighbours, NEIGHBOUR_MARGIN);
+    if (!pixels) return null;
+    const art = read(pixels);
+    const inner = 1 - (2 * NEIGHBOUR_MARGIN) / pixels.width;
+    const edge = NEIGHBOUR_MARGIN / pixels.width;
+    return {
+      whole: art.whole,
+      part: (region, outSize, detail) => art.part(
+        { x: edge + region.x * inner, y: edge + region.y * inner, size: region.size * inner }, outSize, detail,
+      ),
+    };
+  }
+
+  /** Draws the visible part of a patch. */
+  private createCanvas({ left, top, size, coords: { z: zoom } }: Patch, art: TileArt): HTMLCanvasElement {
     const { x: width, y: height } = this.getTileSize();
-    let shown = pixels;
-    if (size > 1) {
-      const density = Math.min(2, Math.ceil(window.devicePixelRatio));
-      shown = enlarge(pixels, { x: -left / size, y: -top / size, size: 1 / size }, width * density);
-    }
+    const density = Math.min(2, Math.ceil(window.devicePixelRatio));
+    const closest = this.options.maxNativeZoom ?? zoom;
+    const shown = size > 1
+      ? art.part({ x: -left / size, y: -top / size, size: 1 / size }, width * density, 2 ** (closest - zoom))
+      : art.whole();
     const canvas = document.createElement("canvas");
     canvas.width = shown.width;
     canvas.height = shown.height;
@@ -237,13 +292,28 @@ function loadImage(url: string, readable: boolean): Promise<HTMLImageElement | n
   });
 }
 
-function imagePixels(img: HTMLImageElement): Pixels | null {
+/** Where the tiles around a tile are. */
+const AROUND = [-1, 0, 1].flatMap((dy) => [-1, 0, 1].map((dx) => ({ dx, dy }))).filter(({ dx, dy }) => dx !== 0 || dy !== 0);
+
+/**
+ * Pixels of a tile with `margin` pixels of the ones around it, in the order of
+ * AROUND. The tile's own edge is repeated where there is no neighbour.
+ */
+function imagePixels(img: HTMLImageElement, neighbours: Array<HTMLImageElement | null>, margin: number): Pixels | null {
+  const { naturalWidth: width, naturalHeight: height } = img;
   const canvas = document.createElement("canvas");
-  canvas.width = img.naturalWidth;
-  canvas.height = img.naturalHeight;
+  canvas.width = width + 2 * margin;
+  canvas.height = height + 2 * margin;
   const context = canvas.getContext("2d", { willReadFrequently: true });
   try {
-    context!.drawImage(img, 0, 0);
+    context!.imageSmoothingEnabled = false;
+    context!.drawImage(img, margin, margin);
+    neighbours.forEach((neighbour, i) => {
+      const { dx, dy } = AROUND[i]!;
+      const [fromX, spanX, toX, sizeX] = strip(dx, width, margin, neighbour !== null);
+      const [fromY, spanY, toY, sizeY] = strip(dy, height, margin, neighbour !== null);
+      context!.drawImage(neighbour ?? img, fromX, fromY, spanX, spanY, toX, toY, sizeX, sizeY);
+    });
     return context!.getImageData(0, 0, canvas.width, canvas.height);
   } catch {
     // Privacy settings can turn canvas reading off.
@@ -251,7 +321,18 @@ function imagePixels(img: HTMLImageElement): Pixels | null {
   }
 }
 
-function tileUrl(template: string, z: number, x: number, y: number): string {
+/**
+ * Along one axis, what to copy to the margin on one side of a tile: the near
+ * edge of the neighbour there, or the outermost pixel of the tile itself.
+ */
+function strip(side: number, length: number, margin: number, neighbour: boolean): [from: number, span: number, to: number, size: number] {
+  if (side === 0) return [0, length, margin, length];
+  const to = side < 0 ? 0 : margin + length;
+  if (neighbour) return [side < 0 ? length - margin : 0, margin, to, margin];
+  return [side < 0 ? 0 : length - 1, 1, to, margin];
+}
+
+function tileUrl(template: string, { x, y, z }: TileCoords): string {
   return L.Util.template(template, { z, x, y });
 }
 
