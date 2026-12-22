@@ -1,4 +1,5 @@
 import L from "leaflet";
+import { enlarge, type PixelConverter, type Pixels } from "./tilePixels";
 
 /** How many zooms below a missing tile to look; each one asks for 4x the tiles. */
 const MAX_FINER_LEVELS = 2;
@@ -6,14 +7,17 @@ const MAX_FINER_LEVELS = 2;
 /** Cells per side used to track which parts of a missing tile are painted. */
 const CELLS = 2 ** MAX_FINER_LEVELS;
 
+/** Converted tiles kept for neighbouring gaps, a quarter of a megabyte each. */
+const MAX_KEPT_TILES = 64;
+
 /** Another style of the same world. */
 export interface StandIn {
   url: string;
   /**
-   * SVG feColorMatrix values that turn this style's colours into the layer's.
-   * A converted style blends in, so it is used as readily as the layer's own.
+   * Turns this style's colours into the layer's. A converted style blends in,
+   * so it is used as readily as the layer's own.
    */
-  colorMatrix?: string;
+  convert?: PixelConverter;
 }
 
 export interface FallbackTileLayerOptions extends L.GridLayerOptions {
@@ -21,19 +25,6 @@ export interface FallbackTileLayerOptions extends L.GridLayerOptions {
   standIns?: StandIn[];
   label?: string;
 }
-
-/**
- * Turns dark topo tiles into light ones for worlds whose map.json has no
- * `worldNameOriginal`. Fitted to tiles published in both styles: open ground,
- * forest and buildings come out exact, roads darker. Worlds with that field
- * use another palette, for which no such matrix keeps the roads readable.
- */
-export const DARK_TO_LIGHT_TOPO = [
-  "2.496 -1.155 -3.39 0 1.12",
-  "1.454 -0.245 -3.257 0 1.12",
-  "1.383 -1.089 -2.343 0 1.12",
-  "0 0 0 1 0",
-].join(" ");
 
 /** One image that can paint a missing tile, in fractions of that tile. */
 interface Patch {
@@ -49,8 +40,8 @@ interface Patch {
  *
  * Some published worlds lack whole columns of tiles, in different places at
  * each zoom and in each style. A missing tile is painted from the nearest zoom
- * of a style that looks the same, then from the other styles. Nothing extra is
- * requested for a world whose tiles all load.
+ * of a style that can be made to look the same, then from the other styles as
+ * they are. Nothing extra is requested for a world whose tiles all load.
  */
 export class FallbackTileLayer extends L.GridLayer {
   declare options: FallbackTileLayerOptions;
@@ -58,9 +49,8 @@ export class FallbackTileLayer extends L.GridLayer {
   private readonly own: StandIn;
   /** Styles tried together, by zoom distance, before moving to the next group. */
   private readonly groups: StandIn[][];
-  private readonly filterIds = new Map<StandIn, string>();
-  private filterDefs: SVGSVGElement | null = null;
   private readonly available = new Map<string, Promise<boolean>>();
+  private readonly pixels = new Map<string, Promise<Pixels | null>>();
   private readonly unloaded = new WeakSet<HTMLElement>();
 
   constructor(url: string, options: FallbackTileLayerOptions = {}) {
@@ -68,31 +58,17 @@ export class FallbackTileLayer extends L.GridLayer {
     this._url = url;
     this.own = { url };
     const standIns = options.standIns ?? [];
-    const converted = standIns.filter((source) => source.colorMatrix);
+    // Converted styles are listed again as they are, for when the browser or
+    // the tile host does not let the page read their pixels.
     this.groups = [
-      [this.own, ...converted],
-      ...standIns.filter((source) => !source.colorMatrix).map((source) => [source]),
+      [this.own, ...standIns.filter((source) => source.convert)],
+      ...standIns.map(({ url: other }) => [{ url: other }]),
     ];
-    converted.forEach((source, i) => this.filterIds.set(source, `ocap-tile-colors-${L.Util.stamp(this)}-${i}`));
     this.on("tileunload", (e: L.TileEvent) => {
       this.unloaded.add(e.tile);
       // Dropping the source cancels downloads the view no longer needs.
       for (const img of e.tile.querySelectorAll("img")) img.src = L.Util.emptyImageUrl;
     });
-  }
-
-  onAdd(map: L.Map): this {
-    if (this.filterIds.size > 0) {
-      this.filterDefs = this.createFilters();
-      map.getContainer().appendChild(this.filterDefs);
-    }
-    return super.onAdd(map);
-  }
-
-  onRemove(map: L.Map): this {
-    this.filterDefs?.remove();
-    this.filterDefs = null;
-    return super.onRemove(map);
   }
 
   createTile(coords: L.Coords, done: L.DoneCallback): HTMLElement {
@@ -120,12 +96,13 @@ export class FallbackTileLayer extends L.GridLayer {
     let painted = false;
     for (const patches of this.sources(coords)) {
       const wanted = patches.filter((patch) => cellsOf(patch).some((cell) => open.has(cell)));
-      const found = await Promise.all(wanted.map((patch) => this.isAvailable(patch.url)));
+      const found = await Promise.all(wanted.map((patch) => this.createPatch(patch)));
       if (this.unloaded.has(tile)) return painted;
       wanted.forEach((patch, i) => {
-        if (!found[i]) return;
+        const element = found[i];
+        if (!element) return;
         // Earlier sources match better, so later ones go underneath them.
-        tile.prepend(this.createPatch(patch));
+        tile.prepend(element);
         for (const cell of cellsOf(patch)) open.delete(cell);
         painted = true;
       });
@@ -173,59 +150,65 @@ export class FallbackTileLayer extends L.GridLayer {
     }
   }
 
+  /** The element that paints a patch, or null when its image is missing. */
+  private async createPatch(patch: Patch): Promise<HTMLElement | null> {
+    const { convert } = patch.source;
+    if (!await this.isAvailable(patch.url, convert !== undefined)) return null;
+    if (!convert && patch.size <= 1) return this.createImage(patch);
+    const pixels = await this.readPixels(patch.url, convert);
+    if (pixels) return this.createCanvas(patch, pixels);
+    return convert ? null : this.createImage(patch);
+  }
+
   /** Neighbouring gaps share the same coarse tiles, so each is probed once. */
-  private isAvailable(url: string): Promise<boolean> {
-    let result = this.available.get(url);
+  private isAvailable(url: string, readable: boolean): Promise<boolean> {
+    const key = `${readable}:${url}`;
+    let result = this.available.get(key);
     if (!result) {
-      result = new Promise((resolve) => {
-        const probe = new Image();
-        probe.onload = () => resolve(true);
-        probe.onerror = () => resolve(false);
-        probe.src = url;
-      });
-      this.available.set(url, result);
+      result = loadImage(url, readable).then((img) => img !== null);
+      this.available.set(key, result);
     }
     return result;
   }
 
-  /**
-   * The filter goes on a box no larger than the visible part: filtering a
-   * coarse tile scaled up many times would process all of its hidden area.
-   */
-  private createPatch(patch: Patch): HTMLElement {
-    const filterId = this.filterIds.get(patch.source);
-    if (!filterId) return this.createImage(patch);
-    const { x: width, y: height } = this.getTileSize();
-    const coarse = patch.size > 1;
-    const box = document.createElement("div");
-    box.style.position = "absolute";
-    box.style.overflow = "hidden";
-    box.style.left = `${coarse ? 0 : patch.left * width}px`;
-    box.style.top = `${coarse ? 0 : patch.top * height}px`;
-    box.style.width = `${Math.min(1, patch.size) * width}px`;
-    box.style.height = `${Math.min(1, patch.size) * height}px`;
-    box.style.filter = `url("#${filterId}")`;
-    box.appendChild(this.createImage(coarse ? patch : { ...patch, left: 0, top: 0 }));
-    return box;
+  /** A tile's pixels in the layer's colours, or null when they cannot be read. */
+  private readPixels(url: string, convert?: PixelConverter): Promise<Pixels | null> {
+    let result = this.pixels.get(url);
+    if (result) {
+      // Map order is age: put it back as the newest.
+      this.pixels.delete(url);
+    } else {
+      result = loadImage(url, true).then((img) => {
+        const pixels = img && imagePixels(img);
+        return pixels && convert ? convert(pixels) : pixels;
+      });
+      if (this.pixels.size >= MAX_KEPT_TILES) this.pixels.delete(this.pixels.keys().next().value!);
+    }
+    this.pixels.set(url, result);
+    return result;
   }
 
-  private createFilters(): SVGSVGElement {
-    const svg = L.SVG.create("svg") as SVGSVGElement;
-    // Not display:none, which disables the filters inside it in some browsers.
-    svg.setAttribute("width", "0");
-    svg.setAttribute("height", "0");
-    svg.style.position = "absolute";
-    for (const [source, id] of this.filterIds) {
-      const filter = L.SVG.create("filter");
-      filter.setAttribute("id", id);
-      filter.setAttribute("color-interpolation-filters", "sRGB");
-      const matrix = L.SVG.create("feColorMatrix");
-      matrix.setAttribute("type", "matrix");
-      matrix.setAttribute("values", source.colorMatrix!);
-      filter.appendChild(matrix);
-      svg.appendChild(filter);
+  /** Draws the visible part of a patch, sharpened when it is scaled up. */
+  private createCanvas({ left, top, size }: Patch, pixels: Pixels): HTMLCanvasElement {
+    const { x: width, y: height } = this.getTileSize();
+    let shown = pixels;
+    if (size > 1) {
+      const density = Math.min(2, Math.ceil(window.devicePixelRatio));
+      shown = enlarge(pixels, { x: -left / size, y: -top / size, size: 1 / size }, width * density);
     }
-    return svg;
+    const canvas = document.createElement("canvas");
+    canvas.width = shown.width;
+    canvas.height = shown.height;
+    canvas.style.position = "absolute";
+    canvas.style.left = `${Math.max(0, left) * width}px`;
+    canvas.style.top = `${Math.max(0, top) * height}px`;
+    canvas.style.width = `${Math.min(1, size) * width}px`;
+    canvas.style.height = `${Math.min(1, size) * height}px`;
+    const context = canvas.getContext("2d")!;
+    const image = context.createImageData(shown.width, shown.height);
+    image.data.set(shown.data);
+    context.putImageData(image, 0, 0);
+    return canvas;
   }
 
   private createImage({ url, left, top, size }: Patch): HTMLImageElement {
@@ -240,6 +223,31 @@ export class FallbackTileLayer extends L.GridLayer {
     img.style.height = `${size * height}px`;
     img.src = url;
     return img;
+  }
+}
+
+/** Loads an image, or null. Its pixels can only be read when loaded as readable. */
+function loadImage(url: string, readable: boolean): Promise<HTMLImageElement | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    if (readable) img.crossOrigin = "anonymous";
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
+}
+
+function imagePixels(img: HTMLImageElement): Pixels | null {
+  const canvas = document.createElement("canvas");
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  try {
+    context!.drawImage(img, 0, 0);
+    return context!.getImageData(0, 0, canvas.width, canvas.height);
+  } catch {
+    // Privacy settings can turn canvas reading off.
+    return null;
   }
 }
 

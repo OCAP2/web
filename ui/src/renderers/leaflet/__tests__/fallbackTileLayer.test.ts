@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import L from "leaflet";
-import { DARK_TO_LIGHT_TOPO, FallbackTileLayer, type FallbackTileLayerOptions } from "../fallbackTileLayer";
+import { FallbackTileLayer, type FallbackTileLayerOptions } from "../fallbackTileLayer";
 import { LeafletRenderer } from "../leafletRenderer";
+import type { Pixels } from "../tilePixels";
 
 const TOPO = "/t/{z}/{x}/{y}.png";
 const RELIEF = "/r/{z}/{x}/{y}.png";
@@ -12,16 +13,39 @@ let existing: Set<string>;
 let requested: string[];
 /** When set, images stay pending until released. */
 let held: Array<() => void> | null;
+/** Whether the page may read image pixels, as privacy settings can forbid. */
+let readable: boolean;
+/** URLs whose host does not allow other sites to read them. */
+let closed: Set<string>;
 
 beforeEach(() => {
   existing = new Set();
   requested = [];
   held = null;
+  readable = true;
+  closed = new Set();
+  vi.spyOn(HTMLImageElement.prototype, "naturalWidth", "get").mockReturnValue(4);
+  vi.spyOn(HTMLImageElement.prototype, "naturalHeight", "get").mockReturnValue(4);
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (this: HTMLCanvasElement) {
+    return {
+      drawImage: () => {},
+      getImageData: (_x: number, _y: number, width: number, height: number) => {
+        if (!readable) throw new DOMException("blocked", "SecurityError");
+        return { data: new Uint8ClampedArray(width * height * 4).fill(100), width, height };
+      },
+      createImageData: (width: number, height: number) => ({ data: new Uint8ClampedArray(width * height * 4), width, height }),
+      putImageData: (image: ImageData) => {
+        this.dataset.drawn = `${image.width}x${image.height} ${image.data[0]}`;
+      },
+    } as any;
+  } as any);
   vi.spyOn(HTMLImageElement.prototype, "src", "set").mockImplementation(function (this: HTMLImageElement, url: string) {
     this.setAttribute("src", url);
     if (url === L.Util.emptyImageUrl) return;
     requested.push(url);
-    const settle = () => this.dispatchEvent(new Event(existing.has(url) ? "load" : "error"));
+    const settle = () => this.dispatchEvent(new Event(
+      existing.has(url) && !(this.crossOrigin !== null && closed.has(url)) ? "load" : "error",
+    ));
     if (held) held.push(settle);
     else queueMicrotask(settle);
   });
@@ -50,6 +74,19 @@ function patches(tile: HTMLElement) {
   }));
 }
 
+/** What a tile is painted with, bottom first: plain images and drawn canvases. */
+function layers(tile: HTMLElement) {
+  return [...tile.children].map((el) => {
+    const { left, top, width, height } = (el as HTMLElement).style;
+    return {
+      paint: el instanceof HTMLCanvasElement ? el.dataset.drawn : el.getAttribute("src"),
+      box: [left, top, width, height].map(parseFloat),
+    };
+  });
+}
+
+const WHOLE = [0, 0, 256, 256];
+
 describe("FallbackTileLayer", () => {
   it("requests nothing else when the tile exists", async () => {
     existing.add("/t/3/2/5.png");
@@ -61,22 +98,38 @@ describe("FallbackTileLayer", () => {
     ]);
   });
 
-  it("crops and scales up the matching part of a coarser tile", async () => {
+  it("draws the matching part of a coarser tile", async () => {
     existing.add("/t/1/0/1.png");
     const { tile, error } = await load(makeLayer(), 3, 2, 5);
     expect(error).toBeUndefined();
-    expect(patches(tile)).toEqual([
-      { url: "/t/1/0/1.png", left: "-512px", top: "-256px", width: "1024px", height: "1024px" },
-    ]);
+    expect(layers(tile)).toEqual([{ paint: "256x256 100", box: WHOLE }]);
+  });
+
+  it("draws at twice the size on dense screens", async () => {
+    vi.stubGlobal("devicePixelRatio", 1.5);
+    existing.add("/t/1/0/1.png");
+    const { tile } = await load(makeLayer(), 3, 2, 5);
+    vi.unstubAllGlobals();
+    expect(layers(tile)).toEqual([{ paint: "512x512 100", box: WHOLE }]);
+  });
+
+  it("scales the image itself when its pixels cannot be read", async () => {
+    existing.add("/t/1/0/1.png");
+    readable = false;
+    const scaled = [{ url: "/t/1/0/1.png", left: "-512px", top: "-256px", width: "1024px", height: "1024px" }];
+    expect(patches((await load(makeLayer(), 3, 2, 5)).tile)).toEqual(scaled);
+    readable = true;
+    closed.add("/t/1/0/1.png");
+    expect(patches((await load(makeLayer(), 3, 2, 5)).tile)).toEqual(scaled);
   });
 
   it("assembles finer tiles and puts a coarser one under the rest", async () => {
     existing = new Set(["/t/4/4/10.png", "/t/4/4/11.png", "/t/2/1/2.png"]);
     const { tile } = await load(makeLayer(), 3, 2, 5);
-    expect(patches(tile)).toEqual([
-      { url: "/t/2/1/2.png", left: "0px", top: "-256px", width: "512px", height: "512px" },
-      { url: "/t/4/4/11.png", left: "0px", top: "128px", width: "128px", height: "128px" },
-      { url: "/t/4/4/10.png", left: "0px", top: "0px", width: "128px", height: "128px" },
+    expect(layers(tile)).toEqual([
+      { paint: "256x256 100", box: WHOLE },
+      { paint: "/t/4/4/11.png", box: [0, 128, 128, 128] },
+      { paint: "/t/4/4/10.png", box: [0, 0, 128, 128] },
     ]);
     expect(requested.some((url) => url.startsWith("/r/"))).toBe(false);
   });
@@ -92,7 +145,8 @@ describe("FallbackTileLayer", () => {
   it("prefers any zoom of its own style over another style", async () => {
     existing = new Set(["/t/0/0/0.png", "/r/3/2/5.png"]);
     const { tile } = await load(makeLayer(), 3, 2, 5);
-    expect(patches(tile).map((p) => p.url)).toEqual(["/t/0/0/0.png"]);
+    expect(layers(tile)).toEqual([{ paint: "256x256 100", box: WHOLE }]);
+    expect(requested.some((url) => url.startsWith("/r/"))).toBe(false);
   });
 
   it("uses another style when its own has nothing for that ground", async () => {
@@ -103,73 +157,55 @@ describe("FallbackTileLayer", () => {
   });
 
   describe("with a style converted to its colours", () => {
-    const recolored = { standIns: [{ url: RELIEF }, { url: DARK, colorMatrix: "1 0 0 0 0" }] };
+    const convert = vi.fn((tile: Pixels) => ({ ...tile, data: tile.data.map((v) => v * 2) }));
+    const converting = { standIns: [{ url: RELIEF }, { url: DARK, convert }] };
 
-    function boxes(tile: HTMLElement) {
-      return [...tile.children].map((el) => {
-        const { left, top, width, height, filter, overflow } = (el as HTMLElement).style;
-        const img = el.querySelector("img");
-        return {
-          left, top, width, height, overflow, filtered: filter !== "",
-          img: img && [img.getAttribute("src"), img.style.left, img.style.top, img.style.width],
-        };
-      });
-    }
+    beforeEach(() => {
+      convert.mockClear();
+    });
 
     it("uses the nearest zoom of either, before any style that looks different", async () => {
       existing = new Set(["/t/0/0/0.png", "/d/2/1/2.png", "/r/3/2/5.png"]);
-      const { tile } = await load(makeLayer(recolored), 3, 2, 5);
-      expect(boxes(tile)).toEqual([{
-        left: "0px", top: "0px", width: "256px", height: "256px", overflow: "hidden", filtered: true,
-        img: ["/d/2/1/2.png", "0px", "-256px", "512px"],
-      }]);
+      const { tile } = await load(makeLayer(converting), 3, 2, 5);
+      expect(layers(tile)).toEqual([{ paint: "256x256 200", box: WHOLE }]);
     });
 
-    it("prefers its own tiles at the same distance and leaves them unfiltered", async () => {
+    it("prefers its own tiles at the same distance and leaves their colours", async () => {
       existing = new Set(["/t/2/1/2.png", "/d/2/1/2.png"]);
-      const { tile } = await load(makeLayer(recolored), 3, 2, 5);
-      expect(patches(tile).map((p) => p.url)).toEqual(["/t/2/1/2.png"]);
-      expect(tile.querySelector("div")).toBeNull();
+      const { tile } = await load(makeLayer(converting), 3, 2, 5);
+      expect(layers(tile)).toEqual([{ paint: "256x256 100", box: WHOLE }]);
+      expect(convert).not.toHaveBeenCalled();
     });
 
     it("places converted finer tiles in their own part of the tile", async () => {
       existing = new Set(["/d/4/5/11.png"]);
-      const { tile } = await load(makeLayer(recolored), 3, 2, 5);
-      expect(boxes(tile)).toEqual([{
-        left: "128px", top: "128px", width: "128px", height: "128px", overflow: "hidden", filtered: true,
-        img: ["/d/4/5/11.png", "0px", "0px", "128px"],
-      }]);
+      const { tile } = await load(makeLayer(converting), 3, 2, 5);
+      expect(layers(tile)).toEqual([{ paint: "4x4 200", box: [128, 128, 128, 128] }]);
     });
 
-    it("keeps its colour filter in the page only while it is shown", async () => {
-      const container = document.createElement("div");
-      const map = L.map(container, { center: [0, 0], zoom: 1 });
-      const layer = makeLayer(recolored).addTo(map);
-      const filter = container.querySelector("filter")!;
-      expect(filter.getAttribute("color-interpolation-filters")).toBe("sRGB");
-      expect(filter.querySelector("feColorMatrix")!.getAttribute("values")).toBe("1 0 0 0 0");
-
-      existing.add("/d/3/2/5.png");
-      const { tile } = await load(layer, 3, 2, 5);
-      expect((tile.firstElementChild as HTMLElement).style.filter).toContain(`#${filter.id}`);
-
-      layer.remove();
-      expect(container.querySelector("filter")).toBeNull();
-      makeLayer().addTo(map);
-      expect(container.querySelector("filter")).toBeNull();
-      map.remove();
+    it("shows the style unconverted when its pixels cannot be read", async () => {
+      existing = new Set(["/d/3/2/5.png"]);
+      readable = false;
+      const { tile, error } = await load(makeLayer(converting), 3, 2, 5);
+      expect(error).toBeUndefined();
+      expect(layers(tile)).toEqual([{ paint: "/d/3/2/5.png", box: WHOLE }]);
     });
 
-    it("converts the published dark colours to the light ones", () => {
-      const m = DARK_TO_LIGHT_TOPO.split(" ").map(Number);
-      const convert = (rgb: number[]) => [0, 1, 2].map((row) => {
-        const value = rgb.reduce((sum, c, i) => sum + c * m[row * 5 + i]!, m[row * 5 + 4]! * 255);
-        return Math.round(Math.min(255, Math.max(0, value)));
-      });
-      expect(m).toHaveLength(20);
-      expect(convert([15, 15, 15])).toEqual([255, 255, 255]);
-      expect(convert([104, 140, 53])).toEqual([204, 230, 153]);
-      expect(convert([77, 77, 77])).toEqual([128, 128, 128]);
+    it("converts a tile once for neighbouring gaps, and again after many others", async () => {
+      const layer = makeLayer({ ...converting, minNativeZoom: 8, maxNativeZoom: 9 });
+      const gap = (i: number) => load(layer, 9, 2 * i, 0);
+      for (let i = 0; i <= 64; i++) existing.add(`/d/8/${i}/0.png`);
+      await Promise.all([gap(0), load(layer, 9, 1, 0)]);
+      expect(convert).toHaveBeenCalledTimes(1);
+      for (let i = 1; i < 64; i++) await gap(i);
+      await gap(0);
+      expect(convert).toHaveBeenCalledTimes(64);
+      // One more drops the tile used longest ago, which is no longer the first.
+      await gap(64);
+      await gap(0);
+      expect(convert).toHaveBeenCalledTimes(65);
+      await gap(1);
+      expect(convert).toHaveBeenCalledTimes(66);
     });
   });
 
@@ -270,15 +306,16 @@ describe("legacy world styles", () => {
     ]);
   });
 
-  it("recolours dark tiles only for light topo, and only in the palette that allows it", () => {
-    const converted = (layers: FallbackTileLayer[]) =>
-      layers.map((layer) => layer.options.standIns!.filter((s) => s.colorMatrix).map((s) => s.url));
-    expect(converted(mount({ hasTopoDark: true, hasTopoRelief: true, hasColorRelief: true }))).toEqual([
-      ["/m/topoDark/{z}/{x}/{y}.png"], [], [], [],
+  it("converts between the topo styles, and only in the palette that allows it", () => {
+    const converted = (layers: FallbackTileLayer[]) => layers.map((layer) =>
+      layer.options.standIns!.filter((s) => s.convert).map((s) => s.url.replace("/m/", "").replace("{z}/{x}/{y}.png", "") || "topo"));
+    const all = { hasTopoDark: true, hasTopoRelief: true, hasColorRelief: true };
+    expect(converted(mount(all))).toEqual([
+      ["topoRelief/", "topoDark/"], ["topoRelief/", "topo"], ["topo", "topoDark/"], [],
     ]);
     renderer.dispose();
     container.remove();
-    expect(converted(mount({ hasTopoDark: true, worldNameOriginal: "Altis" })).flat()).toEqual([]);
+    expect(converted(mount({ ...all, worldNameOriginal: "Altis" })).flat()).toEqual([]);
   });
 
   it("falls back to plain topo tiles when map.json publishes no style", () => {
