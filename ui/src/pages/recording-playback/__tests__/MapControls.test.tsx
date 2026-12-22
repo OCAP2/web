@@ -86,6 +86,50 @@ describe("MapControls", () => {
     expect(screen.queryByTitle("Topographic")).toBeNull();
     expect(screen.queryByTitle("Satellite")).toBeNull();
   });
+
+  it("measures a multi-leg route and estimates travel time at Arma infantry paces", () => {
+    const { engine, renderer } = createTestEngine();
+    const on = vi.spyOn(renderer, "on");
+    const overlay = vi.spyOn(renderer, "setMeasurementPath");
+    const { unmount } = render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <MapControls />
+      </TestProviders>
+    ));
+    const clickMap = on.mock.calls.find(([event]) => event === "click")![1];
+    const ruler = screen.getByTitle("Measure distance");
+    clickMap([999, 999]);
+    fireEvent.click(ruler);
+    expect(screen.getByText("0 m")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Finish" }) as HTMLButtonElement).disabled).toBe(true);
+
+    clickMap([0, 0, 100]);
+    expect(overlay).toHaveBeenLastCalledWith([[0, 0, 100]], true);
+    clickMap([840, 0, 500]);
+    expect(screen.getByText("840 m")).toBeTruthy();
+    clickMap([840, 560]);
+    expect(screen.getByText("1.400 km")).toBeTruthy();
+    expect(screen.getByText("16m 40s")).toBeTruthy();
+    expect(screen.getByText("4m 40s")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Finish" }));
+    expect(overlay).toHaveBeenLastCalledWith([[0, 0, 100], [840, 0, 500], [840, 560]], false);
+    clickMap([999, 999]);
+    expect(screen.getByText("1.400 km")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(screen.getByText("840 m")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(screen.queryByText("Estimated travel time")).toBeNull();
+    expect(overlay).toHaveBeenLastCalledWith([], true);
+    fireEvent.click(screen.getByTitle("Close"));
+    expect(overlay).toHaveBeenLastCalledWith([], false);
+    expect(screen.queryByText("Total distance")).toBeNull();
+    fireEvent.click(ruler);
+    unmount();
+    expect(overlay).toHaveBeenLastCalledWith([], false);
+    expect(renderer.listenerCount("click")).toBe(0);
+  });
 });
 
 const twoStyles: MapStyleInfo[] = [

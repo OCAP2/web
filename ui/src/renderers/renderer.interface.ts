@@ -26,6 +26,9 @@ export interface MapRenderer {
   fitBounds(sw: ArmaCoord, ne: ArmaCoord): void;
   getCenter(): ArmaCoord;
 
+  // Map measurement overlay, independent of recording layers.
+  setMeasurementPath(points: readonly ArmaCoord[], drawing: boolean): void;
+
   // Entity markers
   createEntityMarker(id: number, opts: EntityMarkerOpts): MarkerHandle;
   updateEntityMarker(handle: MarkerHandle, state: EntityMarkerState): void;

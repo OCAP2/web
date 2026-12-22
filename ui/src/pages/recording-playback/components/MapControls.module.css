@@ -30,6 +30,119 @@
   filter: brightness(1.15);
 }
 
+.measurementActive {
+  color: var(--accent-warning);
+  border-color: color-mix(in srgb, var(--accent-warning) 45%, transparent);
+  background: color-mix(in srgb, var(--bg-dark) 92%, var(--accent-warning));
+}
+
+.measurementPanel {
+  position: absolute;
+  top: 50%;
+  right: 46px;
+  transform: translateY(-50%);
+  width: min(268px, calc(100vw - 64px));
+  max-height: calc(100vh - var(--pb-top-height) - var(--pb-bottom-height) - 24px);
+  overflow: auto;
+  border-radius: var(--radius-lg);
+  border: var(--border-default);
+  background: var(--bg-panel);
+  backdrop-filter: blur(12px);
+  padding: 12px;
+  box-shadow: var(--shadow-dropdown);
+  color: var(--text-primary);
+  font-size: var(--font-size-base);
+}
+
+.measurementHeader,
+.measurementTimeRow {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.measurementHeader {
+  font-size: var(--font-size-xl);
+}
+
+.measurementClose {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--font-size-3xl);
+  cursor: pointer;
+  line-height: 1;
+}
+
+.measurementDistance {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 12px 0;
+  color: var(--text-muted);
+}
+
+.measurementDistance strong {
+  color: var(--accent-warning);
+  font: 600 var(--font-size-4xl) var(--font-mono);
+}
+
+.measurementHint {
+  font-size: var(--font-size-md);
+  color: var(--text-muted);
+  line-height: 1.4;
+  margin: 8px 0;
+}
+
+.measurementActions {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.measurementActions button {
+  flex: 1;
+  padding: 6px 8px;
+  border: var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  cursor: pointer;
+}
+
+.measurementActions button:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+}
+
+.measurementActions button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.measurementActions .measurementFinish {
+  color: var(--accent-warning);
+}
+
+.measurementTimes {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: var(--border-default);
+}
+
+.measurementTimeRow small {
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.measurementTimeRow > span:last-child {
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+
 .styleSwitcher {
   position: absolute;
   bottom: calc(var(--pb-bottom-height, 90px) + 8px);

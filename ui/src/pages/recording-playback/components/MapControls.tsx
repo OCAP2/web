@@ -2,6 +2,7 @@ import { createSignal, createMemo, Show, For } from "solid-js";
 import type { JSX } from "solid-js";
 import { useRenderer } from "../../../hooks/useRenderer";
 import { useI18n } from "../../../hooks/useLocale";
+import { MapMeasurement } from "./MapMeasurement";
 import styles from "./MapControls.module.css";
 
 /**
@@ -41,6 +42,7 @@ export function MapControls(): JSX.Element {
         >
           {"\u2212"}
         </button>
+        <MapMeasurement />
       </div>
       <Show when={availableStyles().length > 1}>
         <div class={styles.styleSwitcher}>
