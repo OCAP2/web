@@ -67,8 +67,8 @@ export async function checkPlaybackPanels({ page, evaluate, until, base }) {
   console.log("replay: both resize handles and the player profile are reachable");
 
   // A real right-click must select the same square whose reference is visible
-  // in the map, and a copied link must restore the square and range on reload.
-  await page("Page.navigate", { url: base + "/recording/1/panels?renderer=dom" });
+  // in the map, and a copied link must restore the square and playhead on reload.
+  await page("Page.navigate", { url: base + "/recording/1/panels?renderer=dom&t=4" });
   const labelPoint = await until("visible default grid label", () => evaluate(`(() => {
     for (const label of document.querySelectorAll(".ocap-grid-label")) {
       const box = label.getBoundingClientRect();
@@ -83,13 +83,14 @@ export async function checkPlaybackPanels({ page, evaluate, until, base }) {
   const menu = 'document.querySelector(\'section[aria-label="Share grid"]\')';
   await until("grid share menu", () => evaluate(`!!${menu}`));
   assert.ok(await evaluate(`${menu}.textContent.includes(${JSON.stringify(labelPoint.text)})`));
+  assert.equal(await evaluate(`${menu}.querySelectorAll("input").length`), 0);
   await evaluate(`[...${menu}.querySelectorAll("button")].find(button => button.textContent === "Share grid").click()`);
   const url = await until("grid share URL", () => evaluate(`${menu}?.querySelector('input[readonly]')?.value`));
   const link = new URL(url);
   assert.equal(link.pathname, new URL(base + "/recording/1/panels").pathname);
-  assert.equal(link.searchParams.get("grid").split(",").at(-2), "0");
-  assert.equal(link.searchParams.get("grid").split(",").at(-1), "9");
+  assert.equal(link.searchParams.get("grid").split(",").length, 3);
+  assert.equal(link.searchParams.get("t"), "4");
   await page("Page.navigate", { url });
-  await until("restored grid", () => evaluate(`document.body.innerText.includes(${JSON.stringify(labelPoint.text)}) && document.body.innerText.includes("FOCUS")`));
-  console.log("replay: visible grid, context selection and shared timeframe round-trip");
+  await until("restored grid", () => evaluate(`!!document.querySelector("aside") && document.body.innerText.includes(${JSON.stringify(labelPoint.text)}) && document.body.innerText.includes("0:00:04")`));
+  console.log("replay: visible grid, context selection and shared playhead round-trip");
 }

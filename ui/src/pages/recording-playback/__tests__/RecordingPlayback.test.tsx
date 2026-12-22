@@ -1083,6 +1083,19 @@ describe("RecordingPlayback", () => {
       expect(screen.queryByText(/02 03/)).toBeNull();
     });
 
+    it("restores the selected grid at the shared playhead and allows normal timeline seeking", async () => {
+      const selected = vi.spyOn(MockRenderer.prototype, "setSelectedGrid");
+      renderPlayback({ initialPath: "/recording/42/test-42?t=5&grid=2000,3000,1000" });
+      await vi.waitFor(() => expect(screen.getByTestId("loading-screen").style.opacity).toBe("0"));
+      expect(selected).toHaveBeenCalledWith({ x: 2000, y: 3000, size: 1000 }, true);
+      expect(capturedEngine.currentFrame()).toBe(5);
+      expect(screen.getByText("FULL")).toBeTruthy();
+      capturedEngine.seekTo(90);
+      expect(capturedEngine.currentFrame()).toBe(90);
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      expect(capturedEngine.currentFrame()).toBe(90);
+    });
+
     it.each(["40000,0,1000,5,15", "0,40000,1000,5,15", "2000,3000,1000,101,110"])("ignores grid %s outside the world or recording without discarding the normal playhead", async (grid) => {
       const selected = vi.spyOn(MockRenderer.prototype, "setSelectedGrid");
       renderPlayback({ initialPath: `/recording/42/test-42?t=22&grid=${grid}` });

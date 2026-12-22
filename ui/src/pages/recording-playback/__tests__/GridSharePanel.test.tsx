@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createSignal } from "solid-js";
-import { GridSharePanel, formatGridTime, parseGridTime } from "../components/GridSharePanel";
+import { GridSharePanel } from "../components/GridSharePanel";
 import { readDeepLink, type GridShare } from "../deepLink";
 import { createTestEngine, makeManifest, TestProviders } from "./testHelpers";
 
@@ -32,47 +32,24 @@ afterEach(() => {
   window.history.replaceState(null, "", "/");
 });
 
-describe("grid timeframe", () => {
-  it("round-trips an elapsed time over a day and a fractional frame", () => {
-    expect(formatGridTime(360001, 250)).toBe("25:00:00.250");
-    expect(parseGridTime("25:00:00.250", 250)).toBe(360001);
-    expect(formatGridTime(10, 1000)).toBe("0:00:10");
-    expect(parseGridTime("0:00:10", 1000)).toBe(10);
-  });
-
-  it.each(["", "-1:00:00", "0:60:00", "0:00:60", "0:00", "0:00:00.1234", "99999999999999999999999:00:00"])("rejects invalid time %s", (time) => {
-    expect(parseGridTime(time, 1000)).toBeUndefined();
-  });
-});
-
 describe("GridSharePanel", () => {
-  it("shares the selected grid and edited time range via a prefixed link", async () => {
+  it("shares the selected grid at the latest playhead via a prefixed link", async () => {
     window.history.replaceState(null, "", "/ocap/recording/42/sample?renderer=dom&u=1");
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.assign(navigator, { clipboard: { writeText } });
-    const { open, select, renderer } = setup();
+    const { open, select, renderer, engine } = setup();
     open();
     expect(select).toHaveBeenCalledWith(cell);
     expect(screen.getByText(/012 034/)).toBeTruthy();
-    const start = screen.getByLabelText("Start (elapsed)") as HTMLInputElement;
-    const end = screen.getByLabelText("End (elapsed)") as HTMLInputElement;
-    expect(start.value).toBe("0:02:00");
-    expect(end.value).toBe("0:03:00");
-    fireEvent.input(end, { target: { value: "0:01:00" } });
+    expect(screen.queryByRole("textbox")).toBeNull();
+    engine.seekTo(215);
     const button = screen.getByRole("button", { name: "Share grid" }) as HTMLButtonElement;
-    expect(button.disabled).toBe(true);
-    fireEvent.input(start, { target: { value: "invalid" } });
-    expect(button.disabled).toBe(true);
-    fireEvent.input(start, { target: { value: "0:02:00" } });
-    fireEvent.input(end, { target: { value: "0:06:01" } });
-    expect(button.disabled).toBe(true);
-    fireEvent.input(end, { target: { value: "0:03:35" } });
     fireEvent.click(button);
     await vi.waitFor(() => expect(screen.getByText("Link copied!")).toBeTruthy());
     const url = new URL(writeText.mock.calls[0][0]);
     expect(url.pathname).toBe("/ocap/recording/42/sample");
     expect(url.searchParams.get("renderer")).toBe("dom");
-    expect(readDeepLink(url.search)).toEqual({ frame: 120, grid: { cell, inFrame: 120, outFrame: 215 } });
+    expect(readDeepLink(url.search)).toEqual({ frame: 215, grid: { cell } });
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("button", { name: "Share grid" })).toBeNull();
     expect(select).toHaveBeenLastCalledWith(null);
@@ -96,7 +73,7 @@ describe("GridSharePanel", () => {
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("button", { name: "Share grid" })).toBeNull();
     cleanup();
-    const shared = { cell: { x: 1000, y: 2000, size: 1000 }, inFrame: 1, outFrame: 20 };
+    const shared = { cell: { x: 1000, y: 2000, size: 1000 } };
     const { open: reopen, select } = setup(true, shared);
     reopen();
     fireEvent.keyDown(document, { key: "Escape" });

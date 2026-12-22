@@ -86,7 +86,7 @@ export function RecordingPlayback(): JSX.Element {
   const [timeMode, setTimeMode] = createSignal<TimeMode>("elapsed");
   const [focusRange, setFocusRange] = createSignal<FocusRange | null>(null);
   const [sharedGrid, setSharedGrid] = createSignal<GridShare | null>(null);
-  const playbackRange = () => sharedGrid() ?? focusRange();
+  const playbackRange = () => sharedGrid()?.range ?? focusRange();
   const [editingFocus, setEditingFocus] = createSignal(false);
   const [focusDraft, setFocusDraft] = createSignal<FocusRange | null>(null);
   const [showFullTimeline, setShowFullTimeline] = createSignal(false);
@@ -205,14 +205,16 @@ export function RecordingPlayback(): JSX.Element {
         if (link.tab) setActivePanelTab(link.tab);
         if (link.side) setActiveSide(link.side);
         const grid = link.grid;
-        if (grid && grid.cell.x < result.worldConfig.worldSize && grid.cell.y < result.worldConfig.worldSize && grid.inFrame <= engine.endFrame()) {
-          const share = { ...grid, outFrame: Math.min(grid.outFrame, engine.endFrame()) };
+        if (grid && grid.cell.x < result.worldConfig.worldSize && grid.cell.y < result.worldConfig.worldSize && (!grid.range || grid.range.inFrame <= engine.endFrame())) {
+          const share = grid.range
+            ? { ...grid, range: { inFrame: grid.range.inFrame, outFrame: Math.min(grid.range.outFrame, engine.endFrame()) } }
+            : grid;
           batch(() => {
             setSharedGrid(share);
             engine.unfollowEntity();
             renderer.setLayerVisible("grid", true);
             renderer.setSelectedGrid(share.cell, true);
-            seekAnywhere(link.frame ?? share.inFrame);
+            seekAnywhere(link.frame ?? share.range?.inFrame ?? engine.currentFrame());
           });
         } else {
           if (link.frame !== undefined) seekAnywhere(link.frame);
@@ -366,7 +368,7 @@ export function RecordingPlayback(): JSX.Element {
           showFullTimeline={showFullTimeline}
           onToggleFullTimeline={() => setShowFullTimeline((v) => !v)}
           constrainToFocus={focusConstrained}
-          isAdmin={() => authenticated() && !sharedGrid()}
+          isAdmin={() => authenticated() && !sharedGrid()?.range}
           onStartFocusEdit={startFocusEdit}
           onSetIn={setFocusIn}
           onSetOut={setFocusOut}
@@ -376,7 +378,7 @@ export function RecordingPlayback(): JSX.Element {
         />
         <MapControls />
         <GridSharePanel ready={() => !loading() && recordingId() !== null} shared={sharedGrid} onClear={() => {
-          setShowFullTimeline(true);
+          if (sharedGrid()?.range) setShowFullTimeline(true);
           setSharedGrid(null);
           renderer.setSelectedGrid(null);
         }} />

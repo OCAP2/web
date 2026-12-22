@@ -3,7 +3,7 @@
  *
  * The point is that "watch from 14:32, following Alpha-2" is a link you can
  * paste to someone. Only state that survives a reload is encoded: the frame, the
- * followed unit, the open panel tab, the side filter and a shared grid range.
+ * followed unit, the open panel tab, the side filter and a shared grid.
  * The shared grid carries a world-space square so the recipient can fit it to
  * their own viewport independently of the sender's zoom and renderer.
  *
@@ -31,16 +31,18 @@ export interface DeepLinkState {
 
 export interface GridShare {
   cell: GridCell;
-  inFrame: number;
-  outFrame: number;
+  range?: { inFrame: number; outFrame: number };
 }
 
 function readGridShare(raw: string | null): GridShare | undefined {
-  if (!raw || !/^\d+(,\d+){4}$/.test(raw)) return;
+  if (!raw || !/^\d+,\d+,\d+(,\d+,\d+)?$/.test(raw)) return;
   const [x, y, size, inFrame, outFrame] = raw.split(",").map(Number);
   const cell = { x, y, size };
-  if (!isGridCell(cell) || !Number.isSafeInteger(inFrame) || !Number.isSafeInteger(outFrame) || outFrame < inFrame) return;
-  return { cell, inFrame, outFrame };
+  if (!isGridCell(cell)) return;
+  if (inFrame === undefined) return { cell };
+  // Previously copied range links retain their playback bounds.
+  if (!Number.isSafeInteger(inFrame) || !Number.isSafeInteger(outFrame) || outFrame < inFrame) return;
+  return { cell, range: { inFrame, outFrame } };
 }
 
 /**
@@ -129,7 +131,9 @@ export function buildDeepLinkSearch(
   set(PARAM_TAB, state.tab);
   set(PARAM_SIDE, state.side);
   const grid = state.grid;
-  set("grid", grid ? [grid.cell.x, grid.cell.y, grid.cell.size, grid.inFrame, grid.outFrame].join(",") : undefined);
+  const gridValues = grid ? [grid.cell.x, grid.cell.y, grid.cell.size] : undefined;
+  if (grid?.range) gridValues?.push(grid.range.inFrame, grid.range.outFrame);
+  set("grid", gridValues?.join(","));
 
   const query = params.toString();
   return query ? `?${query}` : "";

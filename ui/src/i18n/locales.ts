@@ -1861,12 +1861,6 @@ export const translations: Record<string, Record<Locale, string>> = {
   share_grid: {
     en: "Share grid", ru: "Поделиться квадратом", de: "Planquadrat teilen", cs: "Sdílet čtverec", it: "Condividi quadrante", fr: "Partager la case", fi: "Jaa ruutu", uk: "Поділитися квадратом",
   },
-  grid_start_time: {
-    en: "Start (elapsed)", ru: "Начало (с начала)", de: "Start (verstrichen)", cs: "Začátek (uplynulý čas)", it: "Inizio (trascorso)", fr: "Début (écoulé)", fi: "Alku (kulunut)", uk: "Початок (минулий час)",
-  },
-  grid_end_time: {
-    en: "End (elapsed)", ru: "Конец (с начала)", de: "Ende (verstrichen)", cs: "Konec (uplynulý čas)", it: "Fine (trascorso)", fr: "Fin (écoulé)", fi: "Loppu (kulunut)", uk: "Кінець (минулий час)",
-  },
   copy_link: {
     ru: "Скопируйте ссылку",
     en: "Copy link",
