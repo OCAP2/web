@@ -4,7 +4,6 @@ import {
   gridCellAt,
   isGridCell,
   formatGridCell,
-  visibleGridLabels,
   formatGridLabel,
   formatCoordLabel,
   computeGridLines,
@@ -42,14 +41,6 @@ describe("scale-adaptive grid", () => {
   it.each([{ x: -100, y: 0, size: 100 }, { x: 0, y: -100, size: 100 }, { x: 1, y: 0, size: 100 }, { x: 0, y: 2, size: 100 }, { x: 0, y: 0, size: 50 }, { x: Infinity, y: 0, size: 100 }, { x: 0, y: NaN, size: 100 }])("rejects invalid cell %o", (cell) => {
     expect(isGridCell(cell)).toBe(false);
   });
-
-  it("labels only visible squares wide and tall enough for readable numbers", () => {
-    expect(visibleGridLabels({ minX: 30, maxX: 205, minY: 90, maxY: 200 }, 100, 20480, 1)).toEqual([
-      { text: "000 001", position: [65, 150] },
-      { text: "001 001", position: [150, 150] },
-    ]);
-    expect(visibleGridLabels({ minX: -500, maxX: -100, minY: 0, maxY: 500 }, 100, 20480, 1)).toEqual([]);
-  });
 });
 
 // ------------------------------------------------------------------
@@ -57,32 +48,16 @@ describe("scale-adaptive grid", () => {
 // ------------------------------------------------------------------
 
 describe("formatGridLabel", () => {
-  it('formats 5000 as "5km"', () => {
-    expect(formatGridLabel(5000)).toBe("5km");
-  });
-
-  it('formats 1000 as "1km"', () => {
-    expect(formatGridLabel(1000)).toBe("1km");
-  });
-
-  it('formats 500 as "500m"', () => {
-    expect(formatGridLabel(500)).toBe("500m");
-  });
-
-  it('formats 100 as "100m"', () => {
-    expect(formatGridLabel(100)).toBe("100m");
-  });
-
-  it('formats 2000 as "2km"', () => {
-    expect(formatGridLabel(2000)).toBe("2km");
-  });
-
-  it('formats 250 as "250m"', () => {
-    expect(formatGridLabel(250)).toBe("250m");
-  });
-
-  it('formats 10000 as "10km"', () => {
-    expect(formatGridLabel(10000)).toBe("10km");
+  it.each([
+    [100, "100 m"],
+    [250, "250 m"],
+    [500, "500 m"],
+    [1000, "1 km"],
+    [2000, "2 km"],
+    [5000, "5 km"],
+    [10000, "10 km"],
+  ])("formats %i as %s", (metres, label) => {
+    expect(formatGridLabel(metres)).toBe(label);
   });
 });
 

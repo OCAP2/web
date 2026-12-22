@@ -5,7 +5,7 @@ import type { EntityMarkerOpts, EntityMarkerState, CrewInfo } from "../renderer.
 import { closestEquivalentAngle, SKIP_ANIMATION_DISTANCE } from "../../utils/math";
 import { armaFovToDegrees } from "../../playback/zeus";
 import { CanvasIconCache, resolveVariant } from "./canvasIcons";
-import { getGridLevelsForScale, computeGridLines, visibleGridLabels } from "./gridUtils";
+import { getGridLevelsForScale, computeGridLines } from "./gridUtils";
 
 /** Map Side enum to bright hex color for canvas drawing. */
 const SIDE_COLORS: Record<Side, string> = {
@@ -569,8 +569,8 @@ export class EntityCanvasLayer {
       }
 
       for (const pass of [
-        { color: "rgba(0,0,0,0.35)", width: 2 * cs },
-        { color: "rgba(255,255,255,0.45)", width: 0.75 * cs },
+        { color: "rgba(0,0,0,0.15)", width: 1.5 * cs },
+        { color: "rgba(255,255,255,0.15)", width: 0.5 * cs },
       ] as const) {
         ctx.strokeStyle = pass.color;
         ctx.lineWidth = pass.width;
@@ -604,8 +604,8 @@ export class EntityCanvasLayer {
     }
 
     for (const pass of [
-      { color: "rgba(0,0,0,0.55)", width: 2.5 * cs },
-      { color: "rgba(255,255,255,0.7)", width: 1 * cs },
+      { color: "rgba(0,0,0,0.25)", width: 2 * cs },
+      { color: "rgba(255,255,255,0.35)", width: 0.75 * cs },
     ] as const) {
       ctx.strokeStyle = pass.color;
       ctx.lineWidth = pass.width;
@@ -613,26 +613,6 @@ export class EntityCanvasLayer {
       for (const p of majorXPts) { ctx.moveTo(p.sx, p.sy); ctx.lineTo(p.ex, p.ey); }
       for (const p of majorYPts) { ctx.moveTo(p.sx, p.sy); ctx.lineTo(p.ex, p.ey); }
       ctx.stroke();
-    }
-
-    const fontSize = Math.round(14 * cs);
-    ctx.font = `600 ${fontSize}px monospace`;
-    ctx.textBaseline = "middle";
-    ctx.textAlign = "center";
-    const labels = visibleGridLabels({
-      minX: this.gridCachedSwX, maxX: this.gridCachedNeX,
-      minY: this.gridCachedSwY, maxY: this.gridCachedNeY,
-    }, finest, ws, pixelsPerMeter);
-    for (const label of labels) {
-      const p = this.projArma(...label.position);
-      const width = ctx.measureText(label.text).width + 10 * cs;
-      const height = 22 * cs;
-      ctx.fillStyle = "rgba(18,24,30,0.8)";
-      ctx.beginPath();
-      ctx.roundRect(p.x - width / 2, p.y - height / 2, width, height, 4 * cs);
-      ctx.fill();
-      ctx.fillStyle = "#fff";
-      ctx.fillText(label.text, p.x, p.y);
     }
   }
 

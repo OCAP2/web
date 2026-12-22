@@ -195,8 +195,7 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
     if (layer === "grid") {
       this.canvasLayer?.setGridVisible(visible);
     }
-    // Update signal so UI stays in sync; base class grid toggle is a no-op
-    // because this renderer draws its grid on the canvas.
+    // Both renderers use the same edge labels.
     super.setLayerVisible(layer, visible);
   }
 }

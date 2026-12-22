@@ -40,7 +40,9 @@ describe("GridSharePanel", () => {
     const { open, select, renderer, engine } = setup();
     open();
     expect(select).toHaveBeenCalledWith(cell);
-    expect(screen.getByText(/012 034/)).toBeTruthy();
+    expect(screen.getByText("Coordinate grid")).toBeTruthy();
+    expect(screen.getByText("012 034")).toBeTruthy();
+    expect(screen.getByText("100 m × 100 m")).toBeTruthy();
     expect(screen.queryByRole("textbox")).toBeNull();
     engine.seekTo(215);
     const button = screen.getByRole("button", { name: "Share grid" }) as HTMLButtonElement;

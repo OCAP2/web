@@ -266,15 +266,13 @@ export class LeafletRenderer implements MapRenderer {
     this.svgDefs = ensureDefs(this.svgRenderer);
     patchSVGUpdateStyle();
 
-    if (!this.usesCanvasGrid) {
-      this.gridLayer = createGridLayer({
-        worldSize: world.worldSize,
-        renderer: this.svgRenderer,
-        armaToLatLng: (c) => this.armaToLatLng(c),
-        latLngToArma: (ll) => this.latLngToArma(ll),
-      });
-      if (this.layerVisibility().grid) this.gridLayer.addTo(this.map);
-    }
+    this.gridLayer = createGridLayer({
+      worldSize: world.worldSize,
+      renderer: this.usesCanvasGrid ? undefined : this.svgRenderer,
+      armaToLatLng: (c) => this.armaToLatLng(c),
+      latLngToArma: (ll) => this.latLngToArma(ll),
+    });
+    if (this.layerVisibility().grid) this.gridLayer.addTo(this.map);
 
     // Add layer groups to map
     for (const group of Object.values(this.layers)) {

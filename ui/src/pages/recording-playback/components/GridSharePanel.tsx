@@ -92,7 +92,11 @@ export function GridSharePanel(props: Props): JSX.Element {
             top: `clamp(8px, ${selected.y}px, calc(100dvh - 220px))`,
           }}>
             <header class={styles.header}>
-              <div><strong>{t("grid")} {formatGridCell(selected.cell)}</strong><small>{formatGridLabel(selected.cell.size)} × {formatGridLabel(selected.cell.size)}</small></div>
+              <div>
+                <span>{t("grid")}</span>
+                <strong>{formatGridCell(selected.cell)}</strong>
+                <small>{formatGridLabel(selected.cell.size)} × {formatGridLabel(selected.cell.size)}</small>
+              </div>
               <button type="button" class={styles.close} aria-label={t("close")} onClick={close}>×</button>
             </header>
             <button type="button" class={styles.share} onClick={() => void share()}>{t("share_grid")}</button>

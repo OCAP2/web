@@ -24,7 +24,7 @@ export interface GridBounds {
   maxY: number;
 }
 
-/** Use the actual projection scale and leave room for a six-digit grid reference. */
+/** Keep the same ground spacing for a given screen scale across map projections. */
 export function getGridLevelsForScale(pixelsPerMeter: number): GridLevels {
   if (pixelsPerMeter * 100 >= 72) return { major: 1000, minor: 100 };
   if (pixelsPerMeter * 1000 >= 72) return { major: 10000, minor: 1000 };
@@ -46,37 +46,15 @@ export function formatGridCell(cell: GridCell): string {
   return `${formatCoordLabel(cell.x, cell.size)} ${formatCoordLabel(cell.y, cell.size)}`;
 }
 
-/** Label each visible square, including squares intersecting the viewport edge. */
-export function visibleGridLabels(bounds: GridBounds, size: number, worldSize: number, pixelsPerMeter: number) {
-  const minX = Math.max(0, bounds.minX);
-  const maxX = Math.min(worldSize, bounds.maxX);
-  const minY = Math.max(0, bounds.minY);
-  const maxY = Math.min(worldSize, bounds.maxY);
-  const labels: { text: string; position: [number, number] }[] = [];
-  for (let x = Math.floor(minX / size) * size; x < maxX; x += size) {
-    const left = Math.max(x, minX);
-    const right = Math.min(x + size, maxX);
-    for (let y = Math.floor(minY / size) * size; y < maxY; y += size) {
-      const bottom = Math.max(y, minY);
-      const top = Math.min(y + size, maxY);
-      if ((top - bottom) * pixelsPerMeter < 24) continue;
-      const text = formatGridCell({ x, y, size });
-      if ((right - left) * pixelsPerMeter < text.length * 8.5 + 10) continue;
-      labels.push({ text, position: [(left + right) / 2, (bottom + top) / 2] });
-    }
-  }
-  return labels;
-}
-
 /**
  * Format a coordinate value as a human-readable label.
  * Values >= 1000m are shown in km, otherwise in meters.
  */
 export function formatGridLabel(meters: number): string {
   if (meters >= 1000) {
-    return `${(meters / 1000).toFixed(0)}km`;
+    return `${(meters / 1000).toFixed(0)} km`;
   }
-  return `${meters.toFixed(0)}m`;
+  return `${meters.toFixed(0)} m`;
 }
 
 /**
