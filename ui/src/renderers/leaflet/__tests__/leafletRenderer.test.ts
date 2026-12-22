@@ -289,3 +289,52 @@ describe("LeafletRenderer type check", () => {
     expect(result).toBe("ok");
   });
 });
+
+describe("measurement overlay", () => {
+  it("draws and clears annotated legs independently of playback layers in legacy coordinates", () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const renderer = new LeafletRenderer();
+    renderer.setMeasurementPath([], false);
+    renderer.init(container, {
+      worldName: "test", worldSize: 10000, imageSize: 20000,
+      multiplier: 2, minZoom: 0, maxZoom: 4, tileBaseUrl: "",
+    });
+    const map = (renderer as any).map as L.Map;
+    const layer = () => (renderer as any).measurementLayer as L.LayerGroup;
+
+    try {
+      renderer.setMeasurementPath([], false);
+      expect(map.getPane("measurement")).toBeUndefined();
+      renderer.setMeasurementPath([], true);
+      expect(container.classList.contains("ocap-measuring")).toBe(true);
+      expect(map.doubleClickZoom.enabled()).toBe(false);
+
+      renderer.setMeasurementPath([[0, 0]], true);
+      expect(layer().getLayers()).toHaveLength(1);
+      renderer.setMeasurementPath([[0, 0], [300, 400], [300, 800]], true);
+      const labels = layer().getLayers().filter((item) => item instanceof L.Tooltip);
+      expect(labels.map((label) => label.getContent())).toEqual(["500 m", "400 m"]);
+      expect(labels[0].getLatLng()).toEqual(map.unproject([300, 19600], 4));
+      renderer.setLayerVisible("projectileMarkers", false);
+      expect(map.hasLayer(layer())).toBe(true);
+
+      renderer.setMeasurementPath([[0, 0], [300, 400]], false);
+      expect(container.classList.contains("ocap-measuring")).toBe(false);
+      expect(map.doubleClickZoom.enabled()).toBe(true);
+      expect(layer().getLayers()).toHaveLength(5);
+      renderer.setMeasurementPath([], false);
+      expect(layer().getLayers()).toHaveLength(0);
+
+      map.doubleClickZoom.disable();
+      renderer.setMeasurementPath([], true);
+      renderer.setMeasurementPath([], false);
+      expect(map.doubleClickZoom.enabled()).toBe(false);
+      renderer.setMeasurementPath([], true);
+    } finally {
+      renderer.dispose();
+      container.remove();
+    }
+    expect(container.classList.contains("ocap-measuring")).toBe(false);
+  });
+});

@@ -63,6 +63,27 @@ body {
   z-index: 0;
 }
 
+.map-container.ocap-measuring {
+  cursor: crosshair;
+}
+
+.ocap-measuring .leaflet-pane .leaflet-interactive,
+.ocap-measuring .leaflet-popup {
+  pointer-events: none;
+}
+
+.leaflet-tooltip.ocap-measurement-label {
+  z-index: 300;
+  padding: 2px 6px;
+  border: 1px solid #ffd36a;
+  border-radius: 4px;
+  background: #18212c;
+  color: #ffd36a;
+  font: 600 12px var(--font-mono);
+  box-shadow: none;
+  pointer-events: none;
+}
+
 /* ==========================================================================
    Animations
    ========================================================================== */

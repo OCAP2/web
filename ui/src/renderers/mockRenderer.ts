@@ -104,6 +104,10 @@ export class MockRenderer implements MapRenderer {
     return [0, 0];
   }
 
+  setMeasurementPath(_points: readonly ArmaCoord[], _drawing: boolean): void {
+    // no-op
+  }
+
   createEntityMarker(_id: number, _opts: EntityMarkerOpts): MarkerHandle {
     return makeHandle<MarkerHandle>();
   }

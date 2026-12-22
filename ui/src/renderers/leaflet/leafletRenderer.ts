@@ -3,7 +3,8 @@ import "leaflet-rotatedmarker";
 import { createSignal, type Accessor, type Setter } from "solid-js";
 import type { ArmaCoord } from "../../utils/coordinates";
 import { METERS_PER_DEGREE } from "../../utils/coordinates";
-import { closestEquivalentAngle } from "../../utils/math";
+import { closestEquivalentAngle, distance2D } from "../../utils/math";
+import { formatMeasurementDistance } from "../../utils/measurement";
 import type { WorldConfig } from "../../data/types";
 import type { MapRenderer } from "../renderer.interface";
 import type {
@@ -174,6 +175,9 @@ export class LeafletRenderer implements MapRenderer {
   };
 
   private listeners = new Map<RendererEvent, Set<(...args: any[]) => void>>();
+  private measurementLayer: L.LayerGroup | null = null;
+  private measurementSvg?: L.SVG;
+  private restoreMeasurementZoom = false;
 
   // SVG renderer for briefing marker shapes (avoids canvas zoom-animation scaling)
   private svgRenderer!: L.SVG;
@@ -715,6 +719,14 @@ export class LeafletRenderer implements MapRenderer {
     }
     if (!this.map) return;
 
+    if (this.measurementLayer) {
+      this.setMeasurementPath([], false);
+      this.measurementLayer.remove();
+      this.measurementLayer = null;
+      this.measurementSvg?.remove();
+      this.measurementSvg = undefined;
+    }
+
     // Remove all layer groups
     for (const group of Object.values(this.layers)) {
       group.clearLayers();
@@ -849,6 +861,54 @@ export class LeafletRenderer implements MapRenderer {
 
   getCenter(): ArmaCoord {
     return this.latLngToArma(this.map.getCenter());
+  }
+
+  setMeasurementPath(points: readonly ArmaCoord[], drawing: boolean): void {
+    if (!this.map || (!drawing && !this.measurementLayer)) return;
+
+    if (!this.measurementLayer) {
+      const pane = this.map.createPane("measurement");
+      pane.style.zIndex = "660";
+      pane.style.pointerEvents = "none";
+      this.measurementLayer = L.layerGroup().addTo(this.map);
+      this.measurementSvg = L.svg({ pane: "measurement" });
+    }
+
+    const container = this.map.getContainer();
+    if (drawing !== container.classList.contains("ocap-measuring")) {
+      container.classList.toggle("ocap-measuring", drawing);
+      if (drawing) {
+        this.restoreMeasurementZoom = this.map.doubleClickZoom.enabled();
+        this.map.doubleClickZoom.disable();
+      } else if (this.restoreMeasurementZoom) {
+        this.map.doubleClickZoom.enable();
+      }
+    }
+
+    const layer = this.measurementLayer;
+    layer.clearLayers();
+    const positions = points.map((point) => this.armaToLatLng(point));
+    const options = { pane: "measurement", interactive: false };
+    const pathOptions = { ...options, renderer: this.measurementSvg };
+    if (positions.length > 1) {
+      L.polyline(positions, { ...pathOptions, color: "#18212c", weight: 5, opacity: 0.9 }).addTo(layer);
+      L.polyline(positions, { ...pathOptions, color: "#ffd36a", weight: 3, opacity: 1 }).addTo(layer);
+    }
+    for (const [index, position] of positions.entries()) {
+      L.circleMarker(position, {
+        ...pathOptions, radius: 5, color: "#18212c", weight: 2,
+        fillColor: "#ffd36a", fillOpacity: 1,
+      }).addTo(layer);
+      if (index === 0) continue;
+
+      const from = points[index - 1];
+      const to = points[index];
+      const midpoint = this.armaToLatLng([(from[0] + to[0]) / 2, (from[1] + to[1]) / 2]);
+      L.tooltip({ ...options, permanent: true, direction: "center", className: "ocap-measurement-label", opacity: 1 })
+        .setLatLng(midpoint)
+        .setContent(formatMeasurementDistance(distance2D(from, to)))
+        .addTo(layer);
+    }
   }
 
   // ==================== Entity markers ====================
