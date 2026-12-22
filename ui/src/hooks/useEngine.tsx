@@ -39,8 +39,8 @@ export function EngineProvider(props: {
       const previous = deaths.get(event.victimId);
       if (!previous || event.frameNum < previous.frameNum) deaths.set(event.victimId, event);
     }
-    // Older exports can have a body without a killed event. Keep the first
-    // observed dead frame so deleting it cannot undo the casualty.
+    // Dense recordings carry the complete history. Chunked samples are
+    // indexed by the engine as they arrive, independently of the playhead.
     const bodies = new Map<number, { frame: number; side: Side }>();
     for (const unit of units) {
       if (deaths.has(unit.id) || !unit.positions) continue;
@@ -69,11 +69,7 @@ export function EngineProvider(props: {
       const origin = forSide(entity.side);
       const snap = snapshots.get(entity.id);
       const death = deaths.get(entity.id);
-      let body = bodies.get(entity.id);
-      if (!death && snap?.alive === 0 && (!body || frame < body.frame)) {
-        body = { frame, side: snap.side ?? entity.side };
-        bodies.set(entity.id, body);
-      }
+      const body = bodies.get(entity.id) ?? playback.firstRecordedBody(entity.id);
       const died = death && death.frameNum <= frame;
       if (entity.startFrame <= frame || snap || died) origin.spawned++;
       if (died) forSide(death.victimSide ?? entity.side).deaths++;

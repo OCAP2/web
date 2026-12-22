@@ -9,6 +9,8 @@ export class EventSideIndex {
   private readonly byChunk = new Map<number, FactionEvent[]>();
   private readonly killedStates = new Map<number, Map<number, KillState>>();
   private readonly sampled = new Set<number>();
+  private readonly killed = new Set<number>();
+  private readonly bodies = new Map<number, { frame: number; side: Side }>();
   private readonly sides = new Map<number, Map<number, Side>>();
   private readonly entities: Map<number, Manifest["entities"][number]>;
   private readonly chunkSize: number;
@@ -22,13 +24,14 @@ export class EventSideIndex {
       if (event.type !== "hit" && event.type !== "killed" && event.type !== "radioTransmission") continue;
       const index = Math.floor(event.frameNum / this.chunkSize);
       if (index < 0 || index >= manifest.chunkCount) continue;
+      if (event.type === "killed") this.killed.add(event.victimId);
       const events = this.byChunk.get(index) ?? [];
       events.push(event);
       this.byChunk.set(index, events);
     }
   }
 
-  get chunkIndices(): IterableIterator<number> { return this.byChunk.keys(); }
+  firstBody(id: number) { return this.bodies.get(id); }
 
   killedStateAt = (id: number, frame: number) => this.killedStates.get(frame)?.get(id);
 
@@ -36,8 +39,28 @@ export class EventSideIndex {
 
   /** No network I/O. Once sampled, classification survives eviction and repeated seeks. */
   sample(index: number, chunk: ChunkData): boolean {
+    if (this.sampled.has(index)) return false;
+    this.sampled.add(index);
+
+    // Chunks may arrive out of order. Keep the earliest recorded body even
+    // after cleanup and cache eviction, without inferring death from absence.
+    const start = index * this.chunkSize;
+    let changed = false;
+    for (const [id, states] of chunk.entities) {
+      const entity = this.entities.get(id);
+      if (entity?.type !== "man" || this.killed.has(id)) continue;
+      const previous = this.bodies.get(id);
+      if (previous && previous.frame <= start) continue;
+      const offset = states.findIndex((state, i) =>
+        state?.alive === 0 && !!chunkStateAt(chunk, entity, start + i, start, this.version),
+      );
+      if (offset < 0) continue;
+      this.bodies.set(id, { frame: start + offset, side: states[offset].side ?? entity.side });
+      changed = true;
+    }
+
     const events = this.byChunk.get(index);
-    if (!events || this.sampled.has(index)) return false;
+    if (!events) return changed;
     for (const event of events) {
       const atFrame = this.sides.get(event.frameNum) ?? new Map<number, Side>();
       const ids = event.type === "radioTransmission"
@@ -59,7 +82,6 @@ export class EventSideIndex {
       }
       this.sides.set(event.frameNum, atFrame);
     }
-    this.sampled.add(index);
     return true;
   }
 }

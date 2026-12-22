@@ -11,6 +11,8 @@ import {
   TestProviders,
   unitDef,
   makeManifest,
+  makeTestChunks,
+  vehicleDef,
   killedEvent,
 } from "./testHelpers";
 import { activeSide, setActiveSide } from "../shortcuts";
@@ -846,6 +848,31 @@ describe("UnitsTab", () => {
     // Units should be visible again
     expect(screen.getByText("Soldier A")).toBeTruthy();
     expect(screen.getByText("Soldier B")).toBeTruthy();
+  });
+
+  it("updates the paused attacker's badge when native crew evidence arrives", async () => {
+    const { engine, renderer } = createTestEngine();
+    const manifest = makeManifest([
+      unitDef({ id: 1, name: "Attacker", positions: undefined }),
+      unitDef({ id: 2, name: "Driver", side: "EAST", positions: undefined }),
+      vehicleDef({ id: 3, positions: undefined }),
+    ], [killedEvent(1, 2, 2), killedEvent(1, 3, 1)]);
+    manifest.version = 2;
+    const state = { position: [1, 2] as [number, number], direction: 0, alive: 0 as const };
+    const chunks = await makeTestChunks(manifest, [{ entities: new Map([
+      [2, [state, { ...state, isInVehicle: true }]],
+      [3, [state, { ...state, crewIds: [2] }]],
+    ]) }]);
+    engine.loadRecording(manifest, chunks);
+    engine.seekTo(1);
+    setActiveSide("WEST");
+    render(() => <TestProviders engine={engine} renderer={renderer}><UnitsTab /></TestProviders>);
+    const badge = () => within(screen.getByText("Attacker").closest("button")!).queryByText("1");
+    expect(badge()).toBeNull();
+    await chunks.loadChunk(0);
+    expect(engine.currentFrame()).toBe(1);
+    expect(engine.eventManager.getKillDeathCounts(1).kills.get(1)).toBe(1);
+    expect(badge()).toBeTruthy();
   });
 
   it("shows kill count badge for units with kills", () => {

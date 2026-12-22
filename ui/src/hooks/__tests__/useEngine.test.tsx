@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { render, renderHook } from "@solidjs/testing-library";
-import { killedEvent, makeManifest, unitDef } from "../../pages/recording-playback/__tests__/testHelpers";
+import { killedEvent, makeManifest, makeTestChunks, unitDef } from "../../pages/recording-playback/__tests__/testHelpers";
 import { PlaybackEngine } from "../../playback/engine";
 import { MockRenderer } from "../../renderers/mockRenderer";
 import { EngineProvider, useEngine, useFactionPopulation } from "../useEngine";
@@ -51,28 +51,40 @@ it("requires an EngineProvider for faction population", () => {
   );
 });
 
-it("retains a body observed without a death event and resets the count on reload", () => {
+it("retains the earliest eventless casualty across out-of-order loads, eviction and rewind", async () => {
   const engine = createEngine();
   const dead = { position: [1, 2] as [number, number], direction: 0, alive: 0 as const };
-  engine.loadRecording(makeManifest([unitDef({ startFrame: 1, positions: [dead] })]));
-  const snapshot = engine.entitySnapshots;
-  Object.defineProperty(engine, "entitySnapshots", { value: () => {
-    const current = snapshot();
-    const unit = current.get(1);
-    return unit ? new Map([[1, { ...unit, side: null }]]) : current;
-  } });
-  // Simulate a chunk-only body whose position history isn't available at load.
-  const unit = engine.entityManager.getEntity(1)!;
-  unit.positions = null;
+  const manifest = {
+    ...makeManifest([unitDef({ endFrame: 5, positions: undefined })], [], 9),
+    chunkSize: 2, chunkCount: 5,
+  };
+  const chunks = await makeTestChunks(manifest, [
+    { entities: new Map([[1, [{ ...dead, alive: 1 }, dead]]]) },
+    { entities: new Map([[1, [{ ...dead, side: "EAST" }]]]) },
+    { entities: new Map([[1, [dead]]]) },
+    { entities: new Map() },
+    { entities: new Map() },
+  ]);
+  engine.loadRecording(manifest, chunks);
   const { result, cleanup } = renderHook(() => useFactionPopulation(), {
     wrapper: (props) => <EngineProvider engine={engine}>{props.children}</EngineProvider>,
   });
   try {
-    unit.positions = [dead];
+    engine.seekTo(8);
+    await chunks.loadChunk(4);
+    expect(result.counts().get("WEST")?.deaths).toBe(0);
+    await chunks.loadChunk(1);
+    expect(result.counts().get("EAST")?.deaths).toBe(1);
+    await chunks.loadChunk(0);
+    expect(result.counts().has("EAST")).toBe(false);
+    await chunks.loadChunk(2);
+    await chunks.loadChunk(3);
+    await chunks.loadChunk(4);
+    expect(chunks.getChunkForFrame(1)).toBeNull();
+    expect(engine.currentFrame()).toBe(8);
+    expect(result.counts().get("WEST")).toEqual({ alive: 0, dead: 0, deaths: 1, spawned: 1 });
     engine.seekTo(1);
     expect(result.counts().get("WEST")?.deaths).toBe(1);
-    engine.seekTo(2);
-    expect(result.counts().get("WEST")).toEqual({ alive: 0, dead: 0, deaths: 1, spawned: 1 });
     engine.seekTo(0);
     expect(result.counts().get("WEST")?.deaths).toBe(0);
     engine.loadRecording(makeManifest([unitDef()], [killedEvent(0, 1, 1)]));
