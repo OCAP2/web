@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
@@ -23,7 +24,7 @@ import (
 
 const (
 	tilePixels = 256
-	// Web Mercator is only defined between these latitudes. Worlds larger than
+	// Web Mercator is only defined between these latitudes. Rasters larger than
 	// the planet still have to land on a real tile instead of producing NaN.
 	maxMercatorLat = 85.05112878
 )
@@ -34,12 +35,9 @@ var encodeOverviewTile = defaultEncodeOverviewTile
 
 // writeCoarseOverviews fills zoom levels fromZoom down to toZoom in an existing
 // MBTiles file. gdaladdo will not emit these once the source is smaller than a
-// tile, so each level is resampled from the original raster into a full XYZ
-// tile and inserted directly.
-func writeCoarseOverviews(ctx context.Context, gdalTranslate, input, mbtiles, tileFormat, resampling string, worldSize, fromZoom, toZoom int) error {
-	if worldSize <= 0 {
-		return fmt.Errorf("world size is required to place coarse tiles")
-	}
+// tile, so each level is resampled from the original raster into full XYZ
+// tiles at the raster's own bounds and inserted directly.
+func writeCoarseOverviews(ctx context.Context, gdalTranslate, input, mbtiles, tileFormat, resampling string, bounds geoBounds, fromZoom, toZoom int) error {
 	db, err := openMBTiles(mbtiles)
 	if err != nil {
 		return err
@@ -47,11 +45,11 @@ func writeCoarseOverviews(ctx context.Context, gdalTranslate, input, mbtiles, ti
 	defer db.Close()
 
 	for zoom := fromZoom; zoom >= toZoom; zoom-- {
-		img, err := renderWorldOverview(ctx, gdalTranslate, input, resampling, worldSize, zoom)
+		img, err := renderOverview(ctx, gdalTranslate, input, resampling, bounds, zoom)
 		if err != nil {
 			return fmt.Errorf("render coarse zoom z%d: %w", zoom, err)
 		}
-		if err := storeOverviewTiles(db, img, worldSize, zoom, tileFormat); err != nil {
+		if err := storeOverviewTiles(db, img, bounds, zoom, tileFormat); err != nil {
 			return err
 		}
 	}
@@ -60,11 +58,11 @@ func writeCoarseOverviews(ctx context.Context, gdalTranslate, input, mbtiles, ti
 	}
 	// Confirm before the caller converts and publishes. The PMTiles header is
 	// checked again after convert, against the archive playback will open.
-	return confirmOverviewDB(db, worldSize, toZoom)
+	return confirmOverviewDB(db, bounds, toZoom)
 }
 
-func renderWorldOverview(ctx context.Context, gdalTranslate, input, resampling string, worldSize, zoom int) (image.Image, error) {
-	width, height := overviewSampleSize(worldSize, zoom)
+func renderOverview(ctx context.Context, gdalTranslate, input, resampling string, bounds geoBounds, zoom int) (image.Image, error) {
+	width, height := overviewSampleSize(bounds, zoom)
 	// The render stages run concurrently in one process and reach the same
 	// zooms, so a shared name would let one layer read another layer's pixels.
 	scratch, err := os.MkdirTemp("", "ocap-coarse-")
@@ -73,7 +71,7 @@ func renderWorldOverview(ctx context.Context, gdalTranslate, input, resampling s
 	}
 	defer os.RemoveAll(scratch)
 	pngPath := filepath.Join(scratch, fmt.Sprintf("z%d.png", zoom))
-	log.Printf("resample world to %dx%d for coarse z%d", width, height, zoom)
+	log.Printf("resample raster to %dx%d for coarse z%d", width, height, zoom)
 	err = runCmd(ctx, gdalTranslate,
 		"-q",
 		"-outsize", strconv.Itoa(width), strconv.Itoa(height),
@@ -95,8 +93,8 @@ func renderWorldOverview(ctx context.Context, gdalTranslate, input, resampling s
 	return img, nil
 }
 
-func overviewSampleSize(worldSize, zoom int) (int, int) {
-	x0, y0, x1, y1 := worldPixelRect(worldSize, zoom)
+func overviewSampleSize(bounds geoBounds, zoom int) (int, int) {
+	x0, y0, x1, y1 := bounds.pixelRect(zoom)
 	return sampleSpan(x1 - x0), sampleSpan(y1 - y0)
 }
 
@@ -116,8 +114,8 @@ type xyzTile struct {
 	img     *image.NRGBA
 }
 
-func storeOverviewTiles(db *sql.DB, src image.Image, worldSize, zoom int, format string) error {
-	tiles := composeWorldTiles(src, worldSize, zoom)
+func storeOverviewTiles(db *sql.DB, src image.Image, bounds geoBounds, zoom int, format string) error {
+	tiles := composeTiles(src, bounds, zoom)
 	for _, tile := range tiles {
 		data, err := encodeOverviewTile(tile.img, format)
 		if err != nil {
@@ -131,11 +129,13 @@ func storeOverviewTiles(db *sql.DB, src image.Image, worldSize, zoom int, format
 	return nil
 }
 
-// composeWorldTiles paints the world image into every XYZ tile it covers.
-// A world smaller than one pixel still stamps an opaque sample so the tile
-// exists for the advertised overview zoom.
-func composeWorldTiles(src image.Image, worldSize, zoom int) []xyzTile {
-	x0, y0, x1, y1 := worldPixelRect(worldSize, zoom)
+// composeTiles paints the raster into every XYZ tile it covers. Tiles that stay
+// empty are left out, except the one at the center: a raster smaller than one
+// pixel still stamps a sample there so the advertised overview zoom exists.
+func composeTiles(src image.Image, bounds geoBounds, zoom int) []xyzTile {
+	x0, y0, x1, y1 := bounds.pixelRect(zoom)
+	centerX, centerY := bounds.centerPixel(zoom)
+	centerTX, centerTY := bounds.centerTile(zoom)
 	if x1-x0 < 1 {
 		x1 = x0 + 1
 	}
@@ -155,7 +155,10 @@ func composeWorldTiles(src image.Image, worldSize, zoom int) []xyzTile {
 				x0-float64(tx*tilePixels), y0-float64(ty*tilePixels),
 				x1-float64(tx*tilePixels), y1-float64(ty*tilePixels))
 			if !hasOpaque(dst) {
-				stampOpaque(dst, src, x0-float64(tx*tilePixels), y0-float64(ty*tilePixels))
+				if tx != centerTX || ty != centerTY {
+					continue
+				}
+				stampOpaque(dst, src, centerX-float64(tx*tilePixels), centerY-float64(ty*tilePixels))
 			}
 			tiles = append(tiles, xyzTile{z: zoom, x: tx, y: ty, img: dst})
 		}
@@ -163,12 +166,14 @@ func composeWorldTiles(src image.Image, worldSize, zoom int) []xyzTile {
 	return tiles
 }
 
+// scaleInto draws all of src into the given rectangle, which may reach past
+// dst. Scale clips the drawing itself: shrinking the rectangle to dst first
+// would squeeze the whole raster into every tile it spans.
 func scaleInto(dst *image.NRGBA, src image.Image, x0, y0, x1, y1 float64) {
-	dr := image.Rect(int(math.Floor(x0)), int(math.Floor(y0)), int(math.Ceil(x1)), int(math.Ceil(y1)))
-	dr = dr.Intersect(dst.Bounds())
-	if dr.Empty() || src == nil || src.Bounds().Empty() {
+	if src == nil {
 		return
 	}
+	dr := image.Rect(int(math.Round(x0)), int(math.Round(y0)), int(math.Round(x1)), int(math.Round(y1)))
 	draw.ApproxBiLinear.Scale(dst, dr, src, src.Bounds(), draw.Over, nil)
 }
 
@@ -185,12 +190,7 @@ func hasOpaque(img *image.NRGBA) bool {
 }
 
 func stampOpaque(dst *image.NRGBA, src image.Image, x, y float64) {
-	px := int(math.Floor(x))
-	py := int(math.Floor(y))
-	if !image.Pt(px, py).In(dst.Bounds()) {
-		px, py = 0, 0
-	}
-	dst.SetNRGBA(px, py, opaqueColor(src))
+	dst.SetNRGBA(int(math.Floor(x)), int(math.Floor(y)), opaqueColor(src))
 }
 
 func opaqueColor(src image.Image) color.NRGBA {
@@ -208,20 +208,44 @@ func opaqueColor(src image.Image) color.NRGBA {
 	return color.NRGBA{R: 80, G: 80, B: 80, A: 255}
 }
 
-// worldOverviewTile is the XYZ tile containing the center of a world placed at
-// the equator with its north-west corner at longitude 0.
-func worldOverviewTile(worldSize, zoom int) (int, int) {
-	worldDeg := float64(worldSize) / float64(metersPerDegree)
-	x, y := globalMercatorPixel(worldDeg/2, worldDeg/2, zoom)
-	return int(math.Floor(x / tilePixels)), int(math.Floor(y / tilePixels))
+// geoBounds is where a raster lies, in EPSG:4326 degrees. A DEM grid need not
+// start at the world's origin, so this comes from the raster itself.
+type geoBounds struct {
+	west, south, east, north float64
 }
 
-func worldPixelRect(worldSize, zoom int) (x0, y0, x1, y1 float64) {
-	worldDeg := float64(worldSize) / float64(metersPerDegree)
+// rasterBounds reads a north-up raster's bounds from gdalinfo -json output.
+func rasterBounds(data []byte) (geoBounds, error) {
+	var doc struct {
+		Size         [2]float64 `json:"size"`
+		GeoTransform [6]float64 `json:"geoTransform"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return geoBounds{}, fmt.Errorf("parse gdalinfo JSON: %w", err)
+	}
+	gt := doc.GeoTransform
+	b := geoBounds{west: gt[0], north: gt[3], east: gt[0] + doc.Size[0]*gt[1], south: gt[3] + doc.Size[1]*gt[5]}
+	if b.east <= b.west || b.north <= b.south {
+		return geoBounds{}, fmt.Errorf("gdalinfo JSON has no north-up georeference")
+	}
+	return b, nil
+}
+
+func (b geoBounds) pixelRect(zoom int) (x0, y0, x1, y1 float64) {
 	// North-up: the north edge is the smaller mercator Y.
-	northX, northY := globalMercatorPixel(0, worldDeg, zoom)
-	southX, southY := globalMercatorPixel(worldDeg, 0, zoom)
-	return northX, northY, southX, southY
+	x0, y0 = globalMercatorPixel(b.west, b.north, zoom)
+	x1, y1 = globalMercatorPixel(b.east, b.south, zoom)
+	return x0, y0, x1, y1
+}
+
+func (b geoBounds) centerPixel(zoom int) (float64, float64) {
+	return globalMercatorPixel((b.west+b.east)/2, (b.south+b.north)/2, zoom)
+}
+
+// centerTile is the XYZ tile containing the center of the raster.
+func (b geoBounds) centerTile(zoom int) (int, int) {
+	x, y := b.centerPixel(zoom)
+	return int(math.Floor(x / tilePixels)), int(math.Floor(y / tilePixels))
 }
 
 func globalMercatorPixel(lon, lat float64, zoom int) (float64, float64) {
@@ -298,8 +322,8 @@ func setMinZoom(db *sql.DB, zoom int) error {
 	return err
 }
 
-func confirmOverviewDB(db *sql.DB, worldSize, floor int) error {
-	x, y := worldOverviewTile(worldSize, floor)
+func confirmOverviewDB(db *sql.DB, bounds geoBounds, floor int) error {
+	x, y := bounds.centerTile(floor)
 	var data []byte
 	err := db.QueryRow(
 		`SELECT tile_data FROM tiles WHERE zoom_level = ? AND tile_column = ? AND tile_row = ?`,

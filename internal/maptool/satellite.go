@@ -211,7 +211,7 @@ func NewGenerateSatellitePMTilesStage(tools ToolSet) Stage {
 			mbtilesPath := filepath.Join(job.TempDir, "satellite.mbtiles")
 			outputPath := filepath.Join(job.TilesOutputDir(), "satellite.pmtiles")
 			return RasterToPMTiles(ctx, gdalTranslate.Path, gdalInfo.Path, gdalAddo.Path, pmtilesBin.Path,
-				job.SatImage, mbtilesPath, outputPath, "satellite", "JPEG", "CUBIC", job.WorldSize, job.MinZoom)
+				job.SatImage, mbtilesPath, outputPath, "satellite", "JPEG", "CUBIC", job.MinZoom)
 		},
 	}
 }

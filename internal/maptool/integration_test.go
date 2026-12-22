@@ -275,6 +275,78 @@ func TestIntegration_FullPipeline(t *testing.T) {
 	}
 }
 
+// TestIntegration_OffsetDEM checks with the native tools that relief stays put
+// on the ground from the native zoom down to the synthesized overviews when the
+// DEM grid does not start at the world's origin.
+func TestIntegration_OffsetDEM(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	tools := DetectTools()
+	for _, name := range []string{"gdal_translate", "gdalinfo", "gdaladdo", "gdaldem", "pmtiles"} {
+		if _, ok := tools.FindTool(name); !ok {
+			t.Skipf("skipping: %s not found", name)
+		}
+	}
+	// 12 km grid of 100 m cells starting 1 km west and 500 m south of the
+	// origin. Each quarter has its own height, so also its own colour.
+	const cells, cell, west, south = 120, 100.0, -1000.0, -500.0
+	var asc strings.Builder
+	fmt.Fprintf(&asc, "ncols %d\nnrows %d\nxllcorner %f\nyllcorner %f\ncellsize %f\nnodata_value -9999\n",
+		cells, cells, west, south, cell)
+	for row := range cells {
+		for col := range cells {
+			height := 50
+			if col >= cells/2 {
+				height += 200
+			}
+			if row >= cells/2 {
+				height += 500
+			}
+			fmt.Fprintf(&asc, "%d ", height)
+		}
+		asc.WriteString("\n")
+	}
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	_, err := gz.Write([]byte(asc.String()))
+	require.NoError(t, err)
+	require.NoError(t, gz.Close())
+	input := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(input, "dem.asc.gz"), buf.Bytes(), 0644))
+
+	job := &Job{InputPath: input, OutputDir: t.TempDir(), TempDir: t.TempDir(), SubDirs: true, WorldSize: 12000, ImageSize: 12000}
+	require.NoError(t, os.MkdirAll(job.TilesOutputDir(), 0755))
+	require.NoError(t, NewPrepareDEMStage(tools).Run(context.Background(), job))
+	require.NoError(t, NewGenerateColorReliefStage(tools).Run(context.Background(), job))
+
+	archive := filepath.Join(job.TilesOutputDir(), "color-relief.pmtiles")
+	pmtilesBin, _ := tools.FindTool("pmtiles")
+	minZ, maxZ := readPMTilesZoom(t, archive)
+	floor, _ := RasterZoomRange(job.WorldSize, job.ImageSize)
+	require.LessOrEqual(t, minZ, floor)
+	require.Greater(t, maxZ, floor)
+	at := func(zoom int, east, north float64) color.NRGBA {
+		px, py := globalMercatorPixel(east/metersPerDegree, north/metersPerDegree, zoom)
+		out, err := exec.Command(pmtilesBin.Path, "tile", archive, strconv.Itoa(zoom),
+			strconv.Itoa(int(px)/tilePixels), strconv.Itoa(int(py)/tilePixels)).Output()
+		require.NoError(t, err, "z%d tile at %.0f m east, %.0f m north", zoom, east, north)
+		img, err := png.Decode(bytes.NewReader(out))
+		require.NoError(t, err)
+		return color.NRGBAModel.Convert(img.At(int(px)%tilePixels, int(py)%tilePixels)).(color.NRGBA)
+	}
+	for zoom := maxZ - 1; zoom >= floor; zoom-- {
+		for _, east := range []float64{-600, 3000, 7000, 10000} {
+			for _, north := range []float64{2500, 8500} {
+				want, got := at(maxZ, east, north), at(zoom, east, north)
+				for _, c := range [][2]uint8{{want.R, got.R}, {want.G, got.G}, {want.B, got.B}, {want.A, got.A}} {
+					assert.InDelta(t, c[0], c[1], 12, "z%d at %.0f m east, %.0f m north: want %v, got %v", zoom, east, north, want, got)
+				}
+			}
+		}
+	}
+}
+
 // TestIntegration_CoreStages tests the pipeline stages that require no external
 // tools: metadata parsing, satellite scanning, GeoJSON processing, style
 // generation, and metadata output. Always runs (no tool dependencies).
@@ -437,7 +509,7 @@ func assertRasterPyramid(t *testing.T, pmtilesBin, path string, worldSize, floor
 	assert.LessOrEqual(t, minZ, floor, "%s min zoom %d is above the advertised floor %d", filepath.Base(path), minZ, floor)
 	assert.Greater(t, maxZ, minZ, "%s should contain more than one zoom level", filepath.Base(path))
 
-	x, y := worldOverviewTile(worldSize, floor)
+	x, y := worldAt(worldSize).centerTile(floor)
 	cmd := exec.Command(pmtilesBin, "tile", path, strconv.Itoa(floor), strconv.Itoa(x), strconv.Itoa(y))
 	out, err := cmd.Output()
 	require.NoError(t, err, "read overview tile %s z%d/%d/%d", filepath.Base(path), floor, x, y)

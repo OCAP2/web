@@ -2,6 +2,8 @@ package maptool
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -88,6 +90,36 @@ func TestRunCmdOutput(t *testing.T) {
 	require.Error(t, err)
 }
 
+// GDAL can print diagnostics to stderr and still succeed, e.g. with
+// CPL_DEBUG=ON. This test binary stands in for gdalinfo.
+func TestRunCmdOutput_IgnoresDiagnostics(t *testing.T) {
+	const mode = "OCAP_TEST_FAKE_GDALINFO"
+	switch os.Getenv(mode) {
+	case "ok":
+		fmt.Fprintln(os.Stderr, "MBTILES: opened for reading")
+		fmt.Print(`{"metadata":{"":{"maxzoom":"17","minzoom":"11"}}}`)
+		os.Exit(0)
+	case "fail":
+		fmt.Fprintln(os.Stderr, "ERROR 4: not recognized as a supported file format")
+		os.Exit(3)
+	}
+	orig := runCmdHook
+	t.Cleanup(func() { runCmdHook = orig })
+	runCmdHook = nil
+	self := []string{"-test.run=^TestRunCmdOutput_IgnoresDiagnostics$"}
+
+	t.Setenv(mode, "ok")
+	out, err := runCmdOutput(context.Background(), os.Args[0], self...)
+	require.NoError(t, err)
+	minZ, maxZ, err := zoomRangeFromGDALInfo(out)
+	require.NoError(t, err)
+	assert.Equal(t, []int{11, 17}, []int{minZ, maxZ})
+
+	t.Setenv(mode, "fail")
+	_, err = runCmdOutput(context.Background(), os.Args[0], self...)
+	require.ErrorContains(t, err, "not recognized as a supported file format")
+}
+
 func TestRasterToPMTiles_ReadZoomFailure(t *testing.T) {
 	orig := runCmdHook
 	t.Cleanup(func() { runCmdHook = orig })
@@ -97,7 +129,7 @@ func TestRasterToPMTiles_ReadZoomFailure(t *testing.T) {
 		}
 		return nil
 	}
-	err := RasterToPMTiles(context.Background(), "gt", "gdalinfo", "gdaladdo", "pm", "in", "mb", "out", "name", "PNG", "AVERAGE", 256, 8)
+	err := RasterToPMTiles(context.Background(), "gt", "gdalinfo", "gdaladdo", "pm", "in", "mb", "out", "name", "PNG", "AVERAGE", 8)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "read native mbtiles zoom")
 }
@@ -129,7 +161,7 @@ func TestRasterStages_MissingGdaladdo(t *testing.T) {
 }
 
 func TestRasterToPMTilesRequiresOverviewTools(t *testing.T) {
-	err := RasterToPMTiles(context.Background(), "gt", "", "ga", "pm", "in", "mb", "out", "name", "PNG", "AVERAGE", 256, 8)
+	err := RasterToPMTiles(context.Background(), "gt", "", "ga", "pm", "in", "mb", "out", "name", "PNG", "AVERAGE", 8)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "gdaladdo and gdalinfo")
 }

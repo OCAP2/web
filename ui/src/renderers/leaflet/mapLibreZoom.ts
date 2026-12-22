@@ -55,8 +55,12 @@ export function mapLibreLeafletZoomRange(world: {
   maxZoom?: number;
 }): LeafletZoomRange {
   const overview = positiveZoom(world.minZoom, VECTOR_TILE_MIN_ZOOM);
-  const nativeMax = Math.max(positiveZoom(world.maxZoom, overview), overview);
   const minZoom = Math.max(overview, VECTOR_TILE_MIN_ZOOM + 1);
+  // A maximum below the overview is not from this pyramid: the world loader
+  // fills in the legacy raster default when map.json leaves it out. MapLibre
+  // scales the sharpest tiles up, so an unknown maximum only needs its limit.
+  const nativeMax = positiveZoom(world.maxZoom, 0);
+  if (nativeMax < overview) return { minZoom, maxZoom: LEAFLET_ZOOM_LIMIT };
   const maxZoom = Math.min(
     LEAFLET_ZOOM_LIMIT,
     Math.max(minZoom, nativeMax + OVERZOOM_STEPS),

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import L from "leaflet";
 import { METERS_PER_DEGREE } from "../../../utils/coordinates";
+import { ApiClient } from "../../../data/apiClient";
 import { LeafletRenderer } from "../leafletRenderer";
 import {
   leafletMinZoomForBasemapSources,
@@ -43,17 +44,21 @@ describe("mapLibreLeafletZoomRange", () => {
   });
 
   it("fills in a missing or non-positive zoom from the generated pyramid", () => {
-    expect(mapLibreLeafletZoomRange({})).toEqual({ minZoom: 9, maxZoom: 12 });
+    expect(mapLibreLeafletZoomRange({})).toEqual({ minZoom: 9, maxZoom: 23 });
     expect(mapLibreLeafletZoomRange({ minZoom: 0, maxZoom: Number.NaN })).toEqual({
       minZoom: 9,
-      maxZoom: 12,
+      maxZoom: 23,
     });
   });
 
-  it("does not let the native max sit below the widest allowed zoom", () => {
-    expect(mapLibreLeafletZoomRange({ minZoom: 4, maxZoom: 6 })).toEqual({
+  it("does not take a maximum below the overview for the archive's own", () => {
+    expect(mapLibreLeafletZoomRange({ minZoom: 8, maxZoom: 6 })).toEqual({
       minZoom: 9,
-      maxZoom: 10,
+      maxZoom: 23,
+    });
+    expect(mapLibreLeafletZoomRange({ minZoom: 8, maxZoom: 8 })).toEqual({
+      minZoom: 9,
+      maxZoom: 12,
     });
   });
 
@@ -267,8 +272,7 @@ describe("LeafletRenderer MapLibre zoom", () => {
   });
 
   it("still zooms in after the floor rises past the configured maximum", () => {
-    // map.json without maxZoom gets the legacy default of 6 from the loader.
-    const map = (mount({ minZoom: 8, maxZoom: 6 }) as any).map;
+    const map = (mount({ minZoom: 8, maxZoom: 8 }) as any).map;
     expect(map.getMinZoom()).toBe(9);
     expect(map.getMaxZoom()).toBe(12);
 
@@ -298,6 +302,30 @@ describe("LeafletRenderer MapLibre zoom", () => {
     expect(map.getMinZoom()).toBe(9);
     expect(map.getMaxZoom()).toBe(12);
     expect(map.getZoom()).toBe(12);
+  });
+
+  it("reaches Topo's native detail when map.json leaves out maxZoom", async () => {
+    vi.stubGlobal("fetch", async () => new Response(
+      JSON.stringify({ worldSize: 4000, minZoom: 8, maplibre: true }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    ));
+    const world = await new ApiClient().getWorldConfig("partial");
+    const map = (mount({ ...world, tileBaseUrl: "" }) as any).map;
+    const deg = 4000 / METERS_PER_DEGREE;
+    const fitted = map.getBoundsZoom(L.latLngBounds([0, 0], [deg, deg]));
+    expect(fitted).toBeGreaterThan(12);
+    expect(map.getZoom()).toBe(fitted);
+
+    (renderer as any).syncBasemapZoomRange({
+      getStyle: () => ({
+        layers: [{ id: "land", type: "fill", source: "features" }],
+        sources: { features: { type: "vector" } },
+      }),
+      getSource: () => ({ type: "vector", minzoom: 8, maxzoom: 17, tileSize: 512 }),
+    });
+    expect(map.getMinZoom()).toBe(9);
+    map.setZoom(18, { animate: false });
+    expect(map.getZoom()).toBe(18);
   });
 
   it("leaves the floor alone when the archive does not ask for a higher one", () => {

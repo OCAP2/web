@@ -207,7 +207,7 @@ func stubGDALInfo() []byte {
 	if gdalinfoJSON != nil {
 		return gdalinfoJSON
 	}
-	return []byte(`{"metadata":{"":{"maxzoom":"12","minzoom":"0"}}}`)
+	return []byte(`{"size":[1,1],"geoTransform":[0,1,0,1,0,-1],"metadata":{"":{"maxzoom":"12","minzoom":"0"}}}`)
 }
 
 // MBTilesMaxZoom runs gdalinfo and returns the archive's highest zoom.
@@ -237,7 +237,7 @@ func mbtilesZoomRange(ctx context.Context, gdalInfo, mbtiles string) (int, int, 
 // GDAL drops any overview that would shrink the raster below one tile. The
 // missing XYZ tiles are resampled from the source and inserted, and the
 // published PMTiles header is refused when its minimum is still above minZoom.
-func RasterToPMTiles(ctx context.Context, gdalTranslate, gdalInfo, gdalAddo, pmtilesBin, input, mbtiles, output, name, tileFormat, resampling string, worldSize, minZoom int) error {
+func RasterToPMTiles(ctx context.Context, gdalTranslate, gdalInfo, gdalAddo, pmtilesBin, input, mbtiles, output, name, tileFormat, resampling string, minZoom int) error {
 	if gdalAddo == "" || gdalInfo == "" {
 		return fmt.Errorf("gdaladdo and gdalinfo are required to build raster overviews")
 	}
@@ -257,7 +257,15 @@ func RasterToPMTiles(ctx context.Context, gdalTranslate, gdalInfo, gdalAddo, pmt
 		return fmt.Errorf("read mbtiles min zoom: %w", err)
 	}
 	if currentMin > minZoom {
-		if err := writeCoarseOverviews(ctx, gdalTranslate, input, mbtiles, tileFormat, resampling, worldSize, currentMin-1, minZoom); err != nil {
+		info, err := runCmdOutput(ctx, gdalInfo, "-json", input)
+		if err != nil {
+			return fmt.Errorf("read source raster bounds: %w", err)
+		}
+		bounds, err := rasterBounds(info)
+		if err != nil {
+			return fmt.Errorf("read source raster bounds: %w", err)
+		}
+		if err := writeCoarseOverviews(ctx, gdalTranslate, input, mbtiles, tileFormat, resampling, bounds, currentMin-1, minZoom); err != nil {
 			return fmt.Errorf("write coarse raster zooms down to z%d: %w", minZoom, err)
 		}
 	}
@@ -301,7 +309,8 @@ func verifyPublishedRaster(path string, floor int) error {
 	return nil
 }
 
-// runCmdOutput runs a command and returns its combined stdout. The test hook
+// runCmdOutput runs a command and returns its stdout. GDAL can write diagnostics
+// to stderr and still succeed, so stderr only goes into the error. The test hook
 // stands in for a native gdalinfo by reporting zoom metadata when the command succeeds.
 func runCmdOutput(ctx context.Context, name string, args ...string) ([]byte, error) {
 	if runCmdHook != nil {
@@ -315,14 +324,14 @@ func runCmdOutput(ctx context.Context, name string, args ...string) ([]byte, err
 	}
 	start := time.Now()
 	cmd := exec.CommandContext(ctx, name, args...)
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("%w\nOutput:\n%s", err, buf.String())
+		return nil, fmt.Errorf("%w\nOutput:\n%s%s", err, stdout.String(), stderr.String())
 	}
 	log.Printf("%s completed in %s", filepath.Base(name), time.Since(start).Round(time.Millisecond))
-	return buf.Bytes(), nil
+	return stdout.Bytes(), nil
 }
 
 // MBTilesToPMTiles converts MBTiles to PMTiles using the pmtiles CLI.
