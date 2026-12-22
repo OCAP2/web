@@ -141,6 +141,10 @@ function textLabel(text: string): HTMLSpanElement {
   return span;
 }
 
+function isTransparent(marker: L.Marker): boolean {
+  return marker.options.opacity === 0;
+}
+
 export class LeafletRenderer implements MapRenderer {
   protected map!: L.Map;
   private world!: WorldConfig;
@@ -1051,15 +1055,9 @@ export class LeafletRenderer implements MapRenderer {
     layer.addTo(this.layers[layerKey]);
 
     // Open popup after adding to map so the DOM element exists.
-    // Projectile labels are governed independently (see setProjectileLabelsVisible);
-    // all other briefing markers follow markerDisplayMode.
-    const showLabel =
-      def.text &&
-      layer instanceof L.Marker &&
-      (layerKey === "projectileMarkers"
-        ? this._projectileLabels()
-        : this.briefingLabelsVisible());
-    if (showLabel) layer.openPopup();
+    if (def.text && layer instanceof L.Marker) {
+      this.syncMarkerPopup(layer, this.layerLabelsVisible(layerKey));
+    }
     // Hide text labels when in "noLabels" mode or below the label zoom
     if (def.type.includes("Empty") && def.text && !this.briefingLabelsVisible()) {
       const el = (layer as L.Marker).getElement?.();
@@ -1078,7 +1076,11 @@ export class LeafletRenderer implements MapRenderer {
     if (internal.shape === "ICON") {
       const marker = layer as L.Marker;
       marker.setLatLng(this.armaToLatLng(state.position));
+      const wasHidden = isTransparent(marker);
       marker.setOpacity(state.alpha);
+      if (marker.getPopup() && isTransparent(marker) !== wasHidden) {
+        this.syncMarkerPopup(marker, this.layerLabelsVisible(internal.layerKey));
+      }
       (marker as any).setRotationAngle?.(state.direction);
     } else if (internal.shape === "ELLIPSE") {
       const polygon = layer as L.Polygon;
@@ -1403,6 +1405,24 @@ export class LeafletRenderer implements MapRenderer {
     return this._markerDisplayMode() === "all" && !this.hideMarkerPopups;
   }
 
+  /**
+   * Whether labels in a layer are switched on. Projectile labels have their own
+   * setting (see setProjectileLabelsVisible); the rest follow markerDisplayMode.
+   */
+  private layerLabelsVisible(layerKey: LayerGroupKey): boolean {
+    return layerKey === "projectileMarkers" ? this._projectileLabels() : this.briefingLabelsVisible();
+  }
+
+  /**
+   * Open or close a marker's label. The popup is a separate element, so the
+   * marker's opacity does not reach it: a marker recorded with alpha 0 must
+   * keep its label closed too, or the label gives its position away.
+   */
+  private syncMarkerPopup(marker: L.Marker, visible: boolean): void {
+    if (visible && !isTransparent(marker)) marker.openPopup();
+    else marker.closePopup();
+  }
+
   /** Refresh briefing and system labels; projectile labels have their own setting. */
   private refreshBriefingLabelVisibility(): void {
     const visible = this.briefingLabelsVisible();
@@ -1419,11 +1439,7 @@ export class LeafletRenderer implements MapRenderer {
         }
         // ICON markers with popups — toggle popup
         if (!layer.getPopup()) return;
-        if (visible) {
-          layer.openPopup();
-        } else {
-          layer.closePopup();
-        }
+        this.syncMarkerPopup(layer, visible);
       });
     }
   }
@@ -1446,7 +1462,7 @@ export class LeafletRenderer implements MapRenderer {
       }
       if (isBriefing && !briefingVisible) return;
       if (layer.getPopup()) {
-        layer.openPopup();
+        this.syncMarkerPopup(layer, true);
       }
     });
   }
@@ -1473,11 +1489,7 @@ export class LeafletRenderer implements MapRenderer {
     group.eachLayer((layer) => {
       if (!(layer instanceof L.Marker)) return;
       if (!layer.getPopup()) return;
-      if (visible) {
-        layer.openPopup();
-      } else {
-        layer.closePopup();
-      }
+      this.syncMarkerPopup(layer, visible);
     });
   }
 
