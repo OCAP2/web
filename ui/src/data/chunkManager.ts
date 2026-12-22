@@ -122,6 +122,11 @@ export class ChunkManager {
     return this.loadedChunks.get(chunkIndex) ?? null;
   }
 
+  /** Inspect decoded chunks without loading data or changing eviction order. */
+  cachedChunks() {
+    return this.loadedChunks.entries();
+  }
+
   /**
    * Load one player's snapshot sidecar. Snapshots are the bulk of a recording's
    * event stream. Profiles load one unit at a time; the transmission overlay

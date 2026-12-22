@@ -1303,6 +1303,14 @@ describe("ProtobufDecoder.decodeChunk", () => {
     expect(states[1].side).toBe("CIV");
   });
 
+  it("keeps the spawn faction fallback for UNKNOWN bodies", () => {
+    const buffer = encodePb(PbChunk, {
+      index: 0, startFrame: 0, frameCount: 1,
+      frames: [{ frameNum: 0, entities: [{ entityId: 1, alive: 0, side: "UNKNOWN" }] }],
+    });
+    expect(decoder.decodeChunk(buffer).entities.get(1)![0].side).toBeUndefined();
+  });
+
   it("maps unknown side string to CIV in per-frame side", () => {
     const buffer = encodePb(PbChunk, {
       index: 0,

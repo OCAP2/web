@@ -113,9 +113,10 @@ export function UnitsTab(props: UnitsTabProps): JSX.Element {
   });
 
   // Frame-aware kill counts
-  const killDeathCounts = createMemo(() =>
-    engine.eventManager.getKillDeathCounts(engine.currentFrame()),
-  );
+  const killDeathCounts = createMemo(() => {
+    engine.eventReferencesVersion();
+    return engine.eventManager.getKillDeathCounts(engine.currentFrame());
+  });
 
   const getUnitStatus = (unitId: number): "alive" | "dead" | "inactive" => {
     const snap = engine.entitySnapshots().get(unitId);

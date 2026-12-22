@@ -15,6 +15,7 @@ import {
 } from "./events/zeusEvents";
 import { ExplosionEvent, RadioTransmissionEvent } from "./events/supportEvents";
 import { applySnapshotDiff, isSnapshotDiff } from "../data/snapshotDiff";
+import type { KillState } from "./eventSides";
 import type { PlayerSnapshotPayload, PlayerSnapshotType, Side, WeatherPayload } from "../data/types";
 import { ZEUS_RC_KILL_GRACE_FRAMES, type ZeusCameraSample, type ZeusEntityInfo, type ZeusFrameState } from "./zeus";
 
@@ -425,6 +426,7 @@ export class EventManager {
   resolveReferences(
     entityManager: EntityManager,
     sideAt?: (unitId: number, frame: number) => Side | undefined,
+    killedStateAt?: (id: number, frame: number) => KillState | undefined,
   ): void {
     // Resolution may run again as streamed faction data arrives. Rebuild scores
     // from events instead of incrementing counters left by the previous pass.
@@ -433,9 +435,32 @@ export class EventManager {
       unit.teamKillCount = 0;
       unit.deathCount = 0;
     }
+    // Arma can credit the crew for destroying their own vehicle, or record
+    // each occupant as their own killer. Match only confirmed crew at impact.
+    const crewAttacks = new Map<number, Map<number, HitKilledEvent>>();
+    for (const event of this.events) {
+      if (!(event instanceof HitKilledEvent) || event.type !== "killed") continue;
+      const victim = entityManager.getEntity(event.victimId);
+      if (!victim) continue;
+      const state = killedStateAt?.(victim.id, event.frameNum)
+        ?? victim.positions?.[event.frameNum - victim.startFrame];
+      if (victim instanceof Vehicle && state?.crewIds?.length) {
+        event.vehicleLoss = state.crewIds.includes(event.recordedCauser) || event.recordedCauser === victim.id;
+        if (event.vehicleLoss || !entityManager.getEntity(event.recordedCauser)) continue;
+        const attacks = crewAttacks.get(event.frameNum) ?? new Map<number, HitKilledEvent>();
+        for (const id of state.crewIds) attacks.set(id, event);
+        crewAttacks.set(event.frameNum, attacks);
+      } else if (victim instanceof Unit && event.recordedCauser === victim.id) {
+        event.diedInVehicle = !!state?.isInVehicle;
+      }
+    }
+
     // First pass: resolve names/sides
     for (const event of this.events) {
       if (event instanceof HitKilledEvent) {
+        if (event.type === "killed" && event.recordedCauser === event.victimId) {
+          event.vehicleAttack = crewAttacks.get(event.frameNum)?.get(event.victimId);
+        }
         const victim = entityManager.getEntity(event.victimId);
         if (victim) {
           event.victimName = victim.name;
@@ -445,6 +470,10 @@ export class EventManager {
           }
         }
 
+        event.causerName = undefined;
+        event.causerSide = undefined;
+        event.causerKillScore = undefined;
+        if (event.unattributedVehicleDeath) continue;
         const causer = entityManager.getEntity(event.causedById);
         if (causer) {
           event.causerName = causer.name;
@@ -515,7 +544,7 @@ export class EventManager {
 
       if (event.victimIsVehicle) {
         // Vehicle kill for causer (non-self kills only)
-        if (event.causedById !== event.victimId) {
+        if (!event.vehicleLoss && event.causedById !== event.victimId) {
           vehicleKills.set(event.causedById, (vehicleKills.get(event.causedById) ?? 0) + 1);
           const curatorId = this.getZeusAttributedKiller(event.causedById, event.frameNum);
           if (curatorId !== null) {

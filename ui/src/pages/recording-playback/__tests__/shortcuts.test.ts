@@ -76,6 +76,21 @@ describe("shortcuts", () => {
     expect(toggleSpy).toHaveBeenCalledOnce();
   });
 
+  it("leaves Space available for native activation of a focused button", () => {
+    const toggle = vi.spyOn(engine, "togglePlayPause");
+    registerShortcuts(engine);
+    const button = document.createElement("button");
+    document.body.appendChild(button);
+    try {
+      button.focus();
+      const event = new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true });
+      expect(button.dispatchEvent(event)).toBe(true);
+      expect(toggle).not.toHaveBeenCalled();
+    } finally {
+      button.remove();
+    }
+  });
+
   it("'e' key toggles left panel signal", () => {
     registerShortcuts(engine);
     expect(leftPanelVisible()).toBe(true);

@@ -999,7 +999,7 @@ describe("EventManager", () => {
         markers: [],
         times: [],
       });
-      expect([...index.chunkIndices]).toEqual([]);
+      expect(index.sample(0, { entities: new Map() })).toBe(false);
 
       const index2 = new EventSideIndex({
         version: 1,

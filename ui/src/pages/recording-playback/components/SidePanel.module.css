@@ -15,9 +15,8 @@
   position: absolute;
   top: calc(var(--pb-top-height) + 8px);
   left: 8px;
-  bottom: calc(var(--pb-bottom-height, 90px) + 8px);
-  /* Width moves when the FPS tab widens the panel. */
-  transition: bottom 0.15s ease, width 0.2s ease;
+  bottom: calc(var(--pb-bottom-height, 90px) + 8px + var(--pb-measure-row, 0px));
+  transition: bottom 0.15s ease;
   width: var(--pb-panel-width);
   display: flex;
   flex-direction: column;
@@ -31,6 +30,26 @@
   box-shadow: 0 4px 24px rgba(0, 0, 0, 0.3);
   animation: slideInLeft 0.3s ease-out;
 }
+
+.edgeToggle {
+  position: absolute;
+  top: calc(var(--pb-top-height) + 20px);
+  left: calc(var(--pb-panel-width) + 8px);
+  z-index: 16;
+  display: grid;
+  place-items: center;
+  width: 25px;
+  height: 36px;
+  border: var(--border-subtle);
+  border-radius: 0 8px 8px 0;
+  color: var(--text-muted);
+  background: var(--bg-panel);
+  cursor: pointer;
+}
+
+.edgeToggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+.edgeToggle[aria-expanded="false"] { left: 0; }
+.edgeToggle:hover { color: var(--text-primary); }
 
 /* ── Top tabs ── */
 

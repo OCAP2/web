@@ -156,6 +156,7 @@ export function registerShortcuts(engine: PlaybackEngine): void {
         }
         break;
       case " ":
+        if (tag === "button") return;
         e.preventDefault();
         engine.togglePlayPause();
         break;

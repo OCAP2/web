@@ -86,6 +86,7 @@ function makeMockChunkManager(
     loadChunk: vi.fn(),
     ensureLoaded: vi.fn().mockResolvedValue(undefined),
     getChunkForFrame: vi.fn().mockReturnValue(chunkData),
+    cachedChunks: () => chunkData ? [[0, chunkData]] : [],
     clear: vi.fn(),
     getManifest: vi.fn().mockReturnValue(null),
     setCallbacks: vi.fn(),

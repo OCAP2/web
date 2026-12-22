@@ -278,8 +278,17 @@ export class PlaybackEngine {
   }
   /** Changes even when two recordings have the same duration. */
   get recordingVersion(): Accessor<number> { return this._recordingVersion; }
-  /** Event sides and combat scores can change when a previously unseen chunk arrives. */
+  /** Event sides, combat scores and casualty history can change as chunks arrive. */
   get eventReferencesVersion(): Accessor<number> { return this._eventReferencesVersion; }
+
+  firstRecordedBody(id: number) {
+    return this.eventSides?.firstBody(id);
+  }
+
+  recordedStart(entity: Unit): number {
+    return this.eventSides?.earlierStart(entity.id) ?? entity.startFrame;
+  }
+
   get worldConfig(): WorldConfig | undefined {
     return this._worldConfig();
   }
@@ -467,12 +476,10 @@ export class PlaybackEngine {
       });
     }
 
-    // Retain event-time sides from chunks already in the cache; never fetch
-    // mission-wide history on the startup path.
+    // Even a chunk without combat events can contain a unit's first dead sample.
     if (this.eventSides && this.chunkManager) {
-      for (const index of this.eventSides.chunkIndices) {
-        const chunk = this.chunkManager.getChunkForFrame(index * (manifest.chunkSize || 300));
-        if (chunk) this.eventSides.sample(index, chunk);
+      for (const [index, chunk] of this.chunkManager.cachedChunks()) {
+        this.eventSides.sample(index, chunk);
       }
     }
     this.resolveCombatReferences();
@@ -491,8 +498,10 @@ export class PlaybackEngine {
   }
 
   private resolveCombatReferences(): void {
-    this.eventManager.resolveReferences(this.entityManager, (id, frame) =>
-      this.getEventSideAt(id, frame),
+    this.eventManager.resolveReferences(
+      this.entityManager,
+      (id, frame) => this.getEventSideAt(id, frame),
+      this.eventSides?.killedStateAt,
     );
     this._setEventReferencesVersion((version) => version + 1);
   }

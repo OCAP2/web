@@ -7,6 +7,7 @@ import {
   createTestEngine,
   TestProviders,
   unitDef,
+  vehicleDef,
   makeManifest,
   killedEvent,
   hitEvent,
@@ -160,6 +161,22 @@ describe("EventsTab", () => {
 
     expect(screen.getByText("SuicideGuy")).toBeTruthy();
     expect(screen.getByText("(suicide)")).toBeTruthy();
+  });
+
+  it("does not award a pilot their own aircraft or label a later death aboard suicide", () => {
+    const { engine, renderer } = createTestEngine();
+    const state = { position: [1, 2] as [number, number], direction: 0, alive: 0 as const };
+    engine.loadRecording(makeManifest([
+      unitDef({ positions: [state, { ...state, isInVehicle: true }] }),
+      vehicleDef({ positions: [{ ...state, crewIds: [1] }] }),
+    ], [killedEvent(0, 50, 1, "Rocket", 0), killedEvent(1, 1, 1, "Rocket", 0)]));
+    engine.seekTo(1);
+    render(() => <TestProviders engine={engine} renderer={renderer}><EventsTab /></TestProviders>);
+    expect(screen.getByText("(Vehicle lost)")).toBeTruthy();
+    expect(screen.getByText("(Died in vehicle)")).toBeTruthy();
+    expect(screen.queryByText("Rocket")).toBeNull();
+    expect(engine.eventManager.getKillDeathCounts(1).vehicleKills.size).toBe(0);
+    expect(engine.eventManager.getKillDeathCounts(1).deaths.get(1)).toBe(1);
   });
 
   it("hides hit events by default", () => {

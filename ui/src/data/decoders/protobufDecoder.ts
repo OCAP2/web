@@ -122,7 +122,7 @@ function convertEntityState(pb: PbEntityState, playerControlRecorded: boolean): 
   if (pb.isPlayer) state.isPlayer = true;
   else if (playerControlRecorded && !pb.playerFlagMissing) state.isPlayer = false;
   if (pb.groupName) state.groupName = pb.groupName;
-  if (pb.side) state.side = mapSideString(pb.side);
+  if (pb.side && pb.side !== "UNKNOWN") state.side = mapSideString(pb.side);
   return state;
 }
 

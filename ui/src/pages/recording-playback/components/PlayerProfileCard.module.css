@@ -1,9 +1,11 @@
 .card {
   position: fixed;
   top: calc(var(--pb-top-height) + 8px);
-  left: calc(var(--pb-panel-width) + 18px);
+  /* Overlap a wide sidebar once there is less than 560px beside it. */
+  --profile-left: min(calc(var(--pb-panel-width) + 18px), 100vw - 578px);
+  left: var(--profile-left);
   bottom: calc(var(--pb-bottom-height, 90px) + 8px);
-  width: min(640px, calc(100vw - var(--pb-panel-width) - 36px));
+  width: min(640px, 100vw - var(--profile-left) - 18px);
   z-index: 40;
   display: flex;
   flex-direction: column;
@@ -17,6 +19,7 @@
 }
 
 .header {
+  overflow-wrap: anywhere;
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
@@ -40,6 +43,7 @@
 }
 
 .close {
+  flex-shrink: 0;
   border: 0;
   background: transparent;
   color: var(--text-dimmer);

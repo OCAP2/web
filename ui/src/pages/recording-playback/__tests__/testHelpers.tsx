@@ -9,7 +9,23 @@ import { RendererProvider } from "../../../hooks/useRenderer";
 import { I18nProvider } from "../../../hooks/useLocale";
 import { CustomizeProvider } from "../../../hooks/useCustomize";
 import { AuthProvider } from "../../../hooks/useAuth";
-import type { Manifest, EntityDef, EventDef } from "../../../data/types";
+import type { Manifest, EntityDef, EventDef, ChunkData } from "../../../data/types";
+import type { ApiClient } from "../../../data/apiClient";
+import { ChunkManager } from "../../../data/chunkManager";
+
+/** Exercise the real cache and load callbacks with synthetic decoded samples. */
+export async function makeTestChunks(manifest: Manifest, data: ChunkData[]) {
+  const chunks = new ChunkManager({
+    decodeManifest: () => manifest,
+    decodeChunk: buffer => data[new Uint8Array(buffer)[0]],
+    decodePlayerSnapshots: () => [],
+  }, {
+    getManifest: async () => new ArrayBuffer(0),
+    getChunk: async (_name: string, index: number) => Uint8Array.of(index).buffer,
+  } as unknown as ApiClient);
+  await chunks.loadManifest("synthetic");
+  return chunks;
+}
 
 /** Create a PlaybackEngine backed by a MockRenderer. */
 export function createTestEngine(): { engine: PlaybackEngine; renderer: MockRenderer } {

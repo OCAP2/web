@@ -111,6 +111,7 @@ describe("buildPopulationSamples", () => {
     const chunkManager = {
       setCallbacks: () => {},
       getChunkForFrame: () => null,
+      cachedChunks: () => [],
       ensureLoaded: () => Promise.resolve(),
       loadChunk,
     } as unknown as ChunkManager;

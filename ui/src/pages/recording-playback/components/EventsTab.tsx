@@ -85,7 +85,7 @@ function eventStyle(event: GameEvent): { icon: JSX.Element; color: string } {
 /** Sides an event belongs to. Empty means the event has no faction and always passes. */
 export function eventInvolvedSides(event: GameEvent, engine: PlaybackEngine): string[] {
   if (event instanceof HitKilledEvent) {
-    return [event.victimSide, event.causerSide].filter((s): s is string => !!s);
+    return [event.victimSide, event.causerSide].filter((s): s is Side => !!s);
   }
   if (event instanceof EndMissionEvent) return event.side ? [event.side] : [];
   if (event instanceof CapturedEvent) return event.side ? [event.side] : [];
@@ -246,9 +246,15 @@ export function EventsTab(): JSX.Element {
     return formatElapsedTime(frameNum, engine.captureDelayMs());
   };
 
-  const combatSide = (event: HitKilledEvent, who: "victim" | "causer"): string | undefined => {
+  const resolved = (event: HitKilledEvent) => {
     engine.eventReferencesVersion();
-    return who === "victim" ? event.victimSide : event.causerSide;
+    return event;
+  };
+
+  const deathLabel = (event: HitKilledEvent) => {
+    if (resolved(event).vehicleLoss) return t("vehicle_loss");
+    if (event.victimId !== event.causedById) return undefined;
+    return event.diedInVehicle ? t("died_in_vehicle") : t("suicide");
   };
 
   return (
@@ -287,13 +293,13 @@ export function EventsTab(): JSX.Element {
                     {event instanceof HitKilledEvent ? (
                       <>
                         <span class={styles.eventNames}>
-                          <span style={{ color: sideColor(combatSide(event, "victim")) }}>
+                          <span style={{ color: sideColor(resolved(event).victimSide) }}>
                             {event.victimName ?? "Unknown"}
                           </span>
-                          {event.victimId === event.causedById ? (
+                          {deathLabel(event) ? (
                             <>
                               {" "}
-                              <span class={styles.eventArrow}>({t("suicide")})</span>
+                              <span class={styles.eventArrow}>({deathLabel(event)})</span>
                             </>
                           ) : (
                             <>
@@ -302,8 +308,8 @@ export function EventsTab(): JSX.Element {
                                 {"\u2190"}
                               </span>
                               {" "}
-                              <span style={{ color: sideColor(combatSide(event, "causer")) }}>
-                                {event.causerName ?? "Unknown"}
+                              <span style={{ color: sideColor(resolved(event).causerSide) }}>
+                                {resolved(event).causerName ?? "Unknown"}
                               </span>
                             </>
                           )}
@@ -313,13 +319,13 @@ export function EventsTab(): JSX.Element {
                             <ClockIcon size={14} />
                             {timeStr(event.frameNum)}
                           </span>
-                          <Show when={event.distance > 0}>
+                          <Show when={resolved(event).distance > 0}>
                             <span class={styles.eventDistance}>
-                              {Math.round(event.distance)}m
+                              {Math.round(resolved(event).distance)}m
                             </span>
                           </Show>
-                          <Show when={event.weapon}>
-                            <span class={styles.eventWeapon}>{event.weapon}</span>
+                          <Show when={resolved(event).weapon}>
+                            <span class={styles.eventWeapon}>{resolved(event).weapon}</span>
                           </Show>
                         </span>
                       </>

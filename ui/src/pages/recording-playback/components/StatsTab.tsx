@@ -2,7 +2,7 @@ import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "so
 import type { JSX } from "solid-js";
 import type { Side } from "../../../data/types";
 import { SIDE_COLORS_UI, SIDE_BG_COLORS } from "../../../config/sideColors";
-import { useEngine } from "../../../hooks/useEngine";
+import { useEngine, useFactionPopulation } from "../../../hooks/useEngine";
 import { useCustomize } from "../../../hooks/useCustomize";
 import { useI18n } from "../../../hooks/useLocale";
 import { buildMovementStats, formatDistance, type MovementStats } from "../movement";
@@ -46,6 +46,7 @@ interface LeaderboardEntry {
 
 export function StatsTab(): JSX.Element {
   const engine = useEngine();
+  const { counts } = useFactionPopulation();
   const customize = useCustomize();
   const { t } = useI18n();
   const showPlayerKillCount = (): boolean => !customize().disableKillCount;
@@ -129,22 +130,18 @@ export function StatsTab(): JSX.Element {
   });
 
   const sideStats = createMemo((): SideStats[] => {
-    const snaps = engine.entitySnapshots();
     const units = engine.entityManager.getUnits();
-    const { kills, deaths, teamKills } = killDeathCounts();
+    const { kills, teamKills } = killDeathCounts();
     return SIDES.map((side) => {
       const sideUnits = units.filter((u) => u.side === side);
-      const total = sideUnits.length;
-      let alive = 0;
-      for (const u of sideUnits) {
-        const snap = snaps.get(u.id);
-        if (snap && snap.alive) alive++;
-      }
+      const population = counts().get(side);
+      const total = population?.spawned ?? 0;
+      const alive = population?.alive ?? 0;
       const sideKills = sideUnits.reduce((s, u) => s + (kills.get(u.id) ?? 0), 0);
-      const sideDeaths = sideUnits.reduce((s, u) => s + (deaths.get(u.id) ?? 0), 0);
+      const sideDeaths = population?.deaths ?? 0;
       const sideTeamKills = sideUnits.reduce((s, u) => s + (teamKills.get(u.id) ?? 0), 0);
       return { side, total, alive, kills: sideKills, deaths: sideDeaths, teamKills: sideTeamKills };
-    }).filter((s) => s.total > 0);
+    }).filter((s) => s.total > 0 || s.alive > 0 || s.deaths > 0);
   });
 
   const leaderboard = createMemo((): LeaderboardEntry[] => {

@@ -1258,6 +1258,7 @@ describe("JsonDecoder.decodeManifest", () => {
           positions: [
             [[0, 0], 0, 1, 0, "P1", 0, "", "G1", "INDEPENDENT"],
             [[0, 0], 0, 1, 0, "P1", 0, "", "G2", "CIVILIAN"],
+            [[0, 0], 0, 0, 0, "P1", 0, "", "G2", "UNKNOWN"],
           ],
         },
       ],
@@ -1268,6 +1269,7 @@ describe("JsonDecoder.decodeManifest", () => {
 
     expect(positions[0].side).toBe("GUER");
     expect(positions[1].side).toBe("CIV");
+    expect(positions[2].side).toBeUndefined();
   });
 
   it("maps sides correctly", () => {
