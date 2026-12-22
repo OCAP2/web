@@ -71,7 +71,7 @@ export function EngineProvider(props: {
       const death = deaths.get(entity.id);
       const body = bodies.get(entity.id) ?? playback.firstRecordedBody(entity.id);
       const died = death && death.frameNum <= frame;
-      if (entity.startFrame <= frame || snap || died) origin.spawned++;
+      if (playback.recordedStart(entity) <= frame || died) origin.spawned++;
       if (died) forSide(death.victimSide ?? entity.side).deaths++;
       else if (body && body.frame <= frame) forSide(body.side).deaths++;
       if (!snap) continue;

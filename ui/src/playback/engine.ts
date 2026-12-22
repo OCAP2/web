@@ -284,6 +284,11 @@ export class PlaybackEngine {
   firstRecordedBody(id: number) {
     return this.eventSides?.firstBody(id);
   }
+
+  recordedStart(entity: Unit): number {
+    return this.eventSides?.earlierStart(entity.id) ?? entity.startFrame;
+  }
+
   get worldConfig(): WorldConfig | undefined {
     return this._worldConfig();
   }

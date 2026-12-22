@@ -15,7 +15,7 @@
   position: absolute;
   top: calc(var(--pb-top-height) + 8px);
   left: 8px;
-  bottom: calc(var(--pb-bottom-height, 90px) + 8px);
+  bottom: calc(var(--pb-bottom-height, 90px) + 8px + var(--pb-measure-row, 0px));
   transition: bottom 0.15s ease;
   width: var(--pb-panel-width);
   display: flex;

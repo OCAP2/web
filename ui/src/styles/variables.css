@@ -86,7 +86,9 @@
   /* Fits the seven side panel tabs on one row in the longest locale (cs, fi:
      49 label characters at --font-size-md). Narrower viewports wrap them. */
   --pb-panel-default-width: 36rem;
-  --pb-panel-available-width: calc(100vw - 3rem);
+  /* Keep the right resize grip clear of the zoom controls. */
+  --pb-controls-space: calc(100vw - 58px);
+  --pb-panel-available-width: var(--pb-controls-space);
   --pb-panel-width: min(var(--pb-panel-default-width), var(--pb-panel-available-width));
 }
 

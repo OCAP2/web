@@ -1,5 +1,5 @@
-// Drives the built admin page in headless Chrome with synthetic API answers and
-// checks that a full page of rows can be scrolled and paged with the mouse.
+// Drive the built admin and replay pages with synthetic API answers. Check
+// mouse scrolling, paging and panel hit targets in a real browser.
 // jsdom has no layout, so the unit tests cannot see content that is cut off.
 //
 // Run `npm run build` first. CHROME_PATH selects a browser other than the
@@ -11,6 +11,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
+import { checkPlaybackPanels, playbackAnswers } from "./playback-panels.mjs";
 
 const PREFIX = "/ocap";
 const VIEWPORT = { width: 1280, height: 720 };
@@ -50,6 +51,7 @@ function auditPage(params) {
 
 const steamIds = Array.from({ length: TOTAL }, (_, i) => String(76561198000000001n + BigInt(i)));
 const answers = {
+  ...playbackAnswers,
   "/api/v1/auth/config": () => ({ mode: "public" }),
   "/api/v1/auth/admin-config": () => ({ mode: "public", adminSteamIds: [], steamApiKeyConfigured: false, sessionTtl: "24h" }),
   "/api/v1/auth/me": () => ({ authenticated: true, role: "admin" }),
@@ -61,7 +63,7 @@ const answers = {
 function serve(req, res) {
   const url = new URL(req.url, "http://localhost");
   const path = url.pathname.slice(PREFIX.length);
-  if (path.startsWith("/api/")) {
+  if (path.startsWith("/api/") || Object.hasOwn(answers, path)) {
     const answer = answers[path];
     res.writeHead(answer ? 200 : 404, { "Content-Type": "application/json" });
     res.end(JSON.stringify(answer ? answer(url.searchParams) : { error: "not stubbed" }));
@@ -201,6 +203,8 @@ async function check(send, origin) {
   await wheelTo("Newer");
   await click("Newer");
   await showsText(`key:entry-${TOTAL}`);
+  console.log("admin page: every row and the audit pager are reachable with the mouse");
+  await checkPlaybackPanels({ page, evaluate, until, base: origin + PREFIX });
 }
 
 assert.ok(existsSync(join(dist, "index.html")), "no built UI; run `npm run build` first");
@@ -213,7 +217,6 @@ try {
   const { send, close } = await connect(await browser.endpoint);
   try {
     await check(send, `http://127.0.0.1:${server.address().port}`);
-    console.log("admin page: every row and the audit pager are reachable with the mouse");
   } finally {
     await send("Browser.close").catch(() => browser.child.kill());
     close();

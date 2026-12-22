@@ -10,6 +10,7 @@ export class EventSideIndex {
   private readonly killedStates = new Map<number, Map<number, KillState>>();
   private readonly sampled = new Set<number>();
   private readonly killed = new Set<number>();
+  private readonly earlierStarts = new Map<number, number>();
   private readonly bodies = new Map<number, { frame: number; side: Side }>();
   private readonly sides = new Map<number, Map<number, Side>>();
   private readonly entities: Map<number, Manifest["entities"][number]>;
@@ -33,6 +34,8 @@ export class EventSideIndex {
 
   firstBody(id: number) { return this.bodies.get(id); }
 
+  earlierStart(id: number) { return this.earlierStarts.get(id); }
+
   killedStateAt = (id: number, frame: number) => this.killedStates.get(frame)?.get(id);
 
   sideAt = (id: number, frame: number): Side | undefined => this.sides.get(frame)?.get(id);
@@ -48,7 +51,18 @@ export class EventSideIndex {
     let changed = false;
     for (const [id, states] of chunk.entities) {
       const entity = this.entities.get(id);
-      if (entity?.type !== "man" || this.killed.has(id)) continue;
+      if (entity?.type !== "man") continue;
+      // Historical native manifests can give the reconnect frame as the start
+      // of the entire life. A disconnect leaves a hole, not a soldier sample.
+      const knownStart = this.earlierStarts.get(id) ?? entity.startFrame;
+      if (this.version >= 2 && start < knownStart) {
+        const first = states.findIndex(Boolean);
+        if (first >= 0 && start + first < knownStart) {
+          this.earlierStarts.set(id, start + first);
+          changed = true;
+        }
+      }
+      if (this.killed.has(id)) continue;
       const previous = this.bodies.get(id);
       if (previous && previous.frame <= start) continue;
       const offset = states.findIndex((state, i) =>

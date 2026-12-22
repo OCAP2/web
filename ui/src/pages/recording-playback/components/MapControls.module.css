@@ -36,12 +36,19 @@
   background: color-mix(in srgb, var(--bg-dark) 92%, var(--accent-warning));
 }
 
+/* Reserve the sidebar inset, toggle and gap before sharing the remaining
+   width. Keep at least the measurement panel's 248px minimum available. */
+:global(:root):has(.measurementPanel) {
+  --pb-measure-space: calc(var(--pb-controls-space) - 40px);
+  --pb-panel-available-width: calc(var(--pb-measure-space) - 248px);
+}
+
 .measurementPanel {
   position: absolute;
   top: calc(50% + (var(--pb-top-height) - var(--pb-bottom-height)) / 2);
   right: 46px;
   transform: translateY(-50%);
-  max-width: calc(100vw - 66px);
+  max-width: calc(var(--pb-measure-space) - var(--pb-panel-width));
   border-radius: var(--radius-lg);
   border: var(--border-default);
   background: var(--bg-panel);
@@ -57,6 +64,25 @@
   scrollbar-width: thin;
   overflow-wrap: anywhere;
   padding: 12px 14px;
+}
+
+/* Stack the panels when their minimum widths no longer fit side by side. */
+@media (max-width: 639px) {
+  :global(:root):has(.measurementPanel) {
+    --pb-panel-available-width: var(--pb-controls-space);
+    --pb-measure-row: calc((100dvh - var(--pb-top-height) - var(--pb-bottom-height)) / 2);
+  }
+
+  .measurementPanel {
+    top: auto;
+    bottom: calc(50% - 50dvh + var(--pb-bottom-height) + 8px);
+    transform: none;
+    max-width: calc(var(--pb-controls-space) - 8px);
+  }
+
+  .measurementContent {
+    max-height: calc(var(--pb-measure-row) - 16px);
+  }
 }
 
 .measurementHeader,
