@@ -1121,11 +1121,18 @@ func (s *Session) markersToV1() []any {
 			})
 
 			for _, st := range rec.States {
-				posArray = append(posArray, []any{
+				entry := []any{
 					st.CaptureFrame,
 					[]float64{st.Position.X, st.Position.Y, st.Position.Z},
 					st.Direction, st.Alpha,
-				})
+				}
+				// Zeus and scripts name or recolour markers after placing them, so
+				// the state carries the label. Same columns as the extension's v1 export.
+				if markerStateHasStyle(st) {
+					entry = append(entry, st.Text, strings.TrimPrefix(st.Color, "#"),
+						parseMarkerSize(st.Size), st.MarkerType, st.Brush, st.Shape)
+				}
+				posArray = append(posArray, entry)
 			}
 		}
 
@@ -1271,6 +1278,12 @@ func sideToIndex(side string) int {
 	default:
 		return -1
 	}
+}
+
+// markerStateHasStyle reports whether a state carries appearance fields.
+// Movement-only states, such as projectile trajectories, leave them all empty.
+func markerStateHasStyle(st core.MarkerState) bool {
+	return st.Text != "" || st.Color != "" || st.Size != "" || st.MarkerType != "" || st.Brush != "" || st.Shape != ""
 }
 
 func parseMarkerSize(sizeStr string) []float64 {

@@ -333,7 +333,12 @@ func markerRecordFromProto(m *pbv2.MarkerDef) *markerRecord {
 			}
 			continue
 		}
-		rec.States = append(rec.States, core.MarkerState{MarkerID: uint(marker.ID), CaptureFrame: core.Frame(p.FrameNum), Position: v2Position(p.Position), Direction: p.Direction, Alpha: p.Alpha, Text: p.Text, Color: p.Color, MarkerType: p.Type, Brush: p.Brush, Shape: p.Shape})
+		state := core.MarkerState{MarkerID: uint(marker.ID), CaptureFrame: core.Frame(p.FrameNum), Position: v2Position(p.Position), Direction: p.Direction, Alpha: p.Alpha, Text: p.Text, Color: p.Color, MarkerType: p.Type, Brush: p.Brush, Shape: p.Shape}
+		if p.HasStyle && len(p.Size) == 2 {
+			b, _ := json.Marshal(p.Size)
+			state.Size = string(b)
+		}
+		rec.States = append(rec.States, state)
 	}
 	rec.Marker = marker
 	return rec

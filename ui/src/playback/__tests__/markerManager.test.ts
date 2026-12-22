@@ -105,8 +105,8 @@ describe("parseMarkerPosition", () => {
       expect(result.type).toBe("u_installation");
       expect(result.brush).toBe("Solid");
       expect(result.size).toEqual([1.5, 1.5]);
-      // empty text should NOT be set
-      expect(result.text).toBeUndefined();
+      // a blank label is a real value: the marker has no name at this frame
+      expect(result.text).toBe("");
     });
 
     it("parses extended format with non-empty text", () => {
@@ -1325,6 +1325,7 @@ describe("MarkerManager.setConstructionLabelsVisible", () => {
       position: [10, 20],
       direction: 0,
       alpha: 1,
+      text: "",
     });
     expect(parseMarkerPosition([0, undefined, undefined, 0, 0, 1] as unknown as MarkerDef["positions"][number])).toEqual({
       frameNum: 0,
@@ -1368,5 +1369,142 @@ describe("MarkerManager.setConstructionLabelsVisible", () => {
     expect(renderer.createBriefingMarker).toHaveBeenCalledWith(
       expect.objectContaining({ color: "00ff00" }),
     );
+  });
+});
+
+// ─── MarkerManager labels changed after creation ───
+
+describe("MarkerManager label changes", () => {
+  type Entry = MarkerDef["positions"][number];
+  const styled = (frame: number, text: string, color = "000000", type = "hd_dot"): Entry =>
+    [frame, [100, 200, 0], 0, 1, text, color, [1, 1], type, "Solid", "ICON"];
+
+  function setup(def: MarkerDef) {
+    const renderer = makeStubRenderer();
+    const mgr = new MarkerManager(renderer);
+    mgr.loadMarkers([def], (id) => (id === 1 ? "Kevin" : null));
+    const create = vi.mocked(renderer.createBriefingMarker);
+    return { renderer, mgr, create, label: () => create.mock.lastCall?.[0].text };
+  }
+
+  it("shows the name Zeus gives a marker after placing it", () => {
+    const { renderer, mgr, create, label } = setup(makeDef("hd_dot", {
+      player: 0, startFrame: 10985, positions: [styled(10985, ""), styled(10992, "Merkur")],
+    }));
+    mgr.updateFrame(10985);
+    expect(label()).toBeUndefined();
+    mgr.updateFrame(10992);
+    expect(label()).toBe("Merkur");
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(renderer.removeBriefingMarker).toHaveBeenCalledTimes(1);
+
+    // Later frames keep the marker; rewinding before the rename drops the name.
+    mgr.updateFrame(12000);
+    expect(create).toHaveBeenCalledTimes(2);
+    mgr.updateFrame(10986);
+    expect(label()).toBeUndefined();
+  });
+
+  it("shows the name when playback jumps straight past the rename", () => {
+    const { mgr, create, label } = setup(makeDef("hd_dot", {
+      positions: [styled(0, ""), styled(5, "Boxer")],
+    }));
+    mgr.updateFrame(50);
+    expect(label()).toBe("Boxer");
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the side and player prefix on a renamed player marker, and drops a cleared name", () => {
+    const { mgr, label } = setup(makeDef("hd_dot", {
+      player: 1, side: "WEST", text: "Old",
+      positions: [styled(0, "Old"), styled(5, "New"), styled(9, "")],
+    }));
+    mgr.updateFrame(0);
+    expect(label()).toBe("WEST Kevin Old");
+    mgr.updateFrame(5);
+    expect(label()).toBe("WEST Kevin New");
+    mgr.updateFrame(9);
+    expect(label()).toBe("WEST Kevin");
+  });
+
+  it("restores the created name and colour on rewind when the first entry has no style", () => {
+    const { mgr, create } = setup(makeDef("hd_dot", {
+      text: "Old", color: "FF0000",
+      positions: [[0, [100, 200, 0], 0, 1], styled(5, "New", "00FF00")],
+    }));
+    mgr.updateFrame(5);
+    expect(create).toHaveBeenLastCalledWith(expect.objectContaining({ text: "New", color: "00FF00" }));
+    mgr.updateFrame(0);
+    expect(create).toHaveBeenLastCalledWith(expect.objectContaining({ text: "Old", color: "FF0000" }));
+  });
+
+  it("names a marker that is interpolated between states", () => {
+    const { mgr, label } = setup(makeDef("mil_triangle", {
+      positions: [
+        styled(0, "", "000000", "mil_triangle"),
+        styled(5, "Convoy", "000000", "mil_triangle"),
+        styled(20, "Convoy", "000000", "mil_triangle"),
+      ],
+    }));
+    mgr.updateFrame(10);
+    expect(label()).toBe("Convoy");
+  });
+
+  it("draws an Empty text marker only while it has a name", () => {
+    const { renderer, mgr, create, label } = setup(makeDef("Empty", {
+      positions: [
+        styled(0, "", "000000", "Empty"),
+        styled(5, "Sector", "000000", "Empty"),
+        styled(9, "", "000000", "Empty"),
+      ],
+    }));
+    mgr.updateFrame(0);
+    expect(create).not.toHaveBeenCalled();
+    mgr.updateFrame(5);
+    expect(label()).toBe("Sector");
+    mgr.updateFrame(9);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(renderer.removeBriefingMarker).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ─── MarkerManager seeking across mixed entries ───
+
+describe("MarkerManager seeking across movement-only and styled entries", () => {
+  type Entry = MarkerDef["positions"][number];
+  const move = (frame: number): Entry => [frame, [frame, frame, 0], 0, 1];
+  const style = (frame: number, text: string, color: string, type: string, size: number, brush: string): Entry =>
+    [frame, [frame, frame, 0], 0, 1, text, color, [size, size], type, brush, "ICON"];
+
+  const def = () => makeDef("mil_dot", {
+    text: "moving", color: "FF0000", brush: "Solid", size: [1, 1], startFrame: 3,
+    positions: [
+      move(3), move(9),
+      style(12, "renamed", "00FF00", "hd_dot", 2, "Border"), move(15),
+      style(18, "", "00FF00", "hd_dot", 2, "Border"), move(21),
+    ],
+  });
+  const created = { text: "moving", color: "FF0000", type: "mil_dot", size: [1, 1], brush: "Solid" };
+  const renamed = { text: "renamed", color: "00FF00", type: "hd_dot", size: [2, 2], brush: "Border" };
+  const cleared = { ...renamed, text: undefined };
+  const expected: Record<number, object> = { 3: created, 9: created, 12: renamed, 15: renamed, 18: cleared, 21: cleared };
+  const frames = Object.keys(expected).map(Number);
+
+  it.each(frames.flatMap((from) => frames.map((to) => [from, to])))("shows the style of the target frame when seeking %i -> %i", (from, to) => {
+    const renderer = makeStubRenderer();
+    const mgr = new MarkerManager(renderer);
+    mgr.loadMarkers([def()]);
+    mgr.updateFrame(from);
+    mgr.updateFrame(to);
+    expect(renderer.createBriefingMarker).toHaveBeenLastCalledWith(expect.objectContaining(expected[to]));
+  });
+
+  it("keeps the marker across entries that do not change its style", () => {
+    const renderer = makeStubRenderer();
+    const mgr = new MarkerManager(renderer);
+    mgr.loadMarkers([def()]);
+    for (const frame of [3, 9, 12, 15]) mgr.updateFrame(frame);
+    expect(renderer.createBriefingMarker).toHaveBeenCalledTimes(2);
+    expect(renderer.removeBriefingMarker).toHaveBeenCalledTimes(1);
   });
 });

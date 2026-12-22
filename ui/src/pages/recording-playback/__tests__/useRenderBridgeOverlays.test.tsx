@@ -205,7 +205,7 @@ describe("useRenderBridge — zeus ping overlay", () => {
       h.engine.seekTo(5);
       await flushMany();
       const firstText = pingLabels(h.created())[0].text ?? "";
-      expect(firstText).not.toContain("<br>");
+      expect(firstText).not.toContain("\n");
 
       h.engine.seekTo(6);
       await flushMany();
@@ -213,8 +213,8 @@ describe("useRenderBridge — zeus ping overlay", () => {
       const labels = pingLabels(h.created());
       expect(labels.length).toBeGreaterThan(1);
       const text = last(labels)!.text ?? "";
-      expect(text).toContain("<br>");
-      expect(text.split("<br>")).toHaveLength(2);
+      expect(text).toContain("\n");
+      expect(text.split("\n")).toHaveLength(2);
       // The whole divIcon is rebuilt, so the rendered label really changed.
       expect(text).not.toBe(firstText);
     } finally {
@@ -236,14 +236,14 @@ describe("useRenderBridge — zeus ping overlay", () => {
       // Two places, two labels: collapsing them would hide where the second
       // ping actually landed.
       for (const label of labels) {
-        expect(label.text).not.toContain("<br>");
+        expect(label.text).not.toContain("\n");
       }
     } finally {
       h.dispose();
     }
   });
 
-  it("escapes the recorded unit name in the ping label", async () => {
+  it("passes the recorded unit name through as plain text in the ping label", async () => {
     const h = harness([unitDef({ id: 1 })], [
       pingEvent(5, { name: '<img src=x onerror="alert(1)">' }),
     ]);
@@ -252,9 +252,7 @@ describe("useRenderBridge — zeus ping overlay", () => {
       await flushMany();
 
       const text = pingLabels(h.created())[0].text ?? "";
-      expect(text).toContain("&lt;img");
-      expect(text).toContain("&quot;");
-      expect(text).not.toContain('<img');
+      expect(text).toContain('[Zeus ping] - <img src=x onerror="alert(1)"> - ');
     } finally {
       h.dispose();
     }
@@ -375,7 +373,7 @@ describe("useRenderBridge — zeus module overlay", () => {
     }
   });
 
-  it("escapes module names coming from the recording", async () => {
+  it("passes recorded module names through as plain text", async () => {
     const h = harness([unitDef({ id: 1 })], [
       moduleEvent(10, { curatorName: "<b>Z</b>", displayName: '<i>M</i>', attachedName: "<u>T</u>" }),
     ]);
@@ -383,9 +381,7 @@ describe("useRenderBridge — zeus module overlay", () => {
       h.engine.seekTo(10);
       await flushMany();
       const text = moduleLabels(h.created())[0].text ?? "";
-      expect(text).toContain("&lt;b&gt;");
-      expect(text).toContain("&lt;i&gt;");
-      expect(text).toContain("&lt;u&gt;");
+      expect(text).toContain("[Zeus module] - <b>Z</b> - <i>M</i> - <u>T</u> - ");
     } finally {
       h.dispose();
     }

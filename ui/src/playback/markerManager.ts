@@ -70,7 +70,9 @@ export function parseMarkerPosition(
 
     // Extended JSON format: [frame, pos, dir, alpha, text, color, size, type, brush, shape]
     if (entry.length > 4) {
-      if (entry[4] != null && entry[4] !== "") result.text = entry[4];
+      // A blank label is kept: every state carries the full style, so it means
+      // the marker has no name at this frame.
+      if (entry[4] != null) result.text = entry[4];
       if (entry[5] != null) result.color = entry[5];
       if (entry[6] != null) result.size = entry[6];
       if (entry[7] != null && entry[7] !== "") result.type = entry[7];
@@ -208,10 +210,10 @@ function classifyMarkerLayer(
  */
 function buildMarkerPopupText(
   def: MarkerDef,
+  text: string,
   getEntityName: (id: number) => string | null,
 ): string {
   if (def.shape !== "ICON") return "";
-  const text = def.text ?? "";
 
   // No player — system marker
   if (def.player === -1) return text;
@@ -238,6 +240,50 @@ function buildMarkerPopupText(
   return [def.side, playerName, text].filter(Boolean).join(" ");
 }
 
+/** How a marker looks at one position entry. */
+interface MarkerStyle {
+  text: string;
+  type: string;
+  color: string;
+  brush?: string;
+  size?: [number, number];
+}
+
+/**
+ * The style in effect at each position entry: the latest recorded values at or
+ * before it, starting from the definition. Movement-only entries share the
+ * previous object. Resolving by entry rather than by playback order gives the
+ * same label and icon for a frame however the viewer got there.
+ */
+function resolveStyles(def: MarkerDef): MarkerStyle[] {
+  let style: MarkerStyle = {
+    text: def.text ?? "", type: def.type, color: def.color, brush: def.brush, size: def.size,
+  };
+  return def.positions.map((entry) => {
+    const { text, type, color, brush, size } = parseMarkerPosition(entry);
+    // A blank text clears the label. Only an absent one inherits.
+    if (text !== undefined || type || color || brush || size) {
+      style = {
+        text: text ?? style.text,
+        type: type || style.type,
+        color: color || style.color,
+        brush: brush || style.brush,
+        size: size ?? style.size,
+      };
+    }
+    return style;
+  });
+}
+
+function sameStyle(a: MarkerStyle, b: MarkerStyle): boolean {
+  return a === b || (
+    a.text === b.text && a.type === b.type && a.color === b.color && a.brush === b.brush &&
+    a.size?.[0] === b.size?.[0] && a.size?.[1] === b.size?.[1]
+  );
+}
+
+const unknownEntity = (): string | null => null;
+
 interface TrackedMarker {
   def: MarkerDef;
   popupText: string;
@@ -249,11 +295,10 @@ interface TrackedMarker {
   lastPosIndex: number;
   /** Last frame for which an interpolated update was sent (projectiles only). */
   lastInterpFrame: number;
-  /** Active style — updated from position entries, used for create/recreate. */
-  activeType: string;
-  activeColor: string;
-  activeBrush?: string;
-  activeSize?: [number, number];
+  /** Style in effect at each entry of `def.positions`. */
+  styles: MarkerStyle[];
+  /** Style the current handle and popupText were built from. */
+  style: MarkerStyle | null;
 }
 
 /**
@@ -286,6 +331,7 @@ export class MarkerManager {
   private sideFilter: string | null = null;
   private blacklistedPlayers: Set<number> = new Set();
   private constructionLabels = true;
+  private getEntityName: (id: number) => string | null = unknownEntity;
 
   constructor(renderer: MapRenderer) {
     this.renderer = renderer;
@@ -379,23 +425,27 @@ export class MarkerManager {
     getEntityName?: (id: number) => string | null,
   ): void {
     this.clear();
-    const lookup = getEntityName ?? (() => null);
+    this.getEntityName = getEntityName ?? unknownEntity;
 
     let skipped = 0;
     for (const def of defs) {
+      const styles = resolveStyles(def);
       // Skip marker types that the old frontend never creates.
-      // Allow Empty markers with text — they are text labels (e.g. sector names).
-      if (def.type.includes("zoneTrigger") || (def.type.includes("Empty") && !def.text)) {
+      // Allow Empty markers with text — they are text labels (e.g. sector names),
+      // and may only be named by a later state.
+      if (
+        def.type.includes("zoneTrigger") ||
+        (def.type.includes("Empty") && !def.text && !styles.some((style) => style.text))
+      ) {
         skipped++;
         continue;
       }
 
-      const popupText = buildMarkerPopupText(def, lookup);
       const layer = classifyMarkerLayer(def);
       this.markers.push({
-        def, popupText, layer, construction: isConstructionMarker(def.type),
+        def, popupText: "", layer, construction: isConstructionMarker(def.type),
         handle: null, lastPosIndex: -1, lastInterpFrame: -1,
-        activeType: def.type, activeColor: def.color, activeBrush: def.brush, activeSize: def.size,
+        styles, style: null,
       });
     }
 
@@ -443,40 +493,34 @@ export class MarkerManager {
           parsed = parseMarkerPosition(tracked.def.positions[posIndex]);
         }
 
-        // Check if position entry carries style overrides that differ from active style
-        if (parsed.type || parsed.color || parsed.brush || parsed.size) {
-          const typeChanged = parsed.type && parsed.type !== tracked.activeType;
-          const colorChanged = parsed.color && parsed.color !== tracked.activeColor;
-          const brushChanged = parsed.brush && parsed.brush !== tracked.activeBrush;
-          const sizeChanged = parsed.size && (
-            parsed.size[0] !== tracked.activeSize?.[0] || parsed.size[1] !== tracked.activeSize?.[1]
-          );
-
-          if (typeChanged || colorChanged || brushChanged || sizeChanged) {
-            if (parsed.type) tracked.activeType = parsed.type;
-            if (parsed.color) tracked.activeColor = parsed.color;
-            if (parsed.brush) tracked.activeBrush = parsed.brush;
-            if (parsed.size) tracked.activeSize = parsed.size;
-
-            // Destroy existing handle so it's recreated with new style
-            if (tracked.handle) {
-              this.renderer.removeBriefingMarker(tracked.handle);
-              tracked.handle = null;
-            }
+        // Label and icon are fixed when the renderer creates the marker, so a
+        // changed style needs a new one.
+        const style = tracked.styles[posIndex];
+        if (!tracked.style || !sameStyle(style, tracked.style)) {
+          tracked.popupText = buildMarkerPopupText(tracked.def, style.text, this.getEntityName);
+          if (tracked.handle) {
+            this.renderer.removeBriefingMarker(tracked.handle);
+            tracked.handle = null;
           }
+        }
+        tracked.style = style;
+
+        // An Empty icon is only its label, so there is nothing to draw without one.
+        if (tracked.def.shape === "ICON" && style.type.includes("Empty") && !style.text) {
+          tracked.lastPosIndex = posIndex;
+          continue;
         }
 
         if (!tracked.handle) {
-          // Create the marker with current active style
           const hideLabel = tracked.construction && !this.constructionLabels;
           const briefingDef: BriefingMarkerDef = {
             shape: tracked.def.shape,
-            type: tracked.activeType,
-            color: tracked.activeColor,
+            type: style.type,
+            color: style.color,
             text: hideLabel ? undefined : tracked.popupText || undefined,
             side: tracked.def.side,
-            size: tracked.activeSize,
-            brush: tracked.activeBrush,
+            size: style.size,
+            brush: style.brush,
             layer: tracked.layer,
           };
           tracked.handle = this.renderer.createBriefingMarker(briefingDef);
