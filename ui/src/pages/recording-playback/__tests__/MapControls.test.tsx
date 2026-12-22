@@ -130,6 +130,49 @@ describe("MapControls", () => {
     expect(overlay).toHaveBeenLastCalledWith([], false);
     expect(renderer.listenerCount("click")).toBe(0);
   });
+
+  it("calculates travel time at a custom speed in either unit", () => {
+    const { engine, renderer } = createTestEngine();
+    const on = vi.spyOn(renderer, "on");
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <MapControls />
+      </TestProviders>
+    ));
+
+    const clickMap = on.mock.calls.find(([event]) => event === "click")![1];
+    fireEvent.click(screen.getByTitle("Measure distance"));
+    const speed = screen.getByRole("spinbutton", { name: "Custom speed" }) as HTMLInputElement;
+    const unit = screen.getByRole("combobox", { name: "Speed unit" }) as HTMLSelectElement;
+    const time = screen.getByLabelText("Custom travel time");
+    expect(speed.value).toBe("50");
+    expect(unit.value).toBe("km/h");
+    expect(time.textContent).toBe("—");
+
+    clickMap([0, 0]);
+    clickMap([1000, 0]);
+    expect(time.textContent).toBe("1m 12s");
+    fireEvent.input(speed, { target: { value: "20" } });
+    expect(time.textContent).toBe("3m 0s");
+    fireEvent.change(unit, { target: { value: "m/s" } });
+    expect(time.textContent).toBe("0m 50s");
+    fireEvent.input(speed, { target: { value: "2.5" } });
+    expect(time.textContent).toBe("6m 40s");
+
+    clickMap([1000, 500]);
+    expect(time.textContent).toBe("10m 0s");
+
+    for (const invalid of ["0", "-10", "", "1e-320"]) {
+      fireEvent.input(speed, { target: { value: invalid } });
+      expect(time.textContent).toBe("—");
+    }
+    fireEvent.input(speed, { target: { value: "10" } });
+    expect(time.textContent).toBe("2m 30s");
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(time.textContent).toBe("—");
+    expect(speed.value).toBe("10");
+    expect(unit.value).toBe("m/s");
+  });
 });
 
 const twoStyles: MapStyleInfo[] = [

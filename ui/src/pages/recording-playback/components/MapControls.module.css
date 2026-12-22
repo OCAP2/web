@@ -138,9 +138,39 @@
   white-space: nowrap;
 }
 
-.measurementTimeRow > span:last-child {
+.measurementTimeRow > span:last-child,
+.measurementTimeRow output {
   font-family: var(--font-mono);
   white-space: nowrap;
+}
+
+.measurementCustomSpeed {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: var(--border-default);
+}
+
+.measurementSpeedControls {
+  display: flex;
+  gap: 6px;
+}
+
+.measurementSpeedControls input,
+.measurementSpeedControls select {
+  min-width: 0;
+  padding: 6px 8px;
+  border: var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+}
+
+.measurementSpeedControls input {
+  flex: 1;
+  font-family: var(--font-mono);
 }
 
 .styleSwitcher {

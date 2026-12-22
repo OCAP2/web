@@ -12,7 +12,20 @@ export function MapMeasurement(): JSX.Element {
   const { t } = useI18n();
   const [mode, setMode] = createSignal<"closed" | "drawing" | "finished">("closed");
   const [points, setPoints] = createSignal<ArmaCoord[]>([]);
+  const [customSpeed, setCustomSpeed] = createSignal("50");
+  const [speedUnit, setSpeedUnit] = createSignal<"km/h" | "m/s">("km/h");
   const total = createMemo(() => polylineDistance(points()));
+  const customMetersPerSecond = createMemo(() => {
+    const speed = Number(customSpeed());
+    return speedUnit() === "km/h" ? speed / 3.6 : speed;
+  });
+  const customTravelTime = createMemo(() => {
+    const speed = customMetersPerSecond();
+    const seconds = total() / speed;
+    return points().length >= 2 && speed > 0 && Number.isFinite(speed) && Number.isFinite(seconds)
+      ? formatDuration(seconds)
+      : "—";
+  });
 
   const addPoint = (point: ArmaCoord) => {
     if (mode() === "drawing") setPoints((previous) => [...previous, point]);
@@ -79,6 +92,30 @@ export function MapMeasurement(): JSX.Element {
               <p class={styles.measurementHint}>{t("measurement_estimate_note")}</p>
             </div>
           </Show>
+          <div class={styles.measurementCustomSpeed}>
+            <div class={styles.measurementTimeRow}>
+              <label for="measurement-custom-speed">{t("measurement_custom_speed")}</label>
+              <output aria-live="polite" aria-label={t("measurement_custom_time")}>{customTravelTime()}</output>
+            </div>
+            <div class={styles.measurementSpeedControls}>
+              <input
+                id="measurement-custom-speed"
+                type="number"
+                min="0"
+                step="any"
+                value={customSpeed()}
+                onInput={(event) => setCustomSpeed(event.currentTarget.value)}
+              />
+              <select
+                aria-label={t("measurement_speed_unit")}
+                value={speedUnit()}
+                onChange={(event) => setSpeedUnit(event.currentTarget.value as "km/h" | "m/s")}
+              >
+                <option value="km/h">km/h</option>
+                <option value="m/s">m/s</option>
+              </select>
+            </div>
+          </div>
         </section>
       </Show>
     </>
