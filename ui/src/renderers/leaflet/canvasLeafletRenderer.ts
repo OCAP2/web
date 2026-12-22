@@ -62,6 +62,7 @@ function unwrapProjectileHandle(handle: BriefingMarkerHandle): number {
  * Everything else (map tiles, briefing markers, styles, events) is inherited unchanged.
  */
 export class CanvasLeafletRenderer extends LeafletRenderer {
+  protected override usesCanvasGrid = true;
   private canvasLayer!: EntityCanvasLayer;
   private iconCache = new CanvasIconCache();
   private pendingFireLines: FireLine[] = [];
@@ -69,12 +70,6 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
 
   override init(container: HTMLElement, world: WorldConfig): void {
     super.init(container, world);
-
-    // Suppress DOM-based grid — canvas layer handles grid rendering
-    if (this.gridLayer && this.map.hasLayer(this.gridLayer)) {
-      this.map.removeLayer(this.gridLayer);
-    }
-    this.gridLayer = null;
 
     this.canvasLayer = new EntityCanvasLayer(this.map, {
       armaToLatLng: (c) => this.armaToLatLng(c),
@@ -88,6 +83,7 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
       worldSize: world.worldSize,
       latLngToArma: (ll) => this.latLngToArma(ll),
     });
+    this.canvasLayer.setGridVisible(this.layerVisibility().grid);
 
     void this.iconCache.preloadAll().then(() => {
       console.log("[CanvasRenderer] Icon cache loaded");
@@ -199,8 +195,7 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
     if (layer === "grid") {
       this.canvasLayer?.setGridVisible(visible);
     }
-    // Update signal so UI stays in sync; base class grid toggle is a no-op
-    // since we set this.gridLayer = null in init().
+    // Both renderers use the same edge labels.
     super.setLayerVisible(layer, visible);
   }
 }

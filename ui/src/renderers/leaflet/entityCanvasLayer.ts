@@ -5,7 +5,7 @@ import type { EntityMarkerOpts, EntityMarkerState, CrewInfo } from "../renderer.
 import { closestEquivalentAngle, SKIP_ANIMATION_DISTANCE } from "../../utils/math";
 import { armaFovToDegrees } from "../../playback/zeus";
 import { CanvasIconCache, resolveVariant } from "./canvasIcons";
-import { getGridLevels, computeGridLines, formatCoordLabel } from "./gridUtils";
+import { getGridLevelsForScale, computeGridLines } from "./gridUtils";
 
 /** Map Side enum to bright hex color for canvas drawing. */
 const SIDE_COLORS: Record<Side, string> = {
@@ -157,7 +157,6 @@ export class EntityCanvasLayer {
 
   // Cached grid state — frozen during zoom so the CSS transform handles
   // the animation instead of re-projecting every frame (same as entities).
-  private gridCachedZoom = 0;
   private gridCachedSwX = 0;
   private gridCachedSwY = 0;
   private gridCachedNeX = 0;
@@ -529,7 +528,6 @@ export class EntityCanvasLayer {
     // During zoom, freeze bounds and zoom level so grid positions stay
     // consistent with the CSS transform (same pattern as entity rendering).
     if (!this.zooming) {
-      this.gridCachedZoom = this.config.getZoom();
       const bounds = this.map.getBounds();
       const sw = this.config.latLngToArma(bounds.getSouthWest());
       const ne = this.config.latLngToArma(bounds.getNorthEast());
@@ -539,7 +537,8 @@ export class EntityCanvasLayer {
       this.gridCachedNeY = ne[1];
     }
 
-    const { major, minor } = getGridLevels(this.gridCachedZoom, this.config.isMapLibreMode);
+    const pixelsPerMeter = Math.abs(this.projAx);
+    const { major, minor } = getGridLevelsForScale(pixelsPerMeter);
 
     // Compute bounds snapped to the finest interval
     const finest = minor ?? major;
@@ -549,10 +548,11 @@ export class EntityCanvasLayer {
       minY: Math.max(0, Math.floor(this.gridCachedSwY / finest) * finest),
       maxY: Math.min(ws, Math.ceil(this.gridCachedNeY / finest) * finest),
     };
+    if (armaBounds.minX >= armaBounds.maxX || armaBounds.minY >= armaBounds.maxY) return;
 
     // --- Minor grid (thin, subtle) ---
     if (minor) {
-      const minorLines = computeGridLines(armaBounds, minor);
+      const minorLines = computeGridLines(armaBounds, minor, ws);
       const minorXPts: { sx: number; sy: number; ex: number; ey: number }[] = [];
       for (const x of minorLines.x) {
         if (x % major === 0) continue;
@@ -588,19 +588,19 @@ export class EntityCanvasLayer {
       minY: Math.max(0, Math.floor(this.gridCachedSwY / major) * major),
       maxY: Math.min(ws, Math.ceil(this.gridCachedNeY / major) * major),
     };
-    const majorLines = computeGridLines(majorBounds, major);
+    const majorLines = computeGridLines(majorBounds, major, ws);
 
-    const majorXPts: { sx: number; sy: number; ex: number; ey: number; val: number }[] = [];
+    const majorXPts: { sx: number; sy: number; ex: number; ey: number }[] = [];
     for (const x of majorLines.x) {
       const s = this.projArma(x, armaBounds.minY);
       const e = this.projArma(x, armaBounds.maxY);
-      majorXPts.push({ sx: s.x, sy: s.y, ex: e.x, ey: e.y, val: x });
+      majorXPts.push({ sx: s.x, sy: s.y, ex: e.x, ey: e.y });
     }
-    const majorYPts: { sx: number; sy: number; ex: number; ey: number; val: number }[] = [];
+    const majorYPts: { sx: number; sy: number; ex: number; ey: number }[] = [];
     for (const y of majorLines.y) {
       const s = this.projArma(armaBounds.minX, y);
       const e = this.projArma(armaBounds.maxX, y);
-      majorYPts.push({ sx: s.x, sy: s.y, ex: e.x, ey: e.y, val: y });
+      majorYPts.push({ sx: s.x, sy: s.y, ex: e.x, ey: e.y });
     }
 
     for (const pass of [
@@ -613,32 +613,6 @@ export class EntityCanvasLayer {
       for (const p of majorXPts) { ctx.moveTo(p.sx, p.sy); ctx.lineTo(p.ex, p.ey); }
       for (const p of majorYPts) { ctx.moveTo(p.sx, p.sy); ctx.lineTo(p.ex, p.ey); }
       ctx.stroke();
-    }
-
-    // --- Labels (major grid only) ---
-    const fontSize = Math.round(10 * cs);
-    ctx.font = `${fontSize}px sans-serif`;
-
-    ctx.textBaseline = "top";
-    ctx.textAlign = "center";
-    for (const p of majorXPts) {
-      const label = formatCoordLabel(p.val, major);
-      ctx.strokeStyle = "rgba(0,0,0,0.7)";
-      ctx.lineWidth = 3 * cs;
-      ctx.strokeText(label, p.sx, p.sy + 2 * cs);
-      ctx.fillStyle = "rgba(255,255,255,0.9)";
-      ctx.fillText(label, p.sx, p.sy + 2 * cs);
-    }
-
-    ctx.textAlign = "left";
-    ctx.textBaseline = "middle";
-    for (const p of majorYPts) {
-      const label = formatCoordLabel(p.val, major);
-      ctx.strokeStyle = "rgba(0,0,0,0.7)";
-      ctx.lineWidth = 3 * cs;
-      ctx.strokeText(label, p.sx + 3 * cs, p.sy);
-      ctx.fillStyle = "rgba(255,255,255,0.9)";
-      ctx.fillText(label, p.sx + 3 * cs, p.sy);
     }
   }
 

@@ -65,4 +65,52 @@ export async function checkPlaybackPanels({ page, evaluate, until, base }) {
   }
   await until("Space to collapse the sidebar", () => evaluate(`${toggle}.ariaExpanded === "false"`));
   console.log("replay: both resize handles and the player profile are reachable");
+
+  // The square immediately northeast of a crossing must match both edge numbers.
+  await page("Page.navigate", { url: base + "/recording/1/panels?renderer=dom&t=4" });
+  await until("1 km edge labels after fitting the map", () => evaluate(`
+    document.body.innerText.includes("0:00:04") &&
+    !document.querySelector(".leaflet-zoom-anim") &&
+    [...document.querySelectorAll('.ocap-grid-label[data-edge="top"]')].some(el => el.textContent === "01")
+  `));
+  await evaluate('[...document.querySelectorAll("button")].find(b => b.textContent.trim() === "+").click()');
+  const labelPoint = await until("100 m edge labels", () => evaluate(`(() => {
+    const labels = edge => [...document.querySelectorAll('.ocap-grid-label[data-edge="' + edge + '"]')];
+    const column = labels("top").find(el => el.textContent === "005");
+    const row = labels("right").find(el => el.textContent === "005");
+    if (!column || !row) return null;
+    const colBox = column.getBoundingClientRect();
+    const rowBox = row.getBoundingClientRect();
+    const x = colBox.left + colBox.width / 2;
+    const y = rowBox.top + rowBox.height / 2;
+    const bottom = labels("bottom").find(el => el.textContent === column.textContent);
+    const left = labels("left").find(el => el.textContent === row.textContent);
+    if (bottom?.getBoundingClientRect().left !== colBox.left || left?.getBoundingClientRect().top !== rowBox.top) return null;
+    return { x: x + 12, y: y - 12, text: column.textContent + " " + row.textContent };
+  })()`));
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await page("Input.dispatchMouseEvent", { type, x: labelPoint.x, y: labelPoint.y, button: "right", clickCount: 1 });
+  }
+  const menu = 'document.querySelector(\'section[aria-label="Share grid"]\')';
+  await until("grid share menu", () => evaluate(`!!${menu}`));
+  assert.equal(await evaluate(`${menu}.querySelector("header strong").textContent`), labelPoint.text);
+  assert.equal(await evaluate(`${menu}.querySelector("header small").textContent`), "100 m × 100 m");
+  assert.ok(await evaluate(`(() => {
+    const [title, coordinate, size] = ${menu}.querySelectorAll("header div > *");
+    const range = document.createRange();
+    range.selectNodeContents(coordinate);
+    return range.getClientRects().length === 1 &&
+      title.getBoundingClientRect().bottom <= coordinate.getBoundingClientRect().top &&
+      coordinate.getBoundingClientRect().bottom <= size.getBoundingClientRect().top;
+  })()`), "the grid reference should occupy its own single line");
+  assert.equal(await evaluate(`${menu}.querySelectorAll("input").length`), 0);
+  await evaluate(`[...${menu}.querySelectorAll("button")].find(button => button.textContent === "Share grid").click()`);
+  const url = await until("grid share URL", () => evaluate(`${menu}?.querySelector('input[readonly]')?.value`));
+  const link = new URL(url);
+  assert.equal(link.pathname, new URL(base + "/recording/1/panels").pathname);
+  assert.equal(link.searchParams.get("grid").split(",").length, 3);
+  assert.equal(link.searchParams.get("t"), "4");
+  await page("Page.navigate", { url });
+  await until("restored grid", () => evaluate(`!!document.querySelector("aside") && document.body.innerText.includes(${JSON.stringify(labelPoint.text)}) && document.body.innerText.includes("0:00:04")`));
+  console.log("replay: visible grid, context selection and shared playhead round-trip");
 }

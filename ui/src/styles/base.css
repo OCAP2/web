@@ -67,6 +67,23 @@ body {
   cursor: crosshair;
 }
 
+.ocap-grid-edges {
+  position: absolute;
+  inset: var(--pb-top-height) 0 calc(var(--pb-bottom-height) + 44px) var(--leaflet-left-offset, 0px);
+  z-index: 630;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.ocap-grid-label {
+  position: absolute;
+  font: 700 18px/1 "Arial Narrow", var(--font-body);
+  font-variant-numeric: tabular-nums;
+  color: rgba(16, 25, 16, 0.8);
+  text-shadow: 0 0 2px #fff, 0 0 4px #fffd;
+  transform: translate(-50%, -50%);
+}
+
 .ocap-measuring .leaflet-pane .leaflet-interactive,
 .ocap-measuring .leaflet-popup {
   pointer-events: none;

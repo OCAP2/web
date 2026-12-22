@@ -137,6 +137,10 @@ async function connect(endpoint) {
     if (message.error) waiting.reject(new Error(message.error.message));
     else waiting.resolve(message.result);
   };
+  socket.onclose = () => {
+    for (const waiting of pending.values()) waiting.reject(new Error("browser disconnected"));
+    pending.clear();
+  };
   const send = (method, params = {}, sessionId = undefined) => new Promise((resolve, reject) => {
     const id = ++lastId;
     pending.set(id, { resolve, reject });

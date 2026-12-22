@@ -1858,6 +1858,9 @@ export const translations: Record<string, Record<Locale, string>> = {
     fi: "Nimeä tämä hetki",
     uk: "Назва моменту",
   },
+  share_grid: {
+    en: "Share grid", ru: "Поделиться квадратом", de: "Planquadrat teilen", cs: "Sdílet čtverec", it: "Condividi quadrante", fr: "Partager la case", fi: "Jaa ruutu", uk: "Поділитися квадратом",
+  },
   copy_link: {
     ru: "Скопируйте ссылку",
     en: "Copy link",

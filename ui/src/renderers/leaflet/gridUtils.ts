@@ -11,29 +11,39 @@ export interface GridLevels {
   minor: number | null;
 }
 
-/**
- * Get major and minor grid intervals for a given zoom level.
- *
- * Matches Arma 3's map grid behaviour:
- * - Zoomed out: only major grid (10km or 1km)
- * - Zoomed in: major grid (1km, thicker) + minor sub-grid (100m, thinner)
- *
- * Legacy mode uses zoom levels ~0-8, MapLibre mode uses ~10-20.
- */
-export function getGridLevels(
-  zoom: number,
-  useMapLibreMode: boolean,
-): GridLevels {
-  if (useMapLibreMode) {
-    if (zoom <= 12) return { major: 10000, minor: null };
-    if (zoom <= 15) return { major: 10000, minor: 1000 };
-    return { major: 1000, minor: 100 };
-  }
+export interface GridCell {
+  x: number;
+  y: number;
+  size: number;
+}
 
-  // Legacy mode
-  if (zoom <= 2) return { major: 10000, minor: null };
-  if (zoom <= 5) return { major: 10000, minor: 1000 };
-  return { major: 1000, minor: 100 };
+export interface GridBounds {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+/** Keep the same ground spacing for a given screen scale across map projections. */
+export function getGridLevelsForScale(pixelsPerMeter: number): GridLevels {
+  if (pixelsPerMeter * 100 >= 72) return { major: 1000, minor: 100 };
+  if (pixelsPerMeter * 1000 >= 72) return { major: 10000, minor: 1000 };
+  return { major: 10000, minor: null };
+}
+
+export function gridCellAt(x: number, y: number, size: number, worldSize: number): GridCell | undefined {
+  if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x >= worldSize || y >= worldSize) return;
+  return { x: Math.floor(x / size) * size, y: Math.floor(y / size) * size, size };
+}
+
+export function isGridCell(cell: GridCell): boolean {
+  return [100, 1000, 10000].includes(cell.size) &&
+    Number.isSafeInteger(cell.x) && Number.isSafeInteger(cell.y) &&
+    cell.x >= 0 && cell.y >= 0 && cell.x % cell.size === 0 && cell.y % cell.size === 0;
+}
+
+export function formatGridCell(cell: GridCell): string {
+  return `${formatCoordLabel(cell.x, cell.size)} ${formatCoordLabel(cell.y, cell.size)}`;
 }
 
 /**
@@ -42,9 +52,9 @@ export function getGridLevels(
  */
 export function formatGridLabel(meters: number): string {
   if (meters >= 1000) {
-    return `${(meters / 1000).toFixed(0)}km`;
+    return `${(meters / 1000).toFixed(0)} km`;
   }
-  return `${meters.toFixed(0)}m`;
+  return `${meters.toFixed(0)} m`;
 }
 
 /**
@@ -77,13 +87,14 @@ export function formatCoordLabel(value: number, interval: number): string {
  * @returns Arrays of x and y positions where grid lines should be drawn
  */
 export function computeGridLines(
-  bounds: { minX: number; maxX: number; minY: number; maxY: number },
+  bounds: GridBounds,
   interval: number,
+  worldSize = Infinity,
 ): { x: number[]; y: number[] } {
   const startX = Math.floor(bounds.minX / interval) * interval;
-  const endX = Math.ceil(bounds.maxX / interval) * interval;
+  const endX = Math.min(worldSize, Math.ceil(bounds.maxX / interval) * interval);
   const startY = Math.floor(bounds.minY / interval) * interval;
-  const endY = Math.ceil(bounds.maxY / interval) * interval;
+  const endY = Math.min(worldSize, Math.ceil(bounds.maxY / interval) * interval);
 
   const x: number[] = [];
   for (let v = startX; v <= endX; v += interval) {

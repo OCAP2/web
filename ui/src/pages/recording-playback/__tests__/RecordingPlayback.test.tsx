@@ -1065,6 +1065,74 @@ describe("RecordingPlayback", () => {
       });
     });
 
+    it("restores a shared grid outside the saved focus, fits the square and limits playback", async () => {
+      const selected = vi.spyOn(MockRenderer.prototype, "setSelectedGrid");
+      renderPlayback({ initialPath: "/recording/42/test-42?t=5&u=1&grid=2000,3000,1000,5,15" });
+      await vi.waitFor(() => expect(screen.getByTestId("loading-screen").style.opacity).toBe("0"));
+      expect(selected).toHaveBeenCalledWith({ x: 2000, y: 3000, size: 1000 }, true);
+      expect(capturedEngine.currentFrame()).toBe(5);
+      expect(capturedEngine.followTarget()).toBeNull();
+      capturedEngine.seekTo(18);
+      expect(capturedEngine.currentFrame()).toBe(15);
+      expect(screen.getByText(/02 03/)).toBeTruthy();
+      fireEvent.click(screen.getByText("FOCUS"));
+      capturedEngine.seekTo(18);
+      expect(capturedEngine.currentFrame()).toBe(18);
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      expect(selected).toHaveBeenLastCalledWith(null);
+      expect(screen.queryByText(/02 03/)).toBeNull();
+    });
+
+    it("restores the selected grid at the shared playhead and allows normal timeline seeking", async () => {
+      const selected = vi.spyOn(MockRenderer.prototype, "setSelectedGrid");
+      renderPlayback({ initialPath: "/recording/42/test-42?t=5&grid=2000,3000,1000" });
+      await vi.waitFor(() => expect(screen.getByTestId("loading-screen").style.opacity).toBe("0"));
+      expect(selected).toHaveBeenCalledWith({ x: 2000, y: 3000, size: 1000 }, true);
+      expect(capturedEngine.currentFrame()).toBe(5);
+      expect(screen.getByText("FULL")).toBeTruthy();
+      capturedEngine.seekTo(90);
+      expect(capturedEngine.currentFrame()).toBe(90);
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      expect(capturedEngine.currentFrame()).toBe(90);
+    });
+
+    it.each(["40000,0,1000,5,15", "0,40000,1000,5,15", "2000,3000,1000,101,110"])("ignores grid %s outside the world or recording without discarding the normal playhead", async (grid) => {
+      const selected = vi.spyOn(MockRenderer.prototype, "setSelectedGrid");
+      renderPlayback({ initialPath: `/recording/42/test-42?t=22&grid=${grid}` });
+      await vi.waitFor(() => expect(screen.getByTestId("loading-screen").style.opacity).toBe("0"));
+      expect(selected).not.toHaveBeenCalled();
+      expect(capturedEngine.currentFrame()).toBe(22);
+    });
+
+    it("restores the full timeline after seeking outside a shared range and copying the address", async () => {
+      renderPlayback({ initialPath: "/recording/42/test-42?t=40&grid=2000,3000,1000,5,15" });
+      await vi.waitFor(() => expect(screen.getByTestId("loading-screen").style.opacity).toBe("0"));
+      expect(capturedEngine.currentFrame()).toBe(40);
+      expect(screen.getByText("FULL")).toBeTruthy();
+      expect(screen.getByText(/02 03/)).toBeTruthy();
+    });
+
+    it("keeps the playhead when leaving a shared grid outside the saved focus", async () => {
+      renderPlayback({ initialPath: "/recording/42/test-42?t=5&grid=2000,3000,1000,5,15" });
+      await vi.waitFor(() => expect(screen.getByTestId("loading-screen").style.opacity).toBe("0"));
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      expect(capturedEngine.currentFrame()).toBe(5);
+      expect(screen.getByText("FULL")).toBeTruthy();
+    });
+
+    it("opens the grid menu only after recording load and clips a linked end to the recording", async () => {
+      const on = vi.spyOn(MockRenderer.prototype, "on");
+      renderPlayback({ initialPath: "/recording/42/test-42?grid=2000,3000,1000,5,150" });
+      const open = () => on.mock.calls.find(([event]) => event === "gridcontext")![1]({ x: 2000, y: 3000, size: 1000 }, 400, 300);
+      open();
+      expect(screen.queryByRole("button", { name: "Share grid" })).toBeNull();
+      await vi.waitFor(() => expect(screen.getByTestId("loading-screen").style.opacity).toBe("0"));
+      expect(capturedEngine.currentFrame()).toBe(5);
+      expect(screen.getByText(/0:00:05 – 0:01:40/)).toBeTruthy();
+      open();
+      expect(screen.getByRole("button", { name: "Share grid" })).toBeTruthy();
+    });
+
     it.each([
       { search: "?t=0", frame: 0, mode: "FULL" },
       { search: "?t=10", frame: 10, mode: "FULL" },

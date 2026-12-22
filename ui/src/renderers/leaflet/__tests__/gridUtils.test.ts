@@ -1,68 +1,45 @@
 import { describe, it, expect } from "vitest";
 import {
-  getGridLevels,
+  getGridLevelsForScale,
+  gridCellAt,
+  isGridCell,
+  formatGridCell,
   formatGridLabel,
   formatCoordLabel,
   computeGridLines,
 } from "../gridUtils";
 
-// ------------------------------------------------------------------
-// getGridLevels — Legacy mode (zoom levels ~0-8)
-// ------------------------------------------------------------------
-
-describe("getGridLevels (legacy mode)", () => {
-  it("returns major=10000, no minor at zoom 0", () => {
-    expect(getGridLevels(0, false)).toEqual({ major: 10000, minor: null });
+describe("scale-adaptive grid", () => {
+  it.each([
+    [0.002, { major: 10000, minor: null }],
+    [0.0719, { major: 10000, minor: null }],
+    [0.072, { major: 10000, minor: 1000 }],
+    [0.719, { major: 10000, minor: 1000 }],
+    [0.72, { major: 1000, minor: 100 }],
+    [4, { major: 1000, minor: 100 }],
+  ])("selects legible squares at %s pixels per metre", (scale, expected) => {
+    expect(getGridLevelsForScale(scale)).toEqual(expected);
   });
 
-  it("returns major=10000, no minor at zoom 2 (boundary)", () => {
-    expect(getGridLevels(2, false)).toEqual({ major: 10000, minor: null });
+  it.each([100, 1000, 10000])("snaps to the containing %im square", (size) => {
+    expect(gridCellAt(size * 2 + 5, size * 3 + 9, size, 50000)).toEqual({ x: size * 2, y: size * 3, size });
+    expect(gridCellAt(size, 0, size, 50000)).toEqual({ x: size, y: 0, size });
   });
 
-  it("returns major=10000, minor=1000 at zoom 3", () => {
-    expect(getGridLevels(3, false)).toEqual({ major: 10000, minor: 1000 });
+  it.each([[-1, 0], [0, -1], [20480, 0], [0, 20480], [Infinity, 0], [0, NaN]])("ignores points outside the map (%s, %s)", (x, y) => {
+    expect(gridCellAt(x, y, 100, 20480)).toBeUndefined();
   });
 
-  it("returns major=10000, minor=1000 at zoom 5 (boundary)", () => {
-    expect(getGridLevels(5, false)).toEqual({ major: 10000, minor: 1000 });
+  it("preserves precision at a partial world-edge square", () => {
+    const cell = gridCellAt(20479, 19733, 1000, 20480)!;
+    expect(cell).toEqual({ x: 20000, y: 19000, size: 1000 });
+    expect(formatGridCell(cell)).toBe("20 19");
+    expect(isGridCell(cell)).toBe(true);
+    expect(computeGridLines({ minX: 20000, maxX: 20480, minY: 19000, maxY: 20480 }, 1000, 20480)).toEqual({ x: [20000], y: [19000, 20000] });
   });
 
-  it("returns major=1000, minor=100 at zoom 6", () => {
-    expect(getGridLevels(6, false)).toEqual({ major: 1000, minor: 100 });
-  });
-
-  it("returns major=1000, minor=100 at zoom 8", () => {
-    expect(getGridLevels(8, false)).toEqual({ major: 1000, minor: 100 });
-  });
-});
-
-// ------------------------------------------------------------------
-// getGridLevels — MapLibre mode (zoom levels ~10-20)
-// ------------------------------------------------------------------
-
-describe("getGridLevels (MapLibre mode)", () => {
-  it("returns major=10000, no minor at zoom 10", () => {
-    expect(getGridLevels(10, true)).toEqual({ major: 10000, minor: null });
-  });
-
-  it("returns major=10000, no minor at zoom 12 (boundary)", () => {
-    expect(getGridLevels(12, true)).toEqual({ major: 10000, minor: null });
-  });
-
-  it("returns major=10000, minor=1000 at zoom 13", () => {
-    expect(getGridLevels(13, true)).toEqual({ major: 10000, minor: 1000 });
-  });
-
-  it("returns major=10000, minor=1000 at zoom 15 (boundary)", () => {
-    expect(getGridLevels(15, true)).toEqual({ major: 10000, minor: 1000 });
-  });
-
-  it("returns major=1000, minor=100 at zoom 16", () => {
-    expect(getGridLevels(16, true)).toEqual({ major: 1000, minor: 100 });
-  });
-
-  it("returns major=1000, minor=100 at zoom 20", () => {
-    expect(getGridLevels(20, true)).toEqual({ major: 1000, minor: 100 });
+  it.each([{ x: -100, y: 0, size: 100 }, { x: 0, y: -100, size: 100 }, { x: 1, y: 0, size: 100 }, { x: 0, y: 2, size: 100 }, { x: 0, y: 0, size: 50 }, { x: Infinity, y: 0, size: 100 }, { x: 0, y: NaN, size: 100 }])("rejects invalid cell %o", (cell) => {
+    expect(isGridCell(cell)).toBe(false);
   });
 });
 
@@ -71,32 +48,16 @@ describe("getGridLevels (MapLibre mode)", () => {
 // ------------------------------------------------------------------
 
 describe("formatGridLabel", () => {
-  it('formats 5000 as "5km"', () => {
-    expect(formatGridLabel(5000)).toBe("5km");
-  });
-
-  it('formats 1000 as "1km"', () => {
-    expect(formatGridLabel(1000)).toBe("1km");
-  });
-
-  it('formats 500 as "500m"', () => {
-    expect(formatGridLabel(500)).toBe("500m");
-  });
-
-  it('formats 100 as "100m"', () => {
-    expect(formatGridLabel(100)).toBe("100m");
-  });
-
-  it('formats 2000 as "2km"', () => {
-    expect(formatGridLabel(2000)).toBe("2km");
-  });
-
-  it('formats 250 as "250m"', () => {
-    expect(formatGridLabel(250)).toBe("250m");
-  });
-
-  it('formats 10000 as "10km"', () => {
-    expect(formatGridLabel(10000)).toBe("10km");
+  it.each([
+    [100, "100 m"],
+    [250, "250 m"],
+    [500, "500 m"],
+    [1000, "1 km"],
+    [2000, "2 km"],
+    [5000, "5 km"],
+    [10000, "10 km"],
+  ])("formats %i as %s", (metres, label) => {
+    expect(formatGridLabel(metres)).toBe(label);
   });
 });
 

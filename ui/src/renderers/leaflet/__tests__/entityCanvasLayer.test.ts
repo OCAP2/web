@@ -1096,12 +1096,36 @@ describe("EntityCanvasLayer — render paths", () => {
 
   // --- Grid ---
 
-  it("renders grid lines and labels when grid visible", () => {
+  it("renders the original major grid strokes without square badges", () => {
+    const strokes: [string, number][] = [];
+    mockCtx.stroke.mockImplementation(() => strokes.push([mockCtx.strokeStyle, mockCtx.lineWidth]));
     layer.setGridVisible(true);
     render();
-    expect(mockCtx.stroke).toHaveBeenCalled();
-    expect(mockCtx.strokeText).toHaveBeenCalled();
-    expect(mockCtx.fillText).toHaveBeenCalled();
+    expect(strokes).toEqual([["rgba(0,0,0,0.25)", 2], ["rgba(255,255,255,0.35)", 0.75]]);
+    expect(mockCtx.roundRect).not.toHaveBeenCalled();
+    expect(mockCtx.fillText).not.toHaveBeenCalled();
+  });
+
+  it.each([0.1, 1])("draws the original minor grid strokes at %s px/m", (scale) => {
+    const strokes: [string, number][] = [];
+    mockCtx.stroke.mockImplementation(() => strokes.push([mockCtx.strokeStyle, mockCtx.lineWidth]));
+    vi.spyOn(mockMap, "latLngToContainerPoint").mockImplementation((value) => {
+      const ll = L.latLng(value);
+      return L.point(ll.lng * scale + 400, 300 - ll.lat * scale);
+    });
+    vi.spyOn(mockMap, "getBounds").mockReturnValue(L.latLngBounds([0, 0], [300 / scale, 400 / scale]));
+    layer.setGridVisible(true);
+    render();
+    expect(mockCtx.stroke.mock.calls.length).toBe(4);
+    expect(strokes.slice(0, 2)).toEqual([["rgba(0,0,0,0.15)", 1.5], ["rgba(255,255,255,0.15)", 0.5]]);
+  });
+
+  it("does not draw a grid when the viewport is entirely outside the world", () => {
+    vi.spyOn(mockMap, "getBounds").mockReturnValue(L.latLngBounds([40000, 40000], [50000, 50000]));
+    layer.setGridVisible(true);
+    render();
+    expect(mockCtx.stroke).not.toHaveBeenCalled();
+    expect(mockCtx.fillText).not.toHaveBeenCalled();
   });
 
   // --- Affine projection ---

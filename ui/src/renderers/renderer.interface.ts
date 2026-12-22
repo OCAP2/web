@@ -1,5 +1,6 @@
 import type { ArmaCoord } from "../utils/coordinates";
 import type { WorldConfig } from "../data/types";
+import type { GridCell } from "./leaflet/gridUtils";
 import type {
   MarkerHandle,
   EntityMarkerOpts,
@@ -25,6 +26,7 @@ export interface MapRenderer {
   setView(armaPos: ArmaCoord, zoom?: number, animate?: boolean): void;
   fitBounds(sw: ArmaCoord, ne: ArmaCoord): void;
   getCenter(): ArmaCoord;
+  setSelectedGrid(cell: GridCell | null, fit?: boolean): void;
 
   // Map measurement overlay, independent of recording layers.
   setMeasurementPath(points: readonly ArmaCoord[], drawing: boolean): void;

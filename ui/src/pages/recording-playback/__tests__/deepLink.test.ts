@@ -87,6 +87,20 @@ describe("readDeepLink", () => {
   it("ignores parameters it does not own", () => {
     expect(readDeepLink("?renderer=dom&t=5")).toEqual({ frame: 5 });
   });
+
+  it.each([
+    { frame: 23, grid: { cell: { x: 2000, y: 3000, size: 1000 } } },
+    { frame: 23, grid: { cell: { x: 2000, y: 3000, size: 1000 }, range: { inFrame: 23, outFrame: 90 } } },
+  ])("round-trips a grid link and preserves the renderer", (state) => {
+    const search = buildDeepLinkSearch(state, "?renderer=dom&u=1");
+    expect(search).toContain("renderer=dom");
+    expect(readDeepLink(search)).toEqual(state);
+    expect(buildDeepLinkSearch({ frame: 25 }, search)).not.toContain("grid=");
+  });
+
+  it.each(["", "100,200,100,1", "100,200,50,1,2", "101,200,100,1,2", "100,200,100,2,1", "-100,200,100,1,2", "100,200,100,1,99999999999999999999", "100,200,100,99999999999999999999,99999999999999999999"])("drops malformed grid %s while retaining the playhead", (grid) => {
+    expect(readDeepLink(`?t=10&grid=${grid}`)).toEqual({ frame: 10 });
+  });
 });
 
 describe("asDeepLinkTab", () => {
