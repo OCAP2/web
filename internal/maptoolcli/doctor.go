@@ -25,9 +25,9 @@ type ToolReport struct {
 
 // DoctorReport is the full diagnostic report.
 type DoctorReport struct {
-	Tools   []ToolReport `json:"tools"`
-	Issues  []string     `json:"issues"`
-	OS      OSInfo       `json:"os"`
+	Tools   []ToolReport  `json:"tools"`
+	Issues  []string      `json:"issues"`
+	OS      OSInfo        `json:"os"`
 	Summary HealthSummary `json:"summary"`
 }
 
@@ -42,7 +42,7 @@ type HealthSummary struct {
 
 // OSInfo describes the detected operating system.
 type OSInfo struct {
-	Platform string `json:"platform"`        // "linux", "darwin", "windows"
+	Platform string `json:"platform"`         // "linux", "darwin", "windows"
 	Distro   string `json:"distro,omitempty"` // "debian", "ubuntu", "fedora", "alpine", "nixos", etc.
 	Pretty   string `json:"pretty,omitempty"` // "Ubuntu 24.04 LTS"
 }
@@ -135,7 +135,7 @@ func probeVersion(name, path string) string {
 		args = []string{"--version"}
 	case "tippecanoe", "tile-join":
 		args = []string{"--version"}
-	case "gdal_translate", "gdaldem", "gdal_contour", "gdaladdo", "gdalbuildvrt":
+	case "gdal_translate", "gdaldem", "gdal_contour", "gdaladdo", "gdalinfo", "gdalbuildvrt":
 		args = []string{"--version"}
 	default:
 		return ""
@@ -208,7 +208,7 @@ func diagnoseCrossToolIssues(tools maptool.ToolSet) []string {
 	hasPyFill := false
 	for _, t := range tools {
 		switch t.Name {
-		case "gdal_translate", "gdaldem", "gdal_contour", "gdaladdo", "gdalbuildvrt":
+		case "gdal_translate", "gdaldem", "gdal_contour", "gdaladdo", "gdalinfo", "gdalbuildvrt":
 			if t.Found {
 				hasCPP = true
 			}
@@ -252,7 +252,7 @@ func fixHint(name string, required bool) string {
 		return fmt.Sprintf("[%s] Build from source: git clone https://github.com/felt/tippecanoe.git && cd tippecanoe && make && sudo make install", prefix)
 	case "tile-join":
 		return fmt.Sprintf("[%s] Ships with tippecanoe — re-run 'sudo make install' in the tippecanoe source directory", prefix)
-	case "gdal_translate", "gdaldem", "gdal_contour", "gdaladdo", "gdalbuildvrt":
+	case "gdal_translate", "gdaldem", "gdal_contour", "gdaladdo", "gdalinfo", "gdalbuildvrt":
 		return fmt.Sprintf("[%s] Install GDAL tools via your package manager (see install instructions below)", prefix)
 	case "gdal_calc.py", "gdal_fillnodata.py":
 		return fmt.Sprintf("[%s] Install GDAL Python bindings (separate package, see install instructions below)", prefix)

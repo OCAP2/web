@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"os"
 	"path/filepath"
 )
 
@@ -12,9 +11,9 @@ import (
 type hillshadeTools struct {
 	gdalDem       string
 	gdalTranslate string
+	gdalInfo      string
 	pmtiles       string
 	gdalAddo      string
-	hasAddo       bool
 }
 
 // findHillshadeTools resolves the common tools needed by hillshade stages.
@@ -32,36 +31,30 @@ func findHillshadeTools(tools ToolSet) (hillshadeTools, error) {
 	}
 	ht.gdalTranslate = gdalTranslate.Path
 
+	gdalInfo, ok := tools.FindTool("gdalinfo")
+	if !ok {
+		return ht, fmt.Errorf("gdalinfo not found")
+	}
+	ht.gdalInfo = gdalInfo.Path
+
 	pmtilesBin, ok := tools.FindTool("pmtiles")
 	if !ok {
 		return ht, fmt.Errorf("pmtiles not found")
 	}
 	ht.pmtiles = pmtilesBin.Path
 
-	gdalAddo, hasAddo := tools.FindTool("gdaladdo")
+	gdalAddo, ok := tools.FindTool("gdaladdo")
+	if !ok {
+		return ht, fmt.Errorf("gdaladdo not found")
+	}
 	ht.gdalAddo = gdalAddo.Path
-	ht.hasAddo = hasAddo
 	return ht, nil
 }
 
-// rasterToPMTiles converts a GeoTIFF to PMTiles via MBTiles, with optional overviews.
-func rasterToPMTiles(ctx context.Context, ht hillshadeTools, inputTif, mbtilesPath, outputPath, name string) error {
-	if err := RasterToMBTiles(ctx, ht.gdalTranslate, inputTif, mbtilesPath,
-		name, 8, 18, "PNG", "LANCZOS"); err != nil {
-		return err
-	}
-
-	if ht.hasAddo {
-		if err := AddOverviews(ctx, ht.gdalAddo, mbtilesPath); err != nil {
-			log.Printf("WARNING: gdaladdo failed: %v", err)
-		}
-	}
-
-	if err := MBTilesToPMTiles(ctx, ht.pmtiles, mbtilesPath, outputPath); err != nil {
-		return err
-	}
-	os.Remove(mbtilesPath)
-	return nil
+// rasterToPMTiles converts a GeoTIFF to PMTiles, including overviews down to minZ.
+func rasterToPMTiles(ctx context.Context, ht hillshadeTools, inputTif, mbtilesPath, outputPath, name string, minZ int) error {
+	return RasterToPMTiles(ctx, ht.gdalTranslate, ht.gdalInfo, ht.gdalAddo, ht.pmtiles,
+		inputTif, mbtilesPath, outputPath, name, "PNG", "LANCZOS", minZ)
 }
 
 // NewGenerateBathymetryStage creates a pipeline stage that generates a hillshade
@@ -98,7 +91,8 @@ func NewGenerateBathymetryStage(tools ToolSet) Stage {
 			// Convert to PMTiles
 			mbtilesPath := filepath.Join(job.TempDir, "bathymetry.mbtiles")
 			outputPath := filepath.Join(job.TilesOutputDir(), "bathymetry.pmtiles")
-			if err := rasterToPMTiles(ctx, ht, bathymetryTif, mbtilesPath, outputPath, "bathymetry"); err != nil {
+			minZ, _ := RasterZoomRange(job.WorldSize, job.ImageSize)
+			if err := rasterToPMTiles(ctx, ht, bathymetryTif, mbtilesPath, outputPath, "bathymetry", minZ); err != nil {
 				return err
 			}
 
@@ -210,7 +204,8 @@ func NewGenerateHillshadeStage(tools ToolSet) Stage {
 			// 6. Convert to PMTiles
 			mbtilesPath := filepath.Join(job.TempDir, "hillshade.mbtiles")
 			outputPath := filepath.Join(job.TilesOutputDir(), "hillshade.pmtiles")
-			if err := rasterToPMTiles(ctx, ht, hillshadeRgba, mbtilesPath, outputPath, "hillshade"); err != nil {
+			minZ, _ := RasterZoomRange(job.WorldSize, job.ImageSize)
+			if err := rasterToPMTiles(ctx, ht, hillshadeRgba, mbtilesPath, outputPath, "hillshade", minZ); err != nil {
 				return err
 			}
 

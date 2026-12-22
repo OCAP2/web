@@ -9,9 +9,12 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -190,7 +193,7 @@ func requiredToolsAvailable() (skipReason string, tools ToolSet) {
 		}
 		return fmt.Sprintf("required tools not found: %s", strings.Join(names, ", ")), tools
 	}
-	for _, name := range []string{"gdal_translate", "tile-join"} {
+	for _, name := range []string{"gdal_translate", "gdalinfo", "gdaladdo", "gdaldem", "tile-join"} {
 		if _, ok := tools.FindTool(name); !ok {
 			return fmt.Sprintf("%s not found", name), tools
 		}
@@ -237,7 +240,14 @@ func TestIntegration_FullPipeline(t *testing.T) {
 	assert.Equal(t, "testworld", mapDoc.Name)
 	assert.Equal(t, 256, mapDoc.WorldSize)
 	assert.True(t, mapDoc.Maplibre)
-	assert.Greater(t, mapDoc.MaxZoom, 0)
+	wantMin, wantMax := RasterZoomRange(mapDoc.WorldSize, mapDoc.ImageSize)
+	assert.Equal(t, wantMin, mapDoc.MinZoom)
+	assert.Equal(t, wantMax, mapDoc.MaxZoom)
+	pmtilesBin, ok := tools.FindTool("pmtiles")
+	require.True(t, ok)
+	for _, name := range []string{"satellite.pmtiles", "color-relief.pmtiles"} {
+		assertRasterPyramid(t, pmtilesBin.Path, filepath.Join(outputDir, "tiles", name), mapDoc.WorldSize, mapDoc.MinZoom)
+	}
 
 	// Verify meta.json
 	var metaDoc worldMetaJSON
@@ -262,6 +272,78 @@ func TestIntegration_FullPipeline(t *testing.T) {
 	// Verify style files
 	for _, name := range []string{"topo.json", "topo-dark.json", "topo-relief.json", "color-relief.json"} {
 		assertFileExists(t, filepath.Join(outputDir, "styles", name))
+	}
+}
+
+// TestIntegration_OffsetDEM checks with the native tools that relief stays put
+// on the ground from the native zoom down to the synthesized overviews when the
+// DEM grid does not start at the world's origin.
+func TestIntegration_OffsetDEM(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	tools := DetectTools()
+	for _, name := range []string{"gdal_translate", "gdalinfo", "gdaladdo", "gdaldem", "pmtiles"} {
+		if _, ok := tools.FindTool(name); !ok {
+			t.Skipf("skipping: %s not found", name)
+		}
+	}
+	// 12 km grid of 100 m cells starting 1 km west and 500 m south of the
+	// origin. Each quarter has its own height, so also its own colour.
+	const cells, cell, west, south = 120, 100.0, -1000.0, -500.0
+	var asc strings.Builder
+	fmt.Fprintf(&asc, "ncols %d\nnrows %d\nxllcorner %f\nyllcorner %f\ncellsize %f\nnodata_value -9999\n",
+		cells, cells, west, south, cell)
+	for row := range cells {
+		for col := range cells {
+			height := 50
+			if col >= cells/2 {
+				height += 200
+			}
+			if row >= cells/2 {
+				height += 500
+			}
+			fmt.Fprintf(&asc, "%d ", height)
+		}
+		asc.WriteString("\n")
+	}
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	_, err := gz.Write([]byte(asc.String()))
+	require.NoError(t, err)
+	require.NoError(t, gz.Close())
+	input := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(input, "dem.asc.gz"), buf.Bytes(), 0644))
+
+	job := &Job{InputPath: input, OutputDir: t.TempDir(), TempDir: t.TempDir(), SubDirs: true, WorldSize: 12000, ImageSize: 12000}
+	require.NoError(t, os.MkdirAll(job.TilesOutputDir(), 0755))
+	require.NoError(t, NewPrepareDEMStage(tools).Run(context.Background(), job))
+	require.NoError(t, NewGenerateColorReliefStage(tools).Run(context.Background(), job))
+
+	archive := filepath.Join(job.TilesOutputDir(), "color-relief.pmtiles")
+	pmtilesBin, _ := tools.FindTool("pmtiles")
+	minZ, maxZ := readPMTilesZoom(t, archive)
+	floor, _ := RasterZoomRange(job.WorldSize, job.ImageSize)
+	require.LessOrEqual(t, minZ, floor)
+	require.Greater(t, maxZ, floor)
+	at := func(zoom int, east, north float64) color.NRGBA {
+		px, py := globalMercatorPixel(east/metersPerDegree, north/metersPerDegree, zoom)
+		out, err := exec.Command(pmtilesBin.Path, "tile", archive, strconv.Itoa(zoom),
+			strconv.Itoa(int(px)/tilePixels), strconv.Itoa(int(py)/tilePixels)).Output()
+		require.NoError(t, err, "z%d tile at %.0f m east, %.0f m north", zoom, east, north)
+		img, err := png.Decode(bytes.NewReader(out))
+		require.NoError(t, err)
+		return color.NRGBAModel.Convert(img.At(int(px)%tilePixels, int(py)%tilePixels)).(color.NRGBA)
+	}
+	for zoom := maxZ - 1; zoom >= floor; zoom-- {
+		for _, east := range []float64{-600, 3000, 7000, 10000} {
+			for _, north := range []float64{2500, 8500} {
+				want, got := at(maxZ, east, north), at(zoom, east, north)
+				for _, c := range [][2]uint8{{want.R, got.R}, {want.G, got.G}, {want.B, got.B}, {want.A, got.A}} {
+					assert.InDelta(t, c[0], c[1], 12, "z%d at %.0f m east, %.0f m north: want %v, got %v", zoom, east, north, want, got)
+				}
+			}
+		}
 	}
 }
 
@@ -416,6 +498,37 @@ func readJSON(t *testing.T, path string, v any) {
 	data, err := os.ReadFile(path)
 	require.NoError(t, err, "read %s", filepath.Base(path))
 	require.NoError(t, json.Unmarshal(data, v), "parse %s", filepath.Base(path))
+}
+
+// assertRasterPyramid checks that a PMTiles archive reaches the overview floor
+// map.json advertises, and that the tile at that advertised zoom — not merely
+// the first zoom the archive happens to contain — decodes as an image.
+func assertRasterPyramid(t *testing.T, pmtilesBin, path string, worldSize, floor int) {
+	t.Helper()
+	minZ, maxZ := readPMTilesZoom(t, path)
+	assert.LessOrEqual(t, minZ, floor, "%s min zoom %d is above the advertised floor %d", filepath.Base(path), minZ, floor)
+	assert.Greater(t, maxZ, minZ, "%s should contain more than one zoom level", filepath.Base(path))
+
+	x, y := worldAt(worldSize).centerTile(floor)
+	cmd := exec.Command(pmtilesBin, "tile", path, strconv.Itoa(floor), strconv.Itoa(x), strconv.Itoa(y))
+	out, err := cmd.Output()
+	require.NoError(t, err, "read overview tile %s z%d/%d/%d", filepath.Base(path), floor, x, y)
+	isPNG := bytes.HasPrefix(out, []byte{0x89, 'P', 'N', 'G'})
+	isJPEG := len(out) > 2 && out[0] == 0xff && out[1] == 0xd8
+	assert.True(t, isPNG || isJPEG, "overview tile should be a PNG or JPEG, got %d bytes", len(out))
+}
+
+func readPMTilesZoom(t *testing.T, path string) (int, int) {
+	t.Helper()
+	f, err := os.Open(path)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, f.Close()) }()
+	buf := make([]byte, 127)
+	_, err = io.ReadFull(f, buf)
+	require.NoError(t, err)
+	require.Equal(t, "PMTiles", string(buf[:7]))
+	require.Equal(t, byte(3), buf[7])
+	return int(buf[100]), int(buf[101])
 }
 
 func assertFileExists(t *testing.T, path string) {

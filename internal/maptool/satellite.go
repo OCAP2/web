@@ -189,30 +189,29 @@ func NewGenerateSatellitePMTilesStage(tools ToolSet) Stage {
 			if !ok {
 				return fmt.Errorf("gdal_translate not found")
 			}
+			gdalInfo, ok := tools.FindTool("gdalinfo")
+			if !ok {
+				return fmt.Errorf("gdalinfo not found")
+			}
+			gdalAddo, ok := tools.FindTool("gdaladdo")
+			if !ok {
+				return fmt.Errorf("gdaladdo not found")
+			}
 			pmtilesBin, ok := tools.FindTool("pmtiles")
 			if !ok {
 				return fmt.Errorf("pmtiles not found")
 			}
 
-			_, job.MaxZoom = MercatorZoomForWorld(job.WorldSize, job.ImageSize)
-			job.MinZoom = 8 // match Python: always start at z8
+			job.MinZoom, job.MaxZoom = RasterZoomRange(job.WorldSize, job.ImageSize)
 
 			if err := os.MkdirAll(job.TilesOutputDir(), 0755); err != nil {
 				return fmt.Errorf("create tiles dir: %w", err)
 			}
 
 			mbtilesPath := filepath.Join(job.TempDir, "satellite.mbtiles")
-			if err := RasterToMBTiles(ctx, gdalTranslate.Path, job.SatImage, mbtilesPath,
-				"satellite", job.MinZoom, job.MaxZoom, "JPEG", "CUBIC"); err != nil {
-				return err
-			}
-
 			outputPath := filepath.Join(job.TilesOutputDir(), "satellite.pmtiles")
-			if err := MBTilesToPMTiles(ctx, pmtilesBin.Path, mbtilesPath, outputPath); err != nil {
-				return err
-			}
-			os.Remove(mbtilesPath)
-			return nil
+			return RasterToPMTiles(ctx, gdalTranslate.Path, gdalInfo.Path, gdalAddo.Path, pmtilesBin.Path,
+				job.SatImage, mbtilesPath, outputPath, "satellite", "JPEG", "CUBIC", job.MinZoom)
 		},
 	}
 }

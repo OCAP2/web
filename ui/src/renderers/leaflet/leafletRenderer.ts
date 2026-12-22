@@ -23,8 +23,15 @@ import { entityIcon, hitIcon } from "./leafletIcons";
 import { createScaleControl } from "./leafletControls";
 import { basePath } from "../../data/basePath";
 import type { StyleCandidate } from "./leafletControls";
+import { DARK_TO_LIGHT_TOPO, FallbackTileLayer } from "./fallbackTileLayer";
 import { createGridLayer } from "./leafletGrid";
 import { loadMaplibre } from "./maplibreLoader";
+import {
+  leafletMinZoomForVisibleGround,
+  mapLibreLeafletZoomRange,
+  zoomRangeForArchiveFloor,
+  type LeafletZoomRange,
+} from "./mapLibreZoom";
 import {
   ensureDefs,
   nextPatternId,
@@ -160,6 +167,9 @@ export class LeafletRenderer implements MapRenderer {
   private svgRenderer!: L.SVG;
   private svgDefs!: SVGDefsElement;
   private maplibreLayer: any = null;
+  private mapLibreResyncFrame = 0;
+  /** Leaflet zoom limits from map.json, before a style's archives adjust them. */
+  private configuredZoomRange: LeafletZoomRange = { minZoom: 0, maxZoom: 0 };
 
   // Grid and MapLibre toggle layers for overlay control
   protected gridLayer: L.LayerGroup | null = null;
@@ -261,6 +271,10 @@ export class LeafletRenderer implements MapRenderer {
       this.refreshPopupVisibility();
       this.refreshBriefingLabelVisibility();
       this.fireEvent("zoom", this.map.getZoom());
+      this.scheduleMapLibreResync();
+    });
+    this.map.on("moveend", () => {
+      this.scheduleMapLibreResync();
     });
     this.map.on("dragstart", () => {
       this.fireEvent("dragstart");
@@ -272,18 +286,23 @@ export class LeafletRenderer implements MapRenderer {
 
   private initMapLibreMode(container: HTMLElement, world: WorldConfig): void {
     const worldSizeDeg = world.worldSize / METERS_PER_DEGREE;
+    // Below a source's minimum MapLibre paints nothing, and its camera zoom
+    // is one below Leaflet's, so the limits come from the tile pyramid.
+    const zoomRange = mapLibreLeafletZoomRange(world);
+    this.configuredZoomRange = zoomRange;
 
     this.map = L.map(container, {
       center: [worldSizeDeg / 2, worldSizeDeg / 2],
-      zoom: 12,
-      // 22 is MapLibre GL's own max zoom; going past it would desync the
-      // vector basemap from the Leaflet overlay panes.
-      maxZoom: 22,
-      minZoom: 10,
+      zoom: zoomRange.minZoom,
+      maxZoom: zoomRange.maxZoom,
+      minZoom: zoomRange.minZoom,
       zoomControl: false,
       keyboard: false,
       scrollWheelZoom: true,
-      zoomAnimation: true,
+      // The GL overlay scales its canvas during Leaflet's zoom animation and
+      // that scale can stick, leaving the basemap shifted or blank while the
+      // markers stay put. The camera is jumped to the settled view instead.
+      zoomAnimation: false,
       fadeAnimation: true,
       crs: L.CRS.EPSG3857,
       attributionControl: false,
@@ -401,6 +420,14 @@ export class LeafletRenderer implements MapRenderer {
         });
         mlLayer.addTo(this.map);
         this.maplibreLayer = mlLayer;
+        const glMapForZoom = mlLayer.getMaplibreMap?.();
+        if (glMapForZoom) {
+          const syncZoomRange = () => this.syncBasemapZoomRange(glMapForZoom);
+          glMapForZoom.on?.("sourcedata", syncZoomRange);
+          glMapForZoom.on?.("load", syncZoomRange);
+          glMapForZoom.on?.("styledata", syncZoomRange);
+        }
+        this.scheduleMapLibreResync();
 
         // Overlay control (added before style switcher so switcher appears
         // above in Leaflet's bottom corner, which prepends new controls)
@@ -547,72 +574,54 @@ export class LeafletRenderer implements MapRenderer {
     // Build tile layers based on available styles in map.json
     const rawTile = world.tileBaseUrl ?? "";
     const tileUrl = rawTile;
-    const baseLayers: L.TileLayer[] = [];
-    const tileOpts: L.TileLayerOptions = {
+    const baseLayers: FallbackTileLayer[] = [];
+    const tileOpts: L.GridLayerOptions = {
       maxNativeZoom: world.maxZoom,
       minNativeZoom: world.minZoom,
       bounds: mapBounds,
       noWrap: true,
-      tms: false,
       keepBuffer: 4,
-    } as any;
+    };
     const attr = world.attribution
       ? `Map Data &copy; ${world.attribution}`
       : undefined;
 
     if (tileUrl) {
-      if (world.hasTopo !== false) {
-        baseLayers.push(
-          L.tileLayer(`${tileUrl}/{z}/{x}/{y}.png`, {
-            ...tileOpts,
-            label: "Topographic",
-            attribution: attr,
-          } as any),
-        );
-      }
-      if (world.hasTopoDark) {
-        baseLayers.push(
-          L.tileLayer(`${tileUrl}/topoDark/{z}/{x}/{y}.png`, {
-            ...tileOpts,
-            label: "Topographic Dark",
-            attribution: attr,
-          } as any),
-        );
-      }
-      if (world.hasTopoRelief) {
-        baseLayers.push(
-          L.tileLayer(`${tileUrl}/topoRelief/{z}/{x}/{y}.png`, {
-            ...tileOpts,
-            label: "Topographic Relief",
-            attribution: attr,
-          } as any),
-        );
-      }
-      if (world.hasColorRelief) {
-        baseLayers.push(
-          L.tileLayer(`${tileUrl}/colorRelief/{z}/{x}/{y}.png`, {
-            ...tileOpts,
-            label: "Color Relief",
-            attribution: attr,
-          } as any),
-        );
-      }
-
+      const topo = { label: "Topographic", url: `${tileUrl}/{z}/{x}/{y}.png` };
+      const topoDark = { label: "Topographic Dark", url: `${tileUrl}/topoDark/{z}/{x}/{y}.png` };
+      const topoRelief = { label: "Topographic Relief", url: `${tileUrl}/topoRelief/{z}/{x}/{y}.png` };
+      const colorRelief = { label: "Color Relief", url: `${tileUrl}/colorRelief/{z}/{x}/{y}.png` };
+      const styles = [
+        ...(world.hasTopo !== false ? [topo] : []),
+        ...(world.hasTopoDark ? [topoDark] : []),
+        ...(world.hasTopoRelief ? [topoRelief] : []),
+        ...(world.hasColorRelief ? [colorRelief] : []),
+      ];
       // Fallback: if no flags set at all, add default topo layer
-      if (baseLayers.length === 0) {
+      if (styles.length === 0) styles.push(topo);
+
+      // Styles that can stand in for a missing tile, closest look first.
+      const standIns = [topoRelief, topo, colorRelief, topoDark].filter((style) => styles.includes(style));
+      const recolorsDark = world.worldNameOriginal === undefined;
+      for (const style of styles) {
         baseLayers.push(
-          L.tileLayer(`${tileUrl}/{z}/{x}/{y}.png`, {
+          new FallbackTileLayer(style.url, {
             ...tileOpts,
+            label: style.label,
             attribution: attr,
-          } as any),
+            standIns: standIns.filter((other) => other !== style).map((other) => ({
+              url: other.url,
+              colorMatrix: style === topo && other === topoDark && recolorsDark ? DARK_TO_LIGHT_TOPO : undefined,
+            })),
+          }),
         );
       }
     }
 
     this.addOverlayControl();
 
-    // Populate map style info for UI
-    const styleLabels = ["Topo", "Topo Dark", "Color Relief", "Topo Relief"];
+    // Populate map style info for UI, in the order of baseLayers
+    const styleLabels = ["Topo", "Topo Dark", "Topo Relief", "Color Relief"];
     const styleFlags = [
       world.hasTopo !== false,
       !!world.hasTopoDark,
@@ -635,11 +644,7 @@ export class LeafletRenderer implements MapRenderer {
           if (!styleFlags[i]) continue;
           if (layerIdx >= baseLayers.length) break;
           const layer = baseLayers[layerIdx];
-          const url = L.Util.template((layer as any)._url, {
-            s: (layer as any)._getSubdomain?.({ x: tileX, y: tileY }) ?? "",
-            x: tileX, y: tileY, z: tileZ,
-            ...layer.options,
-          });
+          const url = L.Util.template(layer._url, { x: tileX, y: tileY, z: tileZ });
           initialStyles[i] = { ...initialStyles[i], previewUrl: url };
           layerIdx++;
         }
@@ -649,15 +654,15 @@ export class LeafletRenderer implements MapRenderer {
     }
 
     // Add first layer and set up switching
-    let activeLayer: L.TileLayer | null = null;
+    let activeLayer: FallbackTileLayer | null = null;
     if (baseLayers.length > 0) {
       baseLayers[0].addTo(this.map);
       activeLayer = baseLayers[0];
       this._setActiveStyleIndexSig(0);
     }
 
-    // Map style indices (0=Topo, 1=Dark, 2=Relief, 3=Sat) to baseLayers array indices
-    const indexToLayer = new Map<number, L.TileLayer>();
+    // Map style indices (0=Topo, 1=Dark, 2=Topo Relief, 3=Color Relief) to baseLayers array indices
+    const indexToLayer = new Map<number, FallbackTileLayer>();
     {
       let layerIdx = 0;
       for (let i = 0; i < styleFlags.length; i++) {
@@ -683,6 +688,10 @@ export class LeafletRenderer implements MapRenderer {
   }
 
   dispose(): void {
+    if (this.mapLibreResyncFrame) {
+      cancelAnimationFrame(this.mapLibreResyncFrame);
+      this.mapLibreResyncFrame = 0;
+    }
     if (!this.map) return;
 
     // Remove all layer groups
@@ -717,6 +726,58 @@ export class LeafletRenderer implements MapRenderer {
 
     this.listeners.clear();
     this.map.remove();
+  }
+
+  /**
+   * Match the camera limits to the ground layers of the active style.
+   * The floor can fall when a style change no longer needs the previous
+   * archive, otherwise a hidden satellite header would leave the view stuck
+   * too close in after switching back to Topo. The maximum follows a floor
+   * that rises past it, so there is always room to zoom in.
+   */
+  private syncBasemapZoomRange(glMap: Parameters<typeof leafletMinZoomForVisibleGround>[0]): void {
+    if (!this.map) return;
+    const { minZoom, maxZoom } = zoomRangeForArchiveFloor(
+      this.configuredZoomRange,
+      leafletMinZoomForVisibleGround(glMap),
+    );
+    // Minimum first: Leaflet clamps to it last, so the view cannot settle
+    // outside the new range whichever way the limits move.
+    this.map.setMinZoom(minZoom);
+    this.map.setMaxZoom(maxZoom);
+  }
+
+  private scheduleMapLibreResync(): void {
+    if (!this.useMapLibreMode) return;
+    if (this.mapLibreResyncFrame) cancelAnimationFrame(this.mapLibreResyncFrame);
+    this.mapLibreResyncFrame = requestAnimationFrame(() => {
+      this.mapLibreResyncFrame = 0;
+      this.resyncMapLibreBasemap();
+    });
+  }
+
+  /** Put the GL camera back on the Leaflet view and drop a stuck zoom-animation scale. */
+  private resyncMapLibreBasemap(): void {
+    if (!this.useMapLibreMode || !this.map || !this.maplibreLayer) return;
+    const gl = this.maplibreLayer.getMaplibreMap?.();
+    if (!gl?.jumpTo) return;
+    try {
+      gl.resize?.();
+    } catch {
+      return;
+    }
+    let canvas: HTMLElement | undefined;
+    try {
+      canvas = gl.getCanvas?.();
+    } catch {
+      canvas = undefined;
+    }
+    if (canvas) L.DomUtil.setTransform(canvas, L.point(0, 0), 1);
+    const center = this.map.getCenter();
+    gl.jumpTo({
+      center: [center.lng, center.lat],
+      zoom: this.map.getZoom() - 1,
+    });
   }
 
   // ==================== Coordinate conversion ====================

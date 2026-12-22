@@ -10,12 +10,12 @@ func TestDetectTools(t *testing.T) {
 	tools := DetectTools()
 
 	// Should always return a result for each known tool
-	assert.Len(t, tools, 10)
+	assert.Len(t, tools, 11)
 
 	expectedNames := []string{
 		"pmtiles", "tippecanoe",
 		"gdal_translate", "gdaldem", "gdal_contour", "gdal_calc.py",
-		"gdaladdo", "gdalbuildvrt", "tile-join", "gdal_fillnodata.py",
+		"gdaladdo", "gdalinfo", "gdalbuildvrt", "tile-join", "gdal_fillnodata.py",
 	}
 	for i, tool := range tools {
 		assert.NotEmpty(t, tool.Name)
@@ -23,6 +23,9 @@ func TestDetectTools(t *testing.T) {
 		// If a tool is found, it must have a path
 		if tool.Found {
 			assert.NotEmpty(t, tool.Path, "found tool %q should have a path", tool.Name)
+		}
+		if tool.Name == "gdalinfo" || tool.Name == "gdaladdo" {
+			assert.True(t, tool.Required, "%s is required to publish a raster pyramid", tool.Name)
 		}
 	}
 }

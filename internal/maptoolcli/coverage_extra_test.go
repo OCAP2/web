@@ -281,10 +281,32 @@ func TestMaptoolCLI_100PercentCoverage(t *testing.T) {
 	assert.ErrorContains(t, err, "create temp dir")
 	mkTempDir = origMk
 
-	// Full realRender success with stub binaries.
-	stub := writeToolScript(t, t.TempDir(), "ok", "exit 0\n", "exit /b 0\r\n")
+	// Full realRender success with stub binaries. gdalinfo has to print zoom
+	// metadata: the satellite stage rejects a missing binary, and the stub
+	// process is real (no in-process hook injects JSON). The pmtiles stub
+	// writes a v3 header whose minimum is not above the advertised floor.
+	toolDir := t.TempDir()
+	headerPath := filepath.Join(toolDir, "floor.pmtiles")
+	header := make([]byte, 127)
+	copy(header, "PMTiles")
+	header[7] = 3
+	header[100] = 0
+	header[101] = 12
+	require.NoError(t, os.WriteFile(headerPath, header, 0644))
+	infoPath := filepath.Join(toolDir, "gdalinfo.json")
+	require.NoError(t, os.WriteFile(infoPath, []byte("{\"metadata\":{\"\":{\"maxzoom\":\"12\",\"minzoom\":\"0\"}}}\n"), 0644))
+	stub := writeToolScript(t, toolDir, "ok",
+		"if [ \"$1\" = \"convert\" ]; then cp '"+headerPath+"' \"$3\" || exit 1; fi\nexit 0\n",
+		"if not \"%1\"==\"convert\" exit /b 0\r\ncopy /Y \""+headerPath+"\" \"%~3\" >nul\r\nif errorlevel 1 exit /b 1\r\nexit /b 0\r\n",
+	)
+	gdalinfo := writeToolScript(t, toolDir, "gdalinfo",
+		"cat '"+infoPath+"'\nexit 0\n",
+		"type \""+infoPath+"\"\r\nexit /b 0\r\n",
+	)
 	tools := maptool.ToolSet{
 		{Name: "gdal_translate", Found: true, Path: stub, Required: true},
+		{Name: "gdalinfo", Found: true, Path: gdalinfo, Required: true},
+		{Name: "gdaladdo", Found: true, Path: stub, Required: true},
 		{Name: "pmtiles", Found: true, Path: stub, Required: true},
 		{Name: "tippecanoe", Found: true, Path: stub, Required: true},
 		{Name: "tile-join", Found: true, Path: stub, Required: true},

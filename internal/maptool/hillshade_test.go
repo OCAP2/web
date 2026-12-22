@@ -27,6 +27,8 @@ func TestFindHillshadeTools_MissingPmtiles(t *testing.T) {
 	tools := ToolSet{
 		{Name: "gdaldem", Found: true, Path: "/usr/bin/gdaldem"},
 		{Name: "gdal_translate", Found: true, Path: "/usr/bin/gdal_translate"},
+		{Name: "gdalinfo", Found: true, Path: "/usr/bin/gdalinfo"},
+		{Name: "gdaladdo", Found: true, Path: "/usr/bin/gdaladdo"},
 	}
 	_, err := findHillshadeTools(tools)
 	require.Error(t, err)
@@ -39,25 +41,35 @@ func TestFindHillshadeTools_AllPresent(t *testing.T) {
 		{Name: "gdal_translate", Found: true, Path: "/usr/bin/gdal_translate"},
 		{Name: "pmtiles", Found: true, Path: "/usr/bin/pmtiles"},
 	}
-	ht, err := findHillshadeTools(tools)
-	require.NoError(t, err)
-	assert.Equal(t, "/usr/bin/gdaldem", ht.gdalDem)
-	assert.Equal(t, "/usr/bin/gdal_translate", ht.gdalTranslate)
-	assert.Equal(t, "/usr/bin/pmtiles", ht.pmtiles)
-	assert.False(t, ht.hasAddo)
+	_, err := findHillshadeTools(tools)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "gdalinfo not found")
+}
+
+func TestFindHillshadeTools_MissingAddo(t *testing.T) {
+	tools := ToolSet{
+		{Name: "gdaldem", Found: true, Path: "/usr/bin/gdaldem"},
+		{Name: "gdal_translate", Found: true, Path: "/usr/bin/gdal_translate"},
+		{Name: "gdalinfo", Found: true, Path: "/usr/bin/gdalinfo"},
+		{Name: "pmtiles", Found: true, Path: "/usr/bin/pmtiles"},
+	}
+	_, err := findHillshadeTools(tools)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "gdaladdo not found")
 }
 
 func TestFindHillshadeTools_WithAddo(t *testing.T) {
 	tools := ToolSet{
 		{Name: "gdaldem", Found: true, Path: "/usr/bin/gdaldem"},
 		{Name: "gdal_translate", Found: true, Path: "/usr/bin/gdal_translate"},
+		{Name: "gdalinfo", Found: true, Path: "/usr/bin/gdalinfo"},
 		{Name: "pmtiles", Found: true, Path: "/usr/bin/pmtiles"},
 		{Name: "gdaladdo", Found: true, Path: "/usr/bin/gdaladdo"},
 	}
 	ht, err := findHillshadeTools(tools)
 	require.NoError(t, err)
-	assert.True(t, ht.hasAddo)
 	assert.Equal(t, "/usr/bin/gdaladdo", ht.gdalAddo)
+	assert.Equal(t, "/usr/bin/gdalinfo", ht.gdalInfo)
 }
 
 func TestNewGenerateHillshadeStage_NoDEM(t *testing.T) {
@@ -202,6 +214,8 @@ func TestNewGenerateColorReliefStage_MissingPmtiles(t *testing.T) {
 	tools := ToolSet{
 		{Name: "gdaldem", Found: true, Path: "/usr/bin/gdaldem"},
 		{Name: "gdal_translate", Found: true, Path: "/usr/bin/gdal_translate"},
+		{Name: "gdalinfo", Found: true, Path: "/usr/bin/gdalinfo"},
+		{Name: "gdaladdo", Found: true, Path: "/usr/bin/gdaladdo"},
 	}
 	stage := NewGenerateColorReliefStage(tools)
 	job := &Job{DEMPath: "/tmp/dem.tif"}
@@ -213,6 +227,8 @@ func TestNewGenerateColorReliefStage_MissingPmtiles(t *testing.T) {
 func TestNewGenerateHeightmapStage_MissingPmtiles(t *testing.T) {
 	tools := ToolSet{
 		{Name: "gdal_translate", Found: true, Path: "/usr/bin/gdal_translate"},
+		{Name: "gdalinfo", Found: true, Path: "/usr/bin/gdalinfo"},
+		{Name: "gdaladdo", Found: true, Path: "/usr/bin/gdaladdo"},
 	}
 	stage := NewGenerateHeightmapStage(tools)
 	job := &Job{DEMGrid: &DEMGrid{}, DEMPath: "/tmp/dem.tif"}
@@ -224,6 +240,8 @@ func TestNewGenerateHeightmapStage_MissingPmtiles(t *testing.T) {
 func TestNewGenerateSatellitePMTilesStage_MissingPmtiles(t *testing.T) {
 	tools := ToolSet{
 		{Name: "gdal_translate", Found: true, Path: "/usr/bin/gdal_translate"},
+		{Name: "gdalinfo", Found: true, Path: "/usr/bin/gdalinfo"},
+		{Name: "gdaladdo", Found: true, Path: "/usr/bin/gdaladdo"},
 	}
 	stage := NewGenerateSatellitePMTilesStage(tools)
 	job := &Job{}
@@ -244,6 +262,8 @@ func TestNewGenerateHillshadeStage_MissingGdalbuildvrt(t *testing.T) {
 	tools := ToolSet{
 		{Name: "gdaldem", Found: true, Path: "/usr/bin/gdaldem"},
 		{Name: "gdal_translate", Found: true, Path: "/usr/bin/gdal_translate"},
+		{Name: "gdalinfo", Found: true, Path: "/usr/bin/gdalinfo"},
+		{Name: "gdaladdo", Found: true, Path: "/usr/bin/gdaladdo"},
 		{Name: "pmtiles", Found: true, Path: "/usr/bin/pmtiles"},
 	}
 	stage := NewGenerateHillshadeStage(tools)
