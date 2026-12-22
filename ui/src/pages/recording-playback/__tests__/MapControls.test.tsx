@@ -117,6 +117,11 @@ describe("MapControls", () => {
     clickMap([999, 999]);
     expect(screen.getByText("1.400 km")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    clickMap([840, 840]);
+    expect(overlay).toHaveBeenLastCalledWith([[0, 0, 100], [840, 0, 500], [840, 560], [840, 840]], true);
+    expect(screen.getByText("1.680 km")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(screen.getByText("1.400 km")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Undo" }));
     expect(screen.getByText("840 m")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Clear" }));
