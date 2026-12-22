@@ -7,6 +7,7 @@ import {
   leafletMinZoomForVisibleGround,
   mapLibreLeafletZoomRange,
   visibleGroundSourceIDs,
+  zoomRangeForArchiveFloor,
 } from "../mapLibreZoom";
 
 vi.mock("@maplibre/maplibre-gl-leaflet", () => ({}));
@@ -58,6 +59,43 @@ describe("mapLibreLeafletZoomRange", () => {
 
   it("stops one Leaflet step past MapLibre's own maximum", () => {
     expect(mapLibreLeafletZoomRange({ minZoom: 10, maxZoom: 22 }).maxZoom).toBe(23);
+  });
+});
+
+describe("zoomRangeForArchiveFloor", () => {
+  it("keeps the configured limits when the archive does not start higher", () => {
+    const configured = { minZoom: 9, maxZoom: 12 };
+    expect(zoomRangeForArchiveFloor(configured, 0)).toEqual(configured);
+    expect(zoomRangeForArchiveFloor(configured, 9)).toEqual(configured);
+  });
+
+  it("moves the maximum up when the floor reaches or passes it", () => {
+    expect(zoomRangeForArchiveFloor({ minZoom: 9, maxZoom: 12 }, 12)).toEqual({
+      minZoom: 12,
+      maxZoom: 16,
+    });
+    expect(zoomRangeForArchiveFloor({ minZoom: 9, maxZoom: 12 }, 14)).toEqual({
+      minZoom: 14,
+      maxZoom: 18,
+    });
+  });
+
+  it("does not lower a configured maximum that already leaves room", () => {
+    expect(zoomRangeForArchiveFloor({ minZoom: 9, maxZoom: 22 }, 14)).toEqual({
+      minZoom: 14,
+      maxZoom: 22,
+    });
+  });
+
+  it("stays within MapLibre's camera limit", () => {
+    expect(zoomRangeForArchiveFloor({ minZoom: 9, maxZoom: 12 }, 21)).toEqual({
+      minZoom: 21,
+      maxZoom: 23,
+    });
+    expect(zoomRangeForArchiveFloor({ minZoom: 9, maxZoom: 12 }, 25)).toEqual({
+      minZoom: 23,
+      maxZoom: 23,
+    });
   });
 });
 
@@ -120,6 +158,13 @@ describe("visible ground zoom floor", () => {
   it("ignores hidden layers, lines, and duplicate sources", () => {
     expect(visibleGroundSourceIDs(colorRelief.layers)).toEqual(["color-relief", "features"]);
     expect(visibleGroundSourceIDs(undefined)).toEqual([]);
+    expect(
+      visibleGroundSourceIDs([
+        { type: "fill" },
+        { type: "raster", source: "relief" },
+        { type: "fill", source: "relief" },
+      ]),
+    ).toEqual(["relief"]);
   });
 
   it("does not use a hidden satellite header that arrives before relief", () => {
@@ -201,7 +246,7 @@ describe("LeafletRenderer MapLibre zoom", () => {
   it("raises the floor when the loaded archive starts above map.json", () => {
     const map = (mount({ minZoom: 8, maxZoom: 18 }) as any).map;
     expect(map.getMinZoom()).toBe(9);
-    (renderer as any).syncBasemapZoomFloor({
+    (renderer as any).syncBasemapZoomRange({
       getStyle: () => ({
         layers: [{ id: "relief", type: "raster", source: "relief" }],
         sources: { relief: { type: "raster" } },
@@ -211,7 +256,7 @@ describe("LeafletRenderer MapLibre zoom", () => {
     expect(map.getMinZoom()).toBe(14);
     expect(map.getZoom()).toBeGreaterThanOrEqual(14);
 
-    (renderer as any).syncBasemapZoomFloor({
+    (renderer as any).syncBasemapZoomRange({
       getStyle: () => ({
         layers: [{ id: "land", type: "fill", source: "features" }],
         sources: { features: { type: "vector" } },
@@ -221,9 +266,43 @@ describe("LeafletRenderer MapLibre zoom", () => {
     expect(map.getMinZoom()).toBe(9);
   });
 
+  it("still zooms in after the floor rises past the configured maximum", () => {
+    // map.json without maxZoom gets the legacy default of 6 from the loader.
+    const map = (mount({ minZoom: 8, maxZoom: 6 }) as any).map;
+    expect(map.getMinZoom()).toBe(9);
+    expect(map.getMaxZoom()).toBe(12);
+
+    (renderer as any).syncBasemapZoomRange({
+      getStyle: () => ({
+        layers: [{ id: "relief", type: "raster", source: "relief" }],
+        sources: { relief: { type: "raster" } },
+      }),
+      getSource: () => ({ type: "raster", minzoom: 14, tileSize: 256 }),
+    });
+    expect(map.getMinZoom()).toBe(14);
+    expect(map.getMaxZoom()).toBe(18);
+    expect(map.getZoom()).toBe(14);
+    map.zoomIn(1, { animate: false });
+    expect(map.getZoom()).toBe(15);
+    map.setZoom(30, { animate: false });
+    expect(map.getZoom()).toBe(18);
+
+    // A style without that archive restores the limits from map.json.
+    (renderer as any).syncBasemapZoomRange({
+      getStyle: () => ({
+        layers: [{ id: "land", type: "fill", source: "features" }],
+        sources: { features: { type: "vector" } },
+      }),
+      getSource: () => ({ type: "vector", minzoom: 8, tileSize: 512 }),
+    });
+    expect(map.getMinZoom()).toBe(9);
+    expect(map.getMaxZoom()).toBe(12);
+    expect(map.getZoom()).toBe(12);
+  });
+
   it("leaves the floor alone when the archive does not ask for a higher one", () => {
     const map = (mount() as any).map;
-    (renderer as any).syncBasemapZoomFloor({
+    (renderer as any).syncBasemapZoomRange({
       getStyle: () => ({
         layers: [{ id: "relief", type: "raster", source: "relief" }],
         sources: { relief: { type: "raster", minzoom: 8, tileSize: 256 } },
@@ -235,6 +314,8 @@ describe("LeafletRenderer MapLibre zoom", () => {
   it("jumps the GL camera to the Leaflet zoom and clears a stuck canvas scale", () => {
     mount();
     const canvas = document.createElement("canvas");
+    L.DomUtil.setTransform(canvas, L.point(40, -25), 2);
+    expect(canvas.style.transform).toContain("scale(2)");
     const jumpTo = vi.fn();
     const resize = vi.fn();
     (renderer as any).maplibreLayer = {
@@ -245,6 +326,7 @@ describe("LeafletRenderer MapLibre zoom", () => {
       }),
     };
     (renderer as any).resyncMapLibreBasemap();
+    expect(canvas.style.transform).toBe("translate3d(0px, 0px, 0px) scale(1)");
     expect(resize).toHaveBeenCalledOnce();
     expect(jumpTo).toHaveBeenCalledWith({
       center: [expect.any(Number), expect.any(Number)],

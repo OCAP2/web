@@ -8,7 +8,9 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -240,12 +242,77 @@ func TestRenderWorldOverview(t *testing.T) {
 	useCmdHook(t, func(_ context.Context, _ string, _ string, args ...string) error {
 		return writeSolidPNG(args[len(args)-1])
 	})
+	scratch := t.TempDir()
+	setTempDir(t, scratch)
 	img, err := renderWorldOverview(context.Background(), "gdal_translate", "in.png", "CUBIC", 256, 8)
 	require.NoError(t, err)
 	assert.NotNil(t, img)
+	left, err := os.ReadDir(scratch)
+	require.NoError(t, err)
+	assert.Empty(t, left, "scratch files must not outlive the resample")
+
+	setTempDir(t, filepath.Join(scratch, "missing"))
+	_, err = renderWorldOverview(context.Background(), "gdal_translate", "in.png", "CUBIC", 256, 8)
+	require.ErrorContains(t, err, "create coarse overview scratch")
 	w, h := overviewSampleSize(256, 8)
 	assert.Equal(t, 1, w)
 	assert.Equal(t, 1, h)
+}
+
+// The render stages run in parallel in one process and reach the same zooms, so
+// each archive must end up with the pixels of its own source.
+func TestWriteCoarseOverviews_Concurrent(t *testing.T) {
+	const worldSize, zoom = 256, 8
+	sources := map[string]color.NRGBA{
+		"satellite.png": {R: 255, A: 255},
+		"relief.png":    {B: 255, A: 255},
+	}
+
+	// Hold every resample until all of them have written their output, so that
+	// a shared scratch file would always be overwritten before it is read.
+	var written sync.WaitGroup
+	written.Add(len(sources))
+	useCmdHook(t, func(_ context.Context, _ string, _ string, args ...string) error {
+		defer written.Wait()
+		defer written.Done()
+		return writeColorPNG(args[len(args)-1], sources[args[len(args)-2]])
+	})
+
+	dir := t.TempDir()
+	errs := make(map[string]error)
+	var mu sync.Mutex
+	var stages sync.WaitGroup
+	for source := range sources {
+		stages.Add(1)
+		go func() {
+			defer stages.Done()
+			err := writeCoarseOverviews(context.Background(), "gt", source, filepath.Join(dir, source+".mbtiles"),
+				"PNG", "AVERAGE", worldSize, zoom, zoom)
+			mu.Lock()
+			defer mu.Unlock()
+			errs[source] = err
+		}()
+	}
+	stages.Wait()
+
+	x, y := worldOverviewTile(worldSize, zoom)
+	for source, want := range sources {
+		require.NoError(t, errs[source], source)
+		db, err := openMBTiles(filepath.Join(dir, source+".mbtiles"))
+		require.NoError(t, err)
+		var blob []byte
+		err = db.QueryRow(
+			`SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=?`,
+			zoom, x, tmsRow(zoom, y),
+		).Scan(&blob)
+		require.NoError(t, db.Close())
+		require.NoError(t, err)
+		img, err := png.Decode(bytes.NewReader(blob))
+		require.NoError(t, err)
+		tile, ok := img.(*image.NRGBA)
+		require.True(t, ok, "%s tile decoded as %T", source, img)
+		assert.Equal(t, want, tile.NRGBAAt(tileOpaquePoint(tile)), source)
+	}
 }
 
 func TestWriteCoarseOverviews(t *testing.T) {
@@ -339,6 +406,21 @@ func TestVerifyPublishedRaster(t *testing.T) {
 	require.NoError(t, verifyPublishedRaster(ok, 8))
 	require.NoError(t, os.WriteFile(ok, pmtilesHeader(0, 18), 0644))
 	require.NoError(t, verifyPublishedRaster(ok, 8))
+}
+
+func TestVerifyPublishedRaster_ReadsOnlyHeader(t *testing.T) {
+	const archiveSize = 64 << 20
+	path := filepath.Join(t.TempDir(), "large.pmtiles")
+	require.NoError(t, os.WriteFile(path, pmtilesHeader(8, 18), 0644))
+	require.NoError(t, os.Truncate(path, archiveSize))
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	err := verifyPublishedRaster(path, 8)
+	runtime.ReadMemStats(&after)
+	require.NoError(t, err)
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20),
+		"validating the header must not load the archive")
 }
 
 func TestRasterToPMTiles_CoarsePublish(t *testing.T) {
@@ -455,11 +537,23 @@ func solid(t *testing.T, w, h int, c color.NRGBA) *image.NRGBA {
 	return img
 }
 
+// setTempDir points os.TempDir at dir on every platform.
+func setTempDir(t *testing.T, dir string) {
+	t.Helper()
+	for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(key, dir)
+	}
+}
+
 func writeSolidPNG(path string) error {
+	return writeColorPNG(path, color.NRGBA{R: 200, G: 20, B: 20, A: 255})
+}
+
+func writeColorPNG(path string, c color.NRGBA) error {
 	img := image.NewNRGBA(image.Rect(0, 0, 4, 4))
 	for y := 0; y < 4; y++ {
 		for x := 0; x < 4; x++ {
-			img.SetNRGBA(x, y, color.NRGBA{R: 200, G: 20, B: 20, A: 255})
+			img.SetNRGBA(x, y, c)
 		}
 	}
 	var buf bytes.Buffer

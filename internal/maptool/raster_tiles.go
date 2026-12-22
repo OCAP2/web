@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -271,22 +272,31 @@ func RasterToPMTiles(ctx context.Context, gdalTranslate, gdalInfo, gdalAddo, pmt
 	return nil
 }
 
+// pmtilesHeaderSize is the fixed length of a PMTiles v3 header.
+const pmtilesHeaderSize = 127
+
 // verifyPublishedRaster refuses an archive whose header minimum is above the
 // zoom map.json will advertise. Stubbed tests never produce a file; a real
-// convert that exits 0 without one is still a failed publish.
+// convert that exits 0 without one is still a failed publish. Only the header is
+// read: archives can be larger than the memory of the server hosting playback.
 func verifyPublishedRaster(path string, floor int) error {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		if runCmdHook != nil && os.IsNotExist(err) {
 			return nil
 		}
 		return fmt.Errorf("read published raster archive: %w", err)
 	}
-	if len(data) < 127 || string(data[:7]) != "PMTiles" || data[7] != 3 {
+	defer f.Close()
+	var header [pmtilesHeaderSize]byte
+	if _, err := io.ReadFull(f, header[:]); err != nil {
+		return fmt.Errorf("published raster archive is not a PMTiles v3 file: read header: %w", err)
+	}
+	if string(header[:7]) != "PMTiles" || header[7] != 3 {
 		return fmt.Errorf("published raster archive is not a PMTiles v3 file")
 	}
-	if int(data[100]) > floor {
-		return fmt.Errorf("published raster archive min zoom z%d is above advertised floor z%d", data[100], floor)
+	if int(header[100]) > floor {
+		return fmt.Errorf("published raster archive min zoom z%d is above advertised floor z%d", header[100], floor)
 	}
 	return nil
 }

@@ -28,6 +28,8 @@ import { loadMaplibre } from "./maplibreLoader";
 import {
   leafletMinZoomForVisibleGround,
   mapLibreLeafletZoomRange,
+  zoomRangeForArchiveFloor,
+  type LeafletZoomRange,
 } from "./mapLibreZoom";
 import {
   ensureDefs,
@@ -165,8 +167,8 @@ export class LeafletRenderer implements MapRenderer {
   private svgDefs!: SVGDefsElement;
   private maplibreLayer: any = null;
   private mapLibreResyncFrame = 0;
-  /** Lowest Leaflet zoom map.json allows before a style asks for more. */
-  private configuredMinZoom = 0;
+  /** Leaflet zoom limits from map.json, before a style's archives adjust them. */
+  private configuredZoomRange: LeafletZoomRange = { minZoom: 0, maxZoom: 0 };
 
   // Grid and MapLibre toggle layers for overlay control
   protected gridLayer: L.LayerGroup | null = null;
@@ -286,7 +288,7 @@ export class LeafletRenderer implements MapRenderer {
     // Below a source's minimum MapLibre paints nothing, and its camera zoom
     // is one below Leaflet's, so the limits come from the tile pyramid.
     const zoomRange = mapLibreLeafletZoomRange(world);
-    this.configuredMinZoom = zoomRange.minZoom;
+    this.configuredZoomRange = zoomRange;
 
     this.map = L.map(container, {
       center: [worldSizeDeg / 2, worldSizeDeg / 2],
@@ -419,10 +421,10 @@ export class LeafletRenderer implements MapRenderer {
         this.maplibreLayer = mlLayer;
         const glMapForZoom = mlLayer.getMaplibreMap?.();
         if (glMapForZoom) {
-          const syncFloor = () => this.syncBasemapZoomFloor(glMapForZoom);
-          glMapForZoom.on?.("sourcedata", syncFloor);
-          glMapForZoom.on?.("load", syncFloor);
-          glMapForZoom.on?.("styledata", syncFloor);
+          const syncZoomRange = () => this.syncBasemapZoomRange(glMapForZoom);
+          glMapForZoom.on?.("sourcedata", syncZoomRange);
+          glMapForZoom.on?.("load", syncZoomRange);
+          glMapForZoom.on?.("styledata", syncZoomRange);
         }
         this.scheduleMapLibreResync();
 
@@ -748,20 +750,22 @@ export class LeafletRenderer implements MapRenderer {
   }
 
   /**
-   * Match the camera floor to the ground layers of the active style.
+   * Match the camera limits to the ground layers of the active style.
    * The floor can fall when a style change no longer needs the previous
    * archive, otherwise a hidden satellite header would leave the view stuck
-   * too close in after switching back to Topo.
+   * too close in after switching back to Topo. The maximum follows a floor
+   * that rises past it, so there is always room to zoom in.
    */
-  private syncBasemapZoomFloor(glMap: Parameters<typeof leafletMinZoomForVisibleGround>[0]): void {
+  private syncBasemapZoomRange(glMap: Parameters<typeof leafletMinZoomForVisibleGround>[0]): void {
     if (!this.map) return;
-    const floor = Math.max(this.configuredMinZoom, leafletMinZoomForVisibleGround(glMap));
-    if (floor !== this.map.getMinZoom()) {
-      this.map.setMinZoom(floor);
-    }
-    if (this.map.getZoom() < floor) {
-      this.map.setZoom(floor, { animate: false });
-    }
+    const { minZoom, maxZoom } = zoomRangeForArchiveFloor(
+      this.configuredZoomRange,
+      leafletMinZoomForVisibleGround(glMap),
+    );
+    // Minimum first: Leaflet clamps to it last, so the view cannot settle
+    // outside the new range whichever way the limits move.
+    this.map.setMinZoom(minZoom);
+    this.map.setMaxZoom(maxZoom);
   }
 
   private scheduleMapLibreResync(): void {

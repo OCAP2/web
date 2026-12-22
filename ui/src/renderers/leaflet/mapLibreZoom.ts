@@ -17,6 +17,12 @@ export const MAPLIBRE_MAX_CAMERA_ZOOM = 22;
  */
 export const VECTOR_TILE_MIN_ZOOM = 8;
 
+/** Highest Leaflet zoom the MapLibre camera can follow. */
+const LEAFLET_ZOOM_LIMIT = MAPLIBRE_MAX_CAMERA_ZOOM + 1;
+
+/** Zoom steps allowed past the sharpest known tiles, which are scaled up. */
+const OVERZOOM_STEPS = 4;
+
 export interface LeafletZoomRange {
   minZoom: number;
   maxZoom: number;
@@ -52,8 +58,26 @@ export function mapLibreLeafletZoomRange(world: {
   const nativeMax = Math.max(positiveZoom(world.maxZoom, overview), overview);
   const minZoom = Math.max(overview, VECTOR_TILE_MIN_ZOOM + 1);
   const maxZoom = Math.min(
-    MAPLIBRE_MAX_CAMERA_ZOOM + 1,
-    Math.max(minZoom, nativeMax + 4),
+    LEAFLET_ZOOM_LIMIT,
+    Math.max(minZoom, nativeMax + OVERZOOM_STEPS),
+  );
+  return { minZoom, maxZoom };
+}
+
+/**
+ * Limits once the loaded archives report their floor. An incomplete map.json
+ * can put the configured maximum below that floor, so the maximum moves up
+ * with it; otherwise the view would be stuck at a single zoom.
+ */
+export function zoomRangeForArchiveFloor(
+  configured: LeafletZoomRange,
+  archiveFloor: number,
+): LeafletZoomRange {
+  if (archiveFloor <= configured.minZoom) return configured;
+  const minZoom = Math.min(LEAFLET_ZOOM_LIMIT, archiveFloor);
+  const maxZoom = Math.min(
+    LEAFLET_ZOOM_LIMIT,
+    Math.max(configured.maxZoom, minZoom + OVERZOOM_STEPS),
   );
   return { minZoom, maxZoom };
 }

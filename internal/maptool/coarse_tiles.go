@@ -65,10 +65,16 @@ func writeCoarseOverviews(ctx context.Context, gdalTranslate, input, mbtiles, ti
 
 func renderWorldOverview(ctx context.Context, gdalTranslate, input, resampling string, worldSize, zoom int) (image.Image, error) {
 	width, height := overviewSampleSize(worldSize, zoom)
-	pngPath := filepath.Join(os.TempDir(), fmt.Sprintf("ocap-coarse-%d-z%d.png", os.Getpid(), zoom))
-	defer os.Remove(pngPath)
+	// The render stages run concurrently in one process and reach the same
+	// zooms, so a shared name would let one layer read another layer's pixels.
+	scratch, err := os.MkdirTemp("", "ocap-coarse-")
+	if err != nil {
+		return nil, fmt.Errorf("create coarse overview scratch: %w", err)
+	}
+	defer os.RemoveAll(scratch)
+	pngPath := filepath.Join(scratch, fmt.Sprintf("z%d.png", zoom))
 	log.Printf("resample world to %dx%d for coarse z%d", width, height, zoom)
-	err := runCmd(ctx, gdalTranslate,
+	err = runCmd(ctx, gdalTranslate,
 		"-q",
 		"-outsize", strconv.Itoa(width), strconv.Itoa(height),
 		"-r", gdalOverviewResampling(resampling),
