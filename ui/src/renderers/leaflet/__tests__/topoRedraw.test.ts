@@ -46,7 +46,7 @@ function zoomOut({ data }: Pixels): Pixels {
 }
 
 function redraw(color: (x: number, y: number) => Rgb, region = WHOLE, outSize = SIZE): Pixels {
-  return drawTopo(findTopoFeatures(zoomOut(map(color))), region, outSize);
+  return drawTopo(findTopoFeatures(zoomOut(map(color)))!, region, outSize);
 }
 
 function at(tile: Pixels, x: number, y: number): number[] {
@@ -64,6 +64,13 @@ function find(tile: Pixels, expected: Rgb, point: (i: number) => [number, number
 }
 
 describe("drawTopo", () => {
+  it("declines to classify a tile containing water or transparency", () => {
+    expect(findTopoFeatures(map(() => [143, 204, 250]))).toBeNull();
+    const tile = map(() => GROUND);
+    tile.data[3] = 128;
+    expect(findTopoFeatures(tile)).toBeNull();
+  });
+
   it("leaves open ground and forest as they are", () => {
     expect(at(redraw(() => GROUND), 50, 50)).toEqual([...GROUND]);
     expect(at(redraw(() => FOREST), 50, 50)).toEqual([...FOREST]);
@@ -122,7 +129,7 @@ describe("drawTopo", () => {
     const inside = (x: number, y: number, dx = Math.cos(angle), dy = Math.sin(angle)) =>
       Math.abs((x - 45) * dx + (y - 50) * dy) < 14 && Math.abs((y - 50) * dx - (x - 45) * dy) < 6;
     const drawn = map((x, y) => (inside(x, y) ? DARK_BUILDING : GROUND));
-    const tile = drawTopo(findTopoFeatures(zoomOut(drawn)), WHOLE, SIZE);
+    const tile = drawTopo(findTopoFeatures(zoomOut(drawn))!, WHOLE, SIZE);
     let different = 0;
     for (let i = 0; i < tile.data.length; i += 4) if (Math.abs(tile.data[i]! - drawn.data[i]!) > 60) different++;
     // The building is 336 pixels, with 80 along its sides.
@@ -165,7 +172,7 @@ describe("drawTopo", () => {
   it("draws a part like the same place in the whole tile", () => {
     const scene = (x: number, y: number): Rgb =>
       (x > 60 && x < 74 && y > 58 && y < 70 ? BUILDING : x + y < 90 ? FOREST : x + y < 91.5 ? OUTLINE : GROUND);
-    const features = findTopoFeatures(zoomOut(map(scene)));
+    const features = findTopoFeatures(zoomOut(map(scene)))!;
     const whole = drawTopo(features, WHOLE, SIZE);
     const part = drawTopo(features, { x: 0.5, y: 0.5, size: 0.5 }, SIZE / 2);
     for (let y = 0; y < SIZE / 2; y += 3) {

@@ -82,7 +82,20 @@ export interface TopoFeatures {
   blocks: Block[];
 }
 
-export function findTopoFeatures({ data, width, height }: Pixels): TopoFeatures {
+/**
+ * The supported land colours have at least as much red as blue. Water and
+ * transparent pixels cannot be represented by the land feature layers.
+ */
+export function isOpaqueLandPixel(data: Uint8ClampedArray, offset: number): boolean {
+  return data[offset + 3] === 255 && data[offset]! >= data[offset + 2]!;
+}
+
+export function findTopoFeatures({ data, width, height }: Pixels): TopoFeatures | null {
+  // Use interpolation for the whole tile if it contains features the redraw
+  // cannot represent, preserving their boundaries with the surrounding land.
+  for (let i = 0; i < data.length; i += 4) {
+    if (!isOpaqueLandPixel(data, i)) return null;
+  }
   const count = width * height;
   const plane = () => new Float32Array(count);
   const forest = plane(), trees = plane(), roads = plane(), roadColor = plane(), contours = plane(), dark = plane();

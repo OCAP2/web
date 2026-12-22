@@ -115,6 +115,31 @@ describe("topoReader", () => {
     expect(isRedrawn("relief", "relief", 4)).toBe(false);
   });
 
+  it.each([["light", "dark"], ["dark", "light"], ["light", "relief"], ["relief", "light"]] as const)(
+    "preserves water and transparent pixels when converting %s to %s", (from, to) => {
+      const water: Rgb = [143, 204, 250];
+      const tile = paint(16, 16, (x) => x < 8 ? water : GROUND);
+      for (let y = 0; y < tile.height; y++) {
+        for (let x = 8; x < tile.width; x++) tile.data[(y * tile.width + x) * 4 + 3] = 128;
+      }
+      const reader = topoReader(from, to)(tile);
+      expect(at(reader.whole(), 3, 5)).toEqual([...water, 255]);
+      expect(at(reader.whole(), 12, 5)).toEqual([...GROUND, 128]);
+      const region = { x: 0, y: 0, size: 1 };
+      const wide = reader.part(region, 64, 4);
+      expect(at(wide, 8, 24)).toEqual([...water, 255]);
+      expect(at(wide, 55, 24)).toEqual([...GROUND, 128]);
+      expect(reader.part(region, 64, 4)).toEqual(wide);
+    },
+  );
+
+  it("reuses the classified land features for subsequent parts", () => {
+    const tile = paint(16, 16, (x) => x < 8 ? FOREST : GROUND);
+    const reader = topoReader("light", "light")(tile);
+    const region = { x: 0, y: 0, size: 1 };
+    expect(reader.part(region, 64, 4)).toEqual(reader.part(region, 64, 4));
+  });
+
   it("draws other styles in their own look", () => {
     const tile = paint(4, 4, () => [1, 2, 3]);
     expect(readTile(tile).whole()).toBe(tile);

@@ -1,4 +1,4 @@
-import { drawTopo, findTopoFeatures, REDRAW_DETAIL, type TopoFeatures } from "./topoRedraw";
+import { drawTopo, findTopoFeatures, isOpaqueLandPixel, REDRAW_DETAIL, type TopoFeatures } from "./topoRedraw";
 
 /** RGBA pixels of a map tile. */
 export interface Pixels {
@@ -91,13 +91,15 @@ export function topoReader(from: TopoStyle, to: TopoStyle): TileReader {
   const finish = (light: Pixels) => (fromLight ? fromLight(light) : light);
   return (tile) => {
     const light = toLight ? toLight(tile) : tile;
-    let features: TopoFeatures | null = null;
+    let features: TopoFeatures | null | undefined;
     return {
       whole: () => finish(light),
       part(region, outSize, detail) {
-        if (from === "dark" || detail !== REDRAW_DETAIL) return finish(enlarge(light, region, outSize));
-        features ??= findTopoFeatures(light);
-        return finish(drawTopo(features, region, outSize));
+        if (from !== "dark" && detail === REDRAW_DETAIL) {
+          if (features === undefined) features = findTopoFeatures(light);
+          if (features) return finish(drawTopo(features, region, outSize));
+        }
+        return finish(enlarge(light, region, outSize));
       },
     };
   };
@@ -106,7 +108,10 @@ export function topoReader(from: TopoStyle, to: TopoStyle): TileReader {
 /** Gives light topo the brightness of topo relief on level ground. */
 function lightTopoToRelief({ data, width, height }: Pixels): Pixels {
   const out = new Uint8ClampedArray(data);
-  for (let i = 0; i < out.length; i++) if (i % 4 !== 3) out[i] = out[i]! * LEVEL_SHADE;
+  for (let i = 0; i < out.length; i += 4) {
+    if (!isOpaqueLandPixel(data, i)) continue;
+    for (let c = 0; c < 3; c++) out[i + c] = data[i + c]! * LEVEL_SHADE;
+  }
   return { data: out, width, height };
 }
 
@@ -133,6 +138,7 @@ function reliefToLightTopo(tile: Pixels): Pixels {
   const isGround = new Float32Array(count);
   const groundLevel = new Float32Array(count);
   for (let i = 0; i < count; i++) {
+    if (!isOpaqueLandPixel(data, i * 4)) continue;
     const r = data[i * 4]!, g = data[i * 4 + 1]!, b = data[i * 4 + 2]!;
     const forest = Math.abs(r - 0.887 * g) <= 2 && Math.abs(b - 0.665 * g) <= 2;
     const gray = Math.max(r, g, b) - Math.min(r, g, b) <= 1;
@@ -148,6 +154,7 @@ function reliefToLightTopo(tile: Pixels): Pixels {
 
   const out = new Uint8ClampedArray(data);
   for (let i = 0; i < count; i++) {
+    if (!isOpaqueLandPixel(data, i * 4)) continue;
     const around = near[i]! > 0 ? nearLevel[i]! / near[i]! : ground[i]!;
     const shade = isGround[i] ? level[i]! : Math.max(level[i]!, around);
     const gain = 255 / Math.max(1, shade);
@@ -317,6 +324,8 @@ function colorTable(entries: ReadonlyArray<readonly [from: Rgb, to: Rgb]>): Pixe
     // Tiles repeat few colours.
     const known = new Map<number, number[]>();
     for (let i = 0; i < data.length; i += 4) {
+      // The colour table describes land features, so keep water and alpha edges.
+      if (!isOpaqueLandPixel(data, i)) continue;
       const r = data[i]!, g = data[i + 1]!, b = data[i + 2]!;
       const key = (r << 16) | (g << 8) | b;
       let color = known.get(key);

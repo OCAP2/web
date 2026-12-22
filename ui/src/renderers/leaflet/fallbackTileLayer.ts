@@ -183,8 +183,14 @@ export class FallbackTileLayer extends L.GridLayer {
     if (!await this.isAvailable(patch.url, convert !== undefined)) return null;
     if (!convert && patch.size <= 1) return this.createImage(patch);
     const reader = patch.source === this.own ? this.options.reader : convert;
-    const art = await this.readArt(patch, reader ?? readTile);
-    if (art) return this.createCanvas(patch, art);
+    try {
+      const art = await this.readArt(patch, reader ?? readTile);
+      const canvas = art && this.createCanvas(patch, art);
+      if (canvas) return canvas;
+    } catch {
+      // Canvas allocation or writing can fail even after the image was read.
+      // Leave this patch to the image fallback or the next available source.
+    }
     return convert ? null : this.createImage(patch);
   }
 
@@ -244,7 +250,7 @@ export class FallbackTileLayer extends L.GridLayer {
   }
 
   /** Draws the visible part of a patch. */
-  private createCanvas({ left, top, size, coords: { z: zoom } }: Patch, art: TileArt): HTMLCanvasElement {
+  private createCanvas({ left, top, size, coords: { z: zoom } }: Patch, art: TileArt): HTMLCanvasElement | null {
     const { x: width, y: height } = this.getTileSize();
     const density = Math.min(2, Math.ceil(window.devicePixelRatio));
     const closest = this.options.maxNativeZoom ?? zoom;
@@ -259,7 +265,8 @@ export class FallbackTileLayer extends L.GridLayer {
     canvas.style.top = `${Math.max(0, top) * height}px`;
     canvas.style.width = `${Math.min(1, size) * width}px`;
     canvas.style.height = `${Math.min(1, size) * height}px`;
-    const context = canvas.getContext("2d")!;
+    const context = canvas.getContext("2d");
+    if (!context) return null;
     const image = context.createImageData(shown.width, shown.height);
     image.data.set(shown.data);
     context.putImageData(image, 0, 0);

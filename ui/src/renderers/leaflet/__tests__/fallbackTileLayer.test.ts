@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import L from "leaflet";
 import { FallbackTileLayer, type FallbackTileLayerOptions } from "../fallbackTileLayer";
 import { LeafletRenderer } from "../leafletRenderer";
-import { readTile, type Pixels } from "../tilePixels";
+import { readTile, topoReader, type Pixels } from "../tilePixels";
 
 const TOPO = "/t/{z}/{x}/{y}.png";
 const RELIEF = "/r/{z}/{x}/{y}.png";
@@ -19,6 +19,10 @@ let requested: string[];
 let held: Array<() => void> | null;
 /** Whether the page may read image pixels, as privacy settings can forbid. */
 let readable: boolean;
+/** Failures limited to the output canvas, after reading the source succeeds. */
+let outputFailure: "context" | "createImageData" | "putImageData" | null;
+let readPixels: (width: number, height: number) => Uint8ClampedArray;
+let lastDrawn: ImageData | undefined;
 /** URLs whose host does not allow other sites to read them. */
 let closed: Set<string>;
 /** What was copied to read a tile: image, then the source and target boxes. */
@@ -29,19 +33,28 @@ beforeEach(() => {
   requested = [];
   held = null;
   readable = true;
+  outputFailure = null;
+  readPixels = (width, height) => new Uint8ClampedArray(width * height * 4).fill(100);
+  lastDrawn = undefined;
   closed = new Set();
   copied = [];
   vi.spyOn(HTMLImageElement.prototype, "naturalWidth", "get").mockReturnValue(TILE);
   vi.spyOn(HTMLImageElement.prototype, "naturalHeight", "get").mockReturnValue(TILE);
-  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (this: HTMLCanvasElement) {
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (this: HTMLCanvasElement, _type: string, options?: CanvasRenderingContext2DSettings) {
+    if (!options && outputFailure === "context") return null;
     return {
       drawImage: (img: HTMLImageElement, ...boxes: number[]) => copied.push([img.getAttribute("src"), ...boxes]),
       getImageData: (_x: number, _y: number, width: number, height: number) => {
         if (!readable) throw new DOMException("blocked", "SecurityError");
-        return { data: new Uint8ClampedArray(width * height * 4).fill(100), width, height };
+        return { data: readPixels(width, height), width, height };
       },
-      createImageData: (width: number, height: number) => ({ data: new Uint8ClampedArray(width * height * 4), width, height }),
+      createImageData: (width: number, height: number) => {
+        if (outputFailure === "createImageData") throw new DOMException("allocation failed", "InvalidStateError");
+        return { data: new Uint8ClampedArray(width * height * 4), width, height };
+      },
       putImageData: (image: ImageData) => {
+        if (outputFailure === "putImageData") throw new DOMException("write failed", "InvalidStateError");
+        lastDrawn = image;
         this.dataset.drawn = `${image.width}x${image.height} ${image.data[0]}`;
       },
     } as any;
@@ -128,6 +141,46 @@ describe("FallbackTileLayer", () => {
     readable = true;
     closed.add("/t/1/0/1.png");
     expect(patches((await load(makeLayer(), 3, 2, 5)).tile)).toEqual(scaled);
+  });
+
+  it.each(["context", "createImageData", "putImageData"] as const)(
+    "completes a missing tile with a plain image when output canvas %s fails", async (failure) => {
+      existing.add("/t/1/0/1.png");
+      outputFailure = failure;
+      const { tile, error } = await load(makeLayer(), 3, 2, 5);
+      expect(error).toBeUndefined();
+      expect(copied.length).toBeGreaterThan(0);
+      expect(patches(tile)).toEqual([
+        { url: "/t/1/0/1.png", left: "-512px", top: "-256px", width: "1024px", height: "1024px" },
+      ]);
+    },
+  );
+
+  it.each([
+    { name: "blue water", rgba: [143, 204, 250, 255] },
+    { name: "transparent padding", rgba: [0, 0, 0, 0] },
+    { name: "partially transparent ground", rgba: [255, 255, 255, 128] },
+  ])("preserves $name in a missing tile two zooms out", async ({ rgba }) => {
+    existing.add("/t/1/0/0.png");
+    const forest = [204, 230, 153, 255];
+    readPixels = (width, height) => {
+      const data = new Uint8ClampedArray(width * height * 4);
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          data.set(x < MARGIN + 4 ? rgba : forest, (y * width + x) * 4);
+        }
+      }
+      return data;
+    };
+    const layer = makeLayer({ reader: topoReader("light", "light"), maxNativeZoom: 3, standIns: [] });
+    const { tile, error } = await load(layer, 3, 0, 0);
+    expect(error).toBeUndefined();
+    expect(tile.querySelectorAll("canvas")).toHaveLength(1);
+    const image = lastDrawn!;
+    expect([image.width, image.height]).toEqual([256, 256]);
+    const pixel = (x: number, y: number) => [...image.data.subarray((y * image.width + x) * 4, (y * image.width + x) * 4 + 4)];
+    expect(pixel(32, 128)).toEqual(rgba);
+    expect(pixel(224, 128)).toEqual(forest);
   });
 
   it("assembles finer tiles and puts a coarser one under the rest", async () => {
@@ -224,6 +277,15 @@ describe("FallbackTileLayer", () => {
       readable = false;
       const { tile, error } = await load(makeLayer(converting), 3, 2, 5);
       expect(error).toBeUndefined();
+      expect(layers(tile)).toEqual([{ paint: "/d/3/2/5.png", box: WHOLE }]);
+    });
+
+    it("completes the tile with the unconverted style when its canvas cannot be drawn", async () => {
+      existing.add("/d/3/2/5.png");
+      outputFailure = "context";
+      const { tile, error } = await load(makeLayer(converting), 3, 2, 5);
+      expect(error).toBeUndefined();
+      expect(convert).toHaveBeenCalledOnce();
       expect(layers(tile)).toEqual([{ paint: "/d/3/2/5.png", box: WHOLE }]);
     });
 
