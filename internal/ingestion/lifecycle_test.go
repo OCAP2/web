@@ -522,6 +522,8 @@ func TestMarkersToV1_PolylineAndStates(t *testing.T) {
 	})
 	s.HandleMarkerState(core.MarkerState{MarkerID: 2, CaptureFrame: 9, Position: core.Position3D{X: 8, Y: 9}, Direction: 90, Alpha: 0.25})
 
+	s.HandleMarkerState(core.MarkerState{MarkerID: 2, CaptureFrame: 12, Position: core.Position3D{X: 8, Y: 9}, Alpha: 1, Text: "renamed", Color: "#E60000", Size: "[2,3]", MarkerType: "hd_dot", Brush: "Solid", Shape: "ICON"})
+
 	markers := s.markersToV1()
 	require.Len(t, markers, 2)
 	byName := map[string][]any{}
@@ -538,9 +540,10 @@ func TestMarkersToV1_PolylineAndStates(t *testing.T) {
 
 	moving := byName["moving"]
 	movingPositions := moving[7].([][]any)
-	require.Len(t, movingPositions, 2, "the initial position plus one entry per state")
+	require.Len(t, movingPositions, 3, "the initial position plus one entry per state")
 	assert.Equal(t, []any{core.Frame(3), []float64{1, 1, 0}, float32(0), float32(0)}, movingPositions[0])
-	assert.Equal(t, []any{core.Frame(9), []float64{8, 9, 0}, float32(90), float32(0.25)}, movingPositions[1])
+	assert.Equal(t, []any{core.Frame(9), []float64{8, 9, 0}, float32(90), float32(0.25)}, movingPositions[1], "a movement-only state carries no style")
+	assert.Equal(t, []any{core.Frame(12), []float64{8, 9, 0}, float32(0), float32(1), "renamed", "E60000", []float64{2, 3}, "hd_dot", "Solid", "ICON"}, movingPositions[2])
 }
 
 // The flusher keeps its temporary file name from colliding with a chunk that

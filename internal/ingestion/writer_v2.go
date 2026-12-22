@@ -436,7 +436,7 @@ func markerToProto(rec *markerRecord) *pbv2.MarkerDef {
 				Direction: st.Direction,
 				Alpha:     st.Alpha,
 				Text:      st.Text, Color: strings.TrimPrefix(st.Color, "#"), Size: parseMarkerSizeF32(st.Size), Type: st.MarkerType, Brush: st.Brush, Shape: st.Shape,
-				HasStyle: st.Text != "" || st.Color != "" || st.Size != "" || st.MarkerType != "" || st.Brush != "" || st.Shape != "",
+				HasStyle: markerStateHasStyle(st),
 			})
 		}
 	}

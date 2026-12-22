@@ -34,6 +34,7 @@ func TestExportV2AsV1JSONMatchesSessionConversion(t *testing.T) {
 	s.HandleGeneralEvent(core.GeneralEvent{CaptureFrame: 1, Name: "inventorySnapshot", Message: `{"unitId":1,"items":[]}`})
 	s.HandleAddMarker(core.Marker{ID: 1, MarkerName: "HQ", CaptureFrame: 0, MarkerType: "mil_dot", Text: "HQ", Position: core.Position3D{X: 10, Y: 20}, Color: "#FF0000", Side: "WEST", Shape: "ICON", Brush: "Solid", Size: "[1,1]", Alpha: 1})
 	s.HandleMarkerState(core.MarkerState{MarkerID: 1, CaptureFrame: 2, Position: core.Position3D{X: 11, Y: 21}, Alpha: 1})
+	s.HandleMarkerState(core.MarkerState{MarkerID: 1, CaptureFrame: 2, Position: core.Position3D{X: 11, Y: 21}, Alpha: 1, Text: "HQ North", Color: "#00FF00", Size: "[2,3]", MarkerType: "hd_flag", Brush: "Solid", Shape: "ICON"})
 	s.HandleTimeState(core.TimeState{CaptureFrame: 1, SystemTimeUTC: "2026-01-02T03:04:05Z", MissionDate: "2035-06-07", TimeMultiplier: 1, MissionTime: 123})
 	s.placed[7] = core.PlacedObject{ID: 7, JoinFrame: 1, ClassName: "Mine_APERS", DisplayName: "Mine", Position: core.Position3D{X: 20, Y: 30}, OwnerID: 1, Side: "WEST", MarkerIcon: "mine"}
 	s.placedEvents = append(s.placedEvents, core.PlacedObjectEvent{CaptureFrame: 2, PlacedID: 7, EventType: "detonated"})
