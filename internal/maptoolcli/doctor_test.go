@@ -353,6 +353,14 @@ func TestFixHint_Recommended(t *testing.T) {
 	assert.Contains(t, hint, "GDAL")
 }
 
+func TestFixHint_RasterOverviewTools(t *testing.T) {
+	for _, name := range []string{"gdalinfo", "gdaladdo"} {
+		hint := fixHint(name, true)
+		assert.Contains(t, hint, "[required]", name)
+		assert.Contains(t, hint, "GDAL", name)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // runDoctor dispatch tests
 // ---------------------------------------------------------------------------

@@ -1,0 +1,377 @@
+package maptool
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
+	"log"
+	"math"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"golang.org/x/image/draw"
+	_ "modernc.org/sqlite"
+)
+
+const (
+	tilePixels = 256
+	// Web Mercator is only defined between these latitudes. Worlds larger than
+	// the planet still have to land on a real tile instead of producing NaN.
+	maxMercatorLat = 85.05112878
+)
+
+// encodeOverviewTile is the tile encoder. Tests replace it to exercise the
+// failure path; bytes.Buffer never returns a write error on its own.
+var encodeOverviewTile = defaultEncodeOverviewTile
+
+// writeCoarseOverviews fills zoom levels fromZoom down to toZoom in an existing
+// MBTiles file. gdaladdo will not emit these once the source is smaller than a
+// tile, so each level is resampled from the original raster into a full XYZ
+// tile and inserted directly.
+func writeCoarseOverviews(ctx context.Context, gdalTranslate, input, mbtiles, tileFormat, resampling string, worldSize, fromZoom, toZoom int) error {
+	if worldSize <= 0 {
+		return fmt.Errorf("world size is required to place coarse tiles")
+	}
+	db, err := openMBTiles(mbtiles)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	for zoom := fromZoom; zoom >= toZoom; zoom-- {
+		img, err := renderWorldOverview(ctx, gdalTranslate, input, resampling, worldSize, zoom)
+		if err != nil {
+			return fmt.Errorf("render coarse zoom z%d: %w", zoom, err)
+		}
+		if err := storeOverviewTiles(db, img, worldSize, zoom, tileFormat); err != nil {
+			return err
+		}
+	}
+	if err := setMinZoom(db, toZoom); err != nil {
+		return err
+	}
+	// Confirm before the caller converts and publishes. The PMTiles header is
+	// checked again after convert, against the archive playback will open.
+	return confirmOverviewDB(db, worldSize, toZoom)
+}
+
+func renderWorldOverview(ctx context.Context, gdalTranslate, input, resampling string, worldSize, zoom int) (image.Image, error) {
+	width, height := overviewSampleSize(worldSize, zoom)
+	pngPath := filepath.Join(os.TempDir(), fmt.Sprintf("ocap-coarse-%d-z%d.png", os.Getpid(), zoom))
+	defer os.Remove(pngPath)
+	log.Printf("resample world to %dx%d for coarse z%d", width, height, zoom)
+	err := runCmd(ctx, gdalTranslate,
+		"-q",
+		"-outsize", strconv.Itoa(width), strconv.Itoa(height),
+		"-r", gdalOverviewResampling(resampling),
+		"-of", "PNG",
+		input, pngPath,
+	)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(pngPath)
+	if err != nil {
+		return nil, fmt.Errorf("read coarse overview: %w", err)
+	}
+	img, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("decode coarse overview: %w", err)
+	}
+	return img, nil
+}
+
+func overviewSampleSize(worldSize, zoom int) (int, int) {
+	x0, y0, x1, y1 := worldPixelRect(worldSize, zoom)
+	return sampleSpan(x1 - x0), sampleSpan(y1 - y0)
+}
+
+func sampleSpan(span float64) int {
+	n := int(math.Round(span))
+	if n < 1 {
+		return 1
+	}
+	if n > 1024 {
+		return 1024
+	}
+	return n
+}
+
+type xyzTile struct {
+	z, x, y int
+	img     *image.NRGBA
+}
+
+func storeOverviewTiles(db *sql.DB, src image.Image, worldSize, zoom int, format string) error {
+	tiles := composeWorldTiles(src, worldSize, zoom)
+	for _, tile := range tiles {
+		data, err := encodeOverviewTile(tile.img, format)
+		if err != nil {
+			return fmt.Errorf("encode coarse tile z%d/%d/%d: %w", tile.z, tile.x, tile.y, err)
+		}
+		if err := upsertTile(db, tile.z, tile.x, tile.y, data); err != nil {
+			return err
+		}
+	}
+	log.Printf("wrote %d coarse tile(s) at z%d", len(tiles), zoom)
+	return nil
+}
+
+// composeWorldTiles paints the world image into every XYZ tile it covers.
+// A world smaller than one pixel still stamps an opaque sample so the tile
+// exists for the advertised overview zoom.
+func composeWorldTiles(src image.Image, worldSize, zoom int) []xyzTile {
+	x0, y0, x1, y1 := worldPixelRect(worldSize, zoom)
+	if x1-x0 < 1 {
+		x1 = x0 + 1
+	}
+	if y1-y0 < 1 {
+		y1 = y0 + 1
+	}
+	minTX := int(math.Floor(x0 / tilePixels))
+	maxTX := int(math.Floor((x1 - 1e-9) / tilePixels))
+	minTY := int(math.Floor(y0 / tilePixels))
+	maxTY := int(math.Floor((y1 - 1e-9) / tilePixels))
+
+	var tiles []xyzTile
+	for tx := minTX; tx <= maxTX; tx++ {
+		for ty := minTY; ty <= maxTY; ty++ {
+			dst := image.NewNRGBA(image.Rect(0, 0, tilePixels, tilePixels))
+			scaleInto(dst, src,
+				x0-float64(tx*tilePixels), y0-float64(ty*tilePixels),
+				x1-float64(tx*tilePixels), y1-float64(ty*tilePixels))
+			if !hasOpaque(dst) {
+				stampOpaque(dst, src, x0-float64(tx*tilePixels), y0-float64(ty*tilePixels))
+			}
+			tiles = append(tiles, xyzTile{z: zoom, x: tx, y: ty, img: dst})
+		}
+	}
+	return tiles
+}
+
+func scaleInto(dst *image.NRGBA, src image.Image, x0, y0, x1, y1 float64) {
+	dr := image.Rect(int(math.Floor(x0)), int(math.Floor(y0)), int(math.Ceil(x1)), int(math.Ceil(y1)))
+	dr = dr.Intersect(dst.Bounds())
+	if dr.Empty() || src == nil || src.Bounds().Empty() {
+		return
+	}
+	draw.ApproxBiLinear.Scale(dst, dr, src, src.Bounds(), draw.Over, nil)
+}
+
+func hasOpaque(img *image.NRGBA) bool {
+	b := img.Bounds()
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			if img.NRGBAAt(x, y).A > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func stampOpaque(dst *image.NRGBA, src image.Image, x, y float64) {
+	px := int(math.Floor(x))
+	py := int(math.Floor(y))
+	if !image.Pt(px, py).In(dst.Bounds()) {
+		px, py = 0, 0
+	}
+	dst.SetNRGBA(px, py, opaqueColor(src))
+}
+
+func opaqueColor(src image.Image) color.NRGBA {
+	if src != nil {
+		b := src.Bounds()
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				r, g, bl, a := src.At(x, y).RGBA()
+				if a > 0 {
+					return color.NRGBA{R: uint8(r >> 8), G: uint8(g >> 8), B: uint8(bl >> 8), A: 255}
+				}
+			}
+		}
+	}
+	return color.NRGBA{R: 80, G: 80, B: 80, A: 255}
+}
+
+// worldOverviewTile is the XYZ tile containing the center of a world placed at
+// the equator with its north-west corner at longitude 0.
+func worldOverviewTile(worldSize, zoom int) (int, int) {
+	worldDeg := float64(worldSize) / float64(metersPerDegree)
+	x, y := globalMercatorPixel(worldDeg/2, worldDeg/2, zoom)
+	return int(math.Floor(x / tilePixels)), int(math.Floor(y / tilePixels))
+}
+
+func worldPixelRect(worldSize, zoom int) (x0, y0, x1, y1 float64) {
+	worldDeg := float64(worldSize) / float64(metersPerDegree)
+	// North-up: the north edge is the smaller mercator Y.
+	northX, northY := globalMercatorPixel(0, worldDeg, zoom)
+	southX, southY := globalMercatorPixel(worldDeg, 0, zoom)
+	return northX, northY, southX, southY
+}
+
+func globalMercatorPixel(lon, lat float64, zoom int) (float64, float64) {
+	scale := float64(tilePixels) * math.Exp2(float64(zoom))
+	x := (lon + 180) / 360 * scale
+	lat = clampMercatorLat(lat)
+	latRad := lat * math.Pi / 180
+	merc := math.Log(math.Tan(math.Pi/4 + latRad/2))
+	y := (1 - merc/math.Pi) / 2 * scale
+	return x, y
+}
+
+func clampMercatorLat(lat float64) float64 {
+	if lat > maxMercatorLat {
+		return maxMercatorLat
+	}
+	if lat < -maxMercatorLat {
+		return -maxMercatorLat
+	}
+	return lat
+}
+
+func defaultEncodeOverviewTile(img image.Image, format string) ([]byte, error) {
+	if img == nil || img.Bounds().Empty() {
+		return nil, fmt.Errorf("empty raster tile")
+	}
+	buf := &bytes.Buffer{}
+	err := writeRasterImage(buf, img, format)
+	return buf.Bytes(), err
+}
+
+func writeRasterImage(w interface{ Write([]byte) (int, error) }, img image.Image, format string) error {
+	switch strings.ToUpper(format) {
+	case "JPEG", "JPG":
+		return jpeg.Encode(w, img, &jpeg.Options{Quality: 80})
+	default:
+		return png.Encode(w, img)
+	}
+}
+
+func isRasterImage(b []byte) bool {
+	if bytes.HasPrefix(b, []byte{0x89, 'P', 'N', 'G'}) {
+		return true
+	}
+	return len(b) >= 2 && b[0] == 0xff && b[1] == 0xd8
+}
+
+// tmsRow converts an XYZ Y to the MBTiles tile row. Playback asks for XYZ;
+// the MBTiles table stores TMS, so a missing flip publishes the tile on the
+// opposite side of the world.
+func tmsRow(zoom, xyzY int) int {
+	return (1 << zoom) - 1 - xyzY
+}
+
+func upsertTile(db *sql.DB, zoom, x, y int, data []byte) error {
+	_, err := db.Exec(
+		`INSERT OR REPLACE INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?, ?, ?, ?)`,
+		zoom, x, tmsRow(zoom, y), data,
+	)
+	return err
+}
+
+func setMinZoom(db *sql.DB, zoom int) error {
+	value := strconv.Itoa(zoom)
+	res, err := db.Exec(`UPDATE metadata SET value = ? WHERE name = 'minzoom'`, value)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		return nil
+	}
+	_, err = db.Exec(`INSERT INTO metadata (name, value) VALUES ('minzoom', ?)`, value)
+	return err
+}
+
+func confirmOverviewDB(db *sql.DB, worldSize, floor int) error {
+	x, y := worldOverviewTile(worldSize, floor)
+	var data []byte
+	err := db.QueryRow(
+		`SELECT tile_data FROM tiles WHERE zoom_level = ? AND tile_column = ? AND tile_row = ?`,
+		floor, x, tmsRow(floor, y),
+	).Scan(&data)
+	if err == sql.ErrNoRows {
+		return fmt.Errorf("missing tile z%d/%d/%d", floor, x, y)
+	}
+	if err != nil {
+		return err
+	}
+	if !isRasterImage(data) {
+		return fmt.Errorf("tile z%d/%d/%d is not a PNG or JPEG", floor, x, y)
+	}
+	return nil
+}
+
+var mbtilesSchema = []string{
+	`CREATE TABLE IF NOT EXISTS metadata (name TEXT, value TEXT)`,
+	`CREATE TABLE IF NOT EXISTS tiles (
+		zoom_level INTEGER,
+		tile_column INTEGER,
+		tile_row INTEGER,
+		tile_data BLOB
+	)`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS tile_index ON tiles (zoom_level, tile_column, tile_row)`,
+}
+
+// mbtilesTableCountSQL detects an existing tiles table. Tests point it at
+// invalid SQL to exercise the probe failure.
+var mbtilesTableCountSQL = `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='tiles'`
+
+func openMBTiles(path string) (*sql.DB, error) {
+	db, err := openSQLite(path)
+	if err != nil {
+		return nil, err
+	}
+	var n int
+	if err := db.QueryRow(mbtilesTableCountSQL).Scan(&n); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if n == 0 {
+		for _, stmt := range mbtilesSchema {
+			if _, err := db.Exec(stmt); err != nil {
+				db.Close()
+				return nil, err
+			}
+		}
+	}
+	return db, nil
+}
+
+// sqliteDriverName is the database/sql driver. Tests point it at a missing
+// name to exercise the open failure, which a registered driver will not return.
+var sqliteDriverName = "sqlite"
+
+func openSQLite(path string) (*sql.DB, error) {
+	db, err := sql.Open(sqliteDriverName, sqliteDSN(path))
+	if err != nil {
+		return nil, err
+	}
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+func sqliteDSN(path string) string {
+	abs, _ := filepath.Abs(path)
+	return sqliteURI(filepath.ToSlash(abs))
+}
+
+func sqliteURI(absSlash string) string {
+	if !strings.HasPrefix(absSlash, "/") {
+		absSlash = "/" + absSlash
+	}
+	u := url.URL{Scheme: "file", Path: absSlash}
+	return u.String() + "?mode=rwc"
+}

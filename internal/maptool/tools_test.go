@@ -24,6 +24,9 @@ func TestDetectTools(t *testing.T) {
 		if tool.Found {
 			assert.NotEmpty(t, tool.Path, "found tool %q should have a path", tool.Name)
 		}
+		if tool.Name == "gdalinfo" || tool.Name == "gdaladdo" {
+			assert.True(t, tool.Required, "%s is required to publish a raster pyramid", tool.Name)
+		}
 	}
 }
 

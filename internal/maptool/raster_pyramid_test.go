@@ -97,7 +97,7 @@ func TestRasterToPMTiles_ReadZoomFailure(t *testing.T) {
 		}
 		return nil
 	}
-	err := RasterToPMTiles(context.Background(), "gt", "gdalinfo", "gdaladdo", "pm", "in", "mb", "out", "name", "PNG", "AVERAGE", 8)
+	err := RasterToPMTiles(context.Background(), "gt", "gdalinfo", "gdaladdo", "pm", "in", "mb", "out", "name", "PNG", "AVERAGE", 256, 8)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "read native mbtiles zoom")
 }
@@ -129,7 +129,7 @@ func TestRasterStages_MissingGdaladdo(t *testing.T) {
 }
 
 func TestRasterToPMTilesRequiresOverviewTools(t *testing.T) {
-	err := RasterToPMTiles(context.Background(), "gt", "", "ga", "pm", "in", "mb", "out", "name", "PNG", "AVERAGE", 8)
+	err := RasterToPMTiles(context.Background(), "gt", "", "ga", "pm", "in", "mb", "out", "name", "PNG", "AVERAGE", 256, 8)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "gdaladdo and gdalinfo")
 }

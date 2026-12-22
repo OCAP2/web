@@ -1,0 +1,497 @@
+package maptool
+
+import (
+	"bytes"
+	"context"
+	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestSampleSpan(t *testing.T) {
+	assert.Equal(t, 1, sampleSpan(0))
+	assert.Equal(t, 1, sampleSpan(0.4))
+	assert.Equal(t, 10, sampleSpan(10.2))
+	assert.Equal(t, 1024, sampleSpan(5000))
+}
+
+func TestClampMercatorLat(t *testing.T) {
+	assert.Equal(t, maxMercatorLat, clampMercatorLat(90))
+	assert.Equal(t, -maxMercatorLat, clampMercatorLat(-90))
+	assert.Equal(t, 12.0, clampMercatorLat(12))
+}
+
+func TestSQLiteURI(t *testing.T) {
+	assert.Contains(t, sqliteURI("C:/tmp/a.mbtiles"), "file:///C:/tmp/a.mbtiles")
+	assert.Contains(t, sqliteURI("/tmp/a.mbtiles"), "file:///tmp/a.mbtiles")
+	assert.Contains(t, sqliteDSN("relative.mbtiles"), "mode=rwc")
+}
+
+func TestWorldOverviewTiles(t *testing.T) {
+	red := solid(t, 4, 4, color.NRGBA{R: 220, G: 10, B: 10, A: 255})
+	tiles := composeWorldTiles(red, 256, 8)
+	cx, cy := worldOverviewTile(256, 8)
+	tile := findTile(t, tiles, cx, cy)
+	assert.True(t, hasOpaque(tile.img))
+	_, _, _, a := tile.img.At(tileOpaquePoint(tile.img)).RGBA()
+	assert.NotZero(t, a)
+
+	// 18 degrees at z6 is wider than one 5.6-degree tile, and the world starts
+	// on a tile boundary, so the overview has to cover more than one tile.
+	wide := composeWorldTiles(red, 2_000_000, 6)
+	assert.Greater(t, len(wide), 1)
+	wx, wy := worldOverviewTile(2_000_000, 6)
+	findTile(t, wide, wx, wy)
+
+	huge := composeWorldTiles(red, 50_000_000, 0)
+	assert.NotEmpty(t, huge)
+
+	clear := solid(t, 2, 2, color.NRGBA{})
+	stamped := composeWorldTiles(clear, 256, 8)
+	center := findTile(t, stamped, cx, cy)
+	assert.True(t, hasOpaque(center.img), "a sub-pixel world still has to emit a visible sample")
+
+	fromNil := composeWorldTiles(nil, 256, 8)
+	assert.True(t, hasOpaque(findTile(t, fromNil, cx, cy).img))
+}
+
+func TestScaleAndStampEdges(t *testing.T) {
+	dst := image.NewNRGBA(image.Rect(0, 0, 4, 4))
+	// image.Rect normalizes inverted corners, so the empty case is a rect that
+	// misses the destination entirely.
+	scaleInto(dst, solid(t, 2, 2, color.NRGBA{R: 1, A: 255}), 10, 10, 12, 12)
+	assert.False(t, hasOpaque(dst))
+
+	stampOpaque(dst, nil, -2, -2)
+	assert.Equal(t, color.NRGBA{R: 80, G: 80, B: 80, A: 255}, dst.NRGBAAt(0, 0))
+	stampOpaque(dst, solid(t, 1, 1, color.NRGBA{G: 40, A: 255}), 1, 1)
+	assert.Equal(t, uint8(40), dst.NRGBAAt(1, 1).G)
+}
+
+func TestEncodeOverviewTiles(t *testing.T) {
+	img := solid(t, 2, 2, color.NRGBA{B: 255, A: 255})
+	pngBytes, err := defaultEncodeOverviewTile(img, "PNG")
+	require.NoError(t, err)
+	assert.True(t, isRasterImage(pngBytes))
+
+	jpgBytes, err := defaultEncodeOverviewTile(img, "jpeg")
+	require.NoError(t, err)
+	assert.True(t, isRasterImage(jpgBytes))
+	assert.Equal(t, byte(0xff), jpgBytes[0])
+
+	_, err = defaultEncodeOverviewTile(nil, "PNG")
+	require.Error(t, err)
+	_, err = defaultEncodeOverviewTile(image.NewNRGBA(image.Rect(0, 0, 0, 0)), "PNG")
+	require.Error(t, err)
+
+	require.Error(t, writeRasterImage(failWriter{}, img, "PNG"))
+	require.Error(t, writeRasterImage(failWriter{}, img, "JPG"))
+	assert.False(t, isRasterImage(nil))
+	assert.False(t, isRasterImage([]byte{0xff}))
+	assert.False(t, isRasterImage([]byte("nope")))
+}
+
+func TestOpenMBTiles(t *testing.T) {
+	dir := t.TempDir()
+	_, err := openMBTiles(dir)
+	require.Error(t, err)
+
+	orig := sqliteDriverName
+	sqliteDriverName = "ocap-not-a-sqlite-driver"
+	t.Cleanup(func() { sqliteDriverName = orig })
+	_, err = openSQLite(filepath.Join(dir, "missing-driver.mbtiles"))
+	require.Error(t, err)
+	sqliteDriverName = orig
+
+	viewPath := filepath.Join(dir, "view.mbtiles")
+	db, err := openSQLite(viewPath)
+	require.NoError(t, err)
+	_, err = db.Exec(`CREATE VIEW tiles AS SELECT 1 AS zoom_level`)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	_, err = openMBTiles(viewPath)
+	require.Error(t, err)
+
+	probePath := filepath.Join(dir, "probe.mbtiles")
+	db, err = openSQLite(probePath)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	prevSQL := mbtilesTableCountSQL
+	mbtilesTableCountSQL = `SELECT missing_column FROM sqlite_master`
+	t.Cleanup(func() { mbtilesTableCountSQL = prevSQL })
+	_, err = openMBTiles(probePath)
+	require.Error(t, err)
+	mbtilesTableCountSQL = prevSQL
+
+	okPath := filepath.Join(dir, "ok.mbtiles")
+	db, err = openMBTiles(okPath)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	db, err = openMBTiles(okPath)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+}
+
+func TestMBTilesZoomBookkeeping(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "zoom.mbtiles")
+	db, err := openMBTiles(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+
+	require.NoError(t, setMinZoom(db, 8))
+	var got string
+	require.NoError(t, db.QueryRow(`SELECT value FROM metadata WHERE name='minzoom'`).Scan(&got))
+	assert.Equal(t, "8", got)
+	require.NoError(t, setMinZoom(db, 7))
+	require.NoError(t, db.QueryRow(`SELECT value FROM metadata WHERE name='minzoom'`).Scan(&got))
+	assert.Equal(t, "7", got)
+
+	require.NoError(t, db.Close())
+	require.Error(t, setMinZoom(db, 6))
+
+	err = confirmOverviewDB(db, 256, 8)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "not a PNG")
+}
+
+func TestConfirmOverviewDB(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "confirm.mbtiles")
+	db, err := openMBTiles(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+
+	err = confirmOverviewDB(db, 256, 8)
+	require.ErrorContains(t, err, "missing tile")
+
+	x, y := worldOverviewTile(256, 8)
+	_, err = db.Exec(
+		`INSERT INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?, ?, ?, ?)`,
+		8, x, tmsRow(8, y), []byte("nope"),
+	)
+	require.NoError(t, err)
+	require.ErrorContains(t, confirmOverviewDB(db, 256, 8), "not a PNG or JPEG")
+
+	pngBytes, err := defaultEncodeOverviewTile(solid(t, 1, 1, color.NRGBA{A: 255}), "PNG")
+	require.NoError(t, err)
+	require.NoError(t, upsertTile(db, 8, x, y, pngBytes))
+	require.NoError(t, confirmOverviewDB(db, 256, 8))
+
+	var row int
+	require.NoError(t, db.QueryRow(`SELECT tile_row FROM tiles WHERE zoom_level=8 AND tile_column=?`, x).Scan(&row))
+	assert.Equal(t, tmsRow(8, y), row)
+
+	bare, err := openSQLite(filepath.Join(t.TempDir(), "bare.mbtiles"))
+	require.NoError(t, err)
+	t.Cleanup(func() { bare.Close() })
+	require.Error(t, confirmOverviewDB(bare, 256, 8))
+}
+
+func TestStoreOverviewTiles(t *testing.T) {
+	img := solid(t, 4, 4, color.NRGBA{R: 9, A: 255})
+	orig := encodeOverviewTile
+	encodeOverviewTile = func(image.Image, string) ([]byte, error) { return nil, assert.AnError }
+	t.Cleanup(func() { encodeOverviewTile = orig })
+	require.ErrorContains(t, storeOverviewTiles(nil, img, 256, 8, "PNG"), "encode coarse tile")
+	encodeOverviewTile = orig
+
+	path := filepath.Join(t.TempDir(), "bad.mbtiles")
+	db, err := openSQLite(path)
+	require.NoError(t, err)
+	_, err = db.Exec(`CREATE TABLE tiles (zoom_level INTEGER); CREATE TABLE metadata (name TEXT, value TEXT)`)
+	require.NoError(t, err)
+	require.Error(t, storeOverviewTiles(db, img, 256, 8, "PNG"))
+	require.NoError(t, db.Close())
+
+	okPath := filepath.Join(t.TempDir(), "tiles.mbtiles")
+	db, err = openMBTiles(okPath)
+	require.NoError(t, err)
+	require.NoError(t, storeOverviewTiles(db, img, 256, 8, "JPEG"))
+	require.NoError(t, confirmOverviewDB(db, 256, 8))
+	require.NoError(t, db.Close())
+}
+
+func TestRenderWorldOverview(t *testing.T) {
+	useCmdHook(t, func(_ context.Context, _ string, _ string, args ...string) error {
+		if slices.Contains(args, "-outsize") {
+			return assert.AnError
+		}
+		return nil
+	})
+	_, err := renderWorldOverview(context.Background(), "gdal_translate", "in.png", "AVERAGE", 256, 8)
+	require.Error(t, err)
+
+	useCmdHook(t, func(_ context.Context, _ string, _ string, _ ...string) error { return nil })
+	_, err = renderWorldOverview(context.Background(), "gdal_translate", "in.png", "AVERAGE", 256, 8)
+	require.ErrorContains(t, err, "read coarse overview")
+
+	useCmdHook(t, func(_ context.Context, _ string, _ string, args ...string) error {
+		return os.WriteFile(args[len(args)-1], []byte("not a png"), 0644)
+	})
+	_, err = renderWorldOverview(context.Background(), "gdal_translate", "in.png", "AVERAGE", 256, 8)
+	require.ErrorContains(t, err, "decode coarse overview")
+
+	useCmdHook(t, func(_ context.Context, _ string, _ string, args ...string) error {
+		return writeSolidPNG(args[len(args)-1])
+	})
+	img, err := renderWorldOverview(context.Background(), "gdal_translate", "in.png", "CUBIC", 256, 8)
+	require.NoError(t, err)
+	assert.NotNil(t, img)
+	w, h := overviewSampleSize(256, 8)
+	assert.Equal(t, 1, w)
+	assert.Equal(t, 1, h)
+}
+
+func TestWriteCoarseOverviews(t *testing.T) {
+	err := writeCoarseOverviews(context.Background(), "gt", "in", "mb", "PNG", "AVERAGE", 0, 8, 8)
+	require.ErrorContains(t, err, "world size is required")
+
+	err = writeCoarseOverviews(context.Background(), "gt", "in", t.TempDir(), "PNG", "AVERAGE", 256, 8, 8)
+	require.Error(t, err)
+
+	useCmdHook(t, func(_ context.Context, _ string, _ string, args ...string) error {
+		if slices.Contains(args, "-outsize") {
+			return assert.AnError
+		}
+		return nil
+	})
+	path := filepath.Join(t.TempDir(), "render.mbtiles")
+	err = writeCoarseOverviews(context.Background(), "gt", "in", path, "PNG", "AVERAGE", 256, 8, 8)
+	require.ErrorContains(t, err, "render coarse zoom z8")
+
+	useCmdHook(t, func(_ context.Context, _ string, _ string, args ...string) error {
+		if slices.Contains(args, "-outsize") {
+			return writeSolidPNG(args[len(args)-1])
+		}
+		return nil
+	})
+	blocked := filepath.Join(t.TempDir(), "blocked.mbtiles")
+	db, err := openMBTiles(blocked)
+	require.NoError(t, err)
+	_, err = db.Exec(`CREATE TRIGGER block_meta BEFORE INSERT ON metadata BEGIN SELECT RAISE(ABORT, 'no'); END`)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	err = writeCoarseOverviews(context.Background(), "gt", "in", blocked, "PNG", "AVERAGE", 256, 8, 8)
+	require.Error(t, err)
+
+	bad := filepath.Join(t.TempDir(), "badcols.mbtiles")
+	db, err = openSQLite(bad)
+	require.NoError(t, err)
+	_, err = db.Exec(`CREATE TABLE tiles (zoom_level INTEGER); CREATE TABLE metadata (name TEXT, value TEXT)`)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	err = writeCoarseOverviews(context.Background(), "gt", "in", bad, "PNG", "AVERAGE", 256, 8, 8)
+	require.Error(t, err)
+
+	okPath := filepath.Join(t.TempDir(), "coarse.mbtiles")
+	require.NoError(t, writeCoarseOverviews(context.Background(), "gt", "in", okPath, "JPEG", "AVERAGE", 256, 9, 8))
+	db, err = openMBTiles(okPath)
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, confirmOverviewDB(db, 256, 8))
+	require.NoError(t, confirmOverviewDB(db, 256, 9))
+	var minZoom string
+	require.NoError(t, db.QueryRow(`SELECT value FROM metadata WHERE name='minzoom'`).Scan(&minZoom))
+	assert.Equal(t, "8", minZoom)
+	var blob []byte
+	x, y := worldOverviewTile(256, 8)
+	require.NoError(t, db.QueryRow(
+		`SELECT tile_data FROM tiles WHERE zoom_level=8 AND tile_column=? AND tile_row=?`,
+		x, tmsRow(8, y),
+	).Scan(&blob))
+	assert.True(t, isRasterImage(blob))
+	assert.Equal(t, byte(0xff), blob[0])
+}
+
+func TestVerifyPublishedRaster(t *testing.T) {
+	err := verifyPublishedRaster(filepath.Join(t.TempDir(), "missing.pmtiles"), 8)
+	require.ErrorContains(t, err, "read published raster archive")
+
+	prev := runCmdHook
+	runCmdHook = func(context.Context, string, string, ...string) error { return nil }
+	t.Cleanup(func() { runCmdHook = prev })
+	require.NoError(t, verifyPublishedRaster(filepath.Join(t.TempDir(), "stub-missing.pmtiles"), 8))
+	runCmdHook = prev
+
+	dir := t.TempDir()
+	short := filepath.Join(dir, "short.pmtiles")
+	require.NoError(t, os.WriteFile(short, []byte("PMTiles"), 0644))
+	require.ErrorContains(t, verifyPublishedRaster(short, 8), "not a PMTiles v3 file")
+
+	bad := filepath.Join(dir, "bad.pmtiles")
+	header := pmtilesHeader(8, 18)
+	header[0] = 'X'
+	require.NoError(t, os.WriteFile(bad, header, 0644))
+	require.ErrorContains(t, verifyPublishedRaster(bad, 8), "not a PMTiles v3 file")
+
+	high := filepath.Join(dir, "high.pmtiles")
+	require.NoError(t, os.WriteFile(high, pmtilesHeader(16, 18), 0644))
+	require.ErrorContains(t, verifyPublishedRaster(high, 8), "above advertised floor")
+
+	ok := filepath.Join(dir, "ok.pmtiles")
+	require.NoError(t, os.WriteFile(ok, pmtilesHeader(8, 18), 0644))
+	require.NoError(t, verifyPublishedRaster(ok, 8))
+	require.NoError(t, os.WriteFile(ok, pmtilesHeader(0, 18), 0644))
+	require.NoError(t, verifyPublishedRaster(ok, 8))
+}
+
+func TestRasterToPMTiles_CoarsePublish(t *testing.T) {
+	useGDALInfo(t, `{"metadata":{"":{"maxzoom":"12","minzoom":"12"}}}`)
+	useCmdHook(t, func(context.Context, string, string, ...string) error { return nil })
+	err := RasterToPMTiles(context.Background(), "gt", "gdalinfo", "gdaladdo", "pm", "in",
+		filepath.Join(t.TempDir(), "none.mbtiles"), filepath.Join(t.TempDir(), "none.pmtiles"),
+		"name", "PNG", "AVERAGE", 0, 8)
+	require.ErrorContains(t, err, "write coarse raster zooms")
+	require.ErrorContains(t, err, "world size is required")
+
+	calls := 0
+	useCmdHook(t, func(_ context.Context, _ string, name string, _ ...string) error {
+		if filepath.Base(name) == "gdalinfo" {
+			calls++
+			if calls > 1 {
+				return assert.AnError
+			}
+		}
+		return nil
+	})
+	err = RasterToPMTiles(context.Background(), "gt", "gdalinfo", "gdaladdo", "pm", "in", "mb", "out", "name", "PNG", "AVERAGE", 256, 8)
+	require.ErrorContains(t, err, "read mbtiles min zoom")
+
+	dir := t.TempDir()
+	out := filepath.Join(dir, "sat.pmtiles")
+	useGDALInfo(t, `{"metadata":{"":{"maxzoom":"12","minzoom":"0"}}}`)
+	useCmdHook(t, func(_ context.Context, _ string, _ string, args ...string) error {
+		if len(args) > 0 && args[0] == "convert" {
+			return os.WriteFile(args[len(args)-1], pmtilesHeader(16, 18), 0644)
+		}
+		return nil
+	})
+	err = RasterToPMTiles(context.Background(), "gt", "gdalinfo", "gdaladdo", "pm", "in",
+		filepath.Join(dir, "sat.mbtiles"), out, "name", "PNG", "AVERAGE", 256, 8)
+	require.ErrorContains(t, err, "above advertised floor")
+	_, statErr := os.Stat(out)
+	assert.True(t, os.IsNotExist(statErr))
+
+	useGDALInfo(t, `{"metadata":{"":{"maxzoom":"9","minzoom":"9"}}}`)
+	mb := filepath.Join(dir, "filled.mbtiles")
+	filled := filepath.Join(dir, "filled.pmtiles")
+	useCmdHook(t, func(_ context.Context, _ string, _ string, args ...string) error {
+		if slices.Contains(args, "-outsize") {
+			return writeSolidPNG(args[len(args)-1])
+		}
+		if len(args) > 0 && args[0] == "convert" {
+			return os.WriteFile(args[len(args)-1], pmtilesHeader(8, 18), 0644)
+		}
+		return nil
+	})
+	require.NoError(t, RasterToPMTiles(context.Background(), "gt", "gdalinfo", "gdaladdo", "pm", "in",
+		mb, filled, "satellite", "JPEG", "CUBIC", 256, 8))
+	_, err = os.Stat(mb)
+	assert.True(t, os.IsNotExist(err))
+	data, err := os.ReadFile(filled)
+	require.NoError(t, err)
+	assert.Equal(t, byte(8), data[100])
+}
+
+func TestMBTilesMinZoom(t *testing.T) {
+	useCmdHook(t, func(context.Context, string, string, ...string) error { return nil })
+	z, err := MBTilesMinZoom(context.Background(), "gdalinfo", "file.mbtiles")
+	require.NoError(t, err)
+	assert.Equal(t, 0, z)
+
+	useGDALInfo(t, `{"metadata":{"":{"maxzoom":"16"}}}`)
+	z, err = MBTilesMinZoom(context.Background(), "gdalinfo", "file.mbtiles")
+	require.NoError(t, err)
+	assert.Equal(t, 16, z)
+
+	useGDALInfo(t, `{"metadata":{"":{"maxzoom":"17","minzoom":"11"}}}`)
+	minZ, maxZ, err := zoomRangeFromGDALInfo(stubGDALInfo())
+	require.NoError(t, err)
+	assert.Equal(t, 11, minZ)
+	assert.Equal(t, 17, maxZ)
+
+	useCmdHook(t, func(context.Context, string, string, ...string) error { return assert.AnError })
+	_, err = MBTilesMinZoom(context.Background(), "gdalinfo", "file.mbtiles")
+	require.Error(t, err)
+}
+
+func useCmdHook(t *testing.T, hook func(context.Context, string, string, ...string) error) {
+	t.Helper()
+	prev := runCmdHook
+	runCmdHook = hook
+	t.Cleanup(func() { runCmdHook = prev })
+}
+
+func useGDALInfo(t *testing.T, payload string) {
+	t.Helper()
+	prev := gdalinfoJSON
+	gdalinfoJSON = []byte(payload)
+	t.Cleanup(func() { gdalinfoJSON = prev })
+}
+
+func pmtilesHeader(minZ, maxZ byte) []byte {
+	b := make([]byte, 127)
+	copy(b, "PMTiles")
+	b[7] = 3
+	b[100] = minZ
+	b[101] = maxZ
+	return b
+}
+
+func solid(t *testing.T, w, h int, c color.NRGBA) *image.NRGBA {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetNRGBA(x, y, c)
+		}
+	}
+	return img
+}
+
+func writeSolidPNG(path string) error {
+	img := image.NewNRGBA(image.Rect(0, 0, 4, 4))
+	for y := 0; y < 4; y++ {
+		for x := 0; x < 4; x++ {
+			img.SetNRGBA(x, y, color.NRGBA{R: 200, G: 20, B: 20, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		return err
+	}
+	return os.WriteFile(path, buf.Bytes(), 0644)
+}
+
+func findTile(t *testing.T, tiles []xyzTile, x, y int) xyzTile {
+	t.Helper()
+	for _, tile := range tiles {
+		if tile.x == x && tile.y == y {
+			return tile
+		}
+	}
+	t.Fatalf("tile %d/%d not in %d overview tiles", x, y, len(tiles))
+	return xyzTile{}
+}
+
+func tileOpaquePoint(img *image.NRGBA) (int, int) {
+	b := img.Bounds()
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			if img.NRGBAAt(x, y).A > 0 {
+				return x, y
+			}
+		}
+	}
+	return 0, 0
+}
+
+type failWriter struct{}
+
+func (failWriter) Write([]byte) (int, error) { return 0, assert.AnError }

@@ -87,7 +87,7 @@ func NewGenerateColorReliefStage(tools ToolSet) Stage {
 			mbtilesPath := filepath.Join(job.TempDir, "color-relief.mbtiles")
 			outputPath := filepath.Join(job.TilesOutputDir(), "color-relief.pmtiles")
 			if err := RasterToPMTiles(ctx, gdalTranslate.Path, gdalInfo.Path, gdalAddo.Path, pmtilesBin.Path,
-				colorReliefTif, mbtilesPath, outputPath, "color-relief", "PNG", "AVERAGE", minZ); err != nil {
+				colorReliefTif, mbtilesPath, outputPath, "color-relief", "PNG", "AVERAGE", job.WorldSize, minZ); err != nil {
 				return err
 			}
 

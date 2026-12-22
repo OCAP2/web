@@ -71,6 +71,20 @@ func TestPreflight_RequiredToolMissing(t *testing.T) {
 	assert.Contains(t, err.Error(), "ghcr.io/ocap2/web:full")
 }
 
+func TestPreflight_RasterOverviewToolsRequired(t *testing.T) {
+	tools := maptool.DetectTools()
+	for i := range tools {
+		if tools[i].Name == "gdalinfo" || tools[i].Name == "gdaladdo" {
+			tools[i].Found = false
+			tools[i].Path = ""
+		}
+	}
+	err := preflight(tools)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "gdalinfo")
+	assert.Contains(t, err.Error(), "gdaladdo")
+}
+
 func TestPreflight_NonRequiredToolMissing(t *testing.T) {
 	tools := maptool.ToolSet{
 		{Name: "pmtiles", Required: true, Found: true},

@@ -52,9 +52,9 @@ func findHillshadeTools(tools ToolSet) (hillshadeTools, error) {
 }
 
 // rasterToPMTiles converts a GeoTIFF to PMTiles, including overviews down to minZ.
-func rasterToPMTiles(ctx context.Context, ht hillshadeTools, inputTif, mbtilesPath, outputPath, name string, minZ int) error {
+func rasterToPMTiles(ctx context.Context, ht hillshadeTools, inputTif, mbtilesPath, outputPath, name string, worldSize, minZ int) error {
 	return RasterToPMTiles(ctx, ht.gdalTranslate, ht.gdalInfo, ht.gdalAddo, ht.pmtiles,
-		inputTif, mbtilesPath, outputPath, name, "PNG", "LANCZOS", minZ)
+		inputTif, mbtilesPath, outputPath, name, "PNG", "LANCZOS", worldSize, minZ)
 }
 
 // NewGenerateBathymetryStage creates a pipeline stage that generates a hillshade
@@ -92,7 +92,7 @@ func NewGenerateBathymetryStage(tools ToolSet) Stage {
 			mbtilesPath := filepath.Join(job.TempDir, "bathymetry.mbtiles")
 			outputPath := filepath.Join(job.TilesOutputDir(), "bathymetry.pmtiles")
 			minZ, _ := RasterZoomRange(job.WorldSize, job.ImageSize)
-			if err := rasterToPMTiles(ctx, ht, bathymetryTif, mbtilesPath, outputPath, "bathymetry", minZ); err != nil {
+			if err := rasterToPMTiles(ctx, ht, bathymetryTif, mbtilesPath, outputPath, "bathymetry", job.WorldSize, minZ); err != nil {
 				return err
 			}
 
@@ -205,7 +205,7 @@ func NewGenerateHillshadeStage(tools ToolSet) Stage {
 			mbtilesPath := filepath.Join(job.TempDir, "hillshade.mbtiles")
 			outputPath := filepath.Join(job.TilesOutputDir(), "hillshade.pmtiles")
 			minZ, _ := RasterZoomRange(job.WorldSize, job.ImageSize)
-			if err := rasterToPMTiles(ctx, ht, hillshadeRgba, mbtilesPath, outputPath, "hillshade", minZ); err != nil {
+			if err := rasterToPMTiles(ctx, ht, hillshadeRgba, mbtilesPath, outputPath, "hillshade", job.WorldSize, minZ); err != nil {
 				return err
 			}
 

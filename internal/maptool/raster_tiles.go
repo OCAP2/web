@@ -60,8 +60,9 @@ func runCmdDir(ctx context.Context, dir, name string, args ...string) error {
 //
 // The MBTiles driver's MINZOOM and MAXZOOM creation options apply only when
 // writing vector tiles. A raster CreateCopy stores the one zoom that matches
-// the source resolution, so lower zooms have to be built afterwards with
-// gdaladdo.
+// the source resolution. gdaladdo fills coarser power-of-two levels, but it
+// silently stops once the overview is smaller than a tile; RasterToPMTiles
+// writes those missing XYZ levels itself.
 func RasterToMBTiles(ctx context.Context, gdalTranslate, input, output, name string,
 	tileFormat, resampling string) error {
 
@@ -133,16 +134,29 @@ func AddOverviews(ctx context.Context, gdalAddo, mbtiles, resampling string, fac
 	return runCmd(ctx, gdalAddo, args...)
 }
 
+// zoomRangeFromGDALInfo reads MBTiles zoom metadata from gdalinfo -json.
+// A database that has not had overviews built records only maxzoom; that
+// native zoom is then also the minimum.
+func zoomRangeFromGDALInfo(data []byte) (minZoom, maxZoom int, err error) {
+	var doc any
+	if err = json.Unmarshal(data, &doc); err != nil {
+		return 0, 0, fmt.Errorf("parse gdalinfo JSON: %w", err)
+	}
+	var ok bool
+	if maxZoom, ok = findMetadataInt(doc, "maxzoom"); !ok {
+		return 0, 0, fmt.Errorf("gdalinfo JSON has no maxzoom")
+	}
+	minZoom = maxZoom
+	if z, found := findMetadataInt(doc, "minzoom"); found {
+		minZoom = z
+	}
+	return minZoom, maxZoom, nil
+}
+
 // maxZoomFromGDALInfo reads the native MBTiles zoom from gdalinfo -json output.
 func maxZoomFromGDALInfo(data []byte) (int, error) {
-	var doc any
-	if err := json.Unmarshal(data, &doc); err != nil {
-		return 0, fmt.Errorf("parse gdalinfo JSON: %w", err)
-	}
-	if z, ok := findMetadataInt(doc, "maxzoom"); ok {
-		return z, nil
-	}
-	return 0, fmt.Errorf("gdalinfo JSON has no maxzoom")
+	_, maxZoom, err := zoomRangeFromGDALInfo(data)
+	return maxZoom, err
 }
 
 func findMetadataInt(v any, key string) (int, bool) {
@@ -183,19 +197,46 @@ func asInt(v any) (int, bool) {
 	}
 }
 
+// gdalinfoJSON, when set, is the stdout a stubbed gdalinfo returns. The default
+// reports a finished pyramid so unit tests that stub every binary do not try
+// to synthesize overview tiles.
+var gdalinfoJSON []byte
+
+func stubGDALInfo() []byte {
+	if gdalinfoJSON != nil {
+		return gdalinfoJSON
+	}
+	return []byte(`{"metadata":{"":{"maxzoom":"12","minzoom":"0"}}}`)
+}
+
 // MBTilesMaxZoom runs gdalinfo and returns the archive's highest zoom.
 func MBTilesMaxZoom(ctx context.Context, gdalInfo, mbtiles string) (int, error) {
+	_, maxZoom, err := mbtilesZoomRange(ctx, gdalInfo, mbtiles)
+	return maxZoom, err
+}
+
+// MBTilesMinZoom runs gdalinfo and returns the archive's lowest zoom.
+func MBTilesMinZoom(ctx context.Context, gdalInfo, mbtiles string) (int, error) {
+	minZoom, _, err := mbtilesZoomRange(ctx, gdalInfo, mbtiles)
+	return minZoom, err
+}
+
+func mbtilesZoomRange(ctx context.Context, gdalInfo, mbtiles string) (int, int, error) {
 	out, err := runCmdOutput(ctx, gdalInfo, "-json", mbtiles)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return maxZoomFromGDALInfo(out)
+	return zoomRangeFromGDALInfo(out)
 }
 
 // RasterToPMTiles writes a raster PMTiles archive whose zoom pyramid reaches minZoom.
-// The translate step stores only the native zoom; gdaladdo then builds every
-// coarser power-of-two level down to minZoom.
-func RasterToPMTiles(ctx context.Context, gdalTranslate, gdalInfo, gdalAddo, pmtilesBin, input, mbtiles, output, name, tileFormat, resampling string, minZoom int) error {
+//
+// gdal_translate stores only the native zoom. gdaladdo is asked for every coarser
+// power-of-two level, but a successful exit does not mean those levels exist:
+// GDAL drops any overview that would shrink the raster below one tile. The
+// missing XYZ tiles are resampled from the source and inserted, and the
+// published PMTiles header is refused when its minimum is still above minZoom.
+func RasterToPMTiles(ctx context.Context, gdalTranslate, gdalInfo, gdalAddo, pmtilesBin, input, mbtiles, output, name, tileFormat, resampling string, worldSize, minZoom int) error {
 	if gdalAddo == "" || gdalInfo == "" {
 		return fmt.Errorf("gdaladdo and gdalinfo are required to build raster overviews")
 	}
@@ -210,22 +251,55 @@ func RasterToPMTiles(ctx context.Context, gdalTranslate, gdalInfo, gdalAddo, pmt
 	if err := AddOverviews(ctx, gdalAddo, mbtiles, resampling, factors); err != nil {
 		return fmt.Errorf("build raster overviews down to z%d: %w", minZoom, err)
 	}
+	currentMin, err := MBTilesMinZoom(ctx, gdalInfo, mbtiles)
+	if err != nil {
+		return fmt.Errorf("read mbtiles min zoom: %w", err)
+	}
+	if currentMin > minZoom {
+		if err := writeCoarseOverviews(ctx, gdalTranslate, input, mbtiles, tileFormat, resampling, worldSize, currentMin-1, minZoom); err != nil {
+			return fmt.Errorf("write coarse raster zooms down to z%d: %w", minZoom, err)
+		}
+	}
 	if err := MBTilesToPMTiles(ctx, pmtilesBin, mbtiles, output); err != nil {
+		return err
+	}
+	if err := verifyPublishedRaster(output, minZoom); err != nil {
+		os.Remove(output)
 		return err
 	}
 	os.Remove(mbtiles)
 	return nil
 }
 
+// verifyPublishedRaster refuses an archive whose header minimum is above the
+// zoom map.json will advertise. Stubbed tests never produce a file; a real
+// convert that exits 0 without one is still a failed publish.
+func verifyPublishedRaster(path string, floor int) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if runCmdHook != nil && os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read published raster archive: %w", err)
+	}
+	if len(data) < 127 || string(data[:7]) != "PMTiles" || data[7] != 3 {
+		return fmt.Errorf("published raster archive is not a PMTiles v3 file")
+	}
+	if int(data[100]) > floor {
+		return fmt.Errorf("published raster archive min zoom z%d is above advertised floor z%d", data[100], floor)
+	}
+	return nil
+}
+
 // runCmdOutput runs a command and returns its combined stdout. The test hook
-// stands in for a native gdalinfo by reporting zoom 12 when the command succeeds.
+// stands in for a native gdalinfo by reporting zoom metadata when the command succeeds.
 func runCmdOutput(ctx context.Context, name string, args ...string) ([]byte, error) {
 	if runCmdHook != nil {
 		if err := runCmdHook(ctx, "", name, args...); err != nil {
 			return nil, err
 		}
 		if strings.Contains(filepath.Base(name), "gdalinfo") {
-			return []byte(`{"metadata":{"":{"maxzoom":"12"}}}`), nil
+			return stubGDALInfo(), nil
 		}
 		return nil, nil
 	}

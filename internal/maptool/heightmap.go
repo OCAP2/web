@@ -59,7 +59,7 @@ func NewGenerateHeightmapStage(tools ToolSet) Stage {
 			// Terrain-RGB stays in its own zoom band; overviews still have to be
 			// built explicitly because the MBTiles driver will not do it.
 			if err := RasterToPMTiles(ctx, gdalTranslate.Path, gdalInfo.Path, gdalAddo.Path, pmtilesBin.Path,
-				vrtPath, mbtilesPath, outputPath, "heightmap", "PNG", "LANCZOS", 11); err != nil {
+				vrtPath, mbtilesPath, outputPath, "heightmap", "PNG", "LANCZOS", job.WorldSize, 11); err != nil {
 				return err
 			}
 

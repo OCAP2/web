@@ -46,8 +46,11 @@ var knownTools = []struct {
 	{"gdaldem", []string{"gdaldem"}, false},
 	{"gdal_contour", []string{"gdal_contour"}, false},
 	{"gdal_calc.py", []string{"gdal_calc.py", "gdal_calc"}, false},
-	{"gdaladdo", []string{"gdaladdo"}, false},
-	{"gdalinfo", []string{"gdalinfo"}, false},
+	// Required so preflight rejects a partial GDAL install. The satellite stage
+	// cannot publish any world without both: gdaladdo builds the pyramid and
+	// gdalinfo reports where that pyramid actually starts.
+	{"gdaladdo", []string{"gdaladdo"}, true},
+	{"gdalinfo", []string{"gdalinfo"}, true},
 	{"gdalbuildvrt", []string{"gdalbuildvrt"}, false},
 	{"tile-join", []string{"tile-join"}, false},
 	{"gdal_fillnodata.py", []string{"gdal_fillnodata.py", "gdal_fillnodata"}, false},
