@@ -17,6 +17,9 @@ const MAX_KEPT_TILES = 32;
  */
 const NEIGHBOUR_MARGIN = 24;
 
+/** Limit the time an available tile waits for optional detail along its edges. */
+const NEIGHBOUR_WAIT_MS = 150;
+
 /** Another style of the same world. */
 export interface StandIn {
   url: string;
@@ -230,11 +233,12 @@ export class FallbackTileLayer extends L.GridLayer {
     const img = await loadImage(url, true);
     if (!img) return null;
     const { x, y, z } = coords;
-    const neighbours = await Promise.all(AROUND.map(async ({ dx, dy }) => {
+    const neighbours = await Promise.all(AROUND.map(({ dx, dy }) => {
       const beside = { x: x + dx, y: y + dy, z };
       if (Math.min(beside.x, beside.y) < 0 || Math.max(beside.x, beside.y) >= 2 ** z) return null;
-      const besideUrl = tileUrl(source.url, beside);
-      return await this.isAvailable(besideUrl, true) ? loadImage(besideUrl, true) : null;
+      // Optional neighbours must neither delay the available image indefinitely
+      // nor cache a timed-out request as unavailable for later source searches.
+      return loadImage(tileUrl(source.url, beside), true, NEIGHBOUR_WAIT_MS);
     }));
     const pixels = imagePixels(img, neighbours, NEIGHBOUR_MARGIN);
     if (!pixels) return null;
@@ -289,12 +293,24 @@ export class FallbackTileLayer extends L.GridLayer {
 }
 
 /** Loads an image, or null. Its pixels can only be read when loaded as readable. */
-function loadImage(url: string, readable: boolean): Promise<HTMLImageElement | null> {
+function loadImage(url: string, readable: boolean, timeoutMs?: number): Promise<HTMLImageElement | null> {
   return new Promise((resolve) => {
     const img = new Image();
     if (readable) img.crossOrigin = "anonymous";
-    img.onload = () => resolve(img);
-    img.onerror = () => resolve(null);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (image: HTMLImageElement | null) => {
+      clearTimeout(timer);
+      img.onload = img.onerror = null;
+      resolve(image);
+    };
+    img.onload = () => finish(img);
+    img.onerror = () => finish(null);
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        finish(null);
+        img.src = L.Util.emptyImageUrl;
+      }, timeoutMs);
+    }
     img.src = url;
   });
 }

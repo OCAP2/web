@@ -140,6 +140,17 @@ describe("topoReader", () => {
     expect(reader.part(region, 64, 4)).toEqual(reader.part(region, 64, 4));
   });
 
+  it("converts the opaque colour before interpolating its transparent border", () => {
+    const tile = paint(16, 16, (x) => x < 8 ? GROUND : [0, 0, 0]);
+    for (let y = 0; y < tile.height; y++) {
+      for (let x = 8; x < tile.width; x++) tile.data[(y * tile.width + x) * 4 + 3] = 0;
+    }
+    const wide = topoReader("light", "dark")(tile).part({ x: 0, y: 0, size: 1 }, 64, 4);
+    const edge = Array.from({ length: 64 }, (_, x) => at(wide, x, 32)).filter((pixel) => pixel[3]! > 0 && pixel[3]! < 255);
+    expect(edge.length).toBeGreaterThan(0);
+    expect(edge.every((pixel) => pixel.slice(0, 3).every((channel) => channel === 15))).toBe(true);
+  });
+
   it("draws other styles in their own look", () => {
     const tile = paint(4, 4, () => [1, 2, 3]);
     expect(readTile(tile).whole()).toBe(tile);
@@ -173,6 +184,32 @@ describe("enlarge", () => {
     expect(blended.length).toBeLessThanOrEqual(5);
     expect(at(wide, 32, 64)).toEqual([...FOREST, 255]);
     expect(at(wide, 96, 64)).toEqual([...GROUND, 255]);
+  });
+
+  it.each([64, 128])("resamples transparency without a dark fringe at %i pixels", (outSize) => {
+    const tile = paint(16, 16, (x) => x < 8 ? GROUND : [0, 0, 0]);
+    for (let y = 0; y < tile.height; y++) {
+      for (let x = 8; x < tile.width; x++) tile.data[(y * tile.width + x) * 4 + 3] = 0;
+    }
+    const wide = enlarge(tile, { x: 0, y: 0, size: 1 }, outSize);
+    const row = Array.from({ length: outSize }, (_, x) => at(wide, x, outSize / 2));
+    const edge = row.filter((pixel) => pixel[3]! > 0 && pixel[3]! < 255);
+    expect(edge.length).toBeGreaterThan(0);
+    expect(edge.every((pixel) => pixel.slice(0, 3).every((channel) => channel === 255))).toBe(true);
+    const composite = row.map(([red, , , alpha]) => (red! * alpha! + 221 * (255 - alpha!)) / 255);
+    expect(Math.min(...composite)).toBe(221);
+    expect(Math.max(...composite)).toBe(255);
+    expect(row[row.length - 1]).toEqual([0, 0, 0, 0]);
+  });
+
+  it("uses consistent interpolation in separate parts of a transparent source tile", () => {
+    const tile = paint(16, 16, (x) => x % 2 === 0 ? GROUND : FOREST);
+    tile.data[(tile.width - 1) * 4 + 3] = 0;
+    const whole = enlarge(tile, { x: 0, y: 0, size: 1 }, 64);
+    const part = enlarge(tile, { x: 0, y: 0, size: 0.5 }, 32);
+    for (let y = 0; y < part.height; y++) {
+      for (let x = 0; x < part.width; x++) expect(at(part, x, y)).toEqual(at(whole, x, y));
+    }
   });
 
   it("joins the neighbouring part without a step", () => {

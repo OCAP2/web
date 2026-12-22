@@ -91,10 +91,14 @@ export function topoReader(from: TopoStyle, to: TopoStyle): TileReader {
   const finish = (light: Pixels) => (fromLight ? fromLight(light) : light);
   return (tile) => {
     const light = toLight ? toLight(tile) : tile;
+    // Convert before interpolating a translucent edge, so its visible colours
+    // come from the same palette as the opaque area next to it.
+    const transparentSource = containsTransparency(light) ? finish(light) : null;
     let features: TopoFeatures | null | undefined;
     return {
-      whole: () => finish(light),
+      whole: () => transparentSource ?? finish(light),
       part(region, outSize, detail) {
+        if (transparentSource) return enlarge(transparentSource, region, outSize);
         if (from !== "dark" && detail === REDRAW_DETAIL) {
           if (features === undefined) features = findTopoFeatures(light);
           if (features) return finish(drawTopo(features, region, outSize));
@@ -103,6 +107,13 @@ export function topoReader(from: TopoStyle, to: TopoStyle): TileReader {
       },
     };
   };
+}
+
+function containsTransparency({ data }: Pixels): boolean {
+  for (let i = 3; i < data.length; i += 4) {
+    if (data[i] !== 255) return true;
+  }
+  return false;
 }
 
 /** Gives light topo the brightness of topo relief on level ground. */
@@ -174,6 +185,8 @@ export function enlarge(tile: Pixels, region: Region, outSize: number): Pixels {
   const cols = sampling(region.x * tile.width, region.size * tile.width, outSize);
   const rows = sampling(region.y * tile.height, region.size * tile.height, outSize);
   const { planes, width, height } = crop(tile, cols, rows);
+  // Use one interpolation method across all parts of the same source tile.
+  if (containsTransparency(tile)) return enlargeTransparent(planes, width, cols, rows, outSize);
   const low = planes.map((plane) => smallest(plane, width, height, 1));
   const high = planes.map((plane) => largest(plane, width, height, 1));
 
@@ -200,6 +213,28 @@ export function enlarge(tile: Pixels, region: Region, outSize: number): Pixels {
         }
         const position = Math.min(1, Math.max(0, ((value - lo) / range - 0.5) * 2 + 0.5));
         data[o + c] = lo + position * range;
+      }
+    }
+  }
+  return { data, width: outSize, height: outSize };
+}
+
+/**
+ * Interpolate premultiplied colours and alpha together, avoiding dark or light
+ * halos from transparent pixels and the ringing of independent sharpening.
+ */
+function enlargeTransparent(planes: Float32Array[], width: number, cols: Sampling, rows: Sampling, outSize: number): Pixels {
+  const data = new Uint8ClampedArray(outSize * outSize * 4);
+  for (let y = 0, o = 0; y < outSize; y++) {
+    const { cell: cy, t: ty } = rows.points[y]!;
+    for (let x = 0; x < outSize; x++, o += 4) {
+      const { cell: cx, t: tx } = cols.points[x]!;
+      const at = cy * width + cx;
+      const alpha = bilinear(planes[3]!, at, width, tx, ty);
+      data[o + 3] = alpha;
+      if (data[o + 3] === 0) continue;
+      for (let c = 0; c < 3; c++) {
+        data[o + c] = bilinear(planes[c]!, at, width, tx, ty) * 255 / alpha;
       }
     }
   }
@@ -238,7 +273,7 @@ function cubicWeights(t: number): number[] {
   ];
 }
 
-/** Splits the needed pixels into channels, repeating the tile's edge outside it. */
+/** Splits the needed pixels into premultiplied channels, repeating the tile's edge outside it. */
 function crop(tile: Pixels, cols: Sampling, rows: Sampling) {
   const { length: width } = cols;
   const { length: height } = rows;
@@ -247,7 +282,10 @@ function crop(tile: Pixels, cols: Sampling, rows: Sampling) {
     const sy = clampIndex(rows.start + y, tile.height);
     for (let x = 0; x < width; x++) {
       const from = (sy * tile.width + clampIndex(cols.start + x, tile.width)) * 4;
-      for (let c = 0; c < 4; c++) planes[c]![y * width + x] = tile.data[from + c]!;
+      const at = y * width + x;
+      const alpha = tile.data[from + 3]!;
+      planes[3]![at] = alpha;
+      for (let c = 0; c < 3; c++) planes[c]![at] = tile.data[from + c]! * alpha / 255;
     }
   }
   return { planes, width, height };

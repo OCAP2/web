@@ -17,6 +17,8 @@ let existing: Set<string>;
 let requested: string[];
 /** When set, images stay pending until released. */
 let held: Array<() => void> | null;
+/** Hold only selected URLs pending while other requests complete. */
+let stalled: Map<string, Array<() => void>>;
 /** Whether the page may read image pixels, as privacy settings can forbid. */
 let readable: boolean;
 /** Failures limited to the output canvas, after reading the source succeeds. */
@@ -32,6 +34,7 @@ beforeEach(() => {
   existing = new Set();
   requested = [];
   held = null;
+  stalled = new Map();
   readable = true;
   outputFailure = null;
   readPixels = (width, height) => new Uint8ClampedArray(width * height * 4).fill(100);
@@ -66,7 +69,9 @@ beforeEach(() => {
     const settle = () => this.dispatchEvent(new Event(
       existing.has(url) && !(this.crossOrigin !== null && closed.has(url)) ? "load" : "error",
     ));
-    if (held) held.push(settle);
+    const pending = stalled.get(url);
+    if (pending) pending.push(settle);
+    else if (held) held.push(settle);
     else queueMicrotask(settle);
   });
 });
@@ -181,6 +186,29 @@ describe("FallbackTileLayer", () => {
     const pixel = (x: number, y: number) => [...image.data.subarray((y * image.width + x) * 4, (y * image.width + x) * 4 + 4)];
     expect(pixel(32, 128)).toEqual(rgba);
     expect(pixel(224, 128)).toEqual(forest);
+  });
+
+  it("keeps an enlarged white coastline free of a dark fringe over a gray background", async () => {
+    existing.add("/t/1/0/0.png");
+    readPixels = (width, height) => {
+      const data = new Uint8ClampedArray(width * height * 4);
+      for (let y = 0; y < height; y++) {
+        for (let x = MARGIN + 4; x < width; x++) data.fill(255, (y * width + x) * 4, (y * width + x + 1) * 4);
+      }
+      return data;
+    };
+    const layer = makeLayer({ reader: topoReader("light", "light"), maxNativeZoom: 3, standIns: [] });
+    const { error } = await load(layer, 3, 0, 0);
+    expect(error).toBeUndefined();
+    const image = lastDrawn!;
+    const edge = Array.from({ length: image.width }, (_, x) => {
+      const i = (128 * image.width + x) * 4;
+      const alpha = image.data[i + 3]! / 255;
+      return { alpha, composite: image.data[i]! * alpha + 221 * (1 - alpha) };
+    });
+    expect(edge.some(({ alpha }) => alpha > 0 && alpha < 1)).toBe(true);
+    expect(Math.min(...edge.map(({ composite }) => composite))).toBeGreaterThanOrEqual(221);
+    expect(Math.max(...edge.map(({ composite }) => composite))).toBe(255);
   });
 
   it("assembles finer tiles and puts a coarser one under the rest", async () => {
@@ -343,6 +371,54 @@ describe("FallbackTileLayer", () => {
     ]);
     // Nothing is asked for beyond the edge of the world.
     expect(requested.filter((url) => /\/-|\/1\/2|\/2\.png/.test(url) && url !== "/t/2/1/2.png")).toEqual([]);
+  });
+
+  it("finishes neighbouring gaps when an optional edge request stalls", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const source = "/t/1/0/0.png";
+      const slow = "/t/1/1/0.png";
+      const ready = "/t/1/0/1.png";
+      existing = new Set([source, ready]);
+      const late: Array<() => void> = [];
+      stalled.set(slow, late);
+      const layer = makeLayer({ standIns: [], maxNativeZoom: 2 });
+      const requests = [[0, 0], [1, 0], [0, 1], [1, 1]].map(([x, y]) => {
+        const done = vi.fn();
+        const coords = Object.assign(L.point(x!, y!), { z: 2 }) as L.Coords;
+        return { done, tile: layer.createTile(coords, done) };
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(late).toHaveLength(1);
+      expect(requests.every(({ done }) => done.mock.calls.length === 0)).toBe(true);
+      expect(vi.getTimerCount()).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(200);
+      for (const { done, tile } of requests) {
+        expect(done).toHaveBeenCalledOnce();
+        expect(done).toHaveBeenCalledWith(undefined, tile);
+        expect(tile.querySelectorAll("canvas")).toHaveLength(1);
+      }
+      const far = MARGIN + TILE;
+      expect(copied).toContainEqual([source, TILE - 1, 0, 1, TILE, far, MARGIN, MARGIN, TILE]);
+      expect(copied).toContainEqual([ready, 0, 0, TILE, MARGIN, MARGIN, far, TILE, MARGIN]);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // The late response cannot complete the old gaps again, and the optional
+      // timeout must not make the tile unavailable when it is needed itself.
+      existing.add(slow);
+      stalled.delete(slow);
+      late.forEach((settle) => settle());
+      const done = vi.fn();
+      const coords = Object.assign(L.point(2, 0), { z: 2 }) as L.Coords;
+      const tile = layer.createTile(coords, done);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(done).toHaveBeenCalledWith(undefined, tile);
+      expect(copied).toContainEqual([slow, MARGIN, MARGIN]);
+      expect(requests.every(({ done }) => done.mock.calls.length === 1)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("abandons a tile that leaves the view", async () => {
