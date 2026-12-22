@@ -23,6 +23,7 @@ import { entityIcon, hitIcon } from "./leafletIcons";
 import { createScaleControl } from "./leafletControls";
 import { basePath } from "../../data/basePath";
 import type { StyleCandidate } from "./leafletControls";
+import { DARK_TO_LIGHT_TOPO, FallbackTileLayer } from "./fallbackTileLayer";
 import { createGridLayer } from "./leafletGrid";
 import { loadMaplibre } from "./maplibreLoader";
 import {
@@ -573,72 +574,54 @@ export class LeafletRenderer implements MapRenderer {
     // Build tile layers based on available styles in map.json
     const rawTile = world.tileBaseUrl ?? "";
     const tileUrl = rawTile;
-    const baseLayers: L.TileLayer[] = [];
-    const tileOpts: L.TileLayerOptions = {
+    const baseLayers: FallbackTileLayer[] = [];
+    const tileOpts: L.GridLayerOptions = {
       maxNativeZoom: world.maxZoom,
       minNativeZoom: world.minZoom,
       bounds: mapBounds,
       noWrap: true,
-      tms: false,
       keepBuffer: 4,
-    } as any;
+    };
     const attr = world.attribution
       ? `Map Data &copy; ${world.attribution}`
       : undefined;
 
     if (tileUrl) {
-      if (world.hasTopo !== false) {
-        baseLayers.push(
-          L.tileLayer(`${tileUrl}/{z}/{x}/{y}.png`, {
-            ...tileOpts,
-            label: "Topographic",
-            attribution: attr,
-          } as any),
-        );
-      }
-      if (world.hasTopoDark) {
-        baseLayers.push(
-          L.tileLayer(`${tileUrl}/topoDark/{z}/{x}/{y}.png`, {
-            ...tileOpts,
-            label: "Topographic Dark",
-            attribution: attr,
-          } as any),
-        );
-      }
-      if (world.hasTopoRelief) {
-        baseLayers.push(
-          L.tileLayer(`${tileUrl}/topoRelief/{z}/{x}/{y}.png`, {
-            ...tileOpts,
-            label: "Topographic Relief",
-            attribution: attr,
-          } as any),
-        );
-      }
-      if (world.hasColorRelief) {
-        baseLayers.push(
-          L.tileLayer(`${tileUrl}/colorRelief/{z}/{x}/{y}.png`, {
-            ...tileOpts,
-            label: "Color Relief",
-            attribution: attr,
-          } as any),
-        );
-      }
-
+      const topo = { label: "Topographic", url: `${tileUrl}/{z}/{x}/{y}.png` };
+      const topoDark = { label: "Topographic Dark", url: `${tileUrl}/topoDark/{z}/{x}/{y}.png` };
+      const topoRelief = { label: "Topographic Relief", url: `${tileUrl}/topoRelief/{z}/{x}/{y}.png` };
+      const colorRelief = { label: "Color Relief", url: `${tileUrl}/colorRelief/{z}/{x}/{y}.png` };
+      const styles = [
+        ...(world.hasTopo !== false ? [topo] : []),
+        ...(world.hasTopoDark ? [topoDark] : []),
+        ...(world.hasTopoRelief ? [topoRelief] : []),
+        ...(world.hasColorRelief ? [colorRelief] : []),
+      ];
       // Fallback: if no flags set at all, add default topo layer
-      if (baseLayers.length === 0) {
+      if (styles.length === 0) styles.push(topo);
+
+      // Styles that can stand in for a missing tile, closest look first.
+      const standIns = [topoRelief, topo, colorRelief, topoDark].filter((style) => styles.includes(style));
+      const recolorsDark = world.worldNameOriginal === undefined;
+      for (const style of styles) {
         baseLayers.push(
-          L.tileLayer(`${tileUrl}/{z}/{x}/{y}.png`, {
+          new FallbackTileLayer(style.url, {
             ...tileOpts,
+            label: style.label,
             attribution: attr,
-          } as any),
+            standIns: standIns.filter((other) => other !== style).map((other) => ({
+              url: other.url,
+              colorMatrix: style === topo && other === topoDark && recolorsDark ? DARK_TO_LIGHT_TOPO : undefined,
+            })),
+          }),
         );
       }
     }
 
     this.addOverlayControl();
 
-    // Populate map style info for UI
-    const styleLabels = ["Topo", "Topo Dark", "Color Relief", "Topo Relief"];
+    // Populate map style info for UI, in the order of baseLayers
+    const styleLabels = ["Topo", "Topo Dark", "Topo Relief", "Color Relief"];
     const styleFlags = [
       world.hasTopo !== false,
       !!world.hasTopoDark,
@@ -661,11 +644,7 @@ export class LeafletRenderer implements MapRenderer {
           if (!styleFlags[i]) continue;
           if (layerIdx >= baseLayers.length) break;
           const layer = baseLayers[layerIdx];
-          const url = L.Util.template((layer as any)._url, {
-            s: (layer as any)._getSubdomain?.({ x: tileX, y: tileY }) ?? "",
-            x: tileX, y: tileY, z: tileZ,
-            ...layer.options,
-          });
+          const url = L.Util.template(layer._url, { x: tileX, y: tileY, z: tileZ });
           initialStyles[i] = { ...initialStyles[i], previewUrl: url };
           layerIdx++;
         }
@@ -675,15 +654,15 @@ export class LeafletRenderer implements MapRenderer {
     }
 
     // Add first layer and set up switching
-    let activeLayer: L.TileLayer | null = null;
+    let activeLayer: FallbackTileLayer | null = null;
     if (baseLayers.length > 0) {
       baseLayers[0].addTo(this.map);
       activeLayer = baseLayers[0];
       this._setActiveStyleIndexSig(0);
     }
 
-    // Map style indices (0=Topo, 1=Dark, 2=Relief, 3=Sat) to baseLayers array indices
-    const indexToLayer = new Map<number, L.TileLayer>();
+    // Map style indices (0=Topo, 1=Dark, 2=Topo Relief, 3=Color Relief) to baseLayers array indices
+    const indexToLayer = new Map<number, FallbackTileLayer>();
     {
       let layerIdx = 0;
       for (let i = 0; i < styleFlags.length; i++) {

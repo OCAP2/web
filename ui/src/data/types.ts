@@ -933,6 +933,8 @@ export interface WorldConfig {
   hasHeightmap?: boolean;
   hasDem?: boolean;
   attribution?: string;
+  /** Only in map.json from one generation of the raster tile renderer. */
+  worldNameOriginal?: string;
 }
 
 /** Installed map world with display name resolved from meta.json / map.json. */
