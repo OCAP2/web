@@ -86,16 +86,41 @@ func DefaultOptions() Options {
 // BallisticEntry holds deduplicated projectile velocity metadata for trajectory
 // extrapolation, keyed canonically by CfgAmmo classname.
 type BallisticEntry struct {
-	Ammo        string   `json:"ammo"`
-	DisplayName string   `json:"displayName,omitempty"`
-	InitSpeed   float64  `json:"initSpeed"`
-	AirFriction float64  `json:"airFriction,omitempty"`
-	Caliber     float64  `json:"caliber,omitempty"`
-	Subsonic    bool     `json:"subsonic,omitempty"`
-	Simulation  string   `json:"simulation,omitempty"`
-	Magazines   []string `json:"magazines,omitempty"`
-	Weapons     []string `json:"weapons,omitempty"`
-	Aliases     []string `json:"aliases,omitempty"`
+	Ammo           string             `json:"ammo"`
+	DisplayName    string             `json:"displayName,omitempty"`
+	InitSpeed      float64            `json:"initSpeed"`
+	AirFriction    float64            `json:"airFriction,omitempty"`
+	Caliber        float64            `json:"caliber,omitempty"`
+	Subsonic       bool               `json:"subsonic,omitempty"`
+	Simulation     string             `json:"simulation,omitempty"`
+	Magazines      []string           `json:"magazines,omitempty"`
+	Weapons        []string           `json:"weapons,omitempty"`
+	Aliases        []string           `json:"aliases,omitempty"`
+	MagazineSpeeds map[string]float64 `json:"magazineSpeeds,omitempty"`
+	WeaponSpeeds   map[string]float64 `json:"weaponSpeeds,omitempty"`
+}
+
+// EffectiveSpeed returns the muzzle velocity (m/s) for a specific weapon and
+// magazine combination, applying per-magazine overrides and Arma 3 CfgWeapons
+// initSpeed semantics (positive = fixed override, negative = multiplier).
+func (b BallisticEntry) EffectiveSpeed(weaponClass, magClass string) float64 {
+	speed := b.InitSpeed
+	if mk := strings.ToLower(strings.TrimSpace(magClass)); mk != "" {
+		if ms, ok := b.MagazineSpeeds[mk]; ok && ms > 0 {
+			speed = ms
+		}
+	}
+	if wk := strings.ToLower(strings.TrimSpace(weaponClass)); wk != "" {
+		if ws, ok := b.WeaponSpeeds[wk]; ok && ws != 0 {
+			if ws > 0 {
+				return roundTenths(ws)
+			}
+			if speed > 0 {
+				return roundTenths(speed * -ws)
+			}
+		}
+	}
+	return roundTenths(speed)
 }
 
 // Entry is one deduplicated munition keyed canonically by its CfgAmmo classname.

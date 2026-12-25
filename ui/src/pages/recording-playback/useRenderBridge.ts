@@ -176,7 +176,9 @@ export function useRenderBridge(
     const captureDelayMs = engine.captureDelayMs();
     const catalog = engine.getMunitionsCatalog();
     const useAdvanced =
-      mode === "advanced" && hasTrajectoryMetadata(captureDelayMs, catalog);
+      !!renderer.supportsAnimatedLines &&
+      mode === "advanced" &&
+      hasTrajectoryMetadata(captureDelayMs, catalog);
     const captureDelaySec = captureDelayMs > 0 ? captureDelayMs / 1000 : 1;
 
     // Build set of entities hit on this exact frame (lazily allocated only when hits occur).
@@ -233,6 +235,9 @@ export function useRenderBridge(
       }
     }
 
+    // Map occupied crew unit IDs -> host vehicle iconType so gunners firing from
+    // tanks, APCs, aircraft, or static weapons get vehicle ballistic defaults.
+    let crewVehicleType: Map<number, string> | null = null;
     for (const [id, snap] of snapshots) {
       let isPlayer = snap.isPlayer;
       let crew: CrewInfo | undefined;
@@ -241,6 +246,12 @@ export function useRenderBridge(
         crew = getCrewInfo(entity, engine.entityManager);
         // In "players" mode, show vehicle popup if any crew member is a player
         isPlayer = crew.names.length > 0;
+        if (entity.crew.length > 0) {
+          if (!crewVehicleType) crewVehicleType = new Map();
+          for (const memberId of entity.crew) {
+            crewVehicleType.set(memberId, snap.iconType);
+          }
+        }
       }
 
       let handle = markerHandles.get(id);
@@ -280,11 +291,12 @@ export function useRenderBridge(
             .getLatestPlayerSnapshot(id, "inventorySnapshot", frame)
             ?.payload as InventorySnapshot | undefined;
           const active = activeWeaponFromInventory(invPayload);
+          const hostVehicleType = snap.isInVehicle ? crewVehicleType?.get(id) : undefined;
           const ballistics = resolveShotBallistics({
-            weaponClass: active.weaponClass,
-            magazineClass: active.magazineClass,
-            weaponName: active.weaponName,
-            entityType: snap.iconType,
+            weaponClass: hostVehicleType ? undefined : active.weaponClass,
+            magazineClass: hostVehicleType ? undefined : active.magazineClass,
+            weaponName: hostVehicleType ? undefined : active.weaponName,
+            entityType: hostVehicleType ?? snap.iconType,
             catalog,
           });
           const count = snap.firedTargets.length;
@@ -503,9 +515,7 @@ export function useRenderBridge(
 
   createEffect(() => {
     const frame = engine.currentFrame();
-    const visible =
-      explosionsVisible() && engine.getMunitionsCatalog()?.features.explosives !== false;
-    if (!visible) {
+    if (!explosionsVisible()) {
       for (const render of blastRenders.values()) {
         if (render.outerCircle) renderer.removeBriefingMarker(render.outerCircle);
         renderer.removeBriefingMarker(render.circle);

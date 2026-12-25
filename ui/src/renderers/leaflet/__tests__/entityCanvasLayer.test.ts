@@ -1560,11 +1560,63 @@ describe("EntityCanvasLayer — render paths", () => {
       (layer as any).render(0.016);
       expect((layer as any).needsRender()).toBe(false);
 
-      // Smoothing enabled -> paces pure between-frame interpolation to ~60 FPS
+      // Smoothing enabled -> renders at native display refresh rate without halving FPS
       layer.setSmoothingEnabled(true, 1);
       (layer as any).render(0.016);
-      expect((layer as any).needsRender(4)).toBe(false);
-      expect((layer as any).needsRender(16)).toBe(true);
+      expect((layer as any).needsRender()).toBe(true);
+    });
+
+    it("does not jump dt on the first frame after resuming from a long idle pause", () => {
+      // Capture the actual rAF loop callback registered during construction.
+      const rafCallbacks: FrameRequestCallback[] = [];
+      rafSpy.mockImplementation((cb: FrameRequestCallback) => {
+        rafCallbacks.push(cb);
+        return rafCallbacks.length;
+      });
+      (mockMap as any).getCenter = () => L.latLng(0, 0);
+      (mockMap as any).getZoom = () => 5;
+      (mockMap as any).latLngToContainerPoint = (ll: L.LatLng) => ({ x: ll.lng, y: ll.lat });
+
+      const loopLayer = new EntityCanvasLayer(mockMap, makeConfig());
+      try {
+        const line = {
+          fromX: 0, fromY: 0, toX: 800, toY: 0,
+          color: "#ff0000", weight: 2, opacity: 0.4,
+          cachedFromPx: 0, cachedFromPy: 0, cachedToPx: 0, cachedToPy: 0,
+          animated: true,
+          speedMps: 800,
+          airFriction: 0,
+          launchOffsetSec: 0,
+          captureDelaySec: 1,
+          distanceMeters: 800,
+          flightTimeSec: 1.0,
+          elapsedSec: 0,
+        };
+        const ctx = (loopLayer as any).ctx;
+        ctx.arc = vi.fn();
+        loopLayer.setFireLines([line]);
+        loopLayer.setSmoothingEnabled(true, 1);
+
+        // Initial rAF tick at t=1000ms, then one 16ms frame while playing -> elapsed ~0.016s.
+        rafCallbacks[rafCallbacks.length - 1](1000);
+        rafCallbacks[rafCallbacks.length - 1](1016);
+        const pausedElapsed = line.elapsedSec;
+        expect(pausedElapsed).toBeCloseTo(0.016, 4);
+
+        // Pause and sit idle for 5 seconds of rAF frames.
+        loopLayer.setSmoothingEnabled(false);
+        rafCallbacks[rafCallbacks.length - 1](1032); // renders once for dirty flag
+        rafCallbacks[rafCallbacks.length - 1](1048); // idle skip
+        rafCallbacks[rafCallbacks.length - 1](6000); // still idle 5 seconds later
+        expect(line.elapsedSec).toBeCloseTo(pausedElapsed, 4);
+
+        // Resume playback at t=6016ms -> dt must be 16ms, NOT clamped 100ms!
+        loopLayer.setSmoothingEnabled(true, 1);
+        rafCallbacks[rafCallbacks.length - 1](6016);
+        expect(line.elapsedSec - pausedElapsed).toBeCloseTo(0.016, 4);
+      } finally {
+        loopLayer.dispose();
+      }
     });
   });
 });

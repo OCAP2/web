@@ -78,6 +78,27 @@ func TestRunImportSyncInspect(t *testing.T) {
 	assert.Equal(t, 0, run([]string{"inspect", "--dir", catDir, "NoSuchAmmo"}, &out, &errBuf))
 	assert.Contains(t, out.String(), "No catalog match")
 
+	// Inspect must be read-only and must not create or rewrite catalog.merged.json.
+	inspectDir := filepath.Join(dir, "inspect-only")
+	require.NoError(t, os.MkdirAll(inspectDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(inspectDir, "pack.rpt"), []byte(dumpContent), 0o644))
+	out.Reset()
+	errBuf.Reset()
+	assert.Equal(t, 0, run([]string{"inspect", "--dir", inspectDir, "arifle_MX_F"}, &out, &errBuf))
+	assert.Contains(t, out.String(), "initSpeed=880.0 m/s")
+	assert.NoFileExists(t, filepath.Join(inspectDir, munitions.MergedCatalogFilename))
+
+	// Sync on an unwritable cache path warns to stderr but still reports merged counts.
+	roSyncDir := filepath.Join(dir, "ro-sync")
+	require.NoError(t, os.MkdirAll(filepath.Join(roSyncDir, munitions.MergedCatalogFilename), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(roSyncDir, "pack.rpt"), []byte(dumpContent), 0o644))
+	out.Reset()
+	errBuf.Reset()
+	assert.Equal(t, 0, run([]string{"sync", "--dir", roSyncDir}, &out, &errBuf))
+	assert.Contains(t, errBuf.String(), "warning:")
+	assert.Contains(t, out.String(), "Merged 1 explosives and 2 ballistics")
+	assert.Contains(t, out.String(), "cache not written")
+
 	// Sync empty/missing directory.
 	out.Reset()
 	errBuf.Reset()

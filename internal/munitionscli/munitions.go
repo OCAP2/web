@@ -4,6 +4,7 @@
 package munitionscli
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -73,6 +74,12 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 	}
 	cat, err := munitions.LoadAndSyncDirWithOptions(*dir, opts)
 	if err != nil {
+		if cat != nil && errors.Is(err, munitions.ErrCacheWrite) {
+			fmt.Fprintf(stderr, "munitions sync: warning: %v\n", err)
+			fmt.Fprintf(stdout, "Merged %d explosives and %d ballistics from %d source(s) (cache not written)\n",
+				cat.MunitionCount, cat.BallisticCount, cat.SourceCount)
+			return 0
+		}
 		fmt.Fprintf(stderr, "munitions sync: %v\n", err)
 		return 1
 	}
@@ -143,7 +150,7 @@ func runInspect(args []string, stdout, stderr io.Writer) int {
 	}
 	query := strings.Join(fs.Args(), " ")
 
-	cat, err := munitions.LoadAndSyncDir(*dir)
+	cat, err := munitions.LoadDir(*dir)
 	if err != nil {
 		fmt.Fprintf(stderr, "munitions inspect: %v\n", err)
 		return 1
@@ -179,8 +186,9 @@ func runInspect(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if bOK {
+		effSpeed := ballistic.EffectiveSpeed(query, query)
 		fmt.Fprintf(stdout, "Ballistic:    %s (initSpeed=%.1f m/s, airFriction=%.5f)\n",
-			ballistic.Ammo, ballistic.InitSpeed, ballistic.AirFriction)
+			ballistic.Ammo, effSpeed, ballistic.AirFriction)
 		if len(ballistic.Weapons) > 0 {
 			fmt.Fprintf(stdout, "Weapons:      %s\n", strings.Join(ballistic.Weapons, ", "))
 		}

@@ -3,20 +3,21 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import {
   CATEGORY_DEFAULTS,
   MunitionsCatalogIndex,
-  classifyMarkerFallback,
   deriveBlastRadii,
-  deriveMarkerExplosions,
+  effectiveBallisticSpeed,
   normalizeIconName,
   resolveExplosionPayload,
+  type BallisticEntry,
   type MunitionsCatalog,
 } from "../munitions";
 import { ApiClient } from "../apiClient";
-import { FRAME_FOREVER, type ExplosionPayload, type MarkerDef } from "../types";
+import type { ExplosionPayload } from "../types";
 
 const SAMPLE_CATALOG: MunitionsCatalog = {
   schemaVersion: 1,
   sourceCount: 1,
   munitionCount: 5,
+  ballisticCount: 2,
   munitions: [
     {
       ammo: "G_40mm_HE",
@@ -83,6 +84,23 @@ const SAMPLE_CATALOG: MunitionsCatalog = {
       blastRadius: 0,
     },
   ],
+  ballistics: [
+    {
+      ammo: "B_556x45_Ball",
+      displayName: "5.56mm NATO",
+      initSpeed: 900,
+      airFriction: -0.0012,
+      magazines: ["30Rnd_556_Std", "30Rnd_556_Sub"],
+      weapons: ["arifle_MX_F", "arifle_Carbine_F"],
+      aliases: ["MX 6.5mm"],
+      magazineSpeeds: { "30rnd_556_sub": 300 },
+      weaponSpeeds: { arifle_mx_f: 950, arifle_carbine_f: -1.1 },
+    },
+    {
+      ammo: "B_Invalid_Zero",
+      initSpeed: 0,
+    },
+  ],
 };
 
 function makePayload(overrides: Partial<ExplosionPayload> = {}): ExplosionPayload {
@@ -97,22 +115,6 @@ function makePayload(overrides: Partial<ExplosionPayload> = {}): ExplosionPayloa
     vehicleId: -1,
     side: "WEST",
     source: "projectile",
-    ...overrides,
-  };
-}
-
-function makeMarker(overrides: Partial<MarkerDef> = {}): MarkerDef {
-  return {
-    shape: "ICON",
-    type: "magIcons/gear_c4_charge_small_CA.paa",
-    text: "M112 Demolition Block",
-    side: "GLOBAL",
-    color: "D96600",
-    player: 23,
-    alpha: 1,
-    startFrame: 100,
-    endFrame: 200,
-    positions: [[100, [1050, 2050, 10], 0, 1]],
     ...overrides,
   };
 }
@@ -155,32 +157,84 @@ describe("deriveBlastRadii", () => {
     expect(mortar.fragRadius).toBeGreaterThan(18);
     expect(mortar.blastRadius).toBeGreaterThanOrEqual(mortar.fragRadius);
 
-    // No power uses base 2x multiplier; mine non-AT frag bump.
+    // ACE frag with force=1 and large frag exceeding blast clamps blast up to fragRadius.
+    const forcedFrag = deriveBlastRadii(5, 10, 0.5, "grenade", [], {
+      force: 1,
+      metal: 5000,
+      charge: 500,
+    });
+    expect(forcedFrag.blastRadius).toBe(forcedFrag.fragRadius);
+
+    // Frag tag forces frag bump even on rocket category.
+    const fragRocket = deriveBlastRadii(5, 10, 1, "rocket", ["frag"]);
+    expect(fragRocket.blastRadius).toBeGreaterThanOrEqual(11.5);
+
+    // Non-AT mine gets frag bump; AT mine does not.
     const mine = deriveBlastRadii(6, 10, 1, "mine", []);
     expect(mine.blastRadius).toBeGreaterThanOrEqual(13.8);
+    const atMine = deriveBlastRadii(6, 10, 1, "mine", ["at"]);
+    expect(atMine.blastRadius).toBe(12);
+
+    // No power uses base 2x multiplier.
     const noPower = deriveBlastRadii(5, 0, 0, "explosive_ammo", []);
     expect(noPower.blastRadius).toBe(10);
+    expect(CATEGORY_DEFAULTS.grenade.blastRadius).toBe(15);
+  });
+});
+
+describe("effectiveBallisticSpeed", () => {
+  const entry: BallisticEntry = {
+    ammo: "B_556x45_Ball",
+    initSpeed: 900,
+    magazineSpeeds: { "30rnd_556_sub": 300 },
+    weaponSpeeds: { arifle_override: 950, arifle_mult: -1.1 },
+  };
+
+  it("applies magazine overrides and Arma weapon initSpeed overrides/multipliers", () => {
+    expect(effectiveBallisticSpeed(entry)).toBe(900);
+    expect(effectiveBallisticSpeed(entry, undefined, "30Rnd_556_Sub")).toBe(300);
+    expect(effectiveBallisticSpeed(entry, "arifle_Override", "30Rnd_556_Sub")).toBe(950);
+    expect(effectiveBallisticSpeed(entry, "arifle_Mult", "30Rnd_556_Sub")).toBe(330);
+    expect(effectiveBallisticSpeed(entry, "arifle_Mult", "30Rnd_556_Std")).toBe(990);
+    expect(effectiveBallisticSpeed(entry, "unknown", "unknown")).toBe(900);
   });
 });
 
 describe("MunitionsCatalogIndex", () => {
   const index = new MunitionsCatalogIndex(SAMPLE_CATALOG);
 
-  it("resolves by ammo, magazine, display name, alias, Weapon - Magazine label, and icon", () => {
+  it("resolves explosives by ammo, magazine, display name, alias, Weapon - Magazine label, and icon", () => {
     expect(index.size).toBe(5);
     expect(index.resolve("g_40mm_he")?.displayName).toBe("40 mm HE Grenade Round");
     expect(index.resolve("1Rnd_HE_Grenade_shell")?.ammo).toBe("G_40mm_HE");
     expect(index.resolve(undefined, "M203 - 40mm HE Grenade Round (L123)")?.ammo).toBe("G_40mm_HE");
     expect(index.resolve(undefined, "Launcher - RPG32_F")?.ammo).toBe("R_PG32V_F");
+    expect(index.resolve(undefined, "Launcher - G_40mm_HE")?.ammo).toBe("G_40mm_HE");
     expect(index.resolve(undefined, "M112 Demolition Block")?.ammo).toBe("DemoCharge_Remote_Ammo");
+    expect(index.resolve(undefined, "1Rnd_HE_Grenade_shell")?.ammo).toBe("G_40mm_HE");
+    expect(index.resolve(undefined, "G_40mm_HE")?.ammo).toBe("G_40mm_HE");
+    expect(index.resolve(undefined, "Prefix - ")?.ammo).toBeUndefined();
     expect(index.resolve(undefined, undefined, "magIcons/gear_C4_charge_small_CA.paa")?.ammo).toBe("DemoCharge_Remote_Ammo");
     expect(index.resolve("unknown", "unknown", "magIcons/none.paa")).toBeUndefined();
+  });
+
+  it("resolves ballistics by ammo, magazine, weapon, and display/alias while ignoring zero-speed entries", () => {
+    expect(index.ballisticSize).toBe(1);
+    expect(index.resolveBallistic(undefined, undefined, "B_556x45_Ball")?.initSpeed).toBe(900);
+    expect(index.resolveBallistic(undefined, "30Rnd_556_Sub")?.ammo).toBe("B_556x45_Ball");
+    expect(index.resolveBallistic("arifle_MX_F")?.ammo).toBe("B_556x45_Ball");
+    expect(index.resolveBallistic(undefined, undefined, undefined, "MX 6.5mm")?.ammo).toBe("B_556x45_Ball");
+    expect(index.resolveBallistic(undefined, undefined, undefined, "5.56mm NATO")?.ammo).toBe("B_556x45_Ball");
+    expect(index.resolveBallistic("nope", "nope", "nope", "nope")).toBeUndefined();
+    expect(index.resolveBallistic()).toBeUndefined();
   });
 
   it("returns undefined for an empty or null catalog", () => {
     const empty = new MunitionsCatalogIndex(null);
     expect(empty.size).toBe(0);
+    expect(empty.ballisticSize).toBe(0);
     expect(empty.resolve("G_40mm_HE")).toBeUndefined();
+    expect(empty.resolveBallistic("arifle_MX_F")).toBeUndefined();
   });
 });
 
@@ -193,6 +247,15 @@ describe("resolveExplosionPayload", () => {
     expect(resolved.radius).toBe(6);
     expect(resolved.outerRadius).toBe(15);
     expect(resolved.category).toBe("ugl");
+  });
+
+  it("leaves recorded payload untouched when server disables catalog explosive enrichment", () => {
+    const disabled = new MunitionsCatalogIndex({
+      ...SAMPLE_CATALOG,
+      features: { explosives: false, ballistics: true },
+    });
+    const raw = makePayload();
+    expect(resolveExplosionPayload(raw, disabled)).toBe(raw);
   });
 
   it("preserves explicit human-readable names and falls back cleanly without a catalog", () => {
@@ -232,95 +295,6 @@ describe("resolveExplosionPayload", () => {
     ] as const) {
       expect(resolveExplosionPayload(makePayload({ ammo, name: ammo, radius: 4 }), null).category).toBe(want);
     }
-  });
-});
-
-describe("classifyMarkerFallback", () => {
-  it("excludes smoke, flares, stun grenades, countermeasures, and trailing dashes", () => {
-    expect(classifyMarkerFallback("mil_triangle", "UH-60M LWIRCM - ")).toBeNull();
-    expect(classifyMarkerFallback("magIcons/rdg2.paa", "Grenade - RDG-2 (White)")).toBeNull();
-    expect(classifyMarkerFallback("magIcons/smoke.paa", "Smoke Grenade - M83 Smoke Grenade (White)")).toBeNull();
-    expect(classifyMarkerFallback("magIcons/flare.paa", "M203 - M661 Illumination Flare (Green)")).toBeNull();
-    expect(classifyMarkerFallback("magIcons/m84.paa", "Grenade - M84 Stun Grenade")).toBeNull();
-    expect(classifyMarkerFallback("mil_triangle", "Mystery Unknown Object")).toBeNull();
-  });
-
-  it("classifies all explosive munition families with built-in defaults", () => {
-    expect(classifyMarkerFallback("magIcons/c4.paa", "M112 Demolition Block")).toEqual({
-      category: "explosive",
-      ...CATEGORY_DEFAULTS.explosive,
-    });
-    expect(classifyMarkerFallback("Minefield", "Unknown")).toEqual({
-      category: "mine",
-      ...CATEGORY_DEFAULTS.mine,
-    });
-    expect(classifyMarkerFallback("magIcons/ugl.paa", "GP-25 - VOG25")?.category).toBe("ugl");
-    expect(classifyMarkerFallback("mil_triangle", "GBU-12")?.category).toBe("bomb");
-    expect(classifyMarkerFallback("mil_triangle", "82mm Mortar")?.category).toBe("mortar");
-    expect(classifyMarkerFallback("mil_triangle", "155mm Artillery")?.category).toBe("shell");
-    expect(classifyMarkerFallback("magIcons/rpg.paa", "RPG-32 - RPG-42 Rocket")?.category).toBe("rocket");
-    expect(classifyMarkerFallback("mil_triangle", "AGM-114L Hellfire")?.category).toBe("missile");
-    expect(classifyMarkerFallback("magIcons/rgn.paa", "RGN")?.category).toBe("grenade");
-  });
-});
-
-describe("deriveMarkerExplosions", () => {
-  const index = new MunitionsCatalogIndex(SAMPLE_CATALOG);
-
-  it("derives detonations for unmatched explosive markers and skips non-explosives & duplicates", () => {
-    const markers: MarkerDef[] = [
-      // Unmatched M112 explosive -> should derive via catalog.
-      makeMarker(),
-      // Active un-detonated charge -> skipped.
-      makeMarker({ endFrame: FRAME_FOREVER }),
-      // Smoke grenade -> catalog marks non_explosive -> skipped.
-      makeMarker({
-        type: "magIcons/gear_smokegrenade_white_ca.paa",
-        text: "Smoke Grenade - M83 Smoke Grenade (White)",
-        endFrame: 210,
-      }),
-      // Countermeasure with trailing dash -> skipped.
-      makeMarker({ type: "mil_triangle", text: "UH-60M LWIRCM - ", endFrame: 220 }),
-      // Unmatched grenade without catalog entry -> uses fallback defaults.
-      makeMarker({
-        type: "magIcons/rhs_rgn_ca.paa",
-        text: "RGN",
-        endFrame: 230,
-        positions: [[229, [3000, 4000, 0], 0, 1]],
-      }),
-      // Already covered by an existing explosion event -> deduplicated.
-      makeMarker({
-        type: "magIcons/gear_rpg32_rocket_ca.paa",
-        text: "RPG-32 - RPG-42 Rocket",
-        endFrame: 300,
-        positions: [[299, [5000, 6000, 0], 0, 1]],
-      }),
-      // Non-projectile briefing marker -> skipped.
-      makeMarker({ shape: "ELLIPSE", endFrame: 250 }),
-      // Empty positions -> skipped.
-      makeMarker({ positions: [], endFrame: 260 }),
-    ];
-
-    const existing = [
-      { frameNum: 301, payload: makePayload({ x: 5010, y: 6010 }) },
-    ];
-
-    const derived = deriveMarkerExplosions(markers, existing, index, (id) =>
-      id === 23 ? "WEST" : undefined,
-    );
-
-    expect(derived).toHaveLength(2);
-    expect(derived[0].frameNum).toBe(200);
-    expect(derived[0].payload.ammo).toBe("DemoCharge_Remote_Ammo");
-    expect(derived[0].payload.name).toBe("M112 Demolition Block");
-    expect(derived[0].payload.source).toBe("explosive");
-    expect(derived[0].payload.side).toBe("WEST");
-    expect(derived[0].payload.outerRadius).toBeGreaterThan(derived[0].payload.radius);
-
-    expect(derived[1].frameNum).toBe(230);
-    expect(derived[1].payload.name).toBe("RGN");
-    expect(derived[1].payload.radius).toBe(CATEGORY_DEFAULTS.grenade.coreRadius);
-    expect(derived[1].payload.outerRadius).toBe(CATEGORY_DEFAULTS.grenade.blastRadius);
   });
 });
 

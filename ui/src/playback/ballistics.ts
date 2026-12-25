@@ -1,5 +1,5 @@
 import type { EntityType, InventorySnapshot } from "../data/types";
-import type { MunitionsCatalogIndex } from "../data/munitions";
+import { effectiveBallisticSpeed, type MunitionsCatalogIndex } from "../data/munitions";
 
 /** Default infantry rifle muzzle velocity (m/s) when no catalog or weapon hint matches. */
 export const DEFAULT_BULLET_SPEED_MPS = 820;
@@ -80,15 +80,18 @@ export function resolveShotBallistics(query: ShotBallisticsQuery): ShotBallistic
   const { weaponClass, magazineClass, weaponName, entityType, catalog } = query;
 
   const entry = catalog?.resolveBallistic(weaponClass, magazineClass, undefined, weaponName);
-  if (entry && Number.isFinite(entry.initSpeed) && entry.initSpeed > 0) {
-    return {
-      speedMps: entry.initSpeed,
-      airFriction:
-        typeof entry.airFriction === "number" && Number.isFinite(entry.airFriction)
-          ? entry.airFriction
-          : DEFAULT_AIR_FRICTION,
-      source: "catalog",
-    };
+  if (entry) {
+    const speedMps = effectiveBallisticSpeed(entry, weaponClass, magazineClass);
+    if (speedMps > 0) {
+      return {
+        speedMps,
+        airFriction:
+          typeof entry.airFriction === "number" && Number.isFinite(entry.airFriction)
+            ? entry.airFriction
+            : DEFAULT_AIR_FRICTION,
+        source: "catalog",
+      };
+    }
   }
 
   // Fallback by vehicle/entity type when shooter is a vehicle or static weapon.

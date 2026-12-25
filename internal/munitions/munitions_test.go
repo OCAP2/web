@@ -622,3 +622,120 @@ func TestBallisticsExtractionLinkingAndOptionalToggles(t *testing.T) {
 	_, err = ParseReader("bad-weapons.json", strings.NewReader(`{"arsenal":{"weapons":"nope"}}`))
 	assert.Error(t, err)
 }
+
+func TestPerMagazineAndWeaponSpeedsAndReadOnlyDir(t *testing.T) {
+	// Two magazines sharing B_556x45_Ball at 900 m/s and 300 m/s (subsonic),
+	// plus two weapons: one with fixed initSpeed override (950) and one with
+	// negative multiplier (-1.1 => 1.1x magazine speed).
+	dump := strings.Join([]string{
+		`A3DUMP|{"record_type":"entry","source_config":"CfgAmmo","classname":"B_556x45_Ball","display_name":"B_556x45_Ball","ammo_sim":"shotBullet","typical_speed":820,"air_friction":-0.0012}`,
+		`A3DUMP|{"record_type":"entry","source_config":"CfgMagazines","classname":"30Rnd_556_Std","display_name":"5.56mm Standard","ammo":"B_556x45_Ball","ammo_sim":"shotBullet","init_speed":900}`,
+		`A3DUMP|{"record_type":"entry","source_config":"CfgMagazines","classname":"30Rnd_556_Sub","display_name":"5.56mm Subsonic","ammo":"B_556x45_Ball","ammo_sim":"shotBullet","init_speed":300}`,
+		`A3DUMP|{"record_type":"entry","source_config":"CfgWeapons","classname":"arifle_Override_F","display_name":"Long Barrel","init_speed":950,"magazines":["30Rnd_556_Std"]}`,
+		`A3DUMP|{"record_type":"entry","source_config":"CfgWeapons","classname":"arifle_Mult_F","display_name":"Carbine","init_speed":-1.1,"magazines":["30Rnd_556_Sub"]}`,
+		`A3DUMP|{"record_type":"entry","source_config":"CfgWeapons","classname":"","magazines":["30Rnd_556_Std"]}`,
+	}, "\n") + "\n"
+
+	res, err := ParseReader("speeds.rpt", strings.NewReader(dump))
+	require.NoError(t, err)
+	cat := Merge([]*ParseResult{res})
+
+	b, ok := cat.ResolveBallistic("", "30Rnd_556_Sub", "", "")
+	require.True(t, ok)
+	assert.Equal(t, 900.0, b.EffectiveSpeed("", "30Rnd_556_Std"))
+	assert.Equal(t, 300.0, b.EffectiveSpeed("", "30Rnd_556_Sub"))
+	assert.Equal(t, 950.0, b.EffectiveSpeed("arifle_Override_F", "30Rnd_556_Sub"))
+	assert.Equal(t, 330.0, b.EffectiveSpeed("arifle_Mult_F", "30Rnd_556_Sub"))
+	assert.Equal(t, 990.0, b.EffectiveSpeed("arifle_Mult_F", "30Rnd_556_Std"))
+
+	// Round-trip preserves magazineSpeeds and weaponSpeeds through JSON + merge.
+	raw, err := json.Marshal(cat)
+	require.NoError(t, err)
+	reParsed, err := ParseReader("roundtrip.json", bytes.NewReader(raw))
+	require.NoError(t, err)
+	reMerged := Merge([]*ParseResult{reParsed, reParsed})
+	b2, ok := reMerged.ResolveBallistic("arifle_Mult_F", "30Rnd_556_Sub", "", "")
+	require.True(t, ok)
+	assert.Equal(t, 330.0, b2.EffectiveSpeed("arifle_Mult_F", "30Rnd_556_Sub"))
+
+	// LoadDir is strictly read-only and never creates catalog.merged.json.
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "speeds.rpt"), []byte(dump), 0o644))
+	roCat, err := LoadDir(dir)
+	require.NoError(t, err)
+	assert.Equal(t, 1, roCat.BallisticCount)
+	assert.NoFileExists(t, filepath.Join(dir, MergedCatalogFilename))
+
+	// LoadAndSyncDirWithOptions returns the merged catalog alongside ErrCacheWrite
+	// when catalog.merged.json cannot be written.
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, MergedCatalogFilename), 0o755))
+	synced, err := LoadAndSyncDir(dir)
+	require.ErrorIs(t, err, ErrCacheWrite)
+	require.NotNil(t, synced)
+	assert.Equal(t, 1, synced.BallisticCount)
+}
+
+func TestLoaderEdgeCasesCoverage(t *testing.T) {
+	// JSONL with blank lines, invalid JSON object line, and valid entry line.
+	jsonl := "\n  \n{\"record_type\":\"entry\",\"source_config\":\"CfgAmmo\",\"classname\":\"GrenadeHand\",\"ammo_sim\":\"shotGrenade\",\"ammo_indirect_range\":6}\n{invalid-json}\n"
+	res, err := ParseReader("mixed.jsonl", strings.NewReader(jsonl))
+	require.NoError(t, err)
+	assert.Len(t, res.Records, 1)
+
+	// Invalid JSONL fails cleanly.
+	_, err = ParseReader("bad.jsonl", strings.NewReader("not-json-at-all\n"))
+	assert.Error(t, err)
+
+	// Compat JSON with malformed metadata still parses munitions cleanly.
+	compat := `{"metadata":"not-an-object","mission_assets":{"ammo":[{"source_config":"CfgAmmo","classname":"G_Smoke","ammo_sim":"shotSmokeX","display_name":"Smoke"},{"source_config":"CfgAmmo","classname":"G_Gren","ammo_sim":"shotGrenade","display_name":"Frag"}]}}`
+	res, err = ParseReader("compat.json", strings.NewReader(compat))
+	require.NoError(t, err)
+	assert.Len(t, res.Records, 2)
+
+	// Entry merge upgrades raw classname displayName to human displayName and preserves aliases.
+	r1 := &ParseResult{
+		Records: []parsedRecord{
+			{entry: Entry{Ammo: "M_Test", DisplayName: "M_Test", Aliases: []string{"M_Test", "M_Test", "Alt"}, IndirectHitRange: 5}, fromAmmo: false},
+		},
+		BallisticRecords: []parsedBallisticRecord{
+			{entry: BallisticEntry{Ammo: "B_Test", DisplayName: "B_Test", InitSpeed: 700}, fromAmmo: true},
+		},
+	}
+	r2 := &ParseResult{
+		Records: []parsedRecord{
+			{entry: Entry{Ammo: "M_Test", DisplayName: "Human Name", Aliases: []string{"Alt", "Second"}, Simulation: "shotRocket", IndirectHitRange: 6}, fromAmmo: true},
+		},
+		BallisticRecords: []parsedBallisticRecord{
+			{entry: BallisticEntry{Ammo: "B_Test", DisplayName: "Human Bullet", InitSpeed: 850, Simulation: "shotBullet", AirFriction: -0.001, Caliber: 1.2}, fromAmmo: false},
+		},
+	}
+	m := Merge([]*ParseResult{nil, r1, r2})
+	e, ok := m.Resolve("M_Test", "", "")
+	require.True(t, ok)
+	assert.Equal(t, "Human Name", e.DisplayName)
+	assert.Contains(t, e.Aliases, "Second")
+	b, ok := m.ResolveBallistic("", "", "B_Test", "")
+	require.True(t, ok)
+	assert.Equal(t, "Human Bullet", b.DisplayName)
+	assert.Equal(t, 850.0, b.InitSpeed)
+
+	// catalogsEquivalent detects feature/count differences.
+	cA := EmptyCatalogWithOptions(Options{IncludeExplosives: true, IncludeBallistics: true})
+	cB := EmptyCatalogWithOptions(Options{IncludeExplosives: true, IncludeBallistics: false})
+	assert.False(t, catalogsEquivalent(cA, cB))
+
+	// WriteCatalog fails when parent path is a file.
+	fileParent := filepath.Join(t.TempDir(), "blocker")
+	require.NoError(t, os.WriteFile(fileParent, []byte("x"), 0o644))
+	assert.Error(t, WriteCatalog(filepath.Join(fileParent, "out.json"), cA))
+
+	// Empty dir string returns nil inputs.
+	files, err := DiscoverInputFiles("   ")
+	require.NoError(t, err)
+	assert.Nil(t, files)
+
+	// pruneRedundantSpeeds handles empty/redundant/valid entries.
+	assert.Nil(t, pruneRedundantSpeeds(nil, 800))
+	assert.Nil(t, pruneRedundantSpeeds(map[string]float64{"m1": 800, "m2": 0}, 800))
+	assert.Equal(t, map[string]float64{"sub": 300}, pruneRedundantSpeeds(map[string]float64{"SUB": 300, "std": 800}, 800))
+}

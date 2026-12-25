@@ -67,6 +67,7 @@ function unwrapProjectileHandle(handle: BriefingMarkerHandle): number {
  * Everything else (map tiles, briefing markers, styles, events) is inherited unchanged.
  */
 export class CanvasLeafletRenderer extends LeafletRenderer {
+  readonly supportsAnimatedLines = true;
   protected override usesCanvasGrid = true;
   private canvasLayer!: EntityCanvasLayer;
   private iconCache = new CanvasIconCache();

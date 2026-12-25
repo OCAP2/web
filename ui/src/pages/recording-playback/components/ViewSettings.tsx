@@ -110,9 +110,6 @@ export function ViewSettings(props: ViewSettingsProps): JSX.Element {
     return !!engine.timeConfig.missionDate;
   };
 
-  const explosivesFeatureEnabled = () =>
-    engine.getMunitionsCatalog()?.features.explosives !== false;
-
   const advancedTrajectoriesAvailable = () =>
     hasTrajectoryMetadata(engine.captureDelayMs(), engine.getMunitionsCatalog());
 
@@ -230,33 +227,31 @@ export function ViewSettings(props: ViewSettingsProps): JSX.Element {
             {t("section_overlays")}
           </div>
 
-          <Show when={explosivesFeatureEnabled()}>
-            <button
-              class={styles.checkItem}
-              onClick={() => setExplosionsVisible(!explosionsVisible())}
+          <button
+            class={styles.checkItem}
+            onClick={() => setExplosionsVisible(!explosionsVisible())}
+          >
+            <div
+              class={styles.checkbox}
+              classList={{
+                [styles.checkboxActive]: explosionsVisible(),
+                [styles.checkboxInactive]: !explosionsVisible(),
+              }}
             >
-              <div
-                class={styles.checkbox}
-                classList={{
-                  [styles.checkboxActive]: explosionsVisible(),
-                  [styles.checkboxInactive]: !explosionsVisible(),
-                }}
-              >
-                <Show when={explosionsVisible()}>
-                  <div class={styles.checkboxDot} />
-                </Show>
-              </div>
-              <span
-                class={styles.itemText}
-                classList={{
-                  [styles.itemTextActive]: explosionsVisible(),
-                  [styles.itemTextInactive]: !explosionsVisible(),
-                }}
-              >
-                {t("overlay_explosions")}
-              </span>
-            </button>
-          </Show>
+              <Show when={explosionsVisible()}>
+                <div class={styles.checkboxDot} />
+              </Show>
+            </div>
+            <span
+              class={styles.itemText}
+              classList={{
+                [styles.itemTextActive]: explosionsVisible(),
+                [styles.itemTextInactive]: !explosionsVisible(),
+              }}
+            >
+              {t("overlay_explosions")}
+            </span>
+          </button>
 
           <button
             class={styles.checkItem}

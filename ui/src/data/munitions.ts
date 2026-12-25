@@ -1,9 +1,4 @@
-import {
-  FRAME_FOREVER,
-  type ExplosionPayload,
-  type MarkerDef,
-} from "./types";
-import { parseMarkerPosition } from "../playback/markerManager";
+import type { ExplosionPayload } from "./types";
 
 export type MunitionCategory =
   | ""
@@ -72,6 +67,8 @@ export interface BallisticEntry {
   magazines?: string[];
   weapons?: string[];
   aliases?: string[];
+  magazineSpeeds?: Record<string, number>;
+  weaponSpeeds?: Record<string, number>;
 }
 
 export interface MunitionsCatalog {
@@ -106,42 +103,6 @@ export const CATEGORY_DEFAULTS: Record<Exclude<MunitionCategory, "" | "non_explo
   bomb: { coreRadius: 28, blastRadius: 65 },
   explosive_ammo: { coreRadius: 4, blastRadius: 10 },
 };
-
-const PROJECTILE_MARKER_TYPES = new Set(["Minefield", "mil_triangle"]);
-const DEDUP_FRAME_WINDOW = 3;
-const DEDUP_DISTANCE_M = 100;
-
-const NON_EXPLOSIVE_PATTERNS = [
-  "smoke",
-  "flare",
-  "chemlight",
-  "ir strobe",
-  "flashbang",
-  "stun",
-  "m84",
-  "m7a3",
-  "cs gas",
-  "tear gas",
-  "lwircm",
-  "chaff",
-  "countermeasure",
-  "decoy",
-  "practice",
-  "training",
-  "dummy",
-  "blank",
-  "rdg-2",
-  "rdg2",
-  "grd-40",
-  "grd40",
-  "an-m8",
-  "m18 smoke",
-  "m83",
-  "nsp-d",
-  "nspd",
-  "illumination",
-  "illum",
-];
 
 function clamp(v: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, v));
@@ -182,6 +143,37 @@ function isFragCategory(category: MunitionCategory, tags: readonly string[]): bo
     return !tags.includes("at");
   }
   return false;
+}
+
+/**
+ * Compute effective muzzle velocity (m/s) for a ballistic entry given optional
+ * weapon and magazine classnames, applying per-magazine overrides and Arma 3
+ * CfgWeapons initSpeed semantics (positive = override, negative = multiplier).
+ */
+export function effectiveBallisticSpeed(
+  entry: BallisticEntry,
+  weaponClass?: string,
+  magazineClass?: string,
+): number {
+  let speed = entry.initSpeed;
+  const magKey = magazineClass?.trim().toLowerCase();
+  if (magKey && entry.magazineSpeeds) {
+    const magSpeed = entry.magazineSpeeds[magKey];
+    if (typeof magSpeed === "number" && Number.isFinite(magSpeed) && magSpeed > 0) {
+      speed = magSpeed;
+    }
+  }
+  const weapKey = weaponClass?.trim().toLowerCase();
+  if (weapKey && entry.weaponSpeeds) {
+    const weapSpeed = entry.weaponSpeeds[weapKey];
+    if (typeof weapSpeed === "number" && Number.isFinite(weapSpeed) && weapSpeed !== 0) {
+      if (weapSpeed > 0) {
+        return roundTenths(weapSpeed);
+      }
+      return roundTenths(speed * -weapSpeed);
+    }
+  }
+  return roundTenths(speed);
 }
 
 /**
@@ -245,7 +237,6 @@ export function deriveBlastRadii(
   }
 
   if (fragRadius > blast) blast = fragRadius;
-  if (blast < coreRadius) blast = coreRadius;
 
   return {
     blastRadius: roundTenths(blast),
@@ -274,7 +265,7 @@ export class MunitionsCatalogIndex {
     };
 
     for (const entry of catalog?.munitions ?? []) {
-      const ammoKey = entry.ammo?.trim().toLowerCase();
+      const ammoKey = entry.ammo.trim().toLowerCase();
       if (ammoKey) this.byAmmo.set(ammoKey, entry);
 
       for (const mag of entry.magazines ?? []) {
@@ -298,7 +289,7 @@ export class MunitionsCatalogIndex {
 
     for (const b of catalog?.ballistics ?? []) {
       if (!Number.isFinite(b.initSpeed) || b.initSpeed <= 0) continue;
-      const ammoKey = b.ammo?.trim().toLowerCase();
+      const ammoKey = b.ammo.trim().toLowerCase();
       if (ammoKey) this.ballisticByAmmo.set(ammoKey, b);
 
       for (const mag of b.magazines ?? []) {
@@ -357,8 +348,7 @@ export class MunitionsCatalogIndex {
 
     const nameKey = normalizeNameKey(displayName);
     if (nameKey) {
-      const hit = this.ballisticByAlias.get(nameKey);
-      if (hit) return hit;
+      return this.ballisticByAlias.get(nameKey);
     }
 
     return undefined;
@@ -382,7 +372,7 @@ export class MunitionsCatalogIndex {
         this.byName.get(normalizeNameKey(text));
       if (exact) return exact;
 
-      // Projectile markers often format labels as "<Weapon> - <Magazine>".
+      // Labels formatted as "<Weapon> - <Magazine>".
       const sep = text.lastIndexOf(" - ");
       if (sep >= 0) {
         const right = text.slice(sep + 3).trim();
@@ -407,7 +397,7 @@ export class MunitionsCatalogIndex {
 
 function inferCategoryFromText(ammo: string, name: string): MunitionCategory {
   const combined = `${ammo} ${name}`.toLowerCase();
-  if (containsAny(combined, ["satchel", "democharge", "demolition", "c4", "m112", "m183", "ied", "breach"])) {
+  if (containsAny(combined, ["satchel", "democharge", "demolition", "c4", "m112", "m183", "breach"])) {
     return "explosive";
   }
   if (containsAny(combined, ["mine", "claymore", "slam", "m18a1"])) {
@@ -431,7 +421,7 @@ function inferCategoryFromText(ammo: string, name: string): MunitionCategory {
   if (containsAny(combined, ["hellfire", "agm-114", "agm114", "javelin", "tow", "atgm", "dagr", "9m113", "9m133", "missile"])) {
     return "missile";
   }
-  if (containsAny(combined, ["grenade", "m67", "rgd", "rgn", "rgo", "f1"])) {
+  if (containsAny(combined, ["grenade", "m67", "rgd", "rgn", "rgo"])) {
     return "grenade";
   }
   return "explosive_ammo";
@@ -439,14 +429,15 @@ function inferCategoryFromText(ammo: string, name: string): MunitionCategory {
 
 /**
  * Enrich a recorded explosion payload using the optional munitions catalog.
- * Preserves recorded radius and power, computes an improved outer blast radius,
- * and substitutes a human-readable display name when the recording only stored
- * a raw CfgAmmo classname.
+ * When the server disables catalog explosive enrichment (`features.explosives === false`),
+ * the recorded payload is preserved as-is so recorded blast circles still render.
  */
 export function resolveExplosionPayload(
   payload: ExplosionPayload,
   catalog?: MunitionsCatalogIndex | null,
 ): ExplosionPayload {
+  if (catalog && !catalog.features.explosives) return payload;
+
   const entry = catalog?.resolve(payload.ammo, payload.name);
   const coreRadius =
     Number.isFinite(payload.radius) && payload.radius > 0
@@ -458,7 +449,7 @@ export function resolveExplosionPayload(
   const category: MunitionCategory =
     entry?.category && entry.category !== "non_explosive"
       ? entry.category
-      : inferCategoryFromText(payload.ammo ?? "", payload.name ?? "");
+      : inferCategoryFromText(payload.ammo, payload.name);
 
   const power =
     Number.isFinite(payload.power) && payload.power > 0
@@ -476,10 +467,10 @@ export function resolveExplosionPayload(
 
   // Use catalog displayName when the event has no name or only its raw ammo class.
   const rawName = (payload.name ?? "").trim();
-  const isRawClass =
-    !rawName || rawName.toLowerCase() === (payload.ammo ?? "").trim().toLowerCase();
+  const ammoLower = (payload.ammo ?? "").trim().toLowerCase();
+  const isRawClass = !rawName || rawName.toLowerCase() === ammoLower;
   const resolvedName =
-    isRawClass && entry?.displayName && entry.displayName.toLowerCase() !== (payload.ammo ?? "").trim().toLowerCase()
+    isRawClass && entry?.displayName && entry.displayName.toLowerCase() !== ammoLower
       ? entry.displayName
       : payload.name;
 
@@ -490,154 +481,4 @@ export function resolveExplosionPayload(
     outerRadius: Math.max(roundTenths(coreRadius), blastRadius),
     category,
   };
-}
-
-/**
- * Fallback explosive classification for projectile/mine markers when no catalog
- * entry matches. Strictly excludes smoke, flares, countermeasures, and stun
- * grenades so non-explosive markers never produce blast circles.
- */
-export function classifyMarkerFallback(
-  markerType: string,
-  markerText: string,
-): { category: Exclude<MunitionCategory, "" | "non_explosive">; coreRadius: number; blastRadius: number } | null {
-  const trimmed = markerText.trim();
-  // Empty magazine side after "<Weapon> - " (e.g. aircraft countermeasures).
-  if (trimmed.endsWith(" -") || trimmed.endsWith("-")) return null;
-
-  const combined = `${markerType} ${trimmed}`.toLowerCase();
-  if (containsAny(combined, NON_EXPLOSIVE_PATTERNS)) {
-    return null;
-  }
-
-  let category: Exclude<MunitionCategory, "" | "non_explosive"> | null = null;
-
-  if (containsAny(combined, ["m112", "c4", "satchel", "demolition", "demo charge", "democharge", "ied", "breach", "m183"])) {
-    category = "explosive";
-  } else if (markerType === "Minefield" || containsAny(combined, ["mine", "claymore", "slam", "m18a1"])) {
-    category = "mine";
-  } else if (containsAny(combined, ["40mm", "vog25", "vog-25", "gp-25", "gp25", "m203", "m320", "m433", "m406", "ugl"])) {
-    category = "ugl";
-  } else if (containsAny(combined, ["gbu", "mk82", "mk84", "fab-", "fab_", "kab-", "bomb"])) {
-    category = "bomb";
-  } else if (containsAny(combined, ["mortar", "82mm", "81mm", "60mm"])) {
-    category = "mortar";
-  } else if (containsAny(combined, ["155mm", "152mm", "122mm", "105mm", "artillery", "howitzer"])) {
-    category = "shell";
-  } else if (containsAny(combined, ["hydra", "rpg", "pg-7", "og-7", "tbg-7", "maaws", "m72", "m136", "at4", "smaw", "rocket", "panzerfaust"])) {
-    category = "rocket";
-  } else if (containsAny(combined, ["hellfire", "agm-114", "agm114", "javelin", "tow", "atgm", "dagr", "9m113", "9m133", "missile"])) {
-    category = "missile";
-  } else if (containsAny(combined, ["m67", "rgd", "rgn", "rgo", "f1", "frag", "hand grenade", "grenade"])) {
-    category = "grenade";
-  }
-
-  if (!category) return null;
-  const def = CATEGORY_DEFAULTS[category];
-  return { category, coreRadius: def.coreRadius, blastRadius: def.blastRadius };
-}
-
-export interface DerivedMarkerExplosion {
-  frameNum: number;
-  payload: ExplosionPayload;
-}
-
-function isProjectileMarker(def: MarkerDef): boolean {
-  if (def.shape !== "ICON" || def.side !== "GLOBAL") return false;
-  return def.type.includes("magIcons") || PROJECTILE_MARKER_TYPES.has(def.type);
-}
-
-function markerDisplayLabel(text: string): string {
-  const trimmed = text.trim();
-  const sep = trimmed.lastIndexOf(" - ");
-  if (sep >= 0) {
-    const right = trimmed.slice(sep + 3).trim();
-    if (right) return right;
-  }
-  return trimmed;
-}
-
-/**
- * Derive detonation events from explosive projectile/mine markers that ended
- * without a recorded explosion event nearby (covering older recordings without
- * native explosion events and placed explosives whose Explode EH did not fire).
- */
-export function deriveMarkerExplosions(
-  markers: readonly MarkerDef[],
-  existing: ReadonlyArray<{ frameNum: number; payload: ExplosionPayload }>,
-  catalog?: MunitionsCatalogIndex | null,
-  getEntitySide?: (id: number) => string | undefined,
-): DerivedMarkerExplosion[] {
-  const derived: DerivedMarkerExplosion[] = [];
-
-  for (const def of markers) {
-    if (!isProjectileMarker(def)) continue;
-    if (def.endFrame === FRAME_FOREVER || def.endFrame < 0) continue;
-    if (def.positions.length === 0) continue;
-
-    const last = parseMarkerPosition(def.positions[def.positions.length - 1]);
-    const [x, y] = last.position;
-    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
-
-    // Skip if a recorded explosion already covers this detonation.
-    const alreadyRecorded = existing.some(
-      (ev) =>
-        Math.abs(ev.frameNum - def.endFrame) <= DEDUP_FRAME_WINDOW &&
-        Math.hypot(ev.payload.x - x, ev.payload.y - y) <= DEDUP_DISTANCE_M,
-    );
-    if (alreadyRecorded) continue;
-
-    const rawText = def.text ?? "";
-    // Trailing empty magazine after "<Weapon> - " (e.g. countermeasures) is non-explosive.
-    const trimmedText = rawText.trim();
-    if (trimmedText.endsWith(" -") || trimmedText.endsWith("-")) continue;
-
-    const entry = catalog?.resolve(undefined, rawText, def.type);
-    if (entry?.category === "non_explosive") continue;
-
-    let coreRadius: number;
-    let outerRadius: number;
-    let power = 0;
-    let category: MunitionCategory;
-    let ammo = "";
-    let name = markerDisplayLabel(rawText);
-
-    if (entry && (entry.coreRadius ?? 0) > 0) {
-      coreRadius = entry.coreRadius!;
-      outerRadius = entry.blastRadius ?? coreRadius;
-      power = entry.indirectHit ?? 0;
-      category = entry.category ?? "explosive_ammo";
-      ammo = entry.ammo;
-      if (entry.displayName) name = entry.displayName;
-    } else {
-      const fallback = classifyMarkerFallback(def.type, rawText);
-      if (!fallback) continue;
-      coreRadius = fallback.coreRadius;
-      outerRadius = fallback.blastRadius;
-      category = fallback.category;
-    }
-
-    const side = def.player >= 0 ? (getEntitySide?.(def.player) ?? "") : "";
-    const source = category === "mine" || category === "explosive" ? "explosive" : "projectile";
-
-    derived.push({
-      frameNum: def.endFrame,
-      payload: {
-        x: Math.round(x),
-        y: Math.round(y),
-        ammo,
-        name: name || def.type,
-        radius: roundTenths(coreRadius),
-        outerRadius: roundTenths(Math.max(coreRadius, outerRadius)),
-        power: Math.round(power),
-        firerId: def.player,
-        vehicleId: -1,
-        side,
-        source,
-        category,
-      },
-    });
-  }
-
-  return derived;
 }

@@ -28,9 +28,6 @@ const HIT_FLASH_DURATION_MS = 300;
 /** Hit flash glow color (yellow-orange). Alpha controlled via globalAlpha. */
 const HIT_FLASH_COLOR = "#ffc800";
 
-/** Minimum interval (ms) between pure between-frame interpolation redraws (~60 FPS). */
-const INTERP_MIN_INTERVAL_MS = 15.5;
-
 /** Compare CrewInfo structurally so unchanged crew doesn't bust label measurement cache. */
 function sameCrew(a: CrewInfo | undefined, b: CrewInfo | undefined): boolean {
   if (a === b) return true;
@@ -530,8 +527,8 @@ export class EntityCanvasLayer {
     this.dirty = true;
   }
 
-  private needsRender(elapsedMs = INTERP_MIN_INTERVAL_MS): boolean {
-    if (this.dirty || this.zooming) {
+  private needsRender(): boolean {
+    if (this.dirty || this.smoothing || this.zooming || this.hasActiveHitFlash) {
       return true;
     }
     const iconVersion = this.config.iconCache.version ?? 0;
@@ -546,22 +543,17 @@ export class EntityCanvasLayer {
     if (center && (center.lat !== this.lastCenterLat || center.lng !== this.lastCenterLng)) {
       return true;
     }
-    // Pure interpolation/flash ticks (when neither map nor frame data changed)
-    // pace to ~60 FPS so high-refresh (144-240Hz) displays don't waste 3-4x
-    // CPU/GPU re-clearing the canvas between frames.
-    if (this.smoothing || this.hasActiveHitFlash) {
-      return elapsedMs >= INTERP_MIN_INTERVAL_MS;
-    }
     return false;
   }
 
   private startRenderLoop(): void {
-    let lastRenderTime = 0;
+    let lastTime = 0;
     const loop = (time: number) => {
-      const elapsedMs = lastRenderTime === 0 ? INTERP_MIN_INTERVAL_MS : time - lastRenderTime;
-      if (this.needsRender(elapsedMs)) {
-        const dt = lastRenderTime === 0 ? 0 : elapsedMs / 1000;
-        lastRenderTime = time;
+      // Always advance lastTime (even when idle-skipping) so resuming from a
+      // pause gets one normal rAF delta instead of clamping the idle gap to 0.1s.
+      const dt = lastTime === 0 ? 0 : (time - lastTime) / 1000;
+      lastTime = time;
+      if (this.needsRender()) {
         this.render(Math.min(dt, 0.1)); // Clamp to 100ms to prevent huge jumps
       }
       this.animFrameId = requestAnimationFrame(loop);

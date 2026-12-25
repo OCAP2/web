@@ -419,6 +419,25 @@ describe("CanvasIconCache.getOrLoad", () => {
       expect(manIcon).toBeInstanceOf(HTMLCanvasElement);
       expect((manIcon as HTMLCanvasElement).width).toBeGreaterThanOrEqual(32);
       expect(drawImageCalls.length).toBeGreaterThan(0);
+
+      // getOrLoad pre-rasterizes SVG and oversized PNG icons when size is given.
+      expect(c.getOrLoad("http://example.com/proj.svg", [35, 35])).toBeNull();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(c.getOrLoad("http://example.com/proj.svg", [35, 35])).toBeInstanceOf(HTMLCanvasElement);
+
+      // When ctx.drawImage throws during rasterization, falls back cleanly to original image.
+      (document as any).createElement = (tag: string, ...rest: unknown[]) => {
+        const el = (origCreateElement as any)(tag, ...rest);
+        if (tag === "canvas") {
+          el.getContext = () => ({
+            drawImage: () => { throw new Error("tainted"); },
+          });
+        }
+        return el;
+      };
+      expect(c.getOrLoad("http://example.com/broken.svg", [20, 20])).toBeNull();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(c.getOrLoad("http://example.com/broken.svg", [20, 20])).not.toBeInstanceOf(HTMLCanvasElement);
     } finally {
       document.createElement = originalCreate;
       globalThis.Image = origImage;

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -458,6 +459,11 @@ func convertBallisticEntry(row rawDumpEntry) (parsedBallisticRecord, bool) {
 	} else {
 		if mag := strings.TrimSpace(row.Classname); mag != "" {
 			b.Magazines = []string{mag}
+			if row.InitSpeed > 0 {
+				b.MagazineSpeeds = map[string]float64{
+					strings.ToLower(mag): roundTenths(row.InitSpeed),
+				}
+			}
 		}
 	}
 	return parsedBallisticRecord{entry: b, fromAmmo: isAmmo}, true
@@ -780,6 +786,15 @@ func MergeWithOptions(results []*ParseResult, opts Options) *Catalog {
 				if wl.displayName != "" {
 					target.entry.Aliases = append(target.entry.Aliases, wl.displayName)
 				}
+				if wl.initSpeed != 0 {
+					if target.entry.WeaponSpeeds == nil {
+						target.entry.WeaponSpeeds = make(map[string]float64)
+					}
+					wk := strings.ToLower(strings.TrimSpace(wl.classname))
+					if wk != "" {
+						target.entry.WeaponSpeeds[wk] = math.Round(wl.initSpeed*1000) / 1000
+					}
+				}
 				break // Link weapon to its primary/first compatible ballistic magazine.
 			}
 		}
@@ -792,6 +807,10 @@ func MergeWithOptions(results []*ParseResult, opts Options) *Catalog {
 		b.Weapons = cleanStringSlice(b.Weapons)
 		b.Aliases = filterOutAlias(b.Aliases, b.DisplayName)
 		b.InitSpeed = roundTenths(b.InitSpeed)
+		b.MagazineSpeeds = pruneRedundantSpeeds(b.MagazineSpeeds, b.InitSpeed)
+		if len(b.WeaponSpeeds) == 0 {
+			b.WeaponSpeeds = nil
+		}
 		if b.AirFriction == 0 {
 			b.AirFriction = EstimateAirFriction(b.InitSpeed, b.Caliber, b.Simulation)
 		}
@@ -826,7 +845,37 @@ func cloneBallisticEntry(b BallisticEntry) BallisticEntry {
 	cp.Magazines = slices.Clone(b.Magazines)
 	cp.Weapons = slices.Clone(b.Weapons)
 	cp.Aliases = slices.Clone(b.Aliases)
+	if len(b.MagazineSpeeds) > 0 {
+		cp.MagazineSpeeds = make(map[string]float64, len(b.MagazineSpeeds))
+		for k, v := range b.MagazineSpeeds {
+			cp.MagazineSpeeds[k] = v
+		}
+	}
+	if len(b.WeaponSpeeds) > 0 {
+		cp.WeaponSpeeds = make(map[string]float64, len(b.WeaponSpeeds))
+		for k, v := range b.WeaponSpeeds {
+			cp.WeaponSpeeds[k] = v
+		}
+	}
 	return cp
+}
+
+func pruneRedundantSpeeds(speeds map[string]float64, defaultSpeed float64) map[string]float64 {
+	if len(speeds) == 0 {
+		return nil
+	}
+	out := make(map[string]float64, len(speeds))
+	for k, v := range speeds {
+		rounded := roundTenths(v)
+		if rounded <= 0 || math.Abs(rounded-defaultSpeed) < 0.1 {
+			continue
+		}
+		out[strings.ToLower(strings.TrimSpace(k))] = rounded
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func mergeBallisticEntry(dst *BallisticEntry, dstFromAmmo bool, src BallisticEntry, srcFromAmmo bool) {
@@ -843,6 +892,30 @@ func mergeBallisticEntry(dst *BallisticEntry, dstFromAmmo bool, src BallisticEnt
 	dst.Magazines = append(dst.Magazines, src.Magazines...)
 	dst.Weapons = append(dst.Weapons, src.Weapons...)
 	dst.Aliases = append(dst.Aliases, src.Aliases...)
+	if len(src.MagazineSpeeds) > 0 {
+		if dst.MagazineSpeeds == nil {
+			dst.MagazineSpeeds = make(map[string]float64, len(src.MagazineSpeeds))
+		}
+		for k, v := range src.MagazineSpeeds {
+			if v > 0 {
+				if _, exists := dst.MagazineSpeeds[k]; !exists {
+					dst.MagazineSpeeds[k] = roundTenths(v)
+				}
+			}
+		}
+	}
+	if len(src.WeaponSpeeds) > 0 {
+		if dst.WeaponSpeeds == nil {
+			dst.WeaponSpeeds = make(map[string]float64, len(src.WeaponSpeeds))
+		}
+		for k, v := range src.WeaponSpeeds {
+			if v != 0 {
+				if _, exists := dst.WeaponSpeeds[k]; !exists {
+					dst.WeaponSpeeds[k] = v
+				}
+			}
+		}
+	}
 
 	preferSrc := srcFromAmmo && !dstFromAmmo
 	dst.Simulation = pickString(dst.Simulation, src.Simulation, preferSrc)
@@ -988,31 +1061,37 @@ func shouldSkipCatalogFile(base string) bool {
 	return false
 }
 
-// LoadAndSyncDir reads all catalog/dump files matched by dir/* using DefaultOptions.
-func LoadAndSyncDir(dir string) (*Catalog, error) {
-	return LoadAndSyncDirWithOptions(dir, DefaultOptions())
+// ErrCacheWrite indicates that merging succeeded in memory but writing the
+// optional dir/catalog.merged.json cache failed (for example on a read-only mount).
+var ErrCacheWrite = errors.New("write merged munitions catalog")
+
+// LoadDir reads and merges all catalog/dump files matched by dir/* without
+// writing catalog.merged.json.
+func LoadDir(dir string) (*Catalog, error) {
+	return LoadDirWithOptions(dir, DefaultOptions())
 }
 
-// LoadAndSyncDirWithOptions reads all catalog/dump files matched by dir/*,
-// deduplicates and merges them according to opts, and writes dir/catalog.merged.json
-// when source files are present.
-//
-// If both explosives and ballistics are disabled, or if dir is empty or does not
-// exist, it returns an empty catalog with no error.
-func LoadAndSyncDirWithOptions(dir string, opts Options) (*Catalog, error) {
+// LoadDirWithOptions reads and merges all catalog/dump files matched by dir/*
+// according to opts without writing catalog.merged.json.
+func LoadDirWithOptions(dir string, opts Options) (*Catalog, error) {
+	cat, _, err := loadDirInternal(dir, opts)
+	return cat, err
+}
+
+func loadDirInternal(dir string, opts Options) (*Catalog, bool, error) {
 	if (!opts.IncludeExplosives && !opts.IncludeBallistics) || strings.TrimSpace(dir) == "" {
-		return EmptyCatalogWithOptions(opts), nil
+		return EmptyCatalogWithOptions(opts), false, nil
 	}
 	if _, err := os.Stat(dir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return EmptyCatalogWithOptions(opts), nil
+			return EmptyCatalogWithOptions(opts), false, nil
 		}
-		return nil, err
+		return nil, false, err
 	}
 
 	inputs, err := DiscoverInputFiles(dir)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	mergedPath := filepath.Join(dir, MergedCatalogFilename)
@@ -1022,11 +1101,11 @@ func LoadAndSyncDirWithOptions(dir string, opts Options) (*Catalog, error) {
 		if _, err := os.Stat(mergedPath); err == nil {
 			res, err := ParseFile(mergedPath)
 			if err != nil {
-				return nil, fmt.Errorf("load %s: %w", mergedPath, err)
+				return nil, false, fmt.Errorf("load %s: %w", mergedPath, err)
 			}
-			return MergeWithOptions([]*ParseResult{res}, opts), nil
+			return MergeWithOptions([]*ParseResult{res}, opts), false, nil
 		}
-		return EmptyCatalogWithOptions(opts), nil
+		return EmptyCatalogWithOptions(opts), false, nil
 	}
 
 	parsed := make([]*ParseResult, 0, len(inputs))
@@ -1039,9 +1118,30 @@ func LoadAndSyncDirWithOptions(dir string, opts Options) (*Catalog, error) {
 		parsed = append(parsed, res)
 	}
 
-	cat := MergeWithOptions(parsed, opts)
+	return MergeWithOptions(parsed, opts), true, nil
+}
+
+// LoadAndSyncDir reads all catalog/dump files matched by dir/* using DefaultOptions.
+func LoadAndSyncDir(dir string) (*Catalog, error) {
+	return LoadAndSyncDirWithOptions(dir, DefaultOptions())
+}
+
+// LoadAndSyncDirWithOptions reads all catalog/dump files matched by dir/*,
+// deduplicates and merges them according to opts, and writes dir/catalog.merged.json
+// when source files are present.
+//
+// If writing the merged cache fails (e.g. a read-only mount), the merged catalog
+// is still returned alongside an error wrapping ErrCacheWrite so callers can warn
+// and keep using the in-memory catalog.
+func LoadAndSyncDirWithOptions(dir string, opts Options) (*Catalog, error) {
+	cat, hadSources, err := loadDirInternal(dir, opts)
+	if err != nil || !hadSources {
+		return cat, err
+	}
+
+	mergedPath := filepath.Join(dir, MergedCatalogFilename)
 	if err := WriteCatalogIfChanged(mergedPath, cat); err != nil {
-		return cat, fmt.Errorf("write merged munitions catalog: %w", err)
+		return cat, fmt.Errorf("%w: %w", ErrCacheWrite, err)
 	}
 	return cat, nil
 }

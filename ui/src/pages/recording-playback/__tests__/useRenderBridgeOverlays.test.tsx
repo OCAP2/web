@@ -7,7 +7,9 @@ import { useRenderBridge } from "../useRenderBridge";
 import { setLeftPanelVisible } from "../shortcuts";
 import {
   setDeathHeatmapVisible,
+  setExplosionsVisible,
   setTrailMode,
+  setTrajectoryMode,
   setTransmissionsVisible,
 } from "../viewOptions";
 import { SIDE_COLORS_BRIGHT } from "../../../config/sideColors";
@@ -144,6 +146,8 @@ const ellipses = (defs: BriefingMarkerDef[]) => defs.filter((d) => d.shape === "
 afterEach(() => {
   setTrailMode("off");
   setDeathHeatmapVisible(false);
+  setExplosionsVisible(true);
+  setTrajectoryMode("advanced");
   setTransmissionsVisible(false);
   setLeftPanelVisible(true);
   vi.restoreAllMocks();
@@ -444,6 +448,116 @@ describe("useRenderBridge — explosion blast circles", () => {
       h.engine.seekTo(16);
       await flushMany();
       expect(h.removedHandles().length).toBe(before + 2);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it("removes active blast circles when explosions overlay is toggled off and still draws recorded blasts when catalog explosives are disabled", async () => {
+    const h = harness([unitDef({ id: 1 })], [explosionEvent(10, { radius: 25 })]);
+    try {
+      h.engine.setMunitionsCatalog({
+        schemaVersion: 1,
+        features: { explosives: false, ballistics: true },
+        sourceCount: 0,
+        munitionCount: 0,
+        munitions: [],
+      });
+      h.engine.seekTo(10);
+      await flushMany();
+      expect(ellipses(h.created()).length).toBeGreaterThanOrEqual(1);
+
+      const beforeRemove = h.removedHandles().length;
+      setExplosionsVisible(false);
+      await flushMany();
+      expect(h.removedHandles().length).toBeGreaterThan(beforeRemove);
+    } finally {
+      h.dispose();
+    }
+  });
+});
+
+describe("useRenderBridge — ballistic firelines and multi-frame carry-over", () => {
+  it("staggers multi-round bursts, carries long-range flights across consecutive frames, and clears on seek", async () => {
+    // 2500m rifle shot takes > 1s captureDelay, so it must carry over into frame 11.
+    const positions = stationary(0, 0, 20);
+    const shooter = unitDef({
+      id: 1,
+      positions,
+      framesFired: [
+        [10, [2500, 0]],
+        [10, [2500, 10]],
+      ],
+    });
+    const h = harness([shooter], [], 20);
+    const addLineSpy = vi.spyOn(h.renderer, "addLine");
+    try {
+      h.engine.seekTo(10);
+      await flushMany();
+      const frame10Opts = addLineSpy.mock.calls.map((c) => c[2]);
+      expect(frame10Opts).toHaveLength(2);
+      expect(frame10Opts[0].animated).toBe(true);
+      expect(frame10Opts[0].launchOffsetSec).toBe(0);
+      expect(frame10Opts[1].launchOffsetSec).toBeGreaterThan(0);
+
+      // Advancing consecutively to frame 11 carries both in-flight shots with initialElapsedSec = 1s.
+      addLineSpy.mockClear();
+      h.engine.seekTo(11);
+      await flushMany();
+      expect(addLineSpy.mock.calls.length).toBe(2);
+      expect(addLineSpy.mock.calls[0][2].initialElapsedSec).toBeCloseTo(1, 5);
+
+      // Jumping non-consecutively clears carried shots.
+      addLineSpy.mockClear();
+      h.engine.seekTo(15);
+      await flushMany();
+      expect(addLineSpy.mock.calls.length).toBe(0);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it("uses host vehicle ballistic profile when a crew unit fires from inside a tank, and falls back to static lines on DOM renderer", async () => {
+    const crewPos = Array.from({ length: 15 }, () => ({
+      position: [100, 100, 0] as [number, number, number],
+      direction: 0,
+      alive: 1 as const,
+      isInVehicle: true,
+    }));
+    const tankPos = Array.from({ length: 15 }, () => ({
+      position: [100, 100, 0] as [number, number, number],
+      direction: 0,
+      alive: 1 as const,
+      crewIds: [1],
+    }));
+    const gunner = unitDef({
+      id: 1,
+      positions: crewPos,
+      framesFired: [[5, [2000, 100]]],
+    });
+    const tank = vehicleDef({ id: 2, type: "tank", positions: tankPos });
+
+    const h = harness([tank, gunner], [], 15);
+    const addLineSpy = vi.spyOn(h.renderer, "addLine");
+    try {
+      h.engine.seekTo(5);
+      await flushMany();
+      expect(addLineSpy).toHaveBeenCalled();
+      // Tank cannon default muzzle velocity is 1550 m/s (vs 820 m/s rifle).
+      expect(addLineSpy.mock.calls[0][2].speedMps).toBe(1550);
+
+      // When renderer does not support animated lines (DOM renderer), draw static lines with no carry-over.
+      (h.renderer as any).supportsAnimatedLines = false;
+      addLineSpy.mockClear();
+      h.engine.seekTo(4);
+      await flushMany();
+      h.engine.seekTo(5);
+      await flushMany();
+      expect(addLineSpy.mock.calls[0][2].animated).toBeUndefined();
+      addLineSpy.mockClear();
+      h.engine.seekTo(6);
+      await flushMany();
+      expect(addLineSpy).not.toHaveBeenCalled();
     } finally {
       h.dispose();
     }

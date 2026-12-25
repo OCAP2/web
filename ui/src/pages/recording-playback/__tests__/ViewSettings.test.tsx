@@ -341,7 +341,7 @@ describe("ViewSettings - trajectories and explosions", () => {
     expect(explosionsVisible()).toBe(true);
   });
 
-  it("respects server feature flags disabling explosives or ballistics", () => {
+  it("keeps recorded explosions toggle visible when catalog explosives are disabled, while disabling advanced ballistics when ballistics are disabled", () => {
     const { engine } = renderViewSettings();
     engine.setMunitionsCatalog({
       schemaVersion: 1,
@@ -352,7 +352,7 @@ describe("ViewSettings - trajectories and explosions", () => {
     });
     openPanel();
 
-    expect(screen.queryByText("Explosion blast radii")).toBeNull();
+    expect(screen.getByText("Explosion blast radii")).toBeTruthy();
     const advBtn = screen.getByText("Advanced (ballistic)").closest("button")!;
     expect(advBtn.disabled).toBe(true);
   });

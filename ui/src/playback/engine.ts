@@ -3,7 +3,6 @@ import { batch, createSignal, type Accessor } from "solid-js";
 import type { EntityState, Manifest, EventDef, CounterEventDef, Side, WorldConfig } from "../data/types";
 import {
   MunitionsCatalogIndex,
-  deriveMarkerExplosions,
   resolveExplosionPayload,
   type MunitionsCatalog,
 } from "../data/munitions";
@@ -477,26 +476,6 @@ export class PlaybackEngine {
       const event = createGameEvent(def, this.munitionsCatalog);
       if (event) {
         this.eventManager.addEvent(event);
-      }
-    }
-
-    // Derive missing detonations from explosive projectile/mine markers (for
-    // placed explosives whose Explode EH did not fire, or older recordings
-    // without native explosion events). Deduplicated against recorded blasts.
-    if (manifest.markers.length > 0 && this.munitionsCatalog?.features.explosives !== false) {
-      const derived = deriveMarkerExplosions(
-        manifest.markers,
-        this.eventManager.getExplosions(),
-        this.munitionsCatalog,
-        (entityId) => {
-          const entity = this.entityManager.getEntity(entityId);
-          return entity instanceof Unit ? entity.side : undefined;
-        },
-      );
-      for (const item of derived) {
-        this.eventManager.addEvent(
-          new ExplosionEvent(item.frameNum, nextEventId++, item.payload),
-        );
       }
     }
 

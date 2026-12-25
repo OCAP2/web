@@ -96,6 +96,18 @@ func TestMunitionsOptionalAndFallback(t *testing.T) {
 	cat = loadMunitionsCatalog(MunitionsConfig{Dir: badDir, Explosives: true, Ballistics: true})
 	assert.Equal(t, 0, cat.MunitionCount)
 
+	// Read-only / unwritable merged cache path still serves the merged catalog in memory.
+	roDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(roDir, "pack.json"), []byte(
+		`{"schemaVersion":1,"munitions":[{"ammo":"G_40mm_HE","displayName":"40mm HE","indirectHitRange":6,"indirectHit":8,"explosive":1}]}`,
+	), 0o644))
+	// Occupy catalog.merged.json with a directory so writing the cache fails cross-platform.
+	require.NoError(t, os.MkdirAll(filepath.Join(roDir, munitions.MergedCatalogFilename), 0o755))
+	cat = loadMunitionsCatalog(MunitionsConfig{Dir: roDir, Explosives: true, Ballistics: true})
+	assert.Equal(t, 1, cat.MunitionCount)
+	_, ok := cat.Resolve("G_40mm_HE", "", "")
+	assert.True(t, ok)
+
 	// Handler with nil catalog still returns an empty catalog.
 	h := &Handler{}
 	got, err := h.GetMunitions(nil)

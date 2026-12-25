@@ -45,6 +45,8 @@ export interface MapRenderer {
   removeBriefingMarker(handle: BriefingMarkerHandle): void;
 
   // Transient lines (fire lines, kill lines)
+  /** True when the renderer animates `LineOpts.animated` trajectories over sub-frame time. */
+  readonly supportsAnimatedLines?: boolean;
   addLine(from: ArmaCoord, to: ArmaCoord, opts: LineOpts): LineHandle;
   removeLine(handle: LineHandle): void;
 

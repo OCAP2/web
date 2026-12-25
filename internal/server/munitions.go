@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"log/slog"
 
 	"github.com/OCAP2/web/internal/munitions"
@@ -20,8 +21,12 @@ func loadMunitionsCatalog(cfg MunitionsConfig) *munitions.Catalog {
 	}
 	cat, err := munitions.LoadAndSyncDirWithOptions(cfg.Dir, opts)
 	if err != nil {
-		slog.Warn("failed to load munitions catalogs; falling back to defaults", "dir", cfg.Dir, "error", err)
-		return munitions.EmptyCatalogWithOptions(opts)
+		if cat != nil && errors.Is(err, munitions.ErrCacheWrite) {
+			slog.Warn("loaded munitions catalog without updating merged cache", "dir", cfg.Dir, "error", err)
+		} else {
+			slog.Warn("failed to load munitions catalogs; falling back to defaults", "dir", cfg.Dir, "error", err)
+			return munitions.EmptyCatalogWithOptions(opts)
+		}
 	}
 	if cat.MunitionCount > 0 || cat.BallisticCount > 0 {
 		slog.Info("loaded munitions catalog",
