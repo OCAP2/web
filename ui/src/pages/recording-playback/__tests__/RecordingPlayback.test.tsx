@@ -1577,4 +1577,68 @@ describe("RecordingPlayback", () => {
     const { activeSide } = await import("../shortcuts");
     expect(activeSide()).toBe("EAST");
   });
+
+  it("TopBar share button copies the live playback timestamp without requiring a shared grid", async () => {
+    let capturedEngine: PlaybackEngine | undefined;
+    mockLoadRecording.mockImplementationOnce(async (...args: any[]) => {
+      capturedEngine = args[1];
+      capturedEngine!.loadRecording({
+        version: 1,
+        worldName: "Altis",
+        missionName: "Op Alpha",
+        endFrame: 120,
+        chunkSize: 300,
+        captureDelayMs: 1000,
+        chunkCount: 1,
+        entities: [
+          {
+            id: 7,
+            name: "Alpha 1",
+            type: "man",
+            startFrame: 0,
+            endFrame: 120,
+            side: "WEST",
+            isPlayer: true,
+            groupName: "Alpha",
+            role: "Rifleman",
+            positions: undefined,
+            framesFired: undefined,
+          },
+        ],
+        events: [],
+        markers: [],
+        times: [],
+      });
+      return {
+        worldConfig: { worldName: "Altis", worldSize: 30720, maxZoom: 6, minZoom: 0 },
+        missionName: "Op Alpha",
+        recordingId: "42",
+        recordingFilename: "test-42",
+        extensionVersion: "1.0.0",
+        addonVersion: "2.0.0",
+      };
+    });
+
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText: writeTextMock } });
+
+    renderPlayback();
+
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("loading-screen").style.opacity).toBe("0");
+    });
+
+    // Seek to a non-zero timestamp and follow a unit, then share immediately
+    // (before the throttled replaceState timer fires).
+    capturedEngine!.seekTo(55);
+    capturedEngine!.followEntity(7);
+    fireEvent.click(screen.getByTitle("Share"));
+
+    expect(writeTextMock).toHaveBeenCalledOnce();
+    const copied = new URL(writeTextMock.mock.calls[0][0] as string);
+    expect(copied.pathname).toBe("/recording/42/test-42");
+    expect(copied.searchParams.get("t")).toBe("55");
+    expect(copied.searchParams.get("u")).toBe("7");
+    expect(copied.searchParams.get("grid")).toBeNull();
+  });
 });

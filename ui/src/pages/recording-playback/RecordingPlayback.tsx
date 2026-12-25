@@ -47,6 +47,7 @@ import {
   cancelThrottledDeepLink,
   readDeepLink,
   writeDeepLinkThrottled,
+  type DeepLinkState,
   type GridShare,
 } from "./deepLink";
 import { loadRecording } from "./loadRecording";
@@ -242,6 +243,17 @@ export function RecordingPlayback(): JSX.Element {
     })();
   });
 
+  const currentDeepLinkState = (): DeepLinkState => {
+    const followed = engine.followTarget();
+    return {
+      frame: engine.currentFrame(),
+      unit: followed === null || sharedGrid() ? undefined : followed,
+      tab: asDeepLinkTab(activePanelTab()),
+      side: activeSide(),
+      grid: sharedGrid() ?? undefined,
+    };
+  };
+
   // Keep the URL describing what is on screen, so a copied address is a working
   // link without anyone pressing anything. replaceState, so scrubbing does not
   // fill the back button, and throttled, because the playhead is a
@@ -249,14 +261,7 @@ export function RecordingPlayback(): JSX.Element {
   // enough to throw.
   createEffect(() => {
     if (loading()) return;
-    const followed = engine.followTarget();
-    writeDeepLinkThrottled({
-      frame: engine.currentFrame(),
-      unit: followed === null || sharedGrid() ? undefined : followed,
-      tab: asDeepLinkTab(activePanelTab()),
-      side: activeSide(),
-      grid: sharedGrid() ?? undefined,
-    });
+    writeDeepLinkThrottled(currentDeepLinkState());
   });
 
   onCleanup(() => {
@@ -343,6 +348,7 @@ export function RecordingPlayback(): JSX.Element {
           worldConfig={worldConfig}
           timeMode={timeMode}
           onTimeMode={setTimeMode}
+          shareState={currentDeepLinkState}
           onInfoClick={() => setAboutOpen(true)}
           onBack={() => navigate("/")}
         />

@@ -298,14 +298,16 @@ describe("TopBar", () => {
     expect(screen.getByText("3D Buildings")).toBeTruthy();
   });
 
-  it("share button copies URL to clipboard and shows toast", async () => {
+  it("share button copies URL with current frame timestamp and followed unit to clipboard and shows toast", async () => {
     const writeTextMock = vi.fn().mockResolvedValue(undefined);
     Object.assign(navigator, {
       clipboard: { writeText: writeTextMock },
     });
 
     const { engine, renderer, props } = renderTopBar();
-    engine.loadRecording(makeManifest([]));
+    engine.loadRecording(makeManifest([unitDef({ id: 7, endFrame: 100 })], [], 100));
+    engine.seekTo(42);
+    engine.followEntity(7);
 
     render(() => (
       <TestProviders engine={engine} renderer={renderer}>
@@ -316,15 +318,50 @@ describe("TopBar", () => {
     const shareBtn = screen.getByTitle("Share");
     fireEvent.click(shareBtn);
 
-    // clipboard.writeText should have been called with a URL containing the recording ID
     expect(writeTextMock).toHaveBeenCalledOnce();
-    const copiedUrl = writeTextMock.mock.calls[0][0] as string;
-    expect(copiedUrl).toContain("/recording/op-123/test-op");
+    const copied = new URL(writeTextMock.mock.calls[0][0] as string);
+    expect(copied.pathname).toBe("/recording/op-123/test-op");
+    expect(copied.searchParams.get("t")).toBe("42");
+    expect(copied.searchParams.get("u")).toBe("7");
 
     // Wait for the promise to resolve so the toast appears
     await vi.waitFor(() => {
       expect(screen.getByText("Link copied!")).toBeTruthy();
     });
+  });
+
+  it("share button uses shareState when provided and preserves non-owned query parameters", () => {
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, {
+      clipboard: { writeText: writeTextMock },
+    });
+    const prevUrl = window.location.href;
+    window.history.replaceState(null, "", "/recording/op-123/test-op?renderer=dom&grid=100,200,100");
+    try {
+      const { engine, renderer, props } = renderTopBar({
+        shareState: () => ({ frame: 88, tab: "events", side: "WEST" }),
+      });
+      engine.loadRecording(makeManifest([], [], 100));
+
+      render(() => (
+        <TestProviders engine={engine} renderer={renderer}>
+          <TopBar {...props} />
+        </TestProviders>
+      ));
+
+      fireEvent.click(screen.getByTitle("Share"));
+
+      expect(writeTextMock).toHaveBeenCalledOnce();
+      const copied = new URL(writeTextMock.mock.calls[0][0] as string);
+      expect(copied.pathname).toBe("/recording/op-123/test-op");
+      expect(copied.searchParams.get("t")).toBe("88");
+      expect(copied.searchParams.get("tab")).toBe("events");
+      expect(copied.searchParams.get("side")).toBe("WEST");
+      expect(copied.searchParams.get("renderer")).toBe("dom");
+      expect(copied.searchParams.get("grid")).toBeNull();
+    } finally {
+      window.history.replaceState(null, "", prevUrl);
+    }
   });
 
   it("share button does nothing when recordingId is null", () => {
