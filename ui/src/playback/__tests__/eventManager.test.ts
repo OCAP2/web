@@ -447,6 +447,9 @@ describe("EventManager", () => {
     it("reports the frame of the first snapshot of a type", () => {
       mgr.addEvent(new PlayerSnapshotEvent(30, "radioSnapshot", 1, { unitId: 7, radios: [] }));
       mgr.addEvent(new PlayerSnapshotEvent(10, "radioSnapshot", 2, { unitId: 7, radios: [] }));
+      // Calling before reconstructPlayerSnapshots exercises the lazy sort path.
+      expect(mgr.getFirstPlayerSnapshotFrame(7, "radioSnapshot")).toBe(10);
+
       mgr.reconstructPlayerSnapshots();
 
       expect(mgr.getFirstPlayerSnapshotFrame(7, "radioSnapshot")).toBe(10);

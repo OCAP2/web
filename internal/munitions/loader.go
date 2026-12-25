@@ -700,7 +700,7 @@ func MergeWithOptions(results []*ParseResult, opts Options) *Catalog {
 	type bAcc struct {
 		entry         BallisticEntry
 		hasAmmo       bool
-		fromCatalog   bool
+		catalogSpeed  float64
 		defaultMag    string
 		ammoSpeed     float64
 		firstMagSpeed float64
@@ -744,10 +744,12 @@ func MergeWithOptions(results []*ParseResult, opts Options) *Catalog {
 				if existing == nil {
 					cp := cloneBallisticEntry(brec.entry)
 					item := &bAcc{
-						entry:       cp,
-						hasAmmo:     brec.fromAmmo,
-						fromCatalog: brec.fromCatalog,
-						defaultMag:  brec.defaultMagazine,
+						entry:      cp,
+						hasAmmo:    brec.fromAmmo,
+						defaultMag: brec.defaultMagazine,
+					}
+					if brec.fromCatalog {
+						item.catalogSpeed = brec.entry.InitSpeed
 					}
 					if brec.fromAmmo {
 						item.ammoSpeed = brec.entry.InitSpeed
@@ -760,8 +762,8 @@ func MergeWithOptions(results []*ParseResult, opts Options) *Catalog {
 				mergeBallisticEntry(&existing.entry, existing.hasAmmo, brec.entry, brec.fromAmmo)
 				if brec.fromAmmo {
 					existing.hasAmmo = true
-					if brec.fromCatalog {
-						existing.fromCatalog = true
+					if brec.fromCatalog && existing.catalogSpeed <= 0 {
+						existing.catalogSpeed = brec.entry.InitSpeed
 					}
 					if existing.ammoSpeed <= 0 {
 						existing.ammoSpeed = brec.entry.InitSpeed
@@ -851,8 +853,8 @@ func MergeWithOptions(results []*ParseResult, opts Options) *Catalog {
 		b.Magazines = cleanStringSlice(b.Magazines)
 		b.Weapons = cleanStringSlice(b.Weapons)
 		b.Aliases = filterOutAlias(b.Aliases, b.DisplayName)
-		b.InitSpeed = resolveDefaultBallisticSpeed(b.InitSpeed, item.defaultMag, item.fromCatalog, item.ammoSpeed, item.firstMagSpeed, b.MagazineSpeeds)
-		b.MagazineSpeeds = pruneRedundantSpeeds(b.MagazineSpeeds, b.InitSpeed)
+		b.InitSpeed = resolveDefaultBallisticSpeed(b.InitSpeed, item.defaultMag, item.catalogSpeed, item.ammoSpeed, item.firstMagSpeed, b.MagazineSpeeds)
+		b.MagazineSpeeds = normalizeSpeedMap(b.MagazineSpeeds)
 		if len(b.WeaponSpeeds) == 0 {
 			b.WeaponSpeeds = nil
 		}
@@ -906,7 +908,7 @@ func cloneBallisticEntry(b BallisticEntry) BallisticEntry {
 }
 
 // resolveDefaultBallisticSpeed selects a deterministic default speed for an
-// ammo entry independent of dump line ordering:
+// ammo entry independent of dump line and file ordering:
 //  1. Speed of CfgAmmo.default_magazine when present in MagazineSpeeds.
 //  2. Authoritative InitSpeed already resolved in a pre-merged OCAP catalog.
 //  3. Magazine speed closest to CfgAmmo.typicalSpeed (tie-breaking higher) when
@@ -915,8 +917,7 @@ func cloneBallisticEntry(b BallisticEntry) BallisticEntry {
 func resolveDefaultBallisticSpeed(
 	current float64,
 	defaultMagSpeedKey string,
-	fromCatalog bool,
-	ammoSpeed, firstMagSpeed float64,
+	catalogSpeed, ammoSpeed, firstMagSpeed float64,
 	magSpeeds map[string]float64,
 ) float64 {
 	if defaultMagSpeedKey != "" {
@@ -924,8 +925,8 @@ func resolveDefaultBallisticSpeed(
 			return roundTenths(s)
 		}
 	}
-	if fromCatalog && current > 0 {
-		return roundTenths(current)
+	if catalogSpeed > 0 {
+		return roundTenths(catalogSpeed)
 	}
 	if ammoSpeed > 0 && len(magSpeeds) > 0 {
 		best := 0.0
@@ -950,14 +951,17 @@ func resolveDefaultBallisticSpeed(
 	return roundTenths(current)
 }
 
-func pruneRedundantSpeeds(speeds map[string]float64, defaultSpeed float64) map[string]float64 {
+// normalizeSpeedMap normalizes keys and rounds positive speeds while keeping
+// every listed magazine speed so later merges across slim catalogs never lose
+// per-magazine velocities when an ammo's default InitSpeed differs.
+func normalizeSpeedMap(speeds map[string]float64) map[string]float64 {
 	if len(speeds) == 0 {
 		return nil
 	}
 	out := make(map[string]float64, len(speeds))
 	for k, v := range speeds {
 		rounded := roundTenths(v)
-		if rounded <= 0 || math.Abs(rounded-defaultSpeed) < 0.1 {
+		if rounded <= 0 {
 			continue
 		}
 		if nk := normalizeNameKey(k); nk != "" {

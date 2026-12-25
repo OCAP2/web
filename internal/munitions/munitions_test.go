@@ -743,6 +743,104 @@ func TestDefaultInitSpeedOrderIndependenceAndDisplayNameOverrides(t *testing.T) 
 	assert.Equal(t, 920.0, b.InitSpeed)
 }
 
+func TestMergeSlimCatalogsPreservesMagazineSpeedsAndDefaultOrder(t *testing.T) {
+	// Case 1: Two separately imported slim catalogs sharing an ammo class with
+	// different magazine velocities must preserve every magazine speed on sync.
+	carbineDump := strings.Join([]string{
+		`A3DUMP|{"record_type":"entry","source_config":"CfgAmmo","classname":"B_556x45_Ball","ammo_sim":"shotBullet","typical_speed":920,"air_friction":-0.001}`,
+		`A3DUMP|{"record_type":"entry","source_config":"CfgMagazines","classname":"mag_carbine","display_name":"Carbine Mag","ammo":"B_556x45_Ball","ammo_sim":"shotBullet","init_speed":920}`,
+	}, "\n") + "\n"
+	pdwDump := strings.Join([]string{
+		`A3DUMP|{"record_type":"entry","source_config":"CfgAmmo","classname":"B_556x45_Ball","ammo_sim":"shotBullet","typical_speed":920,"air_friction":-0.001}`,
+		`A3DUMP|{"record_type":"entry","source_config":"CfgMagazines","classname":"mag_pdw","display_name":"PDW Mag","ammo":"B_556x45_Ball","ammo_sim":"shotBullet","init_speed":500}`,
+	}, "\n") + "\n"
+
+	resCarbine, err := ParseReader("carbine.rpt", strings.NewReader(carbineDump))
+	require.NoError(t, err)
+	resPDW, err := ParseReader("pdw.rpt", strings.NewReader(pdwDump))
+	require.NoError(t, err)
+
+	catCarbine := Merge([]*ParseResult{resCarbine})
+	catPDW := Merge([]*ParseResult{resPDW})
+
+	// Both slim catalogs retain their magazine speeds explicitly (not pruned).
+	assert.Equal(t, 920.0, catCarbine.Ballistics[0].MagazineSpeeds["mag_carbine"])
+	assert.Equal(t, 500.0, catPDW.Ballistics[0].MagazineSpeeds["mag_pdw"])
+
+	for _, order := range []struct {
+		name  string
+		files [2]struct {
+			name string
+			cat  *Catalog
+		}
+	}{
+		{
+			name: "carbine_then_pdw",
+			files: [2]struct {
+				name string
+				cat  *Catalog
+			}{{"a_carbine.json", catCarbine}, {"z_pdw.json", catPDW}},
+		},
+		{
+			name: "pdw_then_carbine",
+			files: [2]struct {
+				name string
+				cat  *Catalog
+			}{{"a_pdw.json", catPDW}, {"z_carbine.json", catCarbine}},
+		},
+	} {
+		t.Run(order.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, f := range order.files {
+				require.NoError(t, WriteCatalog(filepath.Join(dir, f.name), f.cat))
+			}
+			synced, err := LoadAndSyncDir(dir)
+			require.NoError(t, err)
+			b, ok := synced.ResolveBallistic("", "mag_carbine", "", "")
+			require.True(t, ok)
+			assert.Equal(t, 920.0, b.EffectiveSpeed("", "mag_carbine"))
+			assert.Equal(t, 500.0, b.EffectiveSpeed("", "mag_pdw"))
+		})
+	}
+
+	// Case 2: A shared base.json catalog (default 920, subsonic 310) merged with a
+	// raw add-on dump adding one 500 m/s magazine must keep default 920 and all
+	// per-magazine speeds regardless of whether the dump sorts before or after base.json.
+	baseCat := &Catalog{
+		SchemaVersion: SchemaVersion,
+		Features:      Features{Explosives: true, Ballistics: true},
+		Munitions:     []Entry{},
+		Ballistics: []BallisticEntry{
+			{
+				Ammo:           "B_556x45_Ball",
+				DisplayName:    "5.56 mm Standard",
+				InitSpeed:      920,
+				AirFriction:    -0.001,
+				Magazines:      []string{"mag_std", "mag_sub"},
+				MagazineSpeeds: map[string]float64{"mag_sub": 310}, // even legacy pruned base.json works
+			},
+		},
+	}
+	addonDump := `A3DUMP|{"record_type":"entry","source_config":"CfgMagazines","classname":"mag_pdw","display_name":"PDW Mag","ammo":"B_556x45_Ball","ammo_sim":"shotBullet","init_speed":500}` + "\n"
+
+	for _, addonName := range []string{"addon.rpt", "z-addon.rpt"} {
+		t.Run("base_plus_"+addonName, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, WriteCatalog(filepath.Join(dir, "base.json"), baseCat))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, addonName), []byte(addonDump), 0o644))
+
+			synced, err := LoadAndSyncDir(dir)
+			require.NoError(t, err)
+			b, ok := synced.ResolveBallistic("", "", "B_556x45_Ball", "")
+			require.True(t, ok)
+			assert.Equal(t, 920.0, b.InitSpeed)
+			assert.Equal(t, 920.0, b.EffectiveSpeed("", "mag_std"))
+			assert.Equal(t, 310.0, b.EffectiveSpeed("", "mag_sub"))
+			assert.Equal(t, 500.0, b.EffectiveSpeed("", "mag_pdw"))
+		})
+	}
+}
+
 func TestLoaderEdgeCasesCoverage(t *testing.T) {
 	// JSONL with blank lines, invalid JSON object line, and valid entry line.
 	jsonl := "\n  \n{\"record_type\":\"entry\",\"source_config\":\"CfgAmmo\",\"classname\":\"GrenadeHand\",\"ammo_sim\":\"shotGrenade\",\"ammo_indirect_range\":6}\n{invalid-json}\n"
@@ -802,8 +900,8 @@ func TestLoaderEdgeCasesCoverage(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, files)
 
-	// pruneRedundantSpeeds handles empty/redundant/valid entries.
-	assert.Nil(t, pruneRedundantSpeeds(nil, 800))
-	assert.Nil(t, pruneRedundantSpeeds(map[string]float64{"m1": 800, "m2": 0}, 800))
-	assert.Equal(t, map[string]float64{"sub": 300}, pruneRedundantSpeeds(map[string]float64{"SUB": 300, "std": 800}, 800))
+	// normalizeSpeedMap handles empty, non-positive, and valid entries while retaining all positive speeds.
+	assert.Nil(t, normalizeSpeedMap(nil))
+	assert.Nil(t, normalizeSpeedMap(map[string]float64{"m2": 0}))
+	assert.Equal(t, map[string]float64{"sub": 300, "std": 800}, normalizeSpeedMap(map[string]float64{"SUB": 300, "std": 800}))
 }

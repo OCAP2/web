@@ -124,4 +124,15 @@ describe("EventManager explosion index", () => {
     expect(manager.getExplosions()).toEqual([]);
     expect(manager.getActiveExplosions(10, 6)).toEqual([]);
   });
+
+  it("falls back to core radius when outerRadius is absent or not larger", () => {
+    const withoutOuter = new ExplosionEvent(10, 1, payload({ radius: 12 }));
+    expect(withoutOuter.outerRadius).toBe(12);
+
+    const smallerOuter = new ExplosionEvent(10, 2, payload({ radius: 12, outerRadius: 8 }));
+    expect(smallerOuter.outerRadius).toBe(12);
+
+    const largerOuter = new ExplosionEvent(10, 3, payload({ radius: 12, outerRadius: 28 }));
+    expect(largerOuter.outerRadius).toBe(28);
+  });
 });
