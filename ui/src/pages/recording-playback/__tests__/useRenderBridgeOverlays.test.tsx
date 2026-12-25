@@ -517,7 +517,7 @@ describe("useRenderBridge — ballistic firelines and multi-frame carry-over", (
     }
   });
 
-  it("uses host vehicle ballistic profile when a crew unit fires from inside a tank, and falls back to static lines on DOM renderer", async () => {
+  it("uses host vehicle ballistic profile when a crew unit precedes its tank in entities, and falls back to static lines on DOM renderer", async () => {
     const crewPos = Array.from({ length: 15 }, () => ({
       position: [100, 100, 0] as [number, number, number],
       direction: 0,
@@ -537,7 +537,8 @@ describe("useRenderBridge — ballistic firelines and multi-frame carry-over", (
     });
     const tank = vehicleDef({ id: 2, type: "tank", positions: tankPos });
 
-    const h = harness([tank, gunner], [], 15);
+    // Unit before vehicle matches real v1/v2 entity ordering.
+    const h = harness([gunner, tank], [], 15);
     const addLineSpy = vi.spyOn(h.renderer, "addLine");
     try {
       h.engine.seekTo(5);
@@ -560,6 +561,147 @@ describe("useRenderBridge — ballistic firelines and multi-frame carry-over", (
       expect(addLineSpy).not.toHaveBeenCalled();
     } finally {
       h.dispose();
+    }
+  });
+
+  it("delivers catalog muzzle speeds to addLine from v2 per-shot metadata, player inventory sidecars, and same-frame combat events", async () => {
+    const catalog = {
+      schemaVersion: 1,
+      features: { explosives: true, ballistics: true },
+      sourceCount: 1,
+      munitionCount: 0,
+      ballisticCount: 3,
+      munitions: [],
+      ballistics: [
+        {
+          ammo: "B_9x39_SP5",
+          displayName: "AS Val",
+          initSpeed: 290,
+          airFriction: -0.0014,
+          weapons: ["weap_ASVAL"],
+          magazines: ["20Rnd_9x39_SP5"],
+          aliases: ["AS Val 9x39"],
+        },
+        {
+          ammo: "B_556x45_Ball",
+          displayName: "5.56mm",
+          initSpeed: 935,
+          airFriction: -0.0011,
+          weapons: ["weap_CustomRifle"],
+          magazines: ["30Rnd_556_Std", "30Rnd_556_Sub"],
+          magazineSpeeds: { "30rnd_556_sub": 310 },
+        },
+        {
+          ammo: "G_40mm_HE",
+          initSpeed: 80,
+          magazines: ["1Rnd_HE_Grenade_shell"],
+        },
+      ],
+    };
+
+    // 1. Native v2 per-shot weapon/magazine on an AI unit (no inventorySnapshot needed).
+    const aiShooter = unitDef({
+      id: 1,
+      isPlayer: false,
+      positions: stationary(0, 0, 20),
+      framesFired: [
+        [5, [400, 0], "weap_CustomRifle", "30Rnd_556_Sub"],
+        [5, [200, 0]], // second shot on same frame without v2 metadata
+        [6, [400, 0]], // unannotated AI shot resolved via same-frame HitKilledEvent weapon
+      ],
+    });
+    const victim = unitDef({ id: 2, isPlayer: false, side: "EAST", positions: stationary(400, 0, 20) });
+    // 2. Player with inventory sidecar (loaded on demand when firing).
+    const playerShooter = unitDef({
+      id: 3,
+      isPlayer: true,
+      positions: stationary(10, 10, 20),
+      framesFired: [[7, [500, 10]]],
+    });
+
+    const renderer = new MockRenderer();
+    const engine = new PlaybackEngine(renderer);
+    const markerManager = new MarkerManager(renderer);
+    engine.setMunitionsCatalog(catalog);
+
+    const mockChunkMgr = {
+      loadManifest: vi.fn(),
+      loadChunk: vi.fn(),
+      ensureLoaded: vi.fn().mockResolvedValue(undefined),
+      getChunkForFrame: vi.fn().mockReturnValue(null),
+      cachedChunks: () => [],
+      clear: vi.fn(),
+      getManifest: vi.fn().mockReturnValue(null),
+      setCallbacks: vi.fn(),
+      loadPlayerSnapshots: vi.fn().mockResolvedValue([
+        {
+          frameNum: 0,
+          type: "inventorySnapshot",
+          payload: {
+            unitId: 3,
+            playerUid: "u3",
+            reason: "periodic",
+            massUnits: 100,
+            load: 0.2,
+            uniform: { class: "", items: [] },
+            vest: { class: "", items: [] },
+            backpack: { class: "", items: [] },
+            headgear: { class: "" },
+            goggles: { class: "" },
+            weapons: [{ slot: "primary", class: "weap_CustomRifle", name: "Custom Rifle", attachments: [] }],
+            magazines: [
+              // Unrelated loaded 40mm UGL listed before compatible 5.56mm mag!
+              { cat: "magazines", class: "1Rnd_HE_Grenade_shell", name: "40mm HE", count: 2, loadedCount: 1, totalRounds: 2 },
+              { cat: "magazines", class: "30Rnd_556_Std", name: "5.56mm", count: 4, loadedCount: 1, totalRounds: 120 },
+            ],
+            assignedItems: [],
+          },
+        },
+      ]),
+    } as any;
+
+    engine.loadRecording(
+      {
+        ...makeManifest(
+          [aiShooter, victim, playerShooter],
+          [{ frameNum: 6, type: "hit", victimId: 2, causedById: 1, distance: 400, weapon: "AS Val 9x39" }],
+          20,
+        ),
+        snapshotUnitIds: [3],
+      },
+      mockChunkMgr,
+    );
+
+    const addLineSpy = vi.spyOn(renderer, "addLine");
+    const disposeRoot = createRoot((dispose) => {
+      useRenderBridge(engine, renderer, markerManager);
+      return dispose;
+    });
+    try {
+      // Frame 5: v2 per-shot metadata gives exact 310 m/s subsonic catalog speed for AI.
+      addLineSpy.mockClear();
+      engine.seekTo(5);
+      await flushMany();
+      expect(addLineSpy).toHaveBeenCalled();
+      expect(addLineSpy.mock.calls[0][2].speedMps).toBe(310);
+
+      // Frame 6: frame 5's 310 m/s subsonic shot carries over, and frame 6's
+      // AI hit event weapon name ("AS Val 9x39") matches catalog alias (290 m/s).
+      addLineSpy.mockClear();
+      engine.seekTo(6);
+      await flushMany();
+      expect(addLineSpy.mock.calls.some((c) => c[2].speedMps === 310)).toBe(true);
+      expect(last(addLineSpy.mock.calls)![2].speedMps).toBe(290);
+
+      // Frame 7: sidecar loads on demand and resolves 935 m/s (ignoring unrelated loaded 40mm mag).
+      addLineSpy.mockClear();
+      engine.seekTo(7);
+      await flushMany();
+      expect(mockChunkMgr.loadPlayerSnapshots).toHaveBeenCalledWith(3);
+      expect(last(addLineSpy.mock.calls)![2].speedMps).toBe(935);
+    } finally {
+      disposeRoot();
+      engine.dispose();
     }
   });
 

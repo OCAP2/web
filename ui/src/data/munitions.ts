@@ -255,6 +255,7 @@ export class MunitionsCatalogIndex {
   private readonly ballisticByAmmo = new Map<string, BallisticEntry>();
   private readonly ballisticByMag = new Map<string, BallisticEntry>();
   private readonly ballisticByWeapon = new Map<string, BallisticEntry>();
+  private readonly ballisticEntriesByWeapon = new Map<string, Set<BallisticEntry>>();
   private readonly ballisticByAlias = new Map<string, BallisticEntry>();
   readonly features: MunitionsFeatures;
 
@@ -299,7 +300,14 @@ export class MunitionsCatalogIndex {
 
       for (const weap of b.weapons ?? []) {
         const key = weap.trim().toLowerCase();
-        if (key && !this.ballisticByWeapon.has(key)) this.ballisticByWeapon.set(key, b);
+        if (!key) continue;
+        if (!this.ballisticByWeapon.has(key)) this.ballisticByWeapon.set(key, b);
+        let set = this.ballisticEntriesByWeapon.get(key);
+        if (!set) {
+          set = new Set();
+          this.ballisticEntriesByWeapon.set(key, set);
+        }
+        set.add(b);
       }
 
       const nameKey = normalizeNameKey(b.displayName);
@@ -318,6 +326,21 @@ export class MunitionsCatalogIndex {
 
   get ballisticSize(): number {
     return this.ballisticByAmmo.size;
+  }
+
+  /**
+   * Whether the catalog links `magazineClass` to a ballistic ammo entry that
+   * `weaponClass` can fire. Prevents an unrelated loaded magazine (such as a
+   * pistol, UGL, or launcher round) from overriding a primary rifle's speed.
+   */
+  isMagazineCompatibleWithWeapon(weaponClass?: string, magazineClass?: string): boolean {
+    const weapKey = weaponClass?.trim().toLowerCase();
+    const magKey = magazineClass?.trim().toLowerCase();
+    if (!weapKey || !magKey) return false;
+    const entries = this.ballisticEntriesByWeapon.get(weapKey);
+    if (!entries) return false;
+    const magEntry = this.ballisticByMag.get(magKey);
+    return !!magEntry && entries.has(magEntry);
   }
 
   resolveBallistic(

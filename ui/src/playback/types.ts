@@ -1,6 +1,12 @@
 import type { ArmaCoord } from "../utils/coordinates";
 import type { AliveState, Side } from "../data/types";
 
+/** Optional per-shot weapon/magazine metadata preserved from native v2 recordings. */
+export interface FiredShotMeta {
+  weapon?: string;
+  magazine?: string;
+}
+
 /** Snapshot of an entity's visual state at a single frame. */
 export interface EntitySnapshot {
   id: number;
@@ -14,6 +20,8 @@ export interface EntitySnapshot {
   isInVehicle: boolean;
   /** If the unit fired this frame, all projectile target positions. */
   firedTargets?: ArmaCoord[];
+  /** Parallel per-shot weapon/magazine metadata when recorded (native v2). */
+  firedMeta?: Array<FiredShotMeta | undefined>;
   /** Arma getObjectFOV (tan of half-angle) when this is a flying Zeus camera. */
   fov?: number;
   /** Look-vector Z, used to shorten the FOV cone when looking down. */

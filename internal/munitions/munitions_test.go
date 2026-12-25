@@ -629,10 +629,12 @@ func TestPerMagazineAndWeaponSpeedsAndReadOnlyDir(t *testing.T) {
 	// negative multiplier (-1.1 => 1.1x magazine speed).
 	dump := strings.Join([]string{
 		`A3DUMP|{"record_type":"entry","source_config":"CfgAmmo","classname":"B_556x45_Ball","display_name":"B_556x45_Ball","ammo_sim":"shotBullet","typical_speed":820,"air_friction":-0.0012}`,
+		`A3DUMP|{"record_type":"entry","source_config":"CfgAmmo","classname":"B_556x45_Tracer","display_name":"B_556x45_Tracer","ammo_sim":"shotBullet","typical_speed":820,"air_friction":-0.0012}`,
 		`A3DUMP|{"record_type":"entry","source_config":"CfgMagazines","classname":"30Rnd_556_Std","display_name":"5.56mm Standard","ammo":"B_556x45_Ball","ammo_sim":"shotBullet","init_speed":900}`,
 		`A3DUMP|{"record_type":"entry","source_config":"CfgMagazines","classname":"30Rnd_556_Sub","display_name":"5.56mm Subsonic","ammo":"B_556x45_Ball","ammo_sim":"shotBullet","init_speed":300}`,
+		`A3DUMP|{"record_type":"entry","source_config":"CfgMagazines","classname":"30Rnd_556_Tracer","display_name":"5.56mm Tracer","ammo":"B_556x45_Tracer","ammo_sim":"shotBullet","init_speed":920}`,
 		`A3DUMP|{"record_type":"entry","source_config":"CfgWeapons","classname":"arifle_Override_F","display_name":"Long Barrel","init_speed":950,"magazines":["30Rnd_556_Std"]}`,
-		`A3DUMP|{"record_type":"entry","source_config":"CfgWeapons","classname":"arifle_Mult_F","display_name":"Carbine","init_speed":-1.1,"magazines":["30Rnd_556_Sub"]}`,
+		`A3DUMP|{"record_type":"entry","source_config":"CfgWeapons","classname":"arifle_Mult_F","display_name":"Carbine","init_speed":-1.1,"magazines":["30Rnd_556_Sub","30Rnd_556_Std","30Rnd_556_Tracer"]}`,
 		`A3DUMP|{"record_type":"entry","source_config":"CfgWeapons","classname":"","magazines":["30Rnd_556_Std"]}`,
 	}, "\n") + "\n"
 
@@ -647,6 +649,11 @@ func TestPerMagazineAndWeaponSpeedsAndReadOnlyDir(t *testing.T) {
 	assert.Equal(t, 950.0, b.EffectiveSpeed("arifle_Override_F", "30Rnd_556_Sub"))
 	assert.Equal(t, 330.0, b.EffectiveSpeed("arifle_Mult_F", "30Rnd_556_Sub"))
 	assert.Equal(t, 990.0, b.EffectiveSpeed("arifle_Mult_F", "30Rnd_556_Std"))
+
+	// Weapon initSpeed override must apply to every compatible ammo class (not just the first).
+	bTracer, ok := cat.ResolveBallistic("", "30Rnd_556_Tracer", "", "")
+	require.True(t, ok)
+	assert.Equal(t, 1012.0, bTracer.EffectiveSpeed("arifle_Mult_F", "30Rnd_556_Tracer"))
 
 	// Round-trip preserves magazineSpeeds and weaponSpeeds through JSON + merge.
 	raw, err := json.Marshal(cat)
@@ -663,7 +670,7 @@ func TestPerMagazineAndWeaponSpeedsAndReadOnlyDir(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "speeds.rpt"), []byte(dump), 0o644))
 	roCat, err := LoadDir(dir)
 	require.NoError(t, err)
-	assert.Equal(t, 1, roCat.BallisticCount)
+	assert.Equal(t, 2, roCat.BallisticCount)
 	assert.NoFileExists(t, filepath.Join(dir, MergedCatalogFilename))
 
 	// LoadAndSyncDirWithOptions returns the merged catalog alongside ErrCacheWrite
@@ -672,7 +679,7 @@ func TestPerMagazineAndWeaponSpeedsAndReadOnlyDir(t *testing.T) {
 	synced, err := LoadAndSyncDir(dir)
 	require.ErrorIs(t, err, ErrCacheWrite)
 	require.NotNil(t, synced)
-	assert.Equal(t, 1, synced.BallisticCount)
+	assert.Equal(t, 2, synced.BallisticCount)
 }
 
 func TestLoaderEdgeCasesCoverage(t *testing.T) {

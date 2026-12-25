@@ -180,14 +180,25 @@ export function useRenderBridge(
       mode === "advanced" &&
       hasTrajectoryMetadata(captureDelayMs, catalog);
     const captureDelaySec = captureDelayMs > 0 ? captureDelayMs / 1000 : 1;
+    if (useAdvanced) {
+      // Re-run when on-demand player inventory sidecars finish loading.
+      engine.playerSnapshotsVersion();
+    }
 
-    // Build set of entities hit on this exact frame (lazily allocated only when hits occur).
+    // Build sets of hit victims and same-frame combat weapon names (lazily allocated).
     // The canvas layer handles the visual duration (wall-clock fade-out).
     let hitEntityIds: Set<number> | null = null;
+    let combatWeaponByCauser: Map<number, string> | null = null;
     for (const ev of engine.eventManager.getEventsAtFrame(frame)) {
-      if (ev instanceof HitKilledEvent && ev.type === "hit") {
-        if (!hitEntityIds) hitEntityIds = new Set();
-        hitEntityIds.add(ev.victimId);
+      if (ev instanceof HitKilledEvent) {
+        if (ev.type === "hit") {
+          if (!hitEntityIds) hitEntityIds = new Set();
+          hitEntityIds.add(ev.victimId);
+        }
+        if (useAdvanced && ev.weapon && !combatWeaponByCauser?.has(ev.causedById)) {
+          if (!combatWeaponByCauser) combatWeaponByCauser = new Map();
+          combatWeaponByCauser.set(ev.causedById, ev.weapon);
+        }
       }
     }
 
@@ -235,9 +246,21 @@ export function useRenderBridge(
       }
     }
 
-    // Map occupied crew unit IDs -> host vehicle iconType so gunners firing from
-    // tanks, APCs, aircraft, or static weapons get vehicle ballistic defaults.
+    // Build occupied crew -> host vehicle iconType in a first pass so lookup
+    // works regardless of entity ordering (units precede vehicles in v1/v2).
     let crewVehicleType: Map<number, string> | null = null;
+    if (useAdvanced) {
+      for (const [id, snap] of snapshots) {
+        const entity = engine.entityManager.getEntity(id);
+        if (entity instanceof Vehicle && entity.crew.length > 0) {
+          if (!crewVehicleType) crewVehicleType = new Map();
+          for (const memberId of entity.crew) {
+            crewVehicleType.set(memberId, snap.iconType);
+          }
+        }
+      }
+    }
+
     for (const [id, snap] of snapshots) {
       let isPlayer = snap.isPlayer;
       let crew: CrewInfo | undefined;
@@ -246,12 +269,6 @@ export function useRenderBridge(
         crew = getCrewInfo(entity, engine.entityManager);
         // In "players" mode, show vehicle popup if any crew member is a player
         isPlayer = crew.names.length > 0;
-        if (entity.crew.length > 0) {
-          if (!crewVehicleType) crewVehicleType = new Map();
-          for (const memberId of entity.crew) {
-            crewVehicleType.set(memberId, snap.iconType);
-          }
-        }
       }
 
       let handle = markerHandles.get(id);
@@ -287,22 +304,51 @@ export function useRenderBridge(
       if (snap.firedTargets && snap.firedTargets.length > 0) {
         const color = snap.side ? SIDE_COLORS_DARK[snap.side] : "#FFFFFF";
         if (useAdvanced) {
-          const invPayload = engine.eventManager
-            .getLatestPlayerSnapshot(id, "inventorySnapshot", frame)
-            ?.payload as InventorySnapshot | undefined;
-          const active = activeWeaponFromInventory(invPayload);
           const hostVehicleType = snap.isInVehicle ? crewVehicleType?.get(id) : undefined;
-          const ballistics = resolveShotBallistics({
-            weaponClass: hostVehicleType ? undefined : active.weaponClass,
-            magazineClass: hostVehicleType ? undefined : active.magazineClass,
-            weaponName: hostVehicleType ? undefined : active.weaponName,
-            entityType: hostVehicleType ?? snap.iconType,
-            catalog,
-          });
+          const combatWeapon = combatWeaponByCauser?.get(id);
+          const firedMeta = snap.firedMeta;
+          const needsInventory =
+            !hostVehicleType &&
+            snap.firedTargets.some((_, idx) => !firedMeta?.[idx]?.weapon && !firedMeta?.[idx]?.magazine);
+
+          let active: ReturnType<typeof activeWeaponFromInventory> = {};
+          if (needsInventory) {
+            if (!engine.eventManager.hasPlayerSnapshots(id) && engine.hasPlayerSnapshots(id)) {
+              void engine.ensurePlayerSnapshots(id);
+            }
+            const invPayload = engine.eventManager
+              .getLatestPlayerSnapshot(id, "inventorySnapshot", frame)
+              ?.payload as InventorySnapshot | undefined;
+            active = activeWeaponFromInventory(invPayload, catalog);
+          }
+
           const count = snap.firedTargets.length;
           const maxStagger = Math.min(captureDelaySec * 0.65, 0.55);
 
           snap.firedTargets.forEach((target, idx) => {
+            const shotMeta = firedMeta?.[idx];
+            const ballistics =
+              shotMeta?.weapon || shotMeta?.magazine
+                ? resolveShotBallistics({
+                    weaponClass: shotMeta.weapon,
+                    magazineClass: shotMeta.magazine,
+                    weaponName: shotMeta.weapon ?? shotMeta.magazine,
+                    entityType: hostVehicleType ?? snap.iconType,
+                    catalog,
+                  })
+                : hostVehicleType
+                  ? resolveShotBallistics({
+                      weaponName: combatWeapon,
+                      entityType: hostVehicleType,
+                      catalog,
+                    })
+                  : resolveShotBallistics({
+                      weaponClass: active.weaponClass,
+                      magazineClass: active.magazineClass,
+                      weaponName: active.weaponName ?? combatWeapon,
+                      entityType: snap.iconType,
+                      catalog,
+                    });
             const launchOffsetSec = count > 1 ? (idx / count) * maxStagger : 0;
             const distance = Math.hypot(
               target[0] - snap.position[0],

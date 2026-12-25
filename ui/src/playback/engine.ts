@@ -859,7 +859,11 @@ export class PlaybackEngine {
         };
         if (entity instanceof Unit) {
           const targets = entity.firedOnFrame(frame);
-          if (targets) snapshot.firedTargets = targets;
+          if (targets) {
+            snapshot.firedTargets = targets;
+            const meta = entity.firedMetaOnFrame(frame);
+            if (meta) snapshot.firedMeta = meta;
+          }
         }
         snapshots.set(entity.id, snapshot);
         continue;
@@ -884,7 +888,11 @@ export class PlaybackEngine {
         }
         if (entity instanceof Unit) {
           const targets = entity.firedOnFrame(frame);
-          if (targets) snap.firedTargets = targets;
+          if (targets) {
+            snap.firedTargets = targets;
+            const meta = entity.firedMetaOnFrame(frame);
+            if (meta) snap.firedMeta = meta;
+          }
         }
         snapshots.set(entity.id, snap);
       }

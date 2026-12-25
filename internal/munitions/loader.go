@@ -471,7 +471,7 @@ func convertBallisticEntry(row rawDumpEntry) (parsedBallisticRecord, bool) {
 
 func convertWeaponLink(row rawDumpEntry) (weaponLink, bool) {
 	cls := strings.TrimSpace(row.Classname)
-	mags := cleanStringSlice(row.Magazines)
+	mags := dedupeStringSlicePreserveOrder(row.Magazines)
 	if cls == "" || len(mags) == 0 {
 		return weaponLink{}, false
 	}
@@ -776,26 +776,30 @@ func MergeWithOptions(results []*ParseResult, opts Options) *Catalog {
 			}
 		}
 		for _, wl := range weaponLinks {
+			wk := strings.ToLower(strings.TrimSpace(wl.classname))
+			seenAmmo := make(map[string]struct{})
+			linkedAlias := false
 			for _, mag := range wl.magazines {
 				ammoKey, ok := magToAmmoKey[strings.ToLower(mag)]
 				if !ok {
 					continue
 				}
+				if _, already := seenAmmo[ammoKey]; already {
+					continue
+				}
+				seenAmmo[ammoKey] = struct{}{}
 				target := mergedBallistics[ammoKey]
 				target.entry.Weapons = append(target.entry.Weapons, wl.classname)
-				if wl.displayName != "" {
+				if !linkedAlias && wl.displayName != "" {
 					target.entry.Aliases = append(target.entry.Aliases, wl.displayName)
+					linkedAlias = true
 				}
-				if wl.initSpeed != 0 {
+				if wl.initSpeed != 0 && wk != "" {
 					if target.entry.WeaponSpeeds == nil {
 						target.entry.WeaponSpeeds = make(map[string]float64)
 					}
-					wk := strings.ToLower(strings.TrimSpace(wl.classname))
-					if wk != "" {
-						target.entry.WeaponSpeeds[wk] = math.Round(wl.initSpeed*1000) / 1000
-					}
+					target.entry.WeaponSpeeds[wk] = math.Round(wl.initSpeed*1000) / 1000
 				}
-				break // Link weapon to its primary/first compatible ballistic magazine.
 			}
 		}
 	}
@@ -1219,6 +1223,30 @@ func normalizeModDir(raw string) string {
 		s = s[idx+1:]
 	}
 	return s
+}
+
+func dedupeStringSlicePreserveOrder(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		key := strings.ToLower(trimmed)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, trimmed)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func cleanStringSlice(in []string) []string {

@@ -640,7 +640,10 @@ describe("DecoderStrategy interface", () => {
         id: 1,
         name: "S1",
         role: "Rifleman",
-        framesFired: [{ frameNum: 1, endPos: { x: 10, y: 20, z: 0 } }],
+        framesFired: [
+          { frameNum: 1, endPos: { x: 10, y: 20, z: 0 } },
+          { frameNum: 2, endPos: { x: 30, y: 40, z: 0 }, weapon: "arifle_MX_F", magazine: "30Rnd_65x39_caseless_mag" },
+        ],
       }],
       vehicles: [{
         id: 2,
@@ -668,6 +671,10 @@ describe("DecoderStrategy interface", () => {
       }],
     });
     const manifest = decoder.decodeManifest(manifestBuf);
+    expect(manifest.entities[0].framesFired).toEqual([
+      [1, [10, 20, 0]],
+      [2, [30, 40, 0], "arifle_MX_F", "30Rnd_65x39_caseless_mag"],
+    ]);
     expect(manifest.events.some((e) => e.type === "hit")).toBe(true);
     expect(manifest.events.some((e) => e.type === "endMission")).toBe(true);
     expect(manifest.events.some((e) => e.type === "chat")).toBe(true);

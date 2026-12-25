@@ -22,9 +22,9 @@ Both explosive blast metadata and ballistic bullet speeds are independently opti
 - Drop any number of catalog or dump files into `munitions-catalogs/` (e.g. `vanilla.json`, `modpack-a.rpt`, `modpack-b.json.gz`).
 - On startup (or via `ocap-webserver munitions sync`), OCAP reads every supported file matched by `munitions-catalogs/*`, deduplicates entries by lowercase `CfgAmmo` classname, merges display names/aliases/magazines/weapons/icons/ballistics (including per-magazine and weapon `initSpeed` overrides), computes core and effective blast radii, and writes `munitions-catalogs/catalog.merged.json` as an optional cache.
 - Read-only directories (e.g. a `:ro` Docker bind mount) are supported: OCAP logs a warning that `catalog.merged.json` could not be written and serves the merged in-memory catalog normally.
-- In Docker deployments, mount your catalog folder (e.g. `-v ./munitions-catalogs:/app/munitions-catalogs:ro` or set `OCAP_MUNITIONS_DIR=/data/munitions-catalogs` inside an existing data volume).
+- In Docker deployments, the runtime `WORKDIR` is `/usr/local/ocap` and the declared data volume is `/var/lib/ocap/data`: mount your catalog folder at `-v ./munitions-catalogs:/usr/local/ocap/munitions-catalogs:ro`, or place it under `/var/lib/ocap/data/munitions-catalogs` with `OCAP_MUNITIONS_DIR=/var/lib/ocap/data/munitions-catalogs`.
 - Setting `munitions.explosives: false` disables catalog explosive enrichment only; recorded `explosion` events still render on the map with their recorded radius and keep their View Settings toggle.
-- `catalog.merged.json` is skipped when scanning inputs, so adding or replacing dump files and restarting always regenerates a clean deduplicated catalog. `ocap-webserver munitions inspect` reads the directory without rewriting `catalog.merged.json`.
+- `catalog.merged.json` is skipped when scanning inputs and regenerated whenever source files exist, so adding or replacing dump files and restarting always produces a clean deduplicated catalog. If you start from a shared pre-merged `catalog.merged.json` and later add another dump beside it, rename the shared file (e.g. `base.json`) so its entries are merged rather than overwritten. `ocap-webserver munitions inspect` reads the directory without rewriting `catalog.merged.json`.
 
 ## Supported Input Formats
 
@@ -61,7 +61,11 @@ ocap-webserver munitions inspect --dir munitions-catalogs arifle_MX_F
   - **Effective blast radius (`blastRadius`)**: models Arma 3 indirect splash falloff (up to `4 × indirectHitRange` scaled by `indirectHit`, tapered for large ordnance) and incorporates optional ACE3 fragmentation parameters (`ace_frag_*`).
   - **Fallback:** works without a catalog using recorded `explosion` payloads and category-based outer radius estimation.
 - **Bullet & projectile trajectory extrapolation:**
-  - **Advanced (default when metadata is available on the canvas renderer):** resolves shooter muzzle velocity (`initSpeed`, honoring per-magazine velocities and `CfgWeapons.initSpeed` overrides/multipliers) and aerodynamic drag (`airFriction`) from the optional catalog (matched via player `inventorySnapshot` weapon/magazine or combat weapon names) or smart weapon/vehicle-type defaults — working even when the server has no catalog. Trajectories smoothly extend forward in real time on the canvas along the ballistic path with a bright leading tip, staggering multi-round bursts, carrying long-range flights across frames, and freezing mid-flight when paused.
+  - **Advanced (default when metadata is available on the canvas renderer):** resolves shooter muzzle velocity (`initSpeed`, honoring per-magazine velocities and `CfgWeapons.initSpeed` overrides/multipliers across all compatible magazines) and aerodynamic drag (`airFriction`) from the optional catalog using:
+    1. Per-shot `weapon` / `magazine` metadata from native v2 recordings (covers players, AI, and vehicle weapons directly).
+    2. Player `inventorySnapshot` weapon + catalog-compatible loaded magazine (loading per-unit snapshot sidecars on demand for chunked v1 recordings).
+    3. Same-frame `hit`/`killed` combat event weapon names when present, falling back to occupied vehicle type or built-in infantry defaults (for example, v1 AI shots without a combat event on the same frame).
+    Works even when the server has no catalog. Trajectories smoothly extend forward in real time on the canvas along the ballistic path with a bright leading tip, staggering multi-round bursts, carrying long-range flights across frames, and freezing mid-flight when paused.
   - **Simple:** classic instant static firelines. Switch between **Advanced** and **Simple** anytime in **View Settings**.
   - **Slow-motion playback:** speed strip supports down to **0.1×** (`0.1×`, `0.25×`, `0.5×`, `1×`, `2×`, `5×`, `10×`, `20×`, `60×`) for inspecting gunfights and ballistic flights frame by frame.
 

@@ -111,6 +111,7 @@ export function ViewSettings(props: ViewSettingsProps): JSX.Element {
   };
 
   const advancedTrajectoriesAvailable = () =>
+    !!renderer.supportsAnimatedLines &&
     hasTrajectoryMetadata(engine.captureDelayMs(), engine.getMunitionsCatalog());
 
   const effectiveTrajectoryMode = (): TrajectoryMode =>

@@ -40,11 +40,15 @@ export function hasTrajectoryMetadata(
 }
 
 /**
- * Extract the shooter's most likely active weapon & loaded magazine from an
- * inventory snapshot (preferring primary rifle/MG, then handgun, then secondary).
+ * Extract the shooter's active weapon and a catalog-compatible loaded magazine
+ * from an inventory snapshot (preferring primary rifle/MG, then handgun, then
+ * secondary). A magazine is only paired with a known weapon when the catalog
+ * links them so an unrelated loaded pistol, UGL, or launcher magazine never
+ * hijacks the primary weapon's muzzle velocity.
  */
 export function activeWeaponFromInventory(
   inv: InventorySnapshot | undefined,
+  catalog?: MunitionsCatalogIndex | null,
 ): { weaponClass?: string; weaponName?: string; magazineClass?: string } {
   if (!inv) return {};
   const weapons = inv.weapons ?? [];
@@ -53,15 +57,26 @@ export function activeWeaponFromInventory(
     weapons.find((w) => w.slot === "handgun") ??
     weapons[0];
 
-  const loadedMag = (inv.magazines ?? []).find(
-    (m) => m.cat === "magazines" && (m.loadedCount ?? 0) > 0,
-  ) ?? (inv.magazines ?? []).find((m) => m.cat === "magazines");
+  const weaponClass = primary?.class || undefined;
+  const weaponName = primary?.name || undefined;
 
-  return {
-    weaponClass: primary?.class || undefined,
-    weaponName: primary?.name || undefined,
-    magazineClass: loadedMag?.class || undefined,
-  };
+  const mags = (inv.magazines ?? []).filter((m) => m.cat === "magazines" && !!m.class);
+  const loadedMags = mags.filter((m) => (m.loadedCount ?? 0) > 0);
+  const candidates = loadedMags.length > 0 ? loadedMags : mags;
+
+  let magazineClass: string | undefined;
+  if (weaponClass) {
+    if (catalog) {
+      const compatible = candidates.find((m) =>
+        catalog.isMagazineCompatibleWithWeapon(weaponClass, m.class),
+      );
+      magazineClass = compatible?.class || undefined;
+    }
+  } else {
+    magazineClass = candidates[0]?.class || undefined;
+  }
+
+  return { weaponClass, weaponName, magazineClass };
 }
 
 function containsAny(text: string, patterns: readonly string[]): boolean {

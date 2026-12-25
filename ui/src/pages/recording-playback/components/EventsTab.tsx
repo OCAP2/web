@@ -447,7 +447,14 @@ export function EventsTab(): JSX.Element {
                             <ClockIcon size={14} />
                             {timeStr(event.frameNum)}
                           </span>
-                          <span class={styles.eventDistance}>
+                          <span
+                            class={styles.eventDistance}
+                            title={
+                              Math.round(event.outerRadius) > Math.round(event.radius)
+                                ? `Core ${Math.round(event.radius)}m / Outer ${Math.round(event.outerRadius)}m`
+                                : `${Math.round(event.radius)}m`
+                            }
+                          >
                             {Math.round(event.outerRadius) > Math.round(event.radius)
                               ? `${Math.round(event.radius)}m / ${Math.round(event.outerRadius)}m`
                               : `${Math.round(event.radius)}m`}

@@ -23,6 +23,9 @@ export type EntityType =
 /** 0 = dead, 1 = alive, 2 = unconscious */
 export type AliveState = 0 | 1 | 2;
 
+/** Per-shot record: `[frameNum, endPos]` (v1) or `[frameNum, endPos, weapon?, magazine?]` (v2). */
+export type FiredRecord = [number, ArmaCoord, string?, string?];
+
 /** Static definition of an entity loaded from the manifest. */
 export interface EntityDef {
   id: number;
@@ -35,7 +38,7 @@ export interface EntityDef {
   startFrame: number;
   endFrame: number;
   role?: string;
-  framesFired?: Array<[number, ArmaCoord]>;
+  framesFired?: FiredRecord[];
   /** Per-frame states, populated by JSON decoder (not used by streaming decoders). */
   positions?: EntityState[];
 }

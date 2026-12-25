@@ -356,4 +356,13 @@ describe("ViewSettings - trajectories and explosions", () => {
     const advBtn = screen.getByText("Advanced (ballistic)").closest("button")!;
     expect(advBtn.disabled).toBe(true);
   });
+
+  it("disables Advanced trajectories when the renderer does not support animated lines (DOM mode)", () => {
+    const { renderer } = renderViewSettings();
+    (renderer as any).supportsAnimatedLines = false;
+    openPanel();
+
+    const advBtn = screen.getByText("Advanced (ballistic)").closest("button")!;
+    expect(advBtn.disabled).toBe(true);
+  });
 });

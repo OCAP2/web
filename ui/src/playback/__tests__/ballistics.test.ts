@@ -82,33 +82,107 @@ describe("hasTrajectoryMetadata", () => {
 });
 
 describe("activeWeaponFromInventory", () => {
-  it("picks primary weapon and loaded magazine, falling back to handgun/first weapon", () => {
-    expect(activeWeaponFromInventory(undefined)).toEqual({});
-    const inv = {
+  const catalog = new MunitionsCatalogIndex({
+    schemaVersion: 1,
+    sourceCount: 1,
+    munitionCount: 0,
+    ballisticCount: 3,
+    munitions: [],
+    ballistics: [
+      {
+        ammo: "G_40mm_HE",
+        initSpeed: 80,
+        magazines: ["1Rnd_HE_Grenade_shell"],
+      },
+      {
+        ammo: "B_65x39_Caseless",
+        initSpeed: 800,
+        weapons: ["arifle_MX_GL_F", "arifle_MX_F"],
+        magazines: ["30Rnd_65x39_caseless_mag", "30Rnd_65x39_subsonic_mag"],
+        magazineSpeeds: { "30rnd_65x39_subsonic_mag": 300 },
+        weaponSpeeds: { arifle_mx_f: -1.05 },
+      },
+      {
+        ammo: "B_9x21_Ball",
+        initSpeed: 370,
+        weapons: ["hgun_P07_F"],
+        magazines: ["16Rnd_9x21_Mag"],
+      },
+    ],
+  });
+
+  it("picks primary weapon and only pairs a catalog-compatible loaded magazine (preventing UGL/pistol hijack)", () => {
+    expect(activeWeaponFromInventory(undefined, catalog)).toEqual({});
+
+    // MX 3GL with loaded 40mm UGL listed BEFORE loaded 6.5mm rifle magazine:
+    // must pick the rifle's 6.5mm magazine (800 m/s), NOT the 40mm UGL (80 m/s).
+    const mx3gl = {
       unitId: 1,
       weapons: [
         { slot: "handgun", class: "hgun_P07_F", name: "P07", attachments: [] },
-        { slot: "primary", class: "arifle_MX_F", name: "MX 6.5mm", attachments: [] },
+        { slot: "primary", class: "arifle_MX_GL_F", name: "MX 3GL", attachments: [] },
       ],
       magazines: [
         { cat: "grenades", class: "HandGrenade", name: "M67", count: 2, loadedCount: 0, totalRounds: 2 },
+        { cat: "magazines", class: "1Rnd_HE_Grenade_shell", name: "40mm HE", count: 3, loadedCount: 1, totalRounds: 3 },
         { cat: "magazines", class: "30Rnd_65x39_caseless_mag", name: "6.5mm Mag", count: 5, loadedCount: 1, totalRounds: 150 },
       ],
     } as unknown as InventorySnapshot;
-    expect(activeWeaponFromInventory(inv)).toEqual({
-      weaponClass: "arifle_MX_F",
-      weaponName: "MX 6.5mm",
+    const picked = activeWeaponFromInventory(mx3gl, catalog);
+    expect(picked).toEqual({
+      weaponClass: "arifle_MX_GL_F",
+      weaponName: "MX 3GL",
       magazineClass: "30Rnd_65x39_caseless_mag",
     });
+    expect(resolveShotBallistics({ ...picked, catalog }).speedMps).toBe(800);
 
-    const handgunOnly = {
+    // MX 3GL with ONLY an unrelated loaded 40mm UGL round: omit magazine so weapon resolves (800 m/s).
+    const onlyUglLoaded = {
+      unitId: 1,
+      weapons: [{ slot: "primary", class: "arifle_MX_GL_F", name: "MX 3GL", attachments: [] }],
+      magazines: [{ cat: "magazines", class: "1Rnd_HE_Grenade_shell", name: "40mm HE", count: 3, loadedCount: 1, totalRounds: 3 }],
+    } as unknown as InventorySnapshot;
+    const pickedOnlyUgl = activeWeaponFromInventory(onlyUglLoaded, catalog);
+    expect(pickedOnlyUgl.magazineClass).toBeUndefined();
+    expect(resolveShotBallistics({ ...pickedOnlyUgl, catalog }).speedMps).toBe(800);
+
+    // Without a catalog, do not attach an unverified magazine to a known weapon.
+    expect(activeWeaponFromInventory(onlyUglLoaded, null)).toEqual({
+      weaponClass: "arifle_MX_GL_F",
+      weaponName: "MX 3GL",
+      magazineClass: undefined,
+    });
+
+    // Subsonic magazine linked to primary rifle resolves its per-magazine speed * weapon multiplier.
+    const subsonic = {
       unitId: 2,
+      weapons: [{ slot: "primary", class: "arifle_MX_F", name: "MX", attachments: [] }],
+      magazines: [{ cat: "magazines", class: "30Rnd_65x39_subsonic_mag", name: "6.5mm Sub", count: 2, loadedCount: 1, totalRounds: 60 }],
+    } as unknown as InventorySnapshot;
+    const subPicked = activeWeaponFromInventory(subsonic, catalog);
+    expect(resolveShotBallistics({ ...subPicked, catalog }).speedMps).toBe(315);
+
+    // Handgun-only with compatible unloaded magazine.
+    const handgunOnly = {
+      unitId: 3,
       weapons: [{ slot: "handgun", class: "hgun_P07_F", name: "P07", attachments: [] }],
       magazines: [{ cat: "magazines", class: "16Rnd_9x21_Mag", name: "9mm", count: 2, loadedCount: 0, totalRounds: 32 }],
     } as unknown as InventorySnapshot;
-    expect(activeWeaponFromInventory(handgunOnly)).toEqual({
+    expect(activeWeaponFromInventory(handgunOnly, catalog)).toEqual({
       weaponClass: "hgun_P07_F",
       weaponName: "P07",
+      magazineClass: "16Rnd_9x21_Mag",
+    });
+
+    // Inventory with no weapon entries falls back to the first magazine.
+    const magsOnly = {
+      unitId: 4,
+      weapons: [],
+      magazines: [{ cat: "magazines", class: "16Rnd_9x21_Mag", name: "9mm", count: 1, loadedCount: 1, totalRounds: 16 }],
+    } as unknown as InventorySnapshot;
+    expect(activeWeaponFromInventory(magsOnly, catalog)).toEqual({
+      weaponClass: undefined,
+      weaponName: undefined,
       magazineClass: "16Rnd_9x21_Mag",
     });
   });
