@@ -8,6 +8,7 @@ import { useI18n } from "../../../hooks/useLocale";
 import { SIDE_COLORS_UI, SIDE_LABELS, SIDES } from "../../../config/sideColors";
 import type { WorldConfig } from "../../../data/types";
 import { basePath } from "../../../data/basePath";
+import { buildDeepLinkSearch, type DeepLinkState } from "../deepLink";
 import { ViewSettings } from "./ViewSettings";
 import type { TimeMode } from "../../../playback/time";
 import styles from "./TopBar.module.css";
@@ -21,6 +22,7 @@ export interface TopBarProps {
   worldConfig: Accessor<WorldConfig | undefined>;
   timeMode: Accessor<TimeMode>;
   onTimeMode: (mode: TimeMode) => void;
+  shareState: Accessor<DeepLinkState>;
   onInfoClick?: () => void;
   onBack?: () => void;
 }
@@ -48,6 +50,7 @@ export function TopBar(props: TopBarProps): JSX.Element {
     const name = props.recordingFilename?.() ?? id;
     const url = new URL(window.location.origin);
     url.pathname = `${basePath}recording/${encodeURIComponent(id)}/${encodeURIComponent(name)}`;
+    url.search = buildDeepLinkSearch(props.shareState());
     void navigator.clipboard.writeText(url.toString()).then(() => {
       clearTimeout(copiedTimer);
       setShowCopied(true);

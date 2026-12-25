@@ -21,7 +21,7 @@ afterEach(() => {
   delete (globalThis as Record<string, unknown>).__BASE_PATH__;
 });
 
-async function renderShareBar(recordingId: string, filename: string) {
+async function renderShareBar(recordingId: string, filename: string, seekFrame = 0) {
   vi.resetModules();
   // Re-import the whole helper chain so basePath is computed with the prefix.
   const [{ TopBar }, { createTestEngine, TestProviders, makeManifest }] =
@@ -42,7 +42,8 @@ async function renderShareBar(recordingId: string, filename: string) {
   const onInfoClick = vi.fn();
   const onBack = vi.fn();
 
-  engine.loadRecording(makeManifest([]));
+  engine.loadRecording(makeManifest([], [], Math.max(seekFrame, 100)));
+  if (seekFrame > 0) engine.seekTo(seekFrame);
 
   render(() => (
     <TestProviders engine={engine} renderer={renderer}>
@@ -55,6 +56,7 @@ async function renderShareBar(recordingId: string, filename: string) {
         worldConfig={worldConfig}
         timeMode={timeMode}
         onTimeMode={onTimeMode}
+        shareState={() => ({ frame: engine.currentFrame() })}
         onInfoClick={onInfoClick}
         onBack={onBack}
       />
@@ -63,17 +65,18 @@ async function renderShareBar(recordingId: string, filename: string) {
 }
 
 describe("TopBar share with prefixURL", () => {
-  it("copies a URL that includes the configured basePath prefix", async () => {
+  it("copies a URL that includes the configured basePath prefix and current frame", async () => {
     const writeTextMock = vi.fn().mockResolvedValue(undefined);
     Object.assign(navigator, { clipboard: { writeText: writeTextMock } });
 
-    await renderShareBar("op-123", "test-op");
+    await renderShareBar("op-123", "test-op", 35);
 
     fireEvent.click(screen.getByTitle("Share"));
 
     expect(writeTextMock).toHaveBeenCalledOnce();
-    const copiedUrl = writeTextMock.mock.calls[0][0] as string;
-    expect(copiedUrl).toContain("/ocap/recording/op-123/test-op");
+    const copied = new URL(writeTextMock.mock.calls[0][0] as string);
+    expect(copied.pathname).toBe("/ocap/recording/op-123/test-op");
+    expect(copied.searchParams.get("t")).toBe("35");
 
     await vi.waitFor(() => {
       expect(screen.getByText("Link copied!")).toBeTruthy();
