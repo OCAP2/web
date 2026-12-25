@@ -255,6 +255,9 @@ export function TimelineScrubber(props: TimelineScrubberProps): JSX.Element {
   };
 
   const constrained = () => props.constrainToFocus();
+  // At >=10x speed the playhead already updates 10-60 times/sec; CSS transitions
+  // on width/left would otherwise force full-rate layout interpolation every rAF.
+  const smoothPlayhead = () => !dragging() && engine.playbackSpeed() < 10;
 
   return (
     <div class={styles.scrubberWrap}>
@@ -281,14 +284,14 @@ export function TimelineScrubber(props: TimelineScrubberProps): JSX.Element {
               const explosionH = (bucket.explosions / total) * h;
               const commsH = (bucket.comms / total) * h;
               const otherH = h - killH - hitH - explosionH - commsH;
-              const isPast = () => bucket.frameEnd <= engine.currentFrame();
-              const isOutsideFocus = () => {
+              const isPast = createMemo(() => bucket.frameEnd <= engine.currentFrame());
+              const isOutsideFocus = createMemo(() => {
                 if (constrained()) return false; // everything visible IS the focus
                 const focus = activeFocus();
                 if (!focus) return false;
                 const bucketMid = (bucket.frameStart + bucket.frameEnd) / 2;
                 return bucketMid < focus.inFrame || bucketMid > focus.outFrame;
-              };
+              });
               return (
                 <div
                   class={styles.heatmapBucket}
@@ -322,7 +325,7 @@ export function TimelineScrubber(props: TimelineScrubberProps): JSX.Element {
           <div
             data-testid="scrubber-progress"
             class={styles.scrubberProgress}
-            classList={{ [styles.scrubberProgressSmooth]: !dragging() }}
+            classList={{ [styles.scrubberProgressSmooth]: smoothPlayhead() }}
             style={{ width: `${progress()}%` }}
           />
         </div>
@@ -373,7 +376,7 @@ export function TimelineScrubber(props: TimelineScrubberProps): JSX.Element {
         {/* Playhead: full-height vertical line + bottom knob */}
         <div
           class={styles.playheadLine}
-          classList={{ [styles.playheadSmooth]: !dragging() }}
+          classList={{ [styles.playheadSmooth]: smoothPlayhead() }}
           style={{ left: `${progress()}%` }}
         >
           <div class={styles.playheadKnob} />

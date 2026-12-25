@@ -23,6 +23,9 @@ export type EntityType =
 /** 0 = dead, 1 = alive, 2 = unconscious */
 export type AliveState = 0 | 1 | 2;
 
+/** Per-shot record: `[frameNum, endPos]` (v1) or `[frameNum, endPos, weapon?, magazine?]` (v2). */
+export type FiredRecord = [number, ArmaCoord, string?, string?];
+
 /** Static definition of an entity loaded from the manifest. */
 export interface EntityDef {
   id: number;
@@ -35,7 +38,7 @@ export interface EntityDef {
   startFrame: number;
   endFrame: number;
   role?: string;
-  framesFired?: Array<[number, ArmaCoord]>;
+  framesFired?: FiredRecord[];
   /** Per-frame states, populated by JSON decoder (not used by streaming decoders). */
   positions?: EntityState[];
 }
@@ -427,8 +430,9 @@ export interface ZeusModulePayload {
 }
 
 /**
- * A detonation. `radius` is the ammo's indirectHitRange straight out of CfgAmmo,
- * so it is the area the blast could damage, not a rendering choice.
+ * A detonation. `radius` is the ammo's core indirectHitRange in metres, while
+ * optional `outerRadius` holds the effective splash/fragmentation zone resolved
+ * from the optional munitions catalog or built-in Arma 3 fallbacks.
  */
 export interface ExplosionPayload {
   x: number;
@@ -436,6 +440,8 @@ export interface ExplosionPayload {
   ammo: string;
   name: string;
   radius: number;
+  outerRadius?: number;
+  category?: string;
   power: number;
   firerId: number;
   vehicleId: number;

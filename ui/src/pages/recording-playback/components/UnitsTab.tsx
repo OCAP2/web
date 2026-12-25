@@ -241,7 +241,7 @@ export function UnitsTab(props: UnitsTabProps): JSX.Element {
         <For each={groups()}>
           {(group) => {
             const expanded = () => isExpanded(group.name);
-            const alive = () => aliveCount(group.slots);
+            const alive = createMemo(() => aliveCount(group.slots));
             return (
               <>
                 <button
@@ -267,16 +267,16 @@ export function UnitsTab(props: UnitsTabProps): JSX.Element {
                   <For each={group.slots}>
                     {(slot) => {
                       const unit = createMemo(() => unitAtPlayhead(slot));
-                      const status = () => getUnitStatus(unit().id);
-                      const selected = () => selectedProfileUnit()?.id === unit().id;
-                      const snap = () => engine.entitySnapshots().get(unit().id);
-                      const displayName = () => unitLabel(unit());
-                      const displayRole = () => {
-                        if (unit().type === "zeus" && snap()?.controllingUnitId != null) {
+                      const status = createMemo(() => getUnitStatus(unit().id));
+                      const selected = createMemo(() => selectedProfileUnit()?.id === unit().id);
+                      const displayName = createMemo(() => unitLabel(unit()));
+                      const displayRole = createMemo(() => {
+                        const u = unit();
+                        if (u.type === "zeus" && engine.entitySnapshots().get(u.id)?.controllingUnitId != null) {
                           return "";
                         }
-                        return unit().role;
-                      };
+                        return u.role;
+                      });
                       return (
                         <>
                           <button

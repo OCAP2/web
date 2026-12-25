@@ -132,8 +132,8 @@ describe("BottomBar", () => {
   it("shows speed strip with default 10x active", () => {
     renderBottomBar();
 
-    // All speed buttons are visible inline
-    for (const speed of [1, 2, 5, 10, 20, 60]) {
+    // All speed buttons are visible inline (including slow-motion down to 0.1x)
+    for (const speed of [0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 60]) {
       expect(screen.getByText(`${speed}×`)).toBeTruthy();
     }
 
@@ -152,6 +152,9 @@ describe("BottomBar", () => {
     fireEvent.click(screen.getByText("5×"));
 
     expect(engine.playbackSpeed()).toBe(5);
+
+    fireEvent.click(screen.getByText("0.1×"));
+    expect(engine.playbackSpeed()).toBe(0.1);
   });
 
   it("displays total time from endFrame", () => {

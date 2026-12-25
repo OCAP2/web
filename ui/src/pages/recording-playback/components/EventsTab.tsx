@@ -447,8 +447,20 @@ export function EventsTab(): JSX.Element {
                             <ClockIcon size={14} />
                             {timeStr(event.frameNum)}
                           </span>
-                          <span class={styles.eventDistance}>
-                            {Math.round(event.radius)}m
+                          <span
+                            class={styles.eventDistance}
+                            title={
+                              Math.round(event.outerRadius) > Math.round(event.radius)
+                                ? t("blast_radius_tooltip", {
+                                    core: Math.round(event.radius),
+                                    outer: Math.round(event.outerRadius),
+                                  })
+                                : `${Math.round(event.radius)}m`
+                            }
+                          >
+                            {Math.round(event.outerRadius) > Math.round(event.radius)
+                              ? `${Math.round(event.radius)}m / ${Math.round(event.outerRadius)}m`
+                              : `${Math.round(event.radius)}m`}
                           </span>
                         </span>
                       </>
@@ -500,7 +512,7 @@ export function EventsTab(): JSX.Element {
                     ) : event instanceof RadioTransmissionEvent ? (
                       <>
                         <span class={styles.eventMessage}>
-                          <span style={{ color: sideColor(engine.entitySnapshots().get(event.unitId)?.side ?? undefined) }}>
+                          <span style={{ color: sideColor(engine.getEventSideAt(event.unitId, event.frameNum)) }}>
                             {engine.entityManager.getEntity(event.unitId)?.name ?? `Unit ${event.unitId}`}
                           </span>
                           {" "}{t("transmitted_on")} {formatNet(event.payload.frequency, event.payload.code)}

@@ -2,10 +2,12 @@ import { describe, it, expect } from "vitest";
 
 import {
   EXPLOSION_MAP_SECONDS,
+  EXPLOSION_OUTER_PEAK_ALPHA,
   EXPLOSION_PEAK_ALPHA,
   explosionAlpha,
   explosionColor,
   explosionLifetimeFrames,
+  explosionOuterAlpha,
 } from "../explosions";
 import { EventManager } from "../eventManager";
 import { ExplosionEvent } from "../events/supportEvents";
@@ -66,6 +68,12 @@ describe("explosionAlpha", () => {
     }
     expect(previous).toBeLessThan(EXPLOSION_PEAK_ALPHA);
   });
+
+  it("scales outer blast ring opacity proportionally to the core fade", () => {
+    expect(explosionOuterAlpha(99, 100, lifetime)).toBe(0);
+    expect(explosionOuterAlpha(100, 100, lifetime)).toBeCloseTo(EXPLOSION_OUTER_PEAK_ALPHA, 5);
+    expect(explosionOuterAlpha(100 + lifetime - 1, 100, lifetime)).toBeLessThan(EXPLOSION_OUTER_PEAK_ALPHA);
+  });
 });
 
 describe("explosionColor", () => {
@@ -115,5 +123,16 @@ describe("EventManager explosion index", () => {
 
     expect(manager.getExplosions()).toEqual([]);
     expect(manager.getActiveExplosions(10, 6)).toEqual([]);
+  });
+
+  it("falls back to core radius when outerRadius is absent or not larger", () => {
+    const withoutOuter = new ExplosionEvent(10, 1, payload({ radius: 12 }));
+    expect(withoutOuter.outerRadius).toBe(12);
+
+    const smallerOuter = new ExplosionEvent(10, 2, payload({ radius: 12, outerRadius: 8 }));
+    expect(smallerOuter.outerRadius).toBe(12);
+
+    const largerOuter = new ExplosionEvent(10, 3, payload({ radius: 12, outerRadius: 28 }));
+    expect(largerOuter.outerRadius).toBe(28);
   });
 });

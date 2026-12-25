@@ -15,6 +15,11 @@ import { basePath } from "../../data/basePath";
 import { LeafletRenderer } from "./leafletRenderer";
 import { EntityCanvasLayer, type FireLine } from "./entityCanvasLayer";
 import { CanvasIconCache } from "./canvasIcons";
+import {
+  DEFAULT_AIR_FRICTION,
+  DEFAULT_BULLET_SPEED_MPS,
+  ballisticFlightTime,
+} from "../../playback/ballistics";
 
 // --------------- Handle wrapping ---------------
 
@@ -62,6 +67,7 @@ function unwrapProjectileHandle(handle: BriefingMarkerHandle): number {
  * Everything else (map tiles, briefing markers, styles, events) is inherited unchanged.
  */
 export class CanvasLeafletRenderer extends LeafletRenderer {
+  readonly supportsAnimatedLines = true;
   protected override usesCanvasGrid = true;
   private canvasLayer!: EntityCanvasLayer;
   private iconCache = new CanvasIconCache();
@@ -126,12 +132,28 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
 
   override addLine(from: ArmaCoord, to: ArmaCoord, opts: LineOpts): LineHandle {
     const idx = this.pendingFireLines.length;
+    const distanceMeters = opts.animated
+      ? Math.hypot(to[0] - from[0], to[1] - from[1])
+      : undefined;
+    const speedMps = opts.speedMps ?? DEFAULT_BULLET_SPEED_MPS;
+    const airFriction = opts.airFriction ?? DEFAULT_AIR_FRICTION;
     this.pendingFireLines.push({
       fromX: from[0], fromY: from[1],
       toX: to[0], toY: to[1],
       color: opts.color, weight: opts.weight, opacity: opts.opacity,
       cachedFromPx: 0, cachedFromPy: 0,
       cachedToPx: 0, cachedToPy: 0,
+      animated: opts.animated,
+      speedMps: opts.animated ? speedMps : undefined,
+      airFriction: opts.animated ? airFriction : undefined,
+      launchOffsetSec: opts.launchOffsetSec,
+      captureDelaySec: opts.captureDelaySec,
+      distanceMeters,
+      flightTimeSec:
+        distanceMeters !== undefined
+          ? ballisticFlightTime(distanceMeters, speedMps, airFriction)
+          : undefined,
+      elapsedSec: opts.initialElapsedSec ?? 0,
     });
     // Push to canvas layer immediately — useRenderBridge calls removeLine
     // for all old handles first, then addLine for new ones.

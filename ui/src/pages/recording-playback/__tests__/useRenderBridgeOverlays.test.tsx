@@ -7,7 +7,9 @@ import { useRenderBridge } from "../useRenderBridge";
 import { setLeftPanelVisible } from "../shortcuts";
 import {
   setDeathHeatmapVisible,
+  setExplosionsVisible,
   setTrailMode,
+  setTrajectoryMode,
   setTransmissionsVisible,
 } from "../viewOptions";
 import { SIDE_COLORS_BRIGHT } from "../../../config/sideColors";
@@ -144,6 +146,8 @@ const ellipses = (defs: BriefingMarkerDef[]) => defs.filter((d) => d.shape === "
 afterEach(() => {
   setTrailMode("off");
   setDeathHeatmapVisible(false);
+  setExplosionsVisible(true);
+  setTrajectoryMode("advanced");
   setTransmissionsVisible(false);
   setLeftPanelVisible(true);
   vi.restoreAllMocks();
@@ -389,19 +393,22 @@ describe("useRenderBridge — zeus module overlay", () => {
 });
 
 describe("useRenderBridge — explosion blast circles", () => {
-  it("draws a blast circle sized by the ammo radius", async () => {
+  it("draws core and concentric outer blast rings sized by the ammo radius", async () => {
     const h = harness([unitDef({ id: 1 })], [explosionEvent(10, { radius: 25 })]);
     try {
       h.engine.seekTo(10);
       await flushMany();
 
       const circles = ellipses(h.created());
-      expect(circles).toHaveLength(1);
-      expect(circles[0].size).toEqual([25, 25]);
-      expect(circles[0].brush).toBe("Solid");
-      expect(circles[0].layer).toBe("systemMarkers");
+      expect(circles).toHaveLength(2);
+      const outer = circles.find((c) => c.brush === "SolidBorder")!;
+      const core = circles.find((c) => c.brush === "Solid")!;
+      expect(core.size).toEqual([25, 25]);
+      expect(core.layer).toBe("systemMarkers");
+      expect(outer.size![0]).toBeGreaterThan(25);
+      expect(outer.dashArray).toBe("6 4");
       // The biggest class of blast gets the most alarming colour.
-      expect(circles[0].color).toBe("ff2d2d");
+      expect(core.color).toBe("ff2d2d");
 
       const latest = last(h.updates())!;
       expect(latest.state.position).toEqual([120, 240]);
@@ -411,20 +418,21 @@ describe("useRenderBridge — explosion blast circles", () => {
     }
   });
 
-  it("colours small and medium blasts differently", async () => {
+  it("colours small and medium core blasts differently", async () => {
     for (const [radius, color] of [[8, "ff9d3d"], [12, "ff5c2d"], [30, "ff2d2d"]] as const) {
       const h = harness([unitDef({ id: 1 })], [explosionEvent(10, { radius })]);
       try {
         h.engine.seekTo(10);
         await flushMany();
-        expect(ellipses(h.created())[0].color).toBe(color);
+        const core = ellipses(h.created()).find((c) => c.brush === "Solid")!;
+        expect(core.color).toBe(color);
       } finally {
         h.dispose();
       }
     }
   });
 
-  it("fades a blast as the playhead moves past it and removes it after 6 s", async () => {
+  it("fades a blast as the playhead moves past it and removes both rings after 6 s", async () => {
     const h = harness([unitDef({ id: 1 })], [explosionEvent(10)]);
     try {
       h.engine.seekTo(10);
@@ -439,13 +447,323 @@ describe("useRenderBridge — explosion blast circles", () => {
       const before = h.removedHandles().length;
       h.engine.seekTo(16);
       await flushMany();
-      expect(h.removedHandles().length).toBe(before + 1);
+      expect(h.removedHandles().length).toBe(before + 2);
     } finally {
       h.dispose();
     }
   });
 
-  it("draws one circle per blast in a barrage", async () => {
+  it("removes active blast circles when explosions overlay is toggled off and still draws recorded blasts when catalog explosives are disabled", async () => {
+    const h = harness([unitDef({ id: 1 })], [explosionEvent(10, { radius: 25 })]);
+    try {
+      h.engine.setMunitionsCatalog({
+        schemaVersion: 1,
+        features: { explosives: false, ballistics: true },
+        sourceCount: 0,
+        munitionCount: 0,
+        munitions: [],
+      });
+      h.engine.seekTo(10);
+      await flushMany();
+      expect(ellipses(h.created()).length).toBeGreaterThanOrEqual(1);
+
+      const beforeRemove = h.removedHandles().length;
+      setExplosionsVisible(false);
+      await flushMany();
+      expect(h.removedHandles().length).toBeGreaterThan(beforeRemove);
+    } finally {
+      h.dispose();
+    }
+  });
+});
+
+describe("useRenderBridge — ballistic firelines and multi-frame carry-over", () => {
+  it("staggers multi-round bursts, carries long-range flights across consecutive frames, and clears on seek", async () => {
+    // 2500m rifle shot takes > 1s captureDelay, so it must carry over into frame 11.
+    const positions = stationary(0, 0, 20);
+    const shooter = unitDef({
+      id: 1,
+      positions,
+      framesFired: [
+        [10, [2500, 0]],
+        [10, [2500, 10]],
+      ],
+    });
+    const h = harness([shooter], [], 20);
+    const addLineSpy = vi.spyOn(h.renderer, "addLine");
+    try {
+      h.engine.seekTo(10);
+      await flushMany();
+      const frame10Opts = addLineSpy.mock.calls.map((c) => c[2]);
+      expect(frame10Opts).toHaveLength(2);
+      expect(frame10Opts[0].animated).toBe(true);
+      expect(frame10Opts[0].launchOffsetSec).toBe(0);
+      expect(frame10Opts[1].launchOffsetSec).toBeGreaterThan(0);
+
+      // Advancing consecutively to frame 11 carries both in-flight shots with initialElapsedSec = 1s.
+      addLineSpy.mockClear();
+      h.engine.seekTo(11);
+      await flushMany();
+      expect(addLineSpy.mock.calls.length).toBe(2);
+      expect(addLineSpy.mock.calls[0][2].initialElapsedSec).toBeCloseTo(1, 5);
+
+      // Jumping non-consecutively clears carried shots.
+      addLineSpy.mockClear();
+      h.engine.seekTo(15);
+      await flushMany();
+      expect(addLineSpy.mock.calls.length).toBe(0);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it("uses host vehicle ballistic profile when a crew unit precedes its tank in entities, and falls back to static lines on DOM renderer", async () => {
+    const crewPos = Array.from({ length: 15 }, () => ({
+      position: [100, 100, 0] as [number, number, number],
+      direction: 0,
+      alive: 1 as const,
+      isInVehicle: true,
+    }));
+    const tankPos = Array.from({ length: 15 }, () => ({
+      position: [100, 100, 0] as [number, number, number],
+      direction: 0,
+      alive: 1 as const,
+      crewIds: [1],
+    }));
+    const gunner = unitDef({
+      id: 1,
+      positions: crewPos,
+      framesFired: [[5, [2000, 100]]],
+    });
+    const tank = vehicleDef({ id: 2, type: "tank", positions: tankPos });
+
+    // Unit before vehicle matches real v1/v2 entity ordering.
+    const h = harness([gunner, tank], [], 15);
+    const addLineSpy = vi.spyOn(h.renderer, "addLine");
+    try {
+      h.engine.seekTo(5);
+      await flushMany();
+      expect(addLineSpy).toHaveBeenCalled();
+      // Tank cannon default muzzle velocity is 1550 m/s (vs 820 m/s rifle).
+      expect(addLineSpy.mock.calls[0][2].speedMps).toBe(1550);
+
+      // When renderer does not support animated lines (DOM renderer), draw static lines with no carry-over.
+      (h.renderer as any).supportsAnimatedLines = false;
+      addLineSpy.mockClear();
+      h.engine.seekTo(4);
+      await flushMany();
+      h.engine.seekTo(5);
+      await flushMany();
+      expect(addLineSpy.mock.calls[0][2].animated).toBeUndefined();
+      addLineSpy.mockClear();
+      h.engine.seekTo(6);
+      await flushMany();
+      expect(addLineSpy).not.toHaveBeenCalled();
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it("delivers catalog muzzle speeds to addLine from v2 display names, formatted combat events, and on-demand sidecars without dropping carried tracers", async () => {
+    const catalog = {
+      schemaVersion: 1,
+      features: { explosives: true, ballistics: true },
+      sourceCount: 1,
+      munitionCount: 0,
+      ballisticCount: 2,
+      munitions: [],
+      ballistics: [
+        {
+          ammo: "B_556x45_Ball",
+          displayName: "5.56 mm 30Rnd Mag",
+          initSpeed: 920,
+          airFriction: -0.0011,
+          weapons: ["arifle_MXC_F"],
+          magazines: ["30Rnd_556_Std", "30Rnd_556_Sub"],
+          aliases: ["5.56 mm 30Rnd Sub", "MXC 6.5 mm"],
+          magazineSpeeds: { "30rnd_556_sub": 310, "5.56 mm 30rnd sub": 310 },
+          weaponSpeeds: { arifle_mxc_f: -0.8, "mxc 6.5 mm": -0.8 },
+        },
+        {
+          ammo: "G_40mm_HE",
+          initSpeed: 80,
+          magazines: ["1Rnd_HE_Grenade_shell"],
+        },
+      ],
+    };
+
+    // 1. Native v2 per-shot display names (the exact format ingestion writes) on an AI unit.
+    const aiShooter = unitDef({
+      id: 1,
+      isPlayer: false,
+      positions: stationary(0, 0, 20),
+      framesFired: [
+        [5, [400, 0], "MXC 6.5 mm", "5.56 mm 30Rnd Sub"], // 310 * 0.8 = 248 m/s (carries into frame 6)
+        [5, [200, 0]], // unannotated second shot on same frame
+        [6, [2500, 0]], // unannotated AI shot resolved via "weapon [magazine]" combat event (736 m/s, carries into frame 7)
+      ],
+    });
+    const victim = unitDef({ id: 2, isPlayer: false, side: "EAST", positions: stationary(2500, 0, 20) });
+    // 2. Player with deferred inventory sidecar arriving on frame 7 while frame 6's 2.5km shot is in flight.
+    const playerShooter = unitDef({
+      id: 3,
+      isPlayer: true,
+      positions: stationary(10, 10, 20),
+      framesFired: [[7, [500, 10]]],
+    });
+
+    const sidecarDeferred = deferred<EventDef[]>();
+    const renderer = new MockRenderer();
+    const engine = new PlaybackEngine(renderer);
+    const markerManager = new MarkerManager(renderer);
+    engine.setMunitionsCatalog(catalog);
+
+    const mockChunkMgr = {
+      loadManifest: vi.fn(),
+      loadChunk: vi.fn(),
+      ensureLoaded: vi.fn().mockResolvedValue(undefined),
+      getChunkForFrame: vi.fn().mockReturnValue(null),
+      cachedChunks: () => [],
+      clear: vi.fn(),
+      getManifest: vi.fn().mockReturnValue(null),
+      setCallbacks: vi.fn(),
+      loadPlayerSnapshots: vi.fn().mockReturnValue(sidecarDeferred.promise),
+    } as any;
+
+    engine.loadRecording(
+      {
+        ...makeManifest(
+          [aiShooter, victim, playerShooter],
+          [{ frameNum: 6, type: "hit", victimId: 2, causedById: 1, distance: 2500, weapon: "MXC 6.5 mm [5.56 mm 30Rnd Mag]" }],
+          20,
+        ),
+        snapshotUnitIds: [3],
+      },
+      mockChunkMgr,
+    );
+
+    const addLineSpy = vi.spyOn(renderer, "addLine");
+    const disposeRoot = createRoot((dispose) => {
+      useRenderBridge(engine, renderer, markerManager);
+      return dispose;
+    });
+    try {
+      // Frame 5: native v2 display names resolve 310 * 0.8 = 248 m/s for AI.
+      addLineSpy.mockClear();
+      engine.seekTo(5);
+      await flushMany();
+      expect(addLineSpy).toHaveBeenCalled();
+      expect(addLineSpy.mock.calls[0][2].speedMps).toBe(248);
+
+      // Frame 6: frame 5's 248 m/s shot carries over, and frame 6's "MXC 6.5 mm [5.56 mm 30Rnd Mag]"
+      // combat event resolves 920 * 0.8 = 736 m/s (and carries over its 2.5km flight into frame 7).
+      addLineSpy.mockClear();
+      engine.seekTo(6);
+      await flushMany();
+      expect(addLineSpy.mock.calls.some((c) => c[2].speedMps === 248)).toBe(true);
+      expect(last(addLineSpy.mock.calls)![2].speedMps).toBe(736);
+
+      // Frame 7: player fires -> triggers sidecar fetch while frame 6's 736 m/s shot is carried over.
+      addLineSpy.mockClear();
+      engine.seekTo(7);
+      await flushMany();
+      expect(mockChunkMgr.loadPlayerSnapshots).toHaveBeenCalledWith(3);
+
+      // When the sidecar resolves on the same frame 7, BOTH the carried 736 m/s shot from frame 6
+      // AND the player's newly-resolved 736 m/s shot (ignoring unrelated 40mm mag) must be rendered.
+      addLineSpy.mockClear();
+      sidecarDeferred.resolve([
+        {
+          frameNum: 0,
+          type: "inventorySnapshot",
+          payload: {
+            unitId: 3,
+            playerUid: "u3",
+            reason: "periodic",
+            massUnits: 100,
+            load: 0.2,
+            uniform: { class: "", items: [] },
+            vest: { class: "", items: [] },
+            backpack: { class: "", items: [] },
+            headgear: { class: "" },
+            goggles: { class: "" },
+            weapons: [{ slot: "primary", class: "arifle_MXC_F", name: "MXC 6.5 mm", attachments: [] }],
+            magazines: [
+              { cat: "magazines", class: "1Rnd_HE_Grenade_shell", name: "40mm HE", count: 2, loadedCount: 1, totalRounds: 2 },
+              { cat: "magazines", class: "30Rnd_556_Std", name: "5.56 mm 30Rnd Mag", count: 4, loadedCount: 1, totalRounds: 120 },
+            ],
+            assignedItems: [],
+          },
+        } as unknown as EventDef,
+      ]);
+      await flushMany();
+      // Frame 5's subsonic 248 m/s shot (400m -> >2s flight), frame 6's 736 m/s shot (2.5km),
+      // and frame 7's newly-resolved player shot (736 m/s) must all render after sidecar arrival.
+      expect(addLineSpy.mock.calls.length).toBe(3);
+      expect(addLineSpy.mock.calls[0][2].initialElapsedSec).toBeCloseTo(2, 5);
+      expect(addLineSpy.mock.calls[0][2].speedMps).toBe(248);
+      expect(addLineSpy.mock.calls[1][2].initialElapsedSec).toBeCloseTo(1, 5);
+      expect(addLineSpy.mock.calls[1][2].speedMps).toBe(736);
+      expect(addLineSpy.mock.calls[2][2].initialElapsedSec).toBe(0);
+      expect(addLineSpy.mock.calls[2][2].speedMps).toBe(736);
+    } finally {
+      disposeRoot();
+      engine.dispose();
+    }
+  });
+
+  it("does not refetch a failing player snapshot sidecar on subsequent firing frames", async () => {
+    const shooter = unitDef({
+      id: 9,
+      isPlayer: true,
+      positions: stationary(0, 0, 15),
+      framesFired: [
+        [2, [200, 0]],
+        [3, [210, 0]],
+        [4, [220, 0]],
+      ],
+    });
+    const loadPlayerSnapshots = vi.fn().mockRejectedValue(new Error("404 missing sidecar"));
+    const consoleErr = vi.spyOn(console, "error").mockImplementation(() => {});
+    const mockChunkMgr = {
+      loadManifest: vi.fn(),
+      loadChunk: vi.fn(),
+      ensureLoaded: vi.fn().mockResolvedValue(undefined),
+      getChunkForFrame: vi.fn().mockReturnValue(null),
+      cachedChunks: () => [],
+      clear: vi.fn(),
+      getManifest: vi.fn().mockReturnValue(null),
+      setCallbacks: vi.fn(),
+      loadPlayerSnapshots,
+    } as any;
+
+    const renderer = new MockRenderer();
+    const engine = new PlaybackEngine(renderer);
+    const markerManager = new MarkerManager(renderer);
+    engine.loadRecording(
+      { ...makeManifest([shooter], [], 15), snapshotUnitIds: [9] },
+      mockChunkMgr,
+    );
+    const disposeRoot = createRoot((dispose) => {
+      useRenderBridge(engine, renderer, markerManager);
+      return dispose;
+    });
+    try {
+      engine.seekTo(2);
+      await flushMany();
+      engine.seekTo(3);
+      await flushMany();
+      engine.seekTo(4);
+      await flushMany();
+      expect(loadPlayerSnapshots).toHaveBeenCalledTimes(1);
+    } finally {
+      consoleErr.mockRestore();
+      disposeRoot();
+      engine.dispose();
+    }
+  });
+
+  it("draws core and outer rings per blast in a barrage", async () => {
     const h = harness([unitDef({ id: 1 })], [
       explosionEvent(10, { x: 100, y: 100 }),
       explosionEvent(11, { x: 500, y: 500 }),
@@ -453,7 +771,9 @@ describe("useRenderBridge — explosion blast circles", () => {
     try {
       h.engine.seekTo(11);
       await flushMany();
-      expect(ellipses(h.created())).toHaveLength(2);
+      const circles = ellipses(h.created());
+      expect(circles.filter((c) => c.brush === "Solid")).toHaveLength(2);
+      expect(circles.filter((c) => c.brush === "SolidBorder")).toHaveLength(2);
     } finally {
       h.dispose();
     }
@@ -847,10 +1167,10 @@ describe("useRenderBridge — renderer plumbing", () => {
       engine.pause();
       await flushMany();
 
-      // Speed is clamped, so the tween never targets a zero-length interval.
+      // Speed is clamped to 0.1x, so the tween never targets a zero-length interval.
       engine.setSpeed(0);
       await flushMany();
-      expect(smoothing).toHaveBeenLastCalledWith(false, 1);
+      expect(smoothing).toHaveBeenLastCalledWith(false, 10);
     } finally {
       dispose();
       engine.dispose();

@@ -95,6 +95,18 @@ export interface LineOpts {
   color: string;
   weight: number;
   opacity: number;
+  /** Enable ballistic trajectory extrapolation along the shot path while playing. */
+  animated?: boolean;
+  /** Muzzle velocity in metres per second (used when `animated` is true). */
+  speedMps?: number;
+  /** Arma 3 airFriction drag coefficient (<= 0, used when `animated` is true). */
+  airFriction?: number;
+  /** Sub-frame launch delay in mission seconds for staggering multi-round bursts. */
+  launchOffsetSec?: number;
+  /** Mission seconds already elapsed when carrying a long-range shot across frames. */
+  initialElapsedSec?: number;
+  /** Duration of one capture frame in mission seconds (captureDelayMs / 1000). */
+  captureDelaySec?: number;
 }
 
 // --------------- Enums & config ---------------

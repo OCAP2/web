@@ -29,6 +29,7 @@ function makeHandle<T>(): T {
  * Event methods store callbacks but don't fire them.
  */
 export class MockRenderer implements MapRenderer {
+  readonly supportsAnimatedLines = true;
   private listeners = new Map<RendererEvent, Set<(...args: any[]) => void>>();
 
   // Signal-backed state

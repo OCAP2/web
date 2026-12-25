@@ -12,8 +12,12 @@ import {
 } from "./testHelpers";
 import {
   constructionLabelsVisible,
+  explosionsVisible,
   setConstructionLabelsVisible,
+  setExplosionsVisible,
+  setTrajectoryMode,
   setTransmissionsVisible,
+  trajectoryMode,
   transmissionsVisible,
 } from "../viewOptions";
 
@@ -64,6 +68,7 @@ describe("ViewSettings - panel", () => {
 
     // All sections visible
     expect(screen.getByText("MAP LAYERS")).toBeTruthy();
+    expect(screen.getByText("BULLET TRAJECTORIES")).toBeTruthy();
     expect(screen.getByText("TIME FORMAT")).toBeTruthy();
     expect(screen.getByText("UNIT LABELS")).toBeTruthy();
     expect(screen.getByText("MARKERS")).toBeTruthy();
@@ -304,5 +309,60 @@ describe("ViewSettings - markers", () => {
     fireEvent.click(screen.getByText("Death heatmap"));
     fireEvent.pointerDown(document.body);
     expect(screen.queryByText("Death heatmap")).toBeNull();
+  });
+});
+
+describe("ViewSettings - trajectories and explosions", () => {
+  afterEach(() => {
+    setTrajectoryMode("advanced");
+    setExplosionsVisible(true);
+  });
+
+  it("defaults to Advanced trajectories and toggles between Advanced and Simple", () => {
+    renderViewSettings();
+    openPanel();
+
+    expect(trajectoryMode()).toBe("advanced");
+    fireEvent.click(screen.getByText("Simple (instant lines)"));
+    expect(trajectoryMode()).toBe("simple");
+
+    fireEvent.click(screen.getByText("Advanced (ballistic)"));
+    expect(trajectoryMode()).toBe("advanced");
+  });
+
+  it("toggles explosion blast radii overlay", () => {
+    renderViewSettings();
+    openPanel();
+
+    expect(explosionsVisible()).toBe(true);
+    fireEvent.click(screen.getByText("Explosion blast radii"));
+    expect(explosionsVisible()).toBe(false);
+    fireEvent.click(screen.getByText("Explosion blast radii"));
+    expect(explosionsVisible()).toBe(true);
+  });
+
+  it("keeps recorded explosions toggle visible when catalog explosives are disabled, while disabling advanced ballistics when ballistics are disabled", () => {
+    const { engine } = renderViewSettings();
+    engine.setMunitionsCatalog({
+      schemaVersion: 1,
+      features: { explosives: false, ballistics: false },
+      sourceCount: 0,
+      munitionCount: 0,
+      munitions: [],
+    });
+    openPanel();
+
+    expect(screen.getByText("Explosion blast radii")).toBeTruthy();
+    const advBtn = screen.getByText("Advanced (ballistic)").closest("button")!;
+    expect(advBtn.disabled).toBe(true);
+  });
+
+  it("disables Advanced trajectories when the renderer does not support animated lines (DOM mode)", () => {
+    const { renderer } = renderViewSettings();
+    (renderer as any).supportsAnimatedLines = false;
+    openPanel();
+
+    const advBtn = screen.getByText("Advanced (ballistic)").closest("button")!;
+    expect(advBtn.disabled).toBe(true);
   });
 });

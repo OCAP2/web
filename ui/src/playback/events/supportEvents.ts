@@ -23,8 +23,17 @@ export class ExplosionEvent extends GameEvent {
     return [this.payload.x, this.payload.y];
   }
 
-  /** Blast radius in metres, straight from the ammo's indirectHitRange. */
+  /** Core blast radius in metres, from the ammo's indirectHitRange or catalog fallback. */
   get radius(): number {
+    return this.payload.radius;
+  }
+
+  /** Effective outer blast/fragmentation radius in metres (falls back to core radius). */
+  get outerRadius(): number {
+    const outer = this.payload.outerRadius;
+    if (typeof outer === "number" && Number.isFinite(outer) && outer > this.payload.radius) {
+      return outer;
+    }
     return this.payload.radius;
   }
 }

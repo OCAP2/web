@@ -165,6 +165,22 @@ describe("loadRecording", () => {
       expect(api.getRecordingPlainData).not.toHaveBeenCalled();
     });
 
+    it("falls back to a null munitions catalog when the catalog request rejects", async () => {
+      const manifest = makeManifest();
+      mockJsonDecoder.decodeManifest.mockReturnValue(manifest);
+      const setMunitionsCatalog = vi.fn();
+      (engine as unknown as { setMunitionsCatalog: typeof setMunitionsCatalog }).setMunitionsCatalog = setMunitionsCatalog;
+      (api as unknown as { getMunitionsCatalog: () => Promise<unknown> }).getMunitionsCatalog = vi
+        .fn()
+        .mockRejectedValue(new Error("munitions endpoint unavailable"));
+
+      const rec = makeRecording({ storageFormat: "json" });
+      await loadRecording(api, engine, markerManager, rec);
+
+      expect(setMunitionsCatalog).toHaveBeenCalledWith(null);
+      expect(engine.loadRecording).toHaveBeenCalledWith(manifest);
+    });
+
     it("creates a JsonDecoder and decodes the manifest", async () => {
       const manifest = makeManifest();
       mockJsonDecoder.decodeManifest.mockReturnValue(manifest);

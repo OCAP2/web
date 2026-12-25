@@ -84,6 +84,25 @@ export function EngineProvider(props: {
     }
     return { counts, sideOverrides };
   });
+  // Avoid rewriting TopBar / side-tab DOM when faction counts did not change on a frame.
+  const counts = createMemo(() => frameFactions().counts, new Map<Side, FactionPopulation>(), {
+    equals(previous, next) {
+      if (previous.size !== next.size) return false;
+      for (const [side, prev] of previous) {
+        const cur = next.get(side);
+        if (
+          !cur ||
+          prev.alive !== cur.alive ||
+          prev.dead !== cur.dead ||
+          prev.deaths !== cur.deaths ||
+          prev.spawned !== cur.spawned
+        ) {
+          return false;
+        }
+      }
+      return true;
+    },
+  });
   // Position changes alone must not rebuild the grouped unit list.
   const sideOverrides = createMemo(() => frameFactions().sideOverrides, new Map<number, Side>(), {
     equals(previous, next) {
@@ -96,7 +115,7 @@ export function EngineProvider(props: {
   });
 
   return (
-    <EngineContext.Provider value={{ engine, factions: { counts: () => frameFactions().counts, sideOverrides } }}>
+    <EngineContext.Provider value={{ engine, factions: { counts, sideOverrides } }}>
       {props.children}
     </EngineContext.Provider>
   );

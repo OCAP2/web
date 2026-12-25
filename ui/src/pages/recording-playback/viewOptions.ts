@@ -38,6 +38,21 @@ export const [transmissionsVisible, setTransmissionsVisible] = createSignal(fals
  */
 export const [constructionLabelsVisible, setConstructionLabelsVisible] = createSignal(true);
 
+/**
+ * How fired rounds are rendered on the map.
+ *
+ * "advanced" extrapolates projectile flight using catalog muzzle velocity and
+ * aerodynamic drag (or weapon/entity defaults when no catalog is installed),
+ * smoothly extending the trajectory line as the round travels.
+ * "simple" draws classic instant static firelines.
+ */
+export type TrajectoryMode = "advanced" | "simple";
+
+export const [trajectoryMode, setTrajectoryMode] = createSignal<TrajectoryMode>("advanced");
+
+/** Explosion blast circles (core + outer effective blast/frag ring) on the map. */
+export const [explosionsVisible, setExplosionsVisible] = createSignal(true);
+
 /** Death markers aggregated into a density overlay. */
 export const [deathHeatmapVisible, setDeathHeatmapVisible] = createSignal(false);
 

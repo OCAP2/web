@@ -1,6 +1,6 @@
-import type { EntityState, EntityType, Side } from "../../data/types";
+import type { EntityState, EntityType, FiredRecord, Side } from "../../data/types";
 import type { ArmaCoord } from "../../utils/coordinates";
-import type { EntitySnapshot } from "../types";
+import type { EntitySnapshot, FiredShotMeta } from "../types";
 import { Entity } from "./entity";
 import { SIDE_CLASS, SIDE_COLORS_DARK } from "../../config/sideColors";
 
@@ -16,7 +16,10 @@ export class Unit extends Entity {
   teamKillCount: number;
   deathCount: number;
   isInVehicle: boolean;
-  private _framesFired: Array<[number, ArmaCoord]> | null;
+  private _framesFired: FiredRecord[] | null;
+  private _firedByFrame: Map<number, ArmaCoord[]> | null = null;
+  private _firedMetaByFrame: Map<number, Array<FiredShotMeta | undefined>> | null = null;
+  private _firedFramesSorted: number[] | null = null;
 
   constructor(
     id: number,
@@ -30,7 +33,7 @@ export class Unit extends Entity {
     role: string = "",
     positions: EntityState[] | null = null,
     iconType: string = "man",
-    framesFired: Array<[number, ArmaCoord]> | null = null,
+    framesFired: FiredRecord[] | null = null,
     readonly playerUid?: string,
   ) {
     super(id, name, type, startFrame, endFrame, positions, iconType);
@@ -45,27 +48,63 @@ export class Unit extends Entity {
     this._framesFired = framesFired;
   }
 
-  /** Return all projectile target positions if this unit fired on the given absolute frame. */
-  firedOnFrame(frame: number): ArmaCoord[] | null {
-    if (!this._framesFired) return null;
-    let targets: ArmaCoord[] | null = null;
-    for (const [f, pos] of this._framesFired) {
-      if (f === frame) {
-        if (!targets) targets = [];
-        targets.push(pos);
+  private ensureFiredIndex(): void {
+    if (this._firedByFrame || !this._framesFired || this._framesFired.length === 0) return;
+    const index = new Map<number, ArmaCoord[]>();
+    let metaIndex: Map<number, Array<FiredShotMeta | undefined>> | null = null;
+    for (const [f, pos, weapon, magazine] of this._framesFired) {
+      let list = index.get(f);
+      if (list) list.push(pos);
+      else {
+        list = [pos];
+        index.set(f, list);
+      }
+      if (weapon || magazine) {
+        if (!metaIndex) metaIndex = new Map();
+        let mlist = metaIndex.get(f);
+        if (!mlist) {
+          mlist = new Array<FiredShotMeta | undefined>(list.length - 1);
+          metaIndex.set(f, mlist);
+        }
+        mlist.push({ weapon, magazine });
+      } else if (metaIndex?.has(f)) {
+        metaIndex.get(f)!.push(undefined);
       }
     }
-    return targets;
+    this._firedByFrame = index;
+    this._firedMetaByFrame = metaIndex;
+  }
+
+  /** Return all projectile target positions if this unit fired on the given absolute frame. */
+  firedOnFrame(frame: number): ArmaCoord[] | null {
+    if (!this._framesFired || this._framesFired.length === 0) return null;
+    this.ensureFiredIndex();
+    return this._firedByFrame?.get(frame) ?? null;
+  }
+
+  /** Return parallel per-shot weapon/magazine metadata for the given absolute frame, if recorded. */
+  firedMetaOnFrame(frame: number): Array<FiredShotMeta | undefined> | null {
+    if (!this._framesFired || this._framesFired.length === 0) return null;
+    this.ensureFiredIndex();
+    return this._firedMetaByFrame?.get(frame) ?? null;
   }
 
   /** Number of recorded shots at or before this absolute frame. */
   firedCountThrough(frame: number): number {
-    if (!this._framesFired) return 0;
-    let count = 0;
-    for (const [f] of this._framesFired) {
-      if (f <= frame) count++;
+    if (!this._framesFired || this._framesFired.length === 0) return 0;
+    if (!this._firedFramesSorted) {
+      const frames = this._framesFired.map(([f]) => f);
+      frames.sort((a, b) => a - b);
+      this._firedFramesSorted = frames;
     }
-    return count;
+    let lo = 0;
+    let hi = this._firedFramesSorted.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this._firedFramesSorted[mid] <= frame) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
   }
 
   /**

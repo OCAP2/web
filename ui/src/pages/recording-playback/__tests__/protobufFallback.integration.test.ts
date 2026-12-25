@@ -55,6 +55,7 @@ const heldBack = () =>
 
 async function open(api: ApiClient): Promise<PlaybackEngine> {
   vi.spyOn(api, "getWorldConfig").mockResolvedValue({ worldName: "altis", worldSize: 30720, minZoom: 0, maxZoom: 6 });
+  vi.spyOn(api, "getMunitionsCatalog").mockResolvedValue(null);
   const renderer = new MockRenderer();
   const engine = new PlaybackEngine(renderer);
   engines.push(engine);

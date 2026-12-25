@@ -97,10 +97,11 @@ function convertSoldierDef(pb: PbSoldierDef): AppEntityDef {
   if (pb.playerUid) def.playerUid = pb.playerUid;
   if (pb.role) def.role = pb.role;
   if (pb.framesFired.length > 0) {
-    def.framesFired = pb.framesFired.map((ff) => [
-      ff.frameNum,
-      posToArma(ff.endPos),
-    ]);
+    def.framesFired = pb.framesFired.map((ff) =>
+      ff.weapon || ff.magazine
+        ? [ff.frameNum, posToArma(ff.endPos), ff.weapon || undefined, ff.magazine || undefined]
+        : [ff.frameNum, posToArma(ff.endPos)],
+    );
   }
   return def;
 }

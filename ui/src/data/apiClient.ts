@@ -16,6 +16,7 @@ import type {
   WorldConfig,
   WorldInfo,
 } from "./types";
+import type { MunitionsCatalog } from "./munitions";
 import type { ToolSet, HealthCheck, MapInfo, JobInfo } from "../pages/map-manager/types";
 
 // ─── Response types for endpoints not covered in types.ts ───
@@ -529,6 +530,20 @@ export class ApiClient {
    */
   async getWorlds(): Promise<WorldInfo[]> {
     return this.fetchJson<WorldInfo[]>(`${this.baseUrl}/api/v1/worlds`);
+  }
+
+  /**
+   * Fetch the optional deduplicated munitions catalog for blast radius
+   * resolution. Returns null when the server does not expose the route or
+   * the request fails, so playback falls back to built-in defaults.
+   * GET {baseUrl}/api/v1/munitions
+   */
+  async getMunitionsCatalog(): Promise<MunitionsCatalog | null> {
+    try {
+      return await this.fetchJson<MunitionsCatalog>(`${this.baseUrl}/api/v1/munitions`);
+    } catch {
+      return null;
+    }
   }
 
   /**

@@ -27,7 +27,15 @@ import {
   explosionAlpha,
   explosionColor,
   explosionLifetimeFrames,
+  explosionOuterAlpha,
 } from "../../playback/explosions";
+import {
+  activeWeaponFromInventory,
+  ballisticFlightTime,
+  hasTrajectoryMetadata,
+  parseCombatWeaponText,
+  resolveShotBallistics,
+} from "../../playback/ballistics";
 import {
   binDeathSites,
   buildDeathSites,
@@ -44,7 +52,8 @@ import {
   transmissionsAtFrame,
 } from "../../playback/comms";
 import { loadWorldDem, type DemGrid } from "../../playback/radioRange/demGrid";
-import type { RadioSnapshot } from "../../data/types";
+import type { InventorySnapshot, RadioSnapshot } from "../../data/types";
+import type { ArmaCoord } from "../../utils/coordinates";
 import { formatTime, type TimeMode } from "../../playback/time";
 import type { Side } from "../../data/types";
 import type { MapRenderer } from "../../renderers/renderer.interface";
@@ -55,7 +64,9 @@ import {
   TRAIL_SECONDS,
   constructionLabelsVisible,
   deathHeatmapVisible,
+  explosionsVisible,
   trailMode,
+  trajectoryMode,
   transmissionsVisible,
 } from "./viewOptions";
 
@@ -125,8 +136,20 @@ interface PingRender {
 
 interface BlastRender {
   circle: BriefingMarkerHandle;
+  outerCircle?: BriefingMarkerHandle;
   position: [number, number];
   frameNum: number;
+}
+
+interface InFlightShot {
+  from: ArmaCoord;
+  to: ArmaCoord;
+  color: string;
+  speedMps: number;
+  airFriction: number;
+  launchOffsetSec: number;
+  flightTimeSec: number;
+  originFrame: number;
 }
 
 /**
@@ -141,18 +164,43 @@ export function useRenderBridge(
 ): void {
   const markerHandles = new Map<number, MarkerHandle>();
   let firelineHandles: LineHandle[] = [];
+  let inFlightShots: InFlightShot[] = [];
+  let lastShotFrame = -1;
+  let lastShotRecordingVersion = -1;
+  const requestedSnapshotUnits = new Set<number>();
 
   // Entity snapshot → marker sync
   createEffect(() => {
     const snapshots = engine.entitySnapshots();
     const frame = engine.currentFrame();
+    const recVersion = engine.recordingVersion();
+    const mode = trajectoryMode();
+    const captureDelayMs = engine.captureDelayMs();
+    const catalog = engine.getMunitionsCatalog();
+    const useAdvanced =
+      !!renderer.supportsAnimatedLines &&
+      mode === "advanced" &&
+      hasTrajectoryMetadata(captureDelayMs, catalog);
+    const captureDelaySec = captureDelayMs > 0 ? captureDelayMs / 1000 : 1;
+    if (useAdvanced) {
+      // Re-run when on-demand player inventory sidecars finish loading.
+      engine.playerSnapshotsVersion();
+    }
 
-    // Build set of entities hit on this exact frame.
+    // Build sets of hit victims and same-frame combat weapon names (lazily allocated).
     // The canvas layer handles the visual duration (wall-clock fade-out).
-    const hitEntityIds = new Set<number>();
+    let hitEntityIds: Set<number> | null = null;
+    let combatWeaponByCauser: Map<number, string> | null = null;
     for (const ev of engine.eventManager.getEventsAtFrame(frame)) {
-      if (ev instanceof HitKilledEvent && ev.type === "hit") {
-        hitEntityIds.add(ev.victimId);
+      if (ev instanceof HitKilledEvent) {
+        if (ev.type === "hit") {
+          if (!hitEntityIds) hitEntityIds = new Set();
+          hitEntityIds.add(ev.victimId);
+        }
+        if (useAdvanced && ev.weapon && !combatWeaponByCauser?.has(ev.causedById)) {
+          if (!combatWeaponByCauser) combatWeaponByCauser = new Map();
+          combatWeaponByCauser.set(ev.causedById, ev.weapon);
+        }
       }
     }
 
@@ -161,10 +209,70 @@ export function useRenderBridge(
     }
     firelineHandles = [];
 
+    if (recVersion !== lastShotRecordingVersion) {
+      requestedSnapshotUnits.clear();
+    }
+
+    if (
+      !useAdvanced ||
+      recVersion !== lastShotRecordingVersion ||
+      (frame !== lastShotFrame + 1 && frame !== lastShotFrame)
+    ) {
+      inFlightShots = [];
+    } else if (frame === lastShotFrame) {
+      // Same-frame rerun (e.g. a player inventory sidecar or chunk finished loading):
+      // preserve in-flight shots carried from earlier frames and drop only shots
+      // originating on this frame so the loop below re-emits them cleanly.
+      inFlightShots = inFlightShots.filter((shot) => shot.originFrame < frame);
+    } else if (inFlightShots.length > 0) {
+      // Retain shots whose ballistic flight extends past the previous frame boundary.
+      const settleSec = Math.max(0.25, captureDelaySec * 0.45);
+      inFlightShots = inFlightShots.filter((shot) => {
+        const elapsed = (frame - shot.originFrame) * captureDelaySec;
+        return elapsed < shot.launchOffsetSec + shot.flightTimeSec + settleSec;
+      });
+    }
+    lastShotFrame = frame;
+    lastShotRecordingVersion = recVersion;
+
     for (const [id, handle] of markerHandles) {
       if (!snapshots.has(id)) {
         renderer.removeEntityMarker(handle);
         markerHandles.delete(id);
+      }
+    }
+
+    // Carry over multi-frame in-flight shots first.
+    if (useAdvanced && inFlightShots.length > 0) {
+      for (const shot of inFlightShots) {
+        firelineHandles.push(
+          renderer.addLine(shot.from, shot.to, {
+            color: shot.color,
+            weight: 2,
+            opacity: 0.4,
+            animated: true,
+            speedMps: shot.speedMps,
+            airFriction: shot.airFriction,
+            launchOffsetSec: shot.launchOffsetSec,
+            initialElapsedSec: (frame - shot.originFrame) * captureDelaySec,
+            captureDelaySec,
+          }),
+        );
+      }
+    }
+
+    // Build occupied crew -> host vehicle iconType in a first pass so lookup
+    // works regardless of entity ordering (units precede vehicles in v1/v2).
+    let crewVehicleType: Map<number, string> | null = null;
+    if (useAdvanced) {
+      for (const [id, snap] of snapshots) {
+        const entity = engine.entityManager.getEntity(id);
+        if (entity instanceof Vehicle && entity.crew.length > 0) {
+          if (!crewVehicleType) crewVehicleType = new Map();
+          for (const memberId of entity.crew) {
+            crewVehicleType.set(memberId, snap.iconType);
+          }
+        }
       }
     }
 
@@ -202,22 +310,113 @@ export function useRenderBridge(
         iconType: snap.iconType,
         isPlayer,
         isInVehicle: snap.isInVehicle,
-        hit: hitEntityIds.has(id),
+        hit: hitEntityIds ? hitEntityIds.has(id) : false,
         crew,
         fov: snap.fov,
         pitch: snap.pitch,
       });
 
-      if (snap.firedTargets) {
+      if (snap.firedTargets && snap.firedTargets.length > 0) {
         const color = snap.side ? SIDE_COLORS_DARK[snap.side] : "#FFFFFF";
-        for (const target of snap.firedTargets) {
-          firelineHandles.push(
-            renderer.addLine(snap.position, target, {
-              color,
-              weight: 2,
-              opacity: 0.4,
-            }),
-          );
+        if (useAdvanced) {
+          const hostVehicleType = snap.isInVehicle ? crewVehicleType?.get(id) : undefined;
+          const combatParsed = parseCombatWeaponText(combatWeaponByCauser?.get(id));
+          const firedMeta = snap.firedMeta;
+          const needsInventory =
+            !hostVehicleType &&
+            snap.firedTargets.some((_, idx) => !firedMeta?.[idx]?.weapon && !firedMeta?.[idx]?.magazine);
+
+          let active: ReturnType<typeof activeWeaponFromInventory> = {};
+          if (needsInventory) {
+            if (
+              !engine.eventManager.hasPlayerSnapshots(id) &&
+              engine.hasPlayerSnapshots(id) &&
+              !requestedSnapshotUnits.has(id)
+            ) {
+              requestedSnapshotUnits.add(id);
+              void engine.ensurePlayerSnapshots(id);
+            }
+            const invPayload = engine.eventManager
+              .getLatestPlayerSnapshot(id, "inventorySnapshot", frame)
+              ?.payload as InventorySnapshot | undefined;
+            active = activeWeaponFromInventory(invPayload, catalog);
+          }
+
+          const count = snap.firedTargets.length;
+          const maxStagger = Math.min(captureDelaySec * 0.65, 0.55);
+
+          snap.firedTargets.forEach((target, idx) => {
+            const shotMeta = firedMeta?.[idx];
+            const ballistics =
+              shotMeta?.weapon || shotMeta?.magazine
+                ? resolveShotBallistics({
+                    weaponClass: shotMeta.weapon,
+                    magazineClass: shotMeta.magazine,
+                    weaponName: shotMeta.weapon ?? shotMeta.magazine,
+                    entityType: hostVehicleType ?? snap.iconType,
+                    catalog,
+                  })
+                : hostVehicleType
+                  ? resolveShotBallistics({
+                      weaponClass: combatParsed.weapon,
+                      magazineClass: combatParsed.magazine,
+                      weaponName: combatParsed.weapon,
+                      entityType: hostVehicleType,
+                      catalog,
+                    })
+                  : resolveShotBallistics({
+                      weaponClass: active.weaponClass ?? combatParsed.weapon,
+                      magazineClass: active.magazineClass ?? (active.weaponClass ? undefined : combatParsed.magazine),
+                      weaponName: active.weaponName ?? combatParsed.weapon,
+                      entityType: snap.iconType,
+                      catalog,
+                    });
+            const launchOffsetSec = count > 1 ? (idx / count) * maxStagger : 0;
+            const distance = Math.hypot(
+              target[0] - snap.position[0],
+              target[1] - snap.position[1],
+            );
+            const flightTimeSec = ballisticFlightTime(
+              distance,
+              ballistics.speedMps,
+              ballistics.airFriction,
+            );
+            firelineHandles.push(
+              renderer.addLine(snap.position, target, {
+                color,
+                weight: 2,
+                opacity: 0.4,
+                animated: true,
+                speedMps: ballistics.speedMps,
+                airFriction: ballistics.airFriction,
+                launchOffsetSec,
+                initialElapsedSec: 0,
+                captureDelaySec,
+              }),
+            );
+            if (launchOffsetSec + flightTimeSec > captureDelaySec) {
+              inFlightShots.push({
+                from: snap.position,
+                to: target,
+                color,
+                speedMps: ballistics.speedMps,
+                airFriction: ballistics.airFriction,
+                launchOffsetSec,
+                flightTimeSec,
+                originFrame: frame,
+              });
+            }
+          });
+        } else {
+          for (const target of snap.firedTargets) {
+            firelineHandles.push(
+              renderer.addLine(snap.position, target, {
+                color,
+                weight: 2,
+                opacity: 0.4,
+              }),
+            );
+          }
         }
       }
     }
@@ -384,6 +583,15 @@ export function useRenderBridge(
 
   createEffect(() => {
     const frame = engine.currentFrame();
+    if (!explosionsVisible()) {
+      for (const render of blastRenders.values()) {
+        if (render.outerCircle) renderer.removeBriefingMarker(render.outerCircle);
+        renderer.removeBriefingMarker(render.circle);
+      }
+      blastRenders.clear();
+      return;
+    }
+
     const lifetime = explosionLifetimeFrames(engine.captureDelayMs());
     const blasts = engine.eventManager.getActiveExplosions(frame, lifetime);
 
@@ -394,6 +602,19 @@ export function useRenderBridge(
 
       let render = blastRenders.get(blast.id);
       if (!render) {
+        const outerCircle =
+          blast.outerRadius > blast.radius * 1.05
+            ? renderer.createBriefingMarker({
+                shape: "ELLIPSE",
+                type: "Empty",
+                color: explosionColor(blast.outerRadius),
+                side: "GLOBAL",
+                size: [blast.outerRadius, blast.outerRadius],
+                brush: "SolidBorder",
+                dashArray: "6 4",
+                layer: "systemMarkers",
+              })
+            : undefined;
         render = {
           circle: renderer.createBriefingMarker({
             shape: "ELLIPSE",
@@ -404,12 +625,20 @@ export function useRenderBridge(
             brush: "Solid",
             layer: "systemMarkers",
           }),
+          outerCircle,
           position: blast.position,
           frameNum: blast.frameNum,
         };
         blastRenders.set(blast.id, render);
       }
 
+      if (render.outerCircle) {
+        renderer.updateBriefingMarker(render.outerCircle, {
+          position: render.position,
+          direction: 0,
+          alpha: explosionOuterAlpha(frame, render.frameNum, lifetime),
+        });
+      }
       renderer.updateBriefingMarker(render.circle, {
         position: render.position,
         direction: 0,
@@ -419,6 +648,9 @@ export function useRenderBridge(
 
     for (const [id, render] of blastRenders) {
       if (live.has(id)) continue;
+      if (render.outerCircle) {
+        renderer.removeBriefingMarker(render.outerCircle);
+      }
       renderer.removeBriefingMarker(render.circle);
       blastRenders.delete(id);
     }
@@ -497,7 +729,7 @@ export function useRenderBridge(
     // be resolved again as the overlay's own sidecar requests finish.
     const radiosByUnit = new Map<number, RadioSnapshot>();
     for (const unitId of engine.eventManager.getPlayerSnapshotUnitIds()) {
-      const snapshot = engine.eventManager.getPlayerSnapshots(unitId, frame).get("radioSnapshot");
+      const snapshot = engine.eventManager.getLatestPlayerSnapshot(unitId, "radioSnapshot", frame);
       const payload = snapshot?.payload as RadioSnapshot | undefined;
       if (payload?.radios?.length) radiosByUnit.set(unitId, payload);
     }

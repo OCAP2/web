@@ -7,6 +7,7 @@ import (
 	"github.com/OCAP2/web/internal/convertcli"
 	"github.com/OCAP2/web/internal/maptoolcli"
 	"github.com/OCAP2/web/internal/mcpcli"
+	"github.com/OCAP2/web/internal/munitionscli"
 	"github.com/OCAP2/web/internal/precompresscli"
 	"github.com/OCAP2/web/internal/server"
 )
@@ -26,6 +27,8 @@ func runRoot(args []string, stdout, stderr io.Writer, serve func() int) int {
 		return maptoolcli.Run(args[1:])
 	case "mcp":
 		return mcpcli.Run(args[1:])
+	case "munitions":
+		return munitionscli.Run(args[1:])
 	case "precompress":
 		return precompresscli.Run(args[1:])
 	case "serve":
@@ -54,6 +57,7 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "  serve      Start the web server")
 	fmt.Fprintln(w, "  convert    Convert mission JSON to protobuf storage")
 	fmt.Fprintln(w, "  maptool    Manage the map toolchain: 'maptool tools|doctor|install|render'")
+	fmt.Fprintln(w, "  munitions  Manage optional munitions catalogs: 'munitions sync|import|inspect'")
 	fmt.Fprintln(w, "  precompress Backfill .zst/.gz sidecars for already-converted recordings")
 	fmt.Fprintln(w, "  mcp        Serve a server's agent API to an assistant over MCP (stdio)")
 	fmt.Fprintln(w, "  help       Show this help")

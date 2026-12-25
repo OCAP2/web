@@ -71,23 +71,56 @@ function loadImage(url: string): Promise<HTMLImageElement> {
   });
 }
 
+export type CanvasIconSource = HTMLCanvasElement | HTMLImageElement;
+
+function rasterizeIcon(
+  img: HTMLImageElement,
+  size: [number, number],
+): CanvasIconSource {
+  if (typeof document === "undefined") return img;
+  const canvas = document.createElement("canvas");
+  const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 2;
+  const scale = Math.min(3, Math.max(2, Math.ceil(dpr)));
+  canvas.width = Math.max(1, Math.ceil(size[0] * scale));
+  canvas.height = Math.max(1, Math.ceil(size[1] * scale));
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return img;
+  try {
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    return canvas;
+  } catch {
+    return img;
+  }
+}
+
 /**
- * Pre-loads SVG entity icons as HTMLImageElement for canvas drawImage().
+ * Pre-loads SVG entity icons and pre-rasterizes them onto offscreen canvases
+ * for fast GPU-accelerated canvas drawImage() blits.
  * Icons are loaded once and cached for the lifetime of the renderer.
  */
 export class CanvasIconCache {
-  private cache = new Map<string, HTMLImageElement>();
+  private cache = new Map<string, CanvasIconSource>();
+  private _version = 0;
+
+  /** Monotonic version bumped whenever an icon finishes loading into the cache. */
+  get version(): number {
+    return this._version;
+  }
 
   /** Fire-and-forget preload of all type × variant combos. */
   async preloadAll(): Promise<void> {
     const promises: Promise<void>[] = [];
     for (const [type, path] of Object.entries(ICON_PATHS)) {
+      const size = ICON_SIZES[type] ?? ICON_SIZES.unknown;
       for (const variant of ICON_VARIANTS) {
         const url = `${path}${variant}.svg`;
         const key = cacheKey(type, variant);
         promises.push(
           loadImage(url).then(
-            (img) => { this.cache.set(key, img); },
+            (img) => {
+              this.cache.set(key, rasterizeIcon(img, size));
+              this._version++;
+            },
             () => { /* Some type/variant combos may not exist — skip silently */ },
           ),
         );
@@ -96,8 +129,8 @@ export class CanvasIconCache {
     await Promise.all(promises);
   }
 
-  /** Get cached image, or null if not yet loaded. */
-  get(type: string, variant: string): HTMLImageElement | null {
+  /** Get cached icon bitmap (or fallback image), or null if not yet loaded. */
+  get(type: string, variant: string): CanvasIconSource | null {
     return this.cache.get(cacheKey(type, variant)) ?? null;
   }
 
@@ -118,13 +151,21 @@ export class CanvasIconCache {
    * Returns null until the image finishes loading. Failed loads are silently
    * ignored (returns null forever). Does not re-trigger loads for the same URL.
    */
-  getOrLoad(url: string): HTMLImageElement | null {
+  getOrLoad(url: string, size?: [number, number]): CanvasIconSource | null {
     const existing = this.cache.get(url);
     if (existing) return existing;
     if (this.loading.has(url)) return null;
     this.loading.add(url);
     loadImage(url).then(
-      (img) => { this.cache.set(url, img); },
+      (img) => {
+        const shouldRasterize =
+          size !== undefined &&
+          (url.endsWith(".svg") ||
+            img.naturalWidth > size[0] * 3 ||
+            img.naturalHeight > size[1] * 3);
+        this.cache.set(url, shouldRasterize ? rasterizeIcon(img, size) : img);
+        this._version++;
+      },
       () => { /* Failed to load — skip silently */ },
     );
     return null;
