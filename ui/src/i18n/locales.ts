@@ -1778,6 +1778,16 @@ export const translations: Record<string, Record<Locale, string>> = {
     fi: "Räjähdyssäde",
     uk: "Радіуси вибухів",
   },
+  blast_radius_tooltip: {
+    ru: "Ядро {core}м / Внешний {outer}м",
+    en: "Core {core}m / Outer {outer}m",
+    de: "Kern {core}m / Außen {outer}m",
+    cs: "Jádro {core}m / Vnější {outer}m",
+    it: "Nucleo {core}m / Esterno {outer}m",
+    fr: "Cœur {core}m / Externe {outer}m",
+    fi: "Ydin {core}m / Ulko {outer}m",
+    uk: "Ядро {core}м / Зовнішній {outer}м",
+  },
   section_bullet_trajectories: {
     ru: "ТРАЕКТОРИИ ВЫСТРЕЛОВ",
     en: "BULLET TRAJECTORIES",

@@ -564,32 +564,25 @@ describe("useRenderBridge — ballistic firelines and multi-frame carry-over", (
     }
   });
 
-  it("delivers catalog muzzle speeds to addLine from v2 per-shot metadata, player inventory sidecars, and same-frame combat events", async () => {
+  it("delivers catalog muzzle speeds to addLine from v2 display names, formatted combat events, and on-demand sidecars without dropping carried tracers", async () => {
     const catalog = {
       schemaVersion: 1,
       features: { explosives: true, ballistics: true },
       sourceCount: 1,
       munitionCount: 0,
-      ballisticCount: 3,
+      ballisticCount: 2,
       munitions: [],
       ballistics: [
         {
-          ammo: "B_9x39_SP5",
-          displayName: "AS Val",
-          initSpeed: 290,
-          airFriction: -0.0014,
-          weapons: ["weap_ASVAL"],
-          magazines: ["20Rnd_9x39_SP5"],
-          aliases: ["AS Val 9x39"],
-        },
-        {
           ammo: "B_556x45_Ball",
-          displayName: "5.56mm",
-          initSpeed: 935,
+          displayName: "5.56 mm 30Rnd Mag",
+          initSpeed: 920,
           airFriction: -0.0011,
-          weapons: ["weap_CustomRifle"],
+          weapons: ["arifle_MXC_F"],
           magazines: ["30Rnd_556_Std", "30Rnd_556_Sub"],
-          magazineSpeeds: { "30rnd_556_sub": 310 },
+          aliases: ["5.56 mm 30Rnd Sub", "MXC 6.5 mm"],
+          magazineSpeeds: { "30rnd_556_sub": 310, "5.56 mm 30rnd sub": 310 },
+          weaponSpeeds: { arifle_mxc_f: -0.8, "mxc 6.5 mm": -0.8 },
         },
         {
           ammo: "G_40mm_HE",
@@ -599,19 +592,19 @@ describe("useRenderBridge — ballistic firelines and multi-frame carry-over", (
       ],
     };
 
-    // 1. Native v2 per-shot weapon/magazine on an AI unit (no inventorySnapshot needed).
+    // 1. Native v2 per-shot display names (the exact format ingestion writes) on an AI unit.
     const aiShooter = unitDef({
       id: 1,
       isPlayer: false,
       positions: stationary(0, 0, 20),
       framesFired: [
-        [5, [400, 0], "weap_CustomRifle", "30Rnd_556_Sub"],
-        [5, [200, 0]], // second shot on same frame without v2 metadata
-        [6, [400, 0]], // unannotated AI shot resolved via same-frame HitKilledEvent weapon
+        [5, [400, 0], "MXC 6.5 mm", "5.56 mm 30Rnd Sub"], // 310 * 0.8 = 248 m/s (carries into frame 6)
+        [5, [200, 0]], // unannotated second shot on same frame
+        [6, [2500, 0]], // unannotated AI shot resolved via "weapon [magazine]" combat event (736 m/s, carries into frame 7)
       ],
     });
-    const victim = unitDef({ id: 2, isPlayer: false, side: "EAST", positions: stationary(400, 0, 20) });
-    // 2. Player with inventory sidecar (loaded on demand when firing).
+    const victim = unitDef({ id: 2, isPlayer: false, side: "EAST", positions: stationary(2500, 0, 20) });
+    // 2. Player with deferred inventory sidecar arriving on frame 7 while frame 6's 2.5km shot is in flight.
     const playerShooter = unitDef({
       id: 3,
       isPlayer: true,
@@ -619,6 +612,7 @@ describe("useRenderBridge — ballistic firelines and multi-frame carry-over", (
       framesFired: [[7, [500, 10]]],
     });
 
+    const sidecarDeferred = deferred<EventDef[]>();
     const renderer = new MockRenderer();
     const engine = new PlaybackEngine(renderer);
     const markerManager = new MarkerManager(renderer);
@@ -633,7 +627,52 @@ describe("useRenderBridge — ballistic firelines and multi-frame carry-over", (
       clear: vi.fn(),
       getManifest: vi.fn().mockReturnValue(null),
       setCallbacks: vi.fn(),
-      loadPlayerSnapshots: vi.fn().mockResolvedValue([
+      loadPlayerSnapshots: vi.fn().mockReturnValue(sidecarDeferred.promise),
+    } as any;
+
+    engine.loadRecording(
+      {
+        ...makeManifest(
+          [aiShooter, victim, playerShooter],
+          [{ frameNum: 6, type: "hit", victimId: 2, causedById: 1, distance: 2500, weapon: "MXC 6.5 mm [5.56 mm 30Rnd Mag]" }],
+          20,
+        ),
+        snapshotUnitIds: [3],
+      },
+      mockChunkMgr,
+    );
+
+    const addLineSpy = vi.spyOn(renderer, "addLine");
+    const disposeRoot = createRoot((dispose) => {
+      useRenderBridge(engine, renderer, markerManager);
+      return dispose;
+    });
+    try {
+      // Frame 5: native v2 display names resolve 310 * 0.8 = 248 m/s for AI.
+      addLineSpy.mockClear();
+      engine.seekTo(5);
+      await flushMany();
+      expect(addLineSpy).toHaveBeenCalled();
+      expect(addLineSpy.mock.calls[0][2].speedMps).toBe(248);
+
+      // Frame 6: frame 5's 248 m/s shot carries over, and frame 6's "MXC 6.5 mm [5.56 mm 30Rnd Mag]"
+      // combat event resolves 920 * 0.8 = 736 m/s (and carries over its 2.5km flight into frame 7).
+      addLineSpy.mockClear();
+      engine.seekTo(6);
+      await flushMany();
+      expect(addLineSpy.mock.calls.some((c) => c[2].speedMps === 248)).toBe(true);
+      expect(last(addLineSpy.mock.calls)![2].speedMps).toBe(736);
+
+      // Frame 7: player fires -> triggers sidecar fetch while frame 6's 736 m/s shot is carried over.
+      addLineSpy.mockClear();
+      engine.seekTo(7);
+      await flushMany();
+      expect(mockChunkMgr.loadPlayerSnapshots).toHaveBeenCalledWith(3);
+
+      // When the sidecar resolves on the same frame 7, BOTH the carried 736 m/s shot from frame 6
+      // AND the player's newly-resolved 736 m/s shot (ignoring unrelated 40mm mag) must be rendered.
+      addLineSpy.mockClear();
+      sidecarDeferred.resolve([
         {
           frameNum: 0,
           type: "inventorySnapshot",
@@ -648,57 +687,25 @@ describe("useRenderBridge — ballistic firelines and multi-frame carry-over", (
             backpack: { class: "", items: [] },
             headgear: { class: "" },
             goggles: { class: "" },
-            weapons: [{ slot: "primary", class: "weap_CustomRifle", name: "Custom Rifle", attachments: [] }],
+            weapons: [{ slot: "primary", class: "arifle_MXC_F", name: "MXC 6.5 mm", attachments: [] }],
             magazines: [
-              // Unrelated loaded 40mm UGL listed before compatible 5.56mm mag!
               { cat: "magazines", class: "1Rnd_HE_Grenade_shell", name: "40mm HE", count: 2, loadedCount: 1, totalRounds: 2 },
-              { cat: "magazines", class: "30Rnd_556_Std", name: "5.56mm", count: 4, loadedCount: 1, totalRounds: 120 },
+              { cat: "magazines", class: "30Rnd_556_Std", name: "5.56 mm 30Rnd Mag", count: 4, loadedCount: 1, totalRounds: 120 },
             ],
             assignedItems: [],
           },
-        },
-      ]),
-    } as any;
-
-    engine.loadRecording(
-      {
-        ...makeManifest(
-          [aiShooter, victim, playerShooter],
-          [{ frameNum: 6, type: "hit", victimId: 2, causedById: 1, distance: 400, weapon: "AS Val 9x39" }],
-          20,
-        ),
-        snapshotUnitIds: [3],
-      },
-      mockChunkMgr,
-    );
-
-    const addLineSpy = vi.spyOn(renderer, "addLine");
-    const disposeRoot = createRoot((dispose) => {
-      useRenderBridge(engine, renderer, markerManager);
-      return dispose;
-    });
-    try {
-      // Frame 5: v2 per-shot metadata gives exact 310 m/s subsonic catalog speed for AI.
-      addLineSpy.mockClear();
-      engine.seekTo(5);
+        } as unknown as EventDef,
+      ]);
       await flushMany();
-      expect(addLineSpy).toHaveBeenCalled();
-      expect(addLineSpy.mock.calls[0][2].speedMps).toBe(310);
-
-      // Frame 6: frame 5's 310 m/s subsonic shot carries over, and frame 6's
-      // AI hit event weapon name ("AS Val 9x39") matches catalog alias (290 m/s).
-      addLineSpy.mockClear();
-      engine.seekTo(6);
-      await flushMany();
-      expect(addLineSpy.mock.calls.some((c) => c[2].speedMps === 310)).toBe(true);
-      expect(last(addLineSpy.mock.calls)![2].speedMps).toBe(290);
-
-      // Frame 7: sidecar loads on demand and resolves 935 m/s (ignoring unrelated loaded 40mm mag).
-      addLineSpy.mockClear();
-      engine.seekTo(7);
-      await flushMany();
-      expect(mockChunkMgr.loadPlayerSnapshots).toHaveBeenCalledWith(3);
-      expect(last(addLineSpy.mock.calls)![2].speedMps).toBe(935);
+      // Frame 5's subsonic 248 m/s shot (400m -> >2s flight), frame 6's 736 m/s shot (2.5km),
+      // and frame 7's newly-resolved player shot (736 m/s) must all render after sidecar arrival.
+      expect(addLineSpy.mock.calls.length).toBe(3);
+      expect(addLineSpy.mock.calls[0][2].initialElapsedSec).toBeCloseTo(2, 5);
+      expect(addLineSpy.mock.calls[0][2].speedMps).toBe(248);
+      expect(addLineSpy.mock.calls[1][2].initialElapsedSec).toBeCloseTo(1, 5);
+      expect(addLineSpy.mock.calls[1][2].speedMps).toBe(736);
+      expect(addLineSpy.mock.calls[2][2].initialElapsedSec).toBe(0);
+      expect(addLineSpy.mock.calls[2][2].speedMps).toBe(736);
     } finally {
       disposeRoot();
       engine.dispose();

@@ -33,6 +33,7 @@ import {
   activeWeaponFromInventory,
   ballisticFlightTime,
   hasTrajectoryMetadata,
+  parseCombatWeaponText,
   resolveShotBallistics,
 } from "../../playback/ballistics";
 import {
@@ -207,8 +208,17 @@ export function useRenderBridge(
     }
     firelineHandles = [];
 
-    if (!useAdvanced || recVersion !== lastShotRecordingVersion || frame !== lastShotFrame + 1) {
+    if (
+      !useAdvanced ||
+      recVersion !== lastShotRecordingVersion ||
+      (frame !== lastShotFrame + 1 && frame !== lastShotFrame)
+    ) {
       inFlightShots = [];
+    } else if (frame === lastShotFrame) {
+      // Same-frame rerun (e.g. a player inventory sidecar or chunk finished loading):
+      // preserve in-flight shots carried from earlier frames and drop only shots
+      // originating on this frame so the loop below re-emits them cleanly.
+      inFlightShots = inFlightShots.filter((shot) => shot.originFrame < frame);
     } else if (inFlightShots.length > 0) {
       // Retain shots whose ballistic flight extends past the previous frame boundary.
       const settleSec = Math.max(0.25, captureDelaySec * 0.45);
@@ -305,7 +315,7 @@ export function useRenderBridge(
         const color = snap.side ? SIDE_COLORS_DARK[snap.side] : "#FFFFFF";
         if (useAdvanced) {
           const hostVehicleType = snap.isInVehicle ? crewVehicleType?.get(id) : undefined;
-          const combatWeapon = combatWeaponByCauser?.get(id);
+          const combatParsed = parseCombatWeaponText(combatWeaponByCauser?.get(id));
           const firedMeta = snap.firedMeta;
           const needsInventory =
             !hostVehicleType &&
@@ -338,14 +348,16 @@ export function useRenderBridge(
                   })
                 : hostVehicleType
                   ? resolveShotBallistics({
-                      weaponName: combatWeapon,
+                      weaponClass: combatParsed.weapon,
+                      magazineClass: combatParsed.magazine,
+                      weaponName: combatParsed.weapon,
                       entityType: hostVehicleType,
                       catalog,
                     })
                   : resolveShotBallistics({
-                      weaponClass: active.weaponClass,
-                      magazineClass: active.magazineClass,
-                      weaponName: active.weaponName ?? combatWeapon,
+                      weaponClass: active.weaponClass ?? combatParsed.weapon,
+                      magazineClass: active.magazineClass ?? (active.weaponClass ? undefined : combatParsed.magazine),
+                      weaponName: active.weaponName ?? combatParsed.weapon,
                       entityType: snap.iconType,
                       catalog,
                     });

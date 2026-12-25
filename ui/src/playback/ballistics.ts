@@ -79,6 +79,36 @@ export function activeWeaponFromInventory(
   return { weaponClass, weaponName, magazineClass };
 }
 
+/**
+ * Parse OCAP hit/kill combat weapon text formatted as `"weapon [magazine]"`,
+ * `"vehicle: weapon [magazine]"`, or plain `"weapon"` into weapon and magazine
+ * display names for catalog and heuristic lookup.
+ */
+export function parseCombatWeaponText(
+  raw: string | undefined,
+): { weapon?: string; magazine?: string } {
+  const trimmed = raw?.trim();
+  if (!trimmed) return {};
+
+  // Strip optional "<vehicle>: " prefix when it precedes any "[magazine]" suffix.
+  let text = trimmed;
+  const bracketIdx = text.indexOf("[");
+  const colonIdx = text.indexOf(": ");
+  if (colonIdx > 0 && (bracketIdx < 0 || colonIdx < bracketIdx)) {
+    const afterColon = text.slice(colonIdx + 2).trim();
+    if (afterColon) text = afterColon;
+  }
+
+  const match = /^(.*?)\s*\[([^\]]+)\]\s*$/.exec(text);
+  if (match) {
+    const weapon = match[1].trim() || undefined;
+    const magazine = match[2].trim() || undefined;
+    return { weapon, magazine };
+  }
+
+  return { weapon: text };
+}
+
 function containsAny(text: string, patterns: readonly string[]): boolean {
   for (const p of patterns) {
     if (text.includes(p)) return true;

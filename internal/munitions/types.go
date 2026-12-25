@@ -101,16 +101,17 @@ type BallisticEntry struct {
 }
 
 // EffectiveSpeed returns the muzzle velocity (m/s) for a specific weapon and
-// magazine combination, applying per-magazine overrides and Arma 3 CfgWeapons
-// initSpeed semantics (positive = fixed override, negative = multiplier).
-func (b BallisticEntry) EffectiveSpeed(weaponClass, magClass string) float64 {
+// magazine (matched by classname or normalized display name), applying
+// per-magazine overrides and Arma 3 CfgWeapons initSpeed semantics (positive =
+// fixed override, negative = multiplier).
+func (b BallisticEntry) EffectiveSpeed(weapon, magazine string) float64 {
 	speed := b.InitSpeed
-	if mk := strings.ToLower(strings.TrimSpace(magClass)); mk != "" {
+	if mk := normalizeNameKey(magazine); mk != "" {
 		if ms, ok := b.MagazineSpeeds[mk]; ok && ms > 0 {
 			speed = ms
 		}
 	}
-	if wk := strings.ToLower(strings.TrimSpace(weaponClass)); wk != "" {
+	if wk := normalizeNameKey(weapon); wk != "" {
 		if ws, ok := b.WeaponSpeeds[wk]; ok && ws != 0 {
 			if ws > 0 {
 				return roundTenths(ws)
@@ -329,9 +330,15 @@ func (c *Catalog) ResolveBallistic(weapon, magazine, ammo, displayName string) (
 		if idx, ok := c.ballisticByMag[key]; ok {
 			return &c.Ballistics[idx], true
 		}
+		if idx, ok := c.ballisticByAlias[normalizeNameKey(magazine)]; ok {
+			return &c.Ballistics[idx], true
+		}
 	}
 	if key := strings.ToLower(strings.TrimSpace(weapon)); key != "" {
 		if idx, ok := c.ballisticByWeapon[key]; ok {
+			return &c.Ballistics[idx], true
+		}
+		if idx, ok := c.ballisticByAlias[normalizeNameKey(weapon)]; ok {
 			return &c.Ballistics[idx], true
 		}
 	}

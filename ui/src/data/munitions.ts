@@ -152,18 +152,18 @@ function isFragCategory(category: MunitionCategory, tags: readonly string[]): bo
  */
 export function effectiveBallisticSpeed(
   entry: BallisticEntry,
-  weaponClass?: string,
-  magazineClass?: string,
+  weapon?: string,
+  magazine?: string,
 ): number {
   let speed = entry.initSpeed;
-  const magKey = magazineClass?.trim().toLowerCase();
+  const magKey = normalizeNameKey(magazine);
   if (magKey && entry.magazineSpeeds) {
     const magSpeed = entry.magazineSpeeds[magKey];
     if (typeof magSpeed === "number" && Number.isFinite(magSpeed) && magSpeed > 0) {
       speed = magSpeed;
     }
   }
-  const weapKey = weaponClass?.trim().toLowerCase();
+  const weapKey = normalizeNameKey(weapon);
   if (weapKey && entry.weaponSpeeds) {
     const weapSpeed = entry.weaponSpeeds[weapKey];
     if (typeof weapSpeed === "number" && Number.isFinite(weapSpeed) && weapSpeed !== 0) {
@@ -359,13 +359,17 @@ export class MunitionsCatalogIndex {
 
     const magKey = magazine?.trim().toLowerCase();
     if (magKey) {
-      const hit = this.ballisticByMag.get(magKey);
+      const hit =
+        this.ballisticByMag.get(magKey) ??
+        this.ballisticByAlias.get(normalizeNameKey(magazine));
       if (hit) return hit;
     }
 
     const weapKey = weapon?.trim().toLowerCase();
     if (weapKey) {
-      const hit = this.ballisticByWeapon.get(weapKey);
+      const hit =
+        this.ballisticByWeapon.get(weapKey) ??
+        this.ballisticByAlias.get(normalizeNameKey(weapon));
       if (hit) return hit;
     }
 

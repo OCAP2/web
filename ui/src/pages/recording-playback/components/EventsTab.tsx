@@ -451,7 +451,10 @@ export function EventsTab(): JSX.Element {
                             class={styles.eventDistance}
                             title={
                               Math.round(event.outerRadius) > Math.round(event.radius)
-                                ? `Core ${Math.round(event.radius)}m / Outer ${Math.round(event.outerRadius)}m`
+                                ? t("blast_radius_tooltip", {
+                                    core: Math.round(event.radius),
+                                    outer: Math.round(event.outerRadius),
+                                  })
                                 : `${Math.round(event.radius)}m`
                             }
                           >

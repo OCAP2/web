@@ -10,6 +10,7 @@ import {
   ballisticFlightTime,
   ballisticProgress,
   hasTrajectoryMetadata,
+  parseCombatWeaponText,
   resolveShotBallistics,
 } from "../ballistics";
 import { MunitionsCatalogIndex } from "../../data/munitions";
@@ -247,5 +248,65 @@ describe("resolveShotBallistics", () => {
       airFriction: DEFAULT_AIR_FRICTION,
       source: "default",
     });
+  });
+
+  it("parses OCAP combat weapon strings and resolves display-name magazine and weapon overrides", () => {
+    expect(parseCombatWeaponText(undefined)).toEqual({});
+    expect(parseCombatWeaponText("   ")).toEqual({});
+    expect(parseCombatWeaponText("AS Val 9x39")).toEqual({ weapon: "AS Val 9x39" });
+    expect(parseCombatWeaponText("MXC 6.5 mm [5.56 mm 30Rnd Mag]")).toEqual({
+      weapon: "MXC 6.5 mm",
+      magazine: "5.56 mm 30Rnd Mag",
+    });
+    expect(parseCombatWeaponText("M1A2 Abrams: 120mm Cannon [M829 APFSDS]")).toEqual({
+      weapon: "120mm Cannon",
+      magazine: "M829 APFSDS",
+    });
+    expect(parseCombatWeaponText("[OnlyMag]")).toEqual({
+      weapon: undefined,
+      magazine: "OnlyMag",
+    });
+
+    const displayCat = new MunitionsCatalogIndex({
+      schemaVersion: 1,
+      sourceCount: 1,
+      munitionCount: 0,
+      ballisticCount: 1,
+      munitions: [],
+      ballistics: [
+        {
+          ammo: "B_556x45_Ball",
+          displayName: "5.56 mm 30Rnd Mag",
+          initSpeed: 920,
+          airFriction: -0.0011,
+          magazines: ["30Rnd_556_Std", "30Rnd_556_Sub"],
+          weapons: ["arifle_MXC_F"],
+          aliases: ["5.56 mm 30Rnd Sub", "MXC 6.5 mm"],
+          magazineSpeeds: { "30rnd_556_sub": 310, "5.56 mm 30rnd sub": 310 },
+          weaponSpeeds: { arifle_mxc_f: -0.8, "mxc 6.5 mm": -0.8 },
+        },
+      ],
+    });
+
+    // Native v2 display names apply both magazineSpeeds and weaponSpeeds.
+    expect(resolveShotBallistics({
+      weaponClass: "MXC 6.5 mm",
+      magazineClass: "5.56 mm 30Rnd Mag",
+      catalog: displayCat,
+    }).speedMps).toBe(736);
+    expect(resolveShotBallistics({
+      weaponClass: "MXC 6.5 mm",
+      magazineClass: "5.56 mm 30Rnd Sub",
+      catalog: displayCat,
+    }).speedMps).toBe(248);
+
+    // Parsed combat event string resolves the exact same catalog speed.
+    const parsed = parseCombatWeaponText("MXC 6.5 mm [5.56 mm 30Rnd Sub]");
+    expect(resolveShotBallistics({
+      weaponClass: parsed.weapon,
+      magazineClass: parsed.magazine,
+      weaponName: parsed.weapon,
+      catalog: displayCat,
+    }).speedMps).toBe(248);
   });
 });

@@ -682,6 +682,67 @@ func TestPerMagazineAndWeaponSpeedsAndReadOnlyDir(t *testing.T) {
 	assert.Equal(t, 2, synced.BallisticCount)
 }
 
+func TestDefaultInitSpeedOrderIndependenceAndDisplayNameOverrides(t *testing.T) {
+	ammoLine := `A3DUMP|{"record_type":"entry","source_config":"CfgAmmo","classname":"B_556x45_Ball","display_name":"B_556x45_Ball","ammo_sim":"shotBullet","typical_speed":820,"default_magazine":"30Rnd_556_Std"}`
+	ammoNoDefault := `A3DUMP|{"record_type":"entry","source_config":"CfgAmmo","classname":"B_556x45_Ball","display_name":"B_556x45_Ball","ammo_sim":"shotBullet","typical_speed":820}`
+	stdMag := `A3DUMP|{"record_type":"entry","source_config":"CfgMagazines","classname":"30Rnd_556_Std","display_name":"5.56 mm 30Rnd Mag","ammo":"B_556x45_Ball","ammo_sim":"shotBullet","init_speed":920}`
+	subMag := `A3DUMP|{"record_type":"entry","source_config":"CfgMagazines","classname":"30Rnd_556_Sub","display_name":"5.56 mm 30Rnd Sub","ammo":"B_556x45_Ball","ammo_sim":"shotBullet","init_speed":310}`
+	weap := `A3DUMP|{"record_type":"entry","source_config":"CfgWeapons","classname":"arifle_MXC_F","display_name":"MXC 6.5 mm","init_speed":-0.8,"magazines":["30Rnd_556_Std","30Rnd_556_Sub"]}`
+
+	for name, lines := range map[string][]string{
+		"default_mag_std_then_sub": {ammoLine, stdMag, subMag, weap},
+		"default_mag_sub_then_std": {ammoLine, subMag, stdMag, weap},
+		"no_default_std_then_sub":  {ammoNoDefault, stdMag, subMag, weap},
+		"no_default_sub_then_std":  {ammoNoDefault, subMag, stdMag, weap},
+	} {
+		t.Run(name, func(t *testing.T) {
+			res, err := ParseReader(name+".rpt", strings.NewReader(strings.Join(lines, "\n")+"\n"))
+			require.NoError(t, err)
+			cat := Merge([]*ParseResult{res})
+
+			// Default InitSpeed must always be 920 regardless of magazine line order.
+			b, ok := cat.ResolveBallistic("arifle_MXC_F", "", "", "")
+			require.True(t, ok)
+			assert.Equal(t, 920.0, b.InitSpeed)
+
+			// Classname lookups.
+			assert.Equal(t, 736.0, b.EffectiveSpeed("arifle_MXC_F", "30Rnd_556_Std"))
+			assert.Equal(t, 248.0, b.EffectiveSpeed("arifle_MXC_F", "30Rnd_556_Sub"))
+
+			// Native v2 display-name lookups must produce the exact same speeds.
+			bStd, ok := cat.ResolveBallistic("MXC 6.5 mm", "5.56 mm 30Rnd Mag", "", "")
+			require.True(t, ok)
+			assert.Equal(t, 736.0, bStd.EffectiveSpeed("MXC 6.5 mm", "5.56 mm 30Rnd Mag"))
+
+			bSub, ok := cat.ResolveBallistic("MXC 6.5 mm", "5.56 mm 30Rnd Sub", "", "")
+			require.True(t, ok)
+			assert.Equal(t, 248.0, bSub.EffectiveSpeed("MXC 6.5 mm", "5.56 mm 30Rnd Sub"))
+
+			// Re-merging the serialized merged catalog preserves default InitSpeed (920)
+			// even though MagazineSpeeds only retains the deviating 310 m/s subsonic entry.
+			rawJSON, err := json.Marshal(cat)
+			require.NoError(t, err)
+			reloaded, err := ParseReader("shared.json", bytes.NewReader(rawJSON))
+			require.NoError(t, err)
+			cat2 := Merge([]*ParseResult{reloaded})
+			b2, ok := cat2.ResolveBallistic("MXC 6.5 mm", "5.56 mm 30Rnd Mag", "", "")
+			require.True(t, ok)
+			assert.Equal(t, 920.0, b2.InitSpeed)
+			assert.Equal(t, 736.0, b2.EffectiveSpeed("MXC 6.5 mm", "5.56 mm 30Rnd Mag"))
+			assert.Equal(t, 248.0, b2.EffectiveSpeed("MXC 6.5 mm", "5.56 mm 30Rnd Sub"))
+		})
+	}
+
+	// Without a CfgAmmo row at all, first magazine seen wins (later magazines do not overwrite).
+	magsOnly := strings.Join([]string{stdMag, subMag, weap}, "\n") + "\n"
+	res, err := ParseReader("mags_only.rpt", strings.NewReader(magsOnly))
+	require.NoError(t, err)
+	cat := Merge([]*ParseResult{res})
+	b, ok := cat.ResolveBallistic("MXC 6.5 mm", "", "", "")
+	require.True(t, ok)
+	assert.Equal(t, 920.0, b.InitSpeed)
+}
+
 func TestLoaderEdgeCasesCoverage(t *testing.T) {
 	// JSONL with blank lines, invalid JSON object line, and valid entry line.
 	jsonl := "\n  \n{\"record_type\":\"entry\",\"source_config\":\"CfgAmmo\",\"classname\":\"GrenadeHand\",\"ammo_sim\":\"shotGrenade\",\"ammo_indirect_range\":6}\n{invalid-json}\n"
