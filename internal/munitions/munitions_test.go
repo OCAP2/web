@@ -798,9 +798,48 @@ func TestMergeSlimCatalogsPreservesMagazineSpeedsAndDefaultOrder(t *testing.T) {
 			require.NoError(t, err)
 			b, ok := synced.ResolveBallistic("", "mag_carbine", "", "")
 			require.True(t, ok)
+			assert.Equal(t, 920.0, b.InitSpeed)
 			assert.Equal(t, 920.0, b.EffectiveSpeed("", "mag_carbine"))
 			assert.Equal(t, 500.0, b.EffectiveSpeed("", "mag_pdw"))
 		})
+	}
+
+	// Case 1b: defaultMagazine persisted in slim catalogs keeps the ammo's
+	// default speed independent of file order even when the default magazine
+	// is slower than another magazine.
+	subDefDump := strings.Join([]string{
+		`A3DUMP|{"record_type":"entry","source_config":"CfgAmmo","classname":"B_9x39_Ball","ammo_sim":"shotBullet","default_magazine":"mag_9x39_sub","typical_speed":290,"air_friction":-0.0016}`,
+		`A3DUMP|{"record_type":"entry","source_config":"CfgMagazines","classname":"mag_9x39_sub","display_name":"9x39 Sub","ammo":"B_9x39_Ball","ammo_sim":"shotBullet","init_speed":290}`,
+	}, "\n") + "\n"
+	hotDump := strings.Join([]string{
+		`A3DUMP|{"record_type":"entry","source_config":"CfgAmmo","classname":"B_9x39_Ball","ammo_sim":"shotBullet","typical_speed":420,"air_friction":-0.0016}`,
+		`A3DUMP|{"record_type":"entry","source_config":"CfgMagazines","classname":"mag_9x39_hot","display_name":"9x39 Hot","ammo":"B_9x39_Ball","ammo_sim":"shotBullet","init_speed":420}`,
+	}, "\n") + "\n"
+	resSub, err := ParseReader("sub.rpt", strings.NewReader(subDefDump))
+	require.NoError(t, err)
+	resHot, err := ParseReader("hot.rpt", strings.NewReader(hotDump))
+	require.NoError(t, err)
+	catSub := Merge([]*ParseResult{resSub})
+	catHot := Merge([]*ParseResult{resHot})
+	assert.Equal(t, "mag_9x39_sub", catSub.Ballistics[0].DefaultMagazine)
+
+	for _, pair := range [][2]struct {
+		name string
+		cat  *Catalog
+	}{
+		{{"a_sub.json", catSub}, {"z_hot.json", catHot}},
+		{{"a_hot.json", catHot}, {"z_sub.json", catSub}},
+	} {
+		dir := t.TempDir()
+		require.NoError(t, WriteCatalog(filepath.Join(dir, pair[0].name), pair[0].cat))
+		require.NoError(t, WriteCatalog(filepath.Join(dir, pair[1].name), pair[1].cat))
+		synced, err := LoadAndSyncDir(dir)
+		require.NoError(t, err)
+		b, ok := synced.ResolveBallistic("", "", "B_9x39_Ball", "")
+		require.True(t, ok)
+		assert.Equal(t, 290.0, b.InitSpeed)
+		assert.Equal(t, 290.0, b.EffectiveSpeed("", "mag_9x39_sub"))
+		assert.Equal(t, 420.0, b.EffectiveSpeed("", "mag_9x39_hot"))
 	}
 
 	// Case 2: A shared base.json catalog (default 920, subsonic 310) merged with a
@@ -839,6 +878,40 @@ func TestMergeSlimCatalogsPreservesMagazineSpeedsAndDefaultOrder(t *testing.T) {
 			assert.Equal(t, 500.0, b.EffectiveSpeed("", "mag_pdw"))
 		})
 	}
+}
+
+func TestWeaponLinkSkipsSecondaryUGLGrenadesOnRifles(t *testing.T) {
+	dump := strings.Join([]string{
+		`A3DUMP|{"record_type":"entry","source_config":"CfgAmmo","classname":"B_65x39_Caseless","ammo_sim":"shotBullet","default_magazine":"30Rnd_65x39_caseless_mag","typical_speed":800,"air_friction":-0.0009}`,
+		`A3DUMP|{"record_type":"entry","source_config":"CfgMagazines","classname":"30Rnd_65x39_caseless_mag","display_name":"6.5 mm 30Rnd Mag","ammo":"B_65x39_Caseless","ammo_sim":"shotBullet","init_speed":800}`,
+		`A3DUMP|{"record_type":"entry","source_config":"CfgAmmo","classname":"G_40mm_HE","ammo_sim":"shotGrenade","default_magazine":"1Rnd_HE_Grenade_shell","typical_speed":80,"air_friction":-0.001}`,
+		`A3DUMP|{"record_type":"entry","source_config":"CfgMagazines","classname":"1Rnd_HE_Grenade_shell","display_name":"40mm HE Grenade","ammo":"G_40mm_HE","ammo_sim":"shotGrenade","init_speed":80}`,
+		// Rifle row that mistakenly includes a UGL 40mm round alongside its 6.5mm mag (e.g. legacy dump).
+		`A3DUMP|{"record_type":"entry","source_config":"CfgWeapons","classname":"arifle_MX_GL_F","display_name":"MX 3GL 6.5 mm","magazines":["1Rnd_HE_Grenade_shell","30Rnd_65x39_caseless_mag"]}`,
+		// Standalone grenade launcher lists only grenade rounds and must still link.
+		`A3DUMP|{"record_type":"entry","source_config":"CfgWeapons","classname":"glaunch_M32_F","display_name":"M32 40mm","magazines":["1Rnd_HE_Grenade_shell"]}`,
+	}, "\n") + "\n"
+
+	res, err := ParseReader("ugl.rpt", strings.NewReader(dump))
+	require.NoError(t, err)
+	cat := Merge([]*ParseResult{res})
+
+	// MX 3GL resolves to its 6.5mm bullet (800 m/s), NOT the 40mm UGL round (80 m/s).
+	rifle, ok := cat.ResolveBallistic("arifle_MX_GL_F", "", "", "")
+	require.True(t, ok)
+	assert.Equal(t, "B_65x39_Caseless", rifle.Ammo)
+	assert.Equal(t, 800.0, rifle.EffectiveSpeed("arifle_MX_GL_F", ""))
+
+	// Grenade entry must NOT list the rifle in its weapons.
+	gren, ok := cat.ResolveBallistic("", "", "G_40mm_HE", "")
+	require.True(t, ok)
+	assert.NotContains(t, gren.Weapons, "arifle_MX_GL_F")
+	assert.Contains(t, gren.Weapons, "glaunch_M32_F")
+
+	// Standalone launcher resolves to 80 m/s.
+	launcher, ok := cat.ResolveBallistic("glaunch_M32_F", "", "", "")
+	require.True(t, ok)
+	assert.Equal(t, 80.0, launcher.EffectiveSpeed("glaunch_M32_F", ""))
 }
 
 func TestLoaderEdgeCasesCoverage(t *testing.T) {

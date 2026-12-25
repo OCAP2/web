@@ -256,6 +256,16 @@ Live mission data can be streamed to the server via WebSocket.
 | `streaming.protobufOnly` | `OCAP_STREAMING_PROTOBUFONLY` | Store streamed recordings only as protobuf, without the v1 `.json.gz` copy and the debug `manifest.json`. Their v1 JSON download is generated on request | `false` |
 | `streaming.disableV1Fallback` | `OCAP_STREAMING_DISABLEV1FALLBACK` | When a streamed recording cannot be written as protobuf, fail the save instead of keeping the mission as v1 JSON. The producer gets no acknowledgement, the recording is marked failed, and a resumable extension sends the mission again | `false` |
 
+### Munitions Catalog
+
+Optional directory of community Arma 3 munitions dumps (auto-deduplicated at startup) that enriches recorded explosion blast radii and ballistic fireline velocities. See [Munitions Catalog](docs/munitions-catalog.md) for dumper usage, CLI subcommands, and Docker mounts.
+
+| Setting | Env Var | Description | Default |
+|---------|---------|-------------|---------|
+| `munitions.dir` | `OCAP_MUNITIONS_DIR` | Directory scanned for munitions dumps and slim catalog JSON files | `munitions-catalogs` |
+| `munitions.explosives` | `OCAP_MUNITIONS_EXPLOSIVES` | Load explosive blast-radius metadata from the catalog | `true` |
+| `munitions.ballistics` | `OCAP_MUNITIONS_BALLISTICS` | Load muzzle velocity and drag metadata for ballistic trajectories | `true` |
+
 ### CORS
 
 All responses include CORS headers so external services and web apps can fetch from the API.

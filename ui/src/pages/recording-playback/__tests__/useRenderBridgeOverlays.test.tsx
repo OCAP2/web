@@ -712,6 +712,57 @@ describe("useRenderBridge — ballistic firelines and multi-frame carry-over", (
     }
   });
 
+  it("does not refetch a failing player snapshot sidecar on subsequent firing frames", async () => {
+    const shooter = unitDef({
+      id: 9,
+      isPlayer: true,
+      positions: stationary(0, 0, 15),
+      framesFired: [
+        [2, [200, 0]],
+        [3, [210, 0]],
+        [4, [220, 0]],
+      ],
+    });
+    const loadPlayerSnapshots = vi.fn().mockRejectedValue(new Error("404 missing sidecar"));
+    const consoleErr = vi.spyOn(console, "error").mockImplementation(() => {});
+    const mockChunkMgr = {
+      loadManifest: vi.fn(),
+      loadChunk: vi.fn(),
+      ensureLoaded: vi.fn().mockResolvedValue(undefined),
+      getChunkForFrame: vi.fn().mockReturnValue(null),
+      cachedChunks: () => [],
+      clear: vi.fn(),
+      getManifest: vi.fn().mockReturnValue(null),
+      setCallbacks: vi.fn(),
+      loadPlayerSnapshots,
+    } as any;
+
+    const renderer = new MockRenderer();
+    const engine = new PlaybackEngine(renderer);
+    const markerManager = new MarkerManager(renderer);
+    engine.loadRecording(
+      { ...makeManifest([shooter], [], 15), snapshotUnitIds: [9] },
+      mockChunkMgr,
+    );
+    const disposeRoot = createRoot((dispose) => {
+      useRenderBridge(engine, renderer, markerManager);
+      return dispose;
+    });
+    try {
+      engine.seekTo(2);
+      await flushMany();
+      engine.seekTo(3);
+      await flushMany();
+      engine.seekTo(4);
+      await flushMany();
+      expect(loadPlayerSnapshots).toHaveBeenCalledTimes(1);
+    } finally {
+      consoleErr.mockRestore();
+      disposeRoot();
+      engine.dispose();
+    }
+  });
+
   it("draws core and outer rings per blast in a barrage", async () => {
     const h = harness([unitDef({ id: 1 })], [
       explosionEvent(10, { x: 100, y: 100 }),

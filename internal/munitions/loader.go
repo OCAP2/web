@@ -157,7 +157,12 @@ func tryParseJSON(name string, data []byte) (*ParseResult, bool, error) {
 			if strings.TrimSpace(b.Ammo) == "" || b.InitSpeed <= 0 {
 				continue
 			}
-			ballistics = append(ballistics, parsedBallisticRecord{entry: b, fromAmmo: true, fromCatalog: true})
+			ballistics = append(ballistics, parsedBallisticRecord{
+				entry:           b,
+				fromAmmo:        true,
+				fromCatalog:     true,
+				defaultMagazine: strings.ToLower(strings.TrimSpace(b.DefaultMagazine)),
+			})
 		}
 		src := SourceFile{File: name, Format: "ocap-munitions-json", Entries: len(records) + len(ballistics)}
 		if len(cat.Sources) == 1 {
@@ -762,7 +767,7 @@ func MergeWithOptions(results []*ParseResult, opts Options) *Catalog {
 				mergeBallisticEntry(&existing.entry, existing.hasAmmo, brec.entry, brec.fromAmmo)
 				if brec.fromAmmo {
 					existing.hasAmmo = true
-					if brec.fromCatalog && existing.catalogSpeed <= 0 {
+					if brec.fromCatalog && brec.entry.InitSpeed > existing.catalogSpeed {
 						existing.catalogSpeed = brec.entry.InitSpeed
 					}
 					if existing.ammoSpeed <= 0 {
@@ -814,10 +819,26 @@ func MergeWithOptions(results []*ParseResult, opts Options) *Catalog {
 		for _, wl := range weaponLinks {
 			wk := normalizeNameKey(wl.classname)
 			wdk := normalizeNameKey(wl.displayName)
+			// Guard against legacy or third-party dumps that include secondary UGL
+			// grenade magazines alongside a rifle's primary bullet magazines: if a
+			// weapon lists any shotBullet ammo, skip shotGrenade entries while
+			// keeping standalone grenade launchers intact.
+			hasBullet := false
+			for _, mag := range wl.magazines {
+				if ammoKey, ok := magToAmmoKey[strings.ToLower(mag)]; ok {
+					if strings.EqualFold(mergedBallistics[ammoKey].entry.Simulation, "shotBullet") {
+						hasBullet = true
+						break
+					}
+				}
+			}
 			seenAmmo := make(map[string]struct{})
 			for _, mag := range wl.magazines {
 				ammoKey, ok := magToAmmoKey[strings.ToLower(mag)]
 				if !ok {
+					continue
+				}
+				if hasBullet && strings.EqualFold(mergedBallistics[ammoKey].entry.Simulation, "shotGrenade") {
 					continue
 				}
 				if _, already := seenAmmo[ammoKey]; already {
@@ -850,6 +871,7 @@ func MergeWithOptions(results []*ParseResult, opts Options) *Catalog {
 	ballistics := make([]BallisticEntry, 0, len(mergedBallistics))
 	for _, item := range mergedBallistics {
 		b := item.entry
+		b.DefaultMagazine = item.defaultMag
 		b.Magazines = cleanStringSlice(b.Magazines)
 		b.Weapons = cleanStringSlice(b.Weapons)
 		b.Aliases = filterOutAlias(b.Aliases, b.DisplayName)

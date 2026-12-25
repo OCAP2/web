@@ -349,6 +349,22 @@
   font-weight: 700;
 }
 
+@media (max-width: 640px) {
+  .bottomBar {
+    padding: 0 8px;
+  }
+
+  .controlsRight {
+    gap: 4px;
+  }
+
+  .speedBtn {
+    padding: 3px 4px;
+    min-width: 0;
+    font-size: var(--font-size-xs, 10px);
+  }
+}
+
 /* ─── Focus Range ─── */
 
 .focusDimOverlay {

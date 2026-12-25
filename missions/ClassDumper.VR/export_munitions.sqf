@@ -363,10 +363,9 @@ if (_includeBallistics) then {
             for "_i" from _offset to _end do {
                 private _cfg = _weapClasses # _i;
                 private _cls = configName _cfg;
-                private _mags = +(getArray (_cfg >> "magazines"));
-                {
-                    _mags pushBackUnique _x;
-                } forEach (compatibleMagazines _cls);
+                // Primary muzzle only (covers both direct magazines and magazineWell without
+                // linking under-barrel grenade-launcher rounds to the rifle itself).
+                private _mags = compatibleMagazines [_cls, "this"];
                 if (_mags isEqualTo []) then { continue };
 
                 private _displayName = getText (_cfg >> "displayName");

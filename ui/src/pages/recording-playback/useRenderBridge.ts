@@ -167,6 +167,7 @@ export function useRenderBridge(
   let inFlightShots: InFlightShot[] = [];
   let lastShotFrame = -1;
   let lastShotRecordingVersion = -1;
+  const requestedSnapshotUnits = new Set<number>();
 
   // Entity snapshot → marker sync
   createEffect(() => {
@@ -207,6 +208,10 @@ export function useRenderBridge(
       renderer.removeLine(handle);
     }
     firelineHandles = [];
+
+    if (recVersion !== lastShotRecordingVersion) {
+      requestedSnapshotUnits.clear();
+    }
 
     if (
       !useAdvanced ||
@@ -323,7 +328,12 @@ export function useRenderBridge(
 
           let active: ReturnType<typeof activeWeaponFromInventory> = {};
           if (needsInventory) {
-            if (!engine.eventManager.hasPlayerSnapshots(id) && engine.hasPlayerSnapshots(id)) {
+            if (
+              !engine.eventManager.hasPlayerSnapshots(id) &&
+              engine.hasPlayerSnapshots(id) &&
+              !requestedSnapshotUnits.has(id)
+            ) {
+              requestedSnapshotUnits.add(id);
               void engine.ensurePlayerSnapshots(id);
             }
             const invPayload = engine.eventManager

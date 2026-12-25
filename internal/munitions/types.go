@@ -86,18 +86,19 @@ func DefaultOptions() Options {
 // BallisticEntry holds deduplicated projectile velocity metadata for trajectory
 // extrapolation, keyed canonically by CfgAmmo classname.
 type BallisticEntry struct {
-	Ammo           string             `json:"ammo"`
-	DisplayName    string             `json:"displayName,omitempty"`
-	InitSpeed      float64            `json:"initSpeed"`
-	AirFriction    float64            `json:"airFriction,omitempty"`
-	Caliber        float64            `json:"caliber,omitempty"`
-	Subsonic       bool               `json:"subsonic,omitempty"`
-	Simulation     string             `json:"simulation,omitempty"`
-	Magazines      []string           `json:"magazines,omitempty"`
-	Weapons        []string           `json:"weapons,omitempty"`
-	Aliases        []string           `json:"aliases,omitempty"`
-	MagazineSpeeds map[string]float64 `json:"magazineSpeeds,omitempty"`
-	WeaponSpeeds   map[string]float64 `json:"weaponSpeeds,omitempty"`
+	Ammo            string             `json:"ammo"`
+	DisplayName     string             `json:"displayName,omitempty"`
+	DefaultMagazine string             `json:"defaultMagazine,omitempty"`
+	InitSpeed       float64            `json:"initSpeed"`
+	AirFriction     float64            `json:"airFriction,omitempty"`
+	Caliber         float64            `json:"caliber,omitempty"`
+	Subsonic        bool               `json:"subsonic,omitempty"`
+	Simulation      string             `json:"simulation,omitempty"`
+	Magazines       []string           `json:"magazines,omitempty"`
+	Weapons         []string           `json:"weapons,omitempty"`
+	Aliases         []string           `json:"aliases,omitempty"`
+	MagazineSpeeds  map[string]float64 `json:"magazineSpeeds,omitempty"`
+	WeaponSpeeds    map[string]float64 `json:"weaponSpeeds,omitempty"`
 }
 
 // EffectiveSpeed returns the muzzle velocity (m/s) for a specific weapon and
