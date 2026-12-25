@@ -2,7 +2,7 @@ import { createSignal, onCleanup, Show, For } from "solid-js";
 import type { JSX, Accessor } from "solid-js";
 import { ActivityIcon, ArrowLeftIcon, DownloadIcon, InfoIcon, ShareIcon, SkullIcon, UsersIcon } from "../../../components/Icons";
 import { AuthBadge } from "../../../components/AuthBadge";
-import { useEngine, useFactionPopulation } from "../../../hooks/useEngine";
+import { useFactionPopulation } from "../../../hooks/useEngine";
 import { useCustomize } from "../../../hooks/useCustomize";
 import { useI18n } from "../../../hooks/useLocale";
 import { SIDE_COLORS_UI, SIDE_LABELS, SIDES } from "../../../config/sideColors";
@@ -22,7 +22,7 @@ export interface TopBarProps {
   worldConfig: Accessor<WorldConfig | undefined>;
   timeMode: Accessor<TimeMode>;
   onTimeMode: (mode: TimeMode) => void;
-  shareState?: Accessor<DeepLinkState>;
+  shareState: Accessor<DeepLinkState>;
   onInfoClick?: () => void;
   onBack?: () => void;
 }
@@ -36,7 +36,6 @@ export interface TopBarProps {
  *   Right  - layer toggle, download, share, info buttons
  */
 export function TopBar(props: TopBarProps): JSX.Element {
-  const engine = useEngine();
   const { counts: population } = useFactionPopulation();
   const customize = useCustomize();
   const { t } = useI18n();
@@ -51,12 +50,7 @@ export function TopBar(props: TopBarProps): JSX.Element {
     const name = props.recordingFilename?.() ?? id;
     const url = new URL(window.location.origin);
     url.pathname = `${basePath}recording/${encodeURIComponent(id)}/${encodeURIComponent(name)}`;
-    const followed = engine.followTarget();
-    const state: DeepLinkState = props.shareState?.() ?? {
-      frame: engine.currentFrame(),
-      unit: followed === null ? undefined : followed,
-    };
-    url.search = buildDeepLinkSearch(state);
+    url.search = buildDeepLinkSearch(props.shareState());
     void navigator.clipboard.writeText(url.toString()).then(() => {
       clearTimeout(copiedTimer);
       setShowCopied(true);

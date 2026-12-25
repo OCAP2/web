@@ -32,6 +32,13 @@ function renderTopBar(overrides: Partial<Parameters<typeof TopBar>[0]> = {}) {
   const onBack = vi.fn();
   const [timeMode, setTimeMode] = createSignal<TimeMode>("elapsed");
   const onTimeMode = vi.fn((mode: TimeMode) => setTimeMode(mode));
+  const shareState = () => {
+    const followed = engine.followTarget();
+    return {
+      frame: engine.currentFrame(),
+      unit: followed === null ? undefined : followed,
+    };
+  };
 
   const props = {
     missionName,
@@ -42,6 +49,7 @@ function renderTopBar(overrides: Partial<Parameters<typeof TopBar>[0]> = {}) {
     worldConfig,
     timeMode,
     onTimeMode,
+    shareState,
     onInfoClick,
     onBack,
     ...overrides,

@@ -56,6 +56,7 @@ async function renderShareBar(recordingId: string, filename: string, seekFrame =
         worldConfig={worldConfig}
         timeMode={timeMode}
         onTimeMode={onTimeMode}
+        shareState={() => ({ frame: engine.currentFrame() })}
         onInfoClick={onInfoClick}
         onBack={onBack}
       />

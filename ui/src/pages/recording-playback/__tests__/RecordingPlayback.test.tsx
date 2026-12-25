@@ -1628,8 +1628,11 @@ describe("RecordingPlayback", () => {
       expect(screen.getByTestId("loading-screen").style.opacity).toBe("0");
     });
 
-    // Seek to a non-zero timestamp and follow a unit, then share immediately
-    // (before the throttled replaceState timer fires).
+    // Seek to a non-zero timestamp, switch tab/side, and follow a unit, then
+    // share immediately (before the throttled replaceState timer fires).
+    const { setActiveSide } = await import("../shortcuts");
+    setActivePanelTab("events");
+    setActiveSide("WEST");
     capturedEngine!.seekTo(55);
     capturedEngine!.followEntity(7);
     fireEvent.click(screen.getByTitle("Share"));
@@ -1639,6 +1642,78 @@ describe("RecordingPlayback", () => {
     expect(copied.pathname).toBe("/recording/42/test-42");
     expect(copied.searchParams.get("t")).toBe("55");
     expect(copied.searchParams.get("u")).toBe("7");
+    expect(copied.searchParams.get("tab")).toBe("events");
+    expect(copied.searchParams.get("side")).toBe("WEST");
     expect(copied.searchParams.get("grid")).toBeNull();
+  });
+
+  it("TopBar share button keeps an active shared grid and drops it once closed", async () => {
+    let capturedEngine: PlaybackEngine | undefined;
+    mockLoadRecording.mockImplementationOnce(async (...args: any[]) => {
+      capturedEngine = args[1];
+      capturedEngine!.loadRecording({
+        version: 1,
+        worldName: "Altis",
+        missionName: "Op Alpha",
+        endFrame: 120,
+        chunkSize: 300,
+        captureDelayMs: 1000,
+        chunkCount: 1,
+        entities: [
+          {
+            id: 7,
+            name: "Alpha 1",
+            type: "man",
+            startFrame: 0,
+            endFrame: 120,
+            side: "WEST",
+            isPlayer: true,
+            groupName: "Alpha",
+            role: "Rifleman",
+            positions: undefined,
+            framesFired: undefined,
+          },
+        ],
+        events: [],
+        markers: [],
+        times: [],
+      });
+      return {
+        worldConfig: { worldName: "Altis", worldSize: 30720, maxZoom: 6, minZoom: 0 },
+        missionName: "Op Alpha",
+        recordingId: "42",
+        recordingFilename: "test-42",
+        extensionVersion: "1.0.0",
+        addonVersion: "2.0.0",
+      };
+    });
+
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText: writeTextMock } });
+
+    renderPlayback({ initialPath: "/recording/42/test-42?t=20&grid=2000,3000,1000" });
+
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("loading-screen").style.opacity).toBe("0");
+    });
+
+    capturedEngine!.seekTo(65);
+    capturedEngine!.followEntity(7);
+    fireEvent.click(screen.getByTitle("Share"));
+
+    const withGrid = new URL(writeTextMock.mock.calls[0][0] as string);
+    expect(withGrid.searchParams.get("t")).toBe("65");
+    expect(withGrid.searchParams.get("grid")).toBe("2000,3000,1000");
+    expect(withGrid.searchParams.get("u")).toBeNull();
+
+    // Closing the shared grid banner restores normal sharing (with unit and no grid).
+    writeTextMock.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    fireEvent.click(screen.getByTitle("Share"));
+
+    const withoutGrid = new URL(writeTextMock.mock.calls[0][0] as string);
+    expect(withoutGrid.searchParams.get("t")).toBe("65");
+    expect(withoutGrid.searchParams.get("u")).toBe("7");
+    expect(withoutGrid.searchParams.get("grid")).toBeNull();
   });
 });
