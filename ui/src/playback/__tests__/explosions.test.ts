@@ -2,10 +2,12 @@ import { describe, it, expect } from "vitest";
 
 import {
   EXPLOSION_MAP_SECONDS,
+  EXPLOSION_OUTER_PEAK_ALPHA,
   EXPLOSION_PEAK_ALPHA,
   explosionAlpha,
   explosionColor,
   explosionLifetimeFrames,
+  explosionOuterAlpha,
 } from "../explosions";
 import { EventManager } from "../eventManager";
 import { ExplosionEvent } from "../events/supportEvents";
@@ -65,6 +67,12 @@ describe("explosionAlpha", () => {
       previous = alpha;
     }
     expect(previous).toBeLessThan(EXPLOSION_PEAK_ALPHA);
+  });
+
+  it("scales outer blast ring opacity proportionally to the core fade", () => {
+    expect(explosionOuterAlpha(99, 100, lifetime)).toBe(0);
+    expect(explosionOuterAlpha(100, 100, lifetime)).toBeCloseTo(EXPLOSION_OUTER_PEAK_ALPHA, 5);
+    expect(explosionOuterAlpha(100 + lifetime - 1, 100, lifetime)).toBeLessThan(EXPLOSION_OUTER_PEAK_ALPHA);
   });
 });
 

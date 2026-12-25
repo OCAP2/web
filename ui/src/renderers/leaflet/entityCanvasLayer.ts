@@ -4,6 +4,12 @@ import type { AliveState, Side } from "../../data/types";
 import type { EntityMarkerOpts, EntityMarkerState, CrewInfo } from "../renderer.types";
 import { closestEquivalentAngle, SKIP_ANIMATION_DISTANCE } from "../../utils/math";
 import { armaFovToDegrees } from "../../playback/zeus";
+import {
+  DEFAULT_AIR_FRICTION,
+  DEFAULT_BULLET_SPEED_MPS,
+  ballisticFlightTime,
+  ballisticProgress,
+} from "../../playback/ballistics";
 import { CanvasIconCache, resolveVariant } from "./canvasIcons";
 import { getGridLevelsForScale, computeGridLines } from "./gridUtils";
 
@@ -21,6 +27,20 @@ const HIT_FLASH_DURATION_MS = 300;
 
 /** Hit flash glow color (yellow-orange). Alpha controlled via globalAlpha. */
 const HIT_FLASH_COLOR = "#ffc800";
+
+/** Minimum interval (ms) between pure between-frame interpolation redraws (~60 FPS). */
+const INTERP_MIN_INTERVAL_MS = 15.5;
+
+/** Compare CrewInfo structurally so unchanged crew doesn't bust label measurement cache. */
+function sameCrew(a: CrewInfo | undefined, b: CrewInfo | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.count !== b.count || a.names.length !== b.names.length) return false;
+  for (let i = 0; i < a.names.length; i++) {
+    if (a.names[i] !== b.names[i]) return false;
+  }
+  return true;
+}
 
 // --------------- Internal entity state ---------------
 
@@ -114,6 +134,18 @@ export interface FireLine {
   cachedFromPy: number;
   cachedToPx: number;
   cachedToPy: number;
+
+  // Optional ballistic extrapolation state (advanced trajectory mode)
+  animated?: boolean;
+  speedMps?: number;
+  airFriction?: number;
+  launchOffsetSec?: number;
+  captureDelaySec?: number;
+  distanceMeters?: number;
+  flightTimeSec?: number;
+  elapsedSec?: number;
+  /** True once this shot has advanced during playback, so pausing freezes it mid-flight. */
+  started?: boolean;
 }
 
 // --------------- Config passed from the renderer ---------------
@@ -176,6 +208,21 @@ export class EntityCanvasLayer {
 
   private animFrameId: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private dirty = true;
+  private hasActiveHitFlash = false;
+  private lastIconVersion = -1;
+  private lastLayerVisible: boolean | null = null;
+  private lastProjectileLayerVisible: boolean | null = null;
+  private lastProjectileLabelsVisible: boolean | null = null;
+  private lastNameDisplayMode: "players" | "all" | "none" | null = null;
+  private lastCenterLat = Number.NaN;
+  private lastCenterLng = Number.NaN;
+  private lastZoom = Number.NaN;
+
+  // Reusable per-frame label render queues (avoid per-frame object/array allocations)
+  private simpleLabelQueue: Array<{ e: CanvasEntity; px: number; baseY: number }> = [];
+  private crewLabelQueue: Array<{ e: CanvasEntity; px: number; baseY: number }> = [];
+  private projectileLabelQueue: Array<{ text: string; px: number; labelY: number; opacity: number }> = [];
 
   constructor(map: L.Map, config: EntityCanvasConfig) {
     this.map = map;
@@ -207,6 +254,7 @@ export class EntityCanvasLayer {
     // standard .leaflet-zoom-anim .leaflet-zoom-animated CSS transition
     // doesn't apply — we manage the transition manually in onZoomAnim.
     map.on("zoomanim", this.onZoomAnim, this);
+    map.on("move zoom viewreset resize", this.markDirty, this);
     // Listen for the CSS transition completing to know when to clear the
     // transform and resume normal rendering. This replaces zoomend for
     // transform cleanup, preventing the transform from being cleared
@@ -216,6 +264,10 @@ export class EntityCanvasLayer {
 
     // Start render loop
     this.startRenderLoop();
+  }
+
+  private markDirty(): void {
+    this.dirty = true;
   }
 
   // --------------- Public API ---------------
@@ -251,6 +303,7 @@ export class EntityCanvasLayer {
       fov: opts.fov,
       pitch: opts.pitch,
     });
+    this.dirty = true;
   }
 
   updateEntity(id: number, state: EntityMarkerState): void {
@@ -289,7 +342,9 @@ export class EntityCanvasLayer {
     // Trigger hit flash on new hit events (wall-clock timer)
     if (state.hit && state.alive !== 0) {
       e.hitStartTime = performance.now();
+      this.hasActiveHitFlash = true;
     }
+    const labelChanged = e.name !== state.name || !sameCrew(e.crew, state.crew);
     e.iconVariant = resolveVariant(state.alive, state.side, false);
     e.iconType = iconType;
     e.iconSize = this.config.iconCache.getSize(iconType);
@@ -300,13 +355,18 @@ export class EntityCanvasLayer {
     e.isPlayer = state.isPlayer;
     e.isInVehicle = state.isInVehicle;
     e.alive = state.alive;
-    e.cachedLabelFontSize = 0; // invalidate label measurement cache
+    if (labelChanged) {
+      e.cachedLabelFontSize = 0; // invalidate label measurement cache only when text changes
+    }
     e.fov = state.fov;
     e.pitch = state.pitch;
+    this.dirty = true;
   }
 
   removeEntity(id: number): void {
-    this.entities.delete(id);
+    if (this.entities.delete(id)) {
+      this.dirty = true;
+    }
   }
 
   setSmoothingEnabled(enabled: boolean, frameIntervalSec?: number): void {
@@ -318,20 +378,28 @@ export class EntityCanvasLayer {
       // appear to step from keyframe to keyframe.
       this.interpDurationSec = frameIntervalSec > 0 ? frameIntervalSec : 1;
     }
+    this.dirty = true;
     // Don't snap on disable — entities freeze at their current interpolated
     // position. Seeking while paused snaps via updateEntity() instead.
   }
 
   setFireLines(lines: FireLine[]): void {
     this.fireLines = lines;
+    this.dirty = true;
   }
 
   clearFireLines(): void {
-    this.fireLines = [];
+    if (this.fireLines.length > 0) {
+      this.fireLines = [];
+      this.dirty = true;
+    }
   }
 
   setGridVisible(visible: boolean): void {
-    this.gridVisible = visible;
+    if (this.gridVisible !== visible) {
+      this.gridVisible = visible;
+      this.dirty = true;
+    }
   }
 
   addProjectile(id: number, opts: ProjectileOpts): void {
@@ -349,6 +417,7 @@ export class EntityCanvasLayer {
       cachedPx: 0, cachedPy: 0, cachedDir: 0,
       text: opts.text ?? "",
     });
+    this.dirty = true;
   }
 
   updateProjectile(id: number, state: ProjectileState): void {
@@ -380,10 +449,13 @@ export class EntityCanvasLayer {
     } else {
       p.interpProgress = 0;
     }
+    this.dirty = true;
   }
 
   removeProjectile(id: number): void {
-    this.projectiles.delete(id);
+    if (this.projectiles.delete(id)) {
+      this.dirty = true;
+    }
   }
 
   dispose(): void {
@@ -392,6 +464,7 @@ export class EntityCanvasLayer {
       this.animFrameId = null;
     }
     this.map.off("zoomanim", this.onZoomAnim, this);
+    this.map.off("move zoom viewreset resize", this.markDirty, this);
     this.canvas.removeEventListener("transitionend", this.onTransitionEnd);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
@@ -423,6 +496,7 @@ export class EntityCanvasLayer {
 
     this.zoomScale = scale;
     this.zooming = true;
+    this.dirty = true;
     // Enable CSS transition, then apply transform. The canvas is outside
     // _mapPane so the standard .leaflet-zoom-anim descendant rule doesn't
     // apply — we set the transition directly on the element.
@@ -438,6 +512,7 @@ export class EntityCanvasLayer {
     this.canvas.style.transform = "";
     this.zooming = false;
     this.zoomScale = 1;
+    this.dirty = true;
   }
 
   // --------------- Internals ---------------
@@ -452,14 +527,43 @@ export class EntityCanvasLayer {
     this.canvas.style.width = `${w}px`;
     this.canvas.style.height = `${h}px`;
     this.dpr = dpr;
+    this.dirty = true;
+  }
+
+  private needsRender(elapsedMs = INTERP_MIN_INTERVAL_MS): boolean {
+    if (this.dirty || this.zooming) {
+      return true;
+    }
+    const iconVersion = this.config.iconCache.version ?? 0;
+    if (iconVersion !== this.lastIconVersion) return true;
+    if (this.config.layerVisible() !== this.lastLayerVisible) return true;
+    if (this.config.projectileLayerVisible() !== this.lastProjectileLayerVisible) return true;
+    if (this.config.projectileLabelsVisible() !== this.lastProjectileLabelsVisible) return true;
+    if (this.config.nameDisplayMode() !== this.lastNameDisplayMode) return true;
+    const zoom = this.config.getZoom();
+    if (zoom !== this.lastZoom) return true;
+    const center = this.map.getCenter();
+    if (center && (center.lat !== this.lastCenterLat || center.lng !== this.lastCenterLng)) {
+      return true;
+    }
+    // Pure interpolation/flash ticks (when neither map nor frame data changed)
+    // pace to ~60 FPS so high-refresh (144-240Hz) displays don't waste 3-4x
+    // CPU/GPU re-clearing the canvas between frames.
+    if (this.smoothing || this.hasActiveHitFlash) {
+      return elapsedMs >= INTERP_MIN_INTERVAL_MS;
+    }
+    return false;
   }
 
   private startRenderLoop(): void {
-    let lastTime = 0;
+    let lastRenderTime = 0;
     const loop = (time: number) => {
-      const dt = lastTime === 0 ? 0 : (time - lastTime) / 1000;
-      lastTime = time;
-      this.render(Math.min(dt, 0.1)); // Clamp to 100ms to prevent huge jumps
+      const elapsedMs = lastRenderTime === 0 ? INTERP_MIN_INTERVAL_MS : time - lastRenderTime;
+      if (this.needsRender(elapsedMs)) {
+        const dt = lastRenderTime === 0 ? 0 : elapsedMs / 1000;
+        lastRenderTime = time;
+        this.render(Math.min(dt, 0.1)); // Clamp to 100ms to prevent huge jumps
+      }
       this.animFrameId = requestAnimationFrame(loop);
     };
     this.animFrameId = requestAnimationFrame(loop);
@@ -471,11 +575,21 @@ export class EntityCanvasLayer {
     const w = this.canvas.width / dpr;
     const h = this.canvas.height / dpr;
 
+    const entityLayerVisible = this.config.layerVisible();
+    const projectileLayerVisible = this.config.projectileLayerVisible();
+    const projectileLabelsVisible = this.config.projectileLabelsVisible();
+    const nameDisplayMode = this.config.nameDisplayMode();
+    this.dirty = false;
+    this.lastIconVersion = this.config.iconCache.version ?? 0;
+    this.lastLayerVisible = entityLayerVisible;
+    this.lastProjectileLayerVisible = projectileLayerVisible;
+    this.lastProjectileLabelsVisible = projectileLabelsVisible;
+    this.lastNameDisplayMode = nameDisplayMode;
+    this.lastZoom = this.config.getZoom();
+
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    const entityLayerVisible = this.config.layerVisible();
-    const projectileLayerVisible = this.config.projectileLayerVisible();
     if (!entityLayerVisible && !projectileLayerVisible && !this.gridVisible) return;
     if (this.entities.size === 0 && this.fireLines.length === 0 && this.projectiles.size === 0 && !this.gridVisible) return;
 
@@ -501,24 +615,21 @@ export class EntityCanvasLayer {
     }
 
     if (this.gridVisible) this.renderGrid(cs);
-    this.renderFireLines(cs, w, h);
-    if (projectileLayerVisible) this.renderProjectiles(dt, cs, w, h);
-    if (entityLayerVisible) this.renderEntities(dt, cs, w, h);
+    this.renderFireLines(dt, cs, w, h);
+    if (projectileLayerVisible) this.renderProjectiles(dt, cs, w, h, projectileLabelsVisible);
+    if (entityLayerVisible) this.renderEntities(dt, cs, w, h, nameDisplayMode);
 
     // Snapshot the current map center/zoom so the next zoom transform
     // has the correct baseline (matching Leaflet's _center / _zoom pattern).
     if (!this.zooming) {
-      this.drawnCenter = this.map.getCenter();
+      const center = this.map.getCenter();
+      this.drawnCenter = center;
       this.drawnZoom = this.map.getZoom();
+      if (center) {
+        this.lastCenterLat = center.lat;
+        this.lastCenterLng = center.lng;
+      }
     }
-  }
-
-  /** Project Arma [x,y] → container pixel using the precomputed affine. */
-  private projArma(ax: number, ay: number): { x: number; y: number } {
-    return {
-      x: this.projAx * ax + this.projBx * ay + this.projCx,
-      y: this.projAy * ax + this.projBy * ay + this.projCy,
-    };
   }
 
   private renderGrid(cs: number): void {
@@ -542,43 +653,46 @@ export class EntityCanvasLayer {
 
     // Compute bounds snapped to the finest interval
     const finest = minor ?? major;
-    const armaBounds = {
-      minX: Math.max(0, Math.floor(this.gridCachedSwX / finest) * finest),
-      maxX: Math.min(ws, Math.ceil(this.gridCachedNeX / finest) * finest),
-      minY: Math.max(0, Math.floor(this.gridCachedSwY / finest) * finest),
-      maxY: Math.min(ws, Math.ceil(this.gridCachedNeY / finest) * finest),
-    };
-    if (armaBounds.minX >= armaBounds.maxX || armaBounds.minY >= armaBounds.maxY) return;
+    const minX = Math.max(0, Math.floor(this.gridCachedSwX / finest) * finest);
+    const maxX = Math.min(ws, Math.ceil(this.gridCachedNeX / finest) * finest);
+    const minY = Math.max(0, Math.floor(this.gridCachedSwY / finest) * finest);
+    const maxY = Math.min(ws, Math.ceil(this.gridCachedNeY / finest) * finest);
+    if (minX >= maxX || minY >= maxY) return;
+    const armaBounds = { minX, maxX, minY, maxY };
+
+    const ax = this.projAx;
+    const bx = this.projBx;
+    const cx = this.projCx;
+    const ay = this.projAy;
+    const by = this.projBy;
+    const cy = this.projCy;
 
     // --- Minor grid (thin, subtle) ---
     if (minor) {
       const minorLines = computeGridLines(armaBounds, minor, ws);
-      const minorXPts: { sx: number; sy: number; ex: number; ey: number }[] = [];
-      for (const x of minorLines.x) {
-        if (x % major === 0) continue;
-        const s = this.projArma(x, armaBounds.minY);
-        const e = this.projArma(x, armaBounds.maxY);
-        minorXPts.push({ sx: s.x, sy: s.y, ex: e.x, ey: e.y });
-      }
-      const minorYPts: { sx: number; sy: number; ex: number; ey: number }[] = [];
-      for (const y of minorLines.y) {
-        if (y % major === 0) continue;
-        const s = this.projArma(armaBounds.minX, y);
-        const e = this.projArma(armaBounds.maxX, y);
-        minorYPts.push({ sx: s.x, sy: s.y, ex: e.x, ey: e.y });
-      }
-
-      for (const pass of [
-        { color: "rgba(0,0,0,0.15)", width: 1.5 * cs },
-        { color: "rgba(255,255,255,0.15)", width: 0.5 * cs },
-      ] as const) {
-        ctx.strokeStyle = pass.color;
-        ctx.lineWidth = pass.width;
+      const drawMinor = () => {
         ctx.beginPath();
-        for (const p of minorXPts) { ctx.moveTo(p.sx, p.sy); ctx.lineTo(p.ex, p.ey); }
-        for (const p of minorYPts) { ctx.moveTo(p.sx, p.sy); ctx.lineTo(p.ex, p.ey); }
+        for (let i = 0; i < minorLines.x.length; i++) {
+          const x = minorLines.x[i];
+          if (x % major === 0) continue;
+          ctx.moveTo(ax * x + bx * minY + cx, ay * x + by * minY + cy);
+          ctx.lineTo(ax * x + bx * maxY + cx, ay * x + by * maxY + cy);
+        }
+        for (let i = 0; i < minorLines.y.length; i++) {
+          const y = minorLines.y[i];
+          if (y % major === 0) continue;
+          ctx.moveTo(ax * minX + bx * y + cx, ay * minX + by * y + cy);
+          ctx.lineTo(ax * maxX + bx * y + cx, ay * maxX + by * y + cy);
+        }
         ctx.stroke();
-      }
+      };
+
+      ctx.strokeStyle = "rgba(0,0,0,0.15)";
+      ctx.lineWidth = 1.5 * cs;
+      drawMinor();
+      ctx.strokeStyle = "rgba(255,255,255,0.15)";
+      ctx.lineWidth = 0.5 * cs;
+      drawMinor();
     }
 
     // --- Major grid (thicker, more visible) ---
@@ -589,35 +703,39 @@ export class EntityCanvasLayer {
       maxY: Math.min(ws, Math.ceil(this.gridCachedNeY / major) * major),
     };
     const majorLines = computeGridLines(majorBounds, major, ws);
-
-    const majorXPts: { sx: number; sy: number; ex: number; ey: number }[] = [];
-    for (const x of majorLines.x) {
-      const s = this.projArma(x, armaBounds.minY);
-      const e = this.projArma(x, armaBounds.maxY);
-      majorXPts.push({ sx: s.x, sy: s.y, ex: e.x, ey: e.y });
-    }
-    const majorYPts: { sx: number; sy: number; ex: number; ey: number }[] = [];
-    for (const y of majorLines.y) {
-      const s = this.projArma(armaBounds.minX, y);
-      const e = this.projArma(armaBounds.maxX, y);
-      majorYPts.push({ sx: s.x, sy: s.y, ex: e.x, ey: e.y });
-    }
-
-    for (const pass of [
-      { color: "rgba(0,0,0,0.25)", width: 2 * cs },
-      { color: "rgba(255,255,255,0.35)", width: 0.75 * cs },
-    ] as const) {
-      ctx.strokeStyle = pass.color;
-      ctx.lineWidth = pass.width;
+    const drawMajor = () => {
       ctx.beginPath();
-      for (const p of majorXPts) { ctx.moveTo(p.sx, p.sy); ctx.lineTo(p.ex, p.ey); }
-      for (const p of majorYPts) { ctx.moveTo(p.sx, p.sy); ctx.lineTo(p.ex, p.ey); }
+      for (let i = 0; i < majorLines.x.length; i++) {
+        const x = majorLines.x[i];
+        ctx.moveTo(ax * x + bx * minY + cx, ay * x + by * minY + cy);
+        ctx.lineTo(ax * x + bx * maxY + cx, ay * x + by * maxY + cy);
+      }
+      for (let i = 0; i < majorLines.y.length; i++) {
+        const y = majorLines.y[i];
+        ctx.moveTo(ax * minX + bx * y + cx, ay * minX + by * y + cy);
+        ctx.lineTo(ax * maxX + bx * y + cx, ay * maxX + by * y + cy);
+      }
       ctx.stroke();
-    }
+    };
+
+    ctx.strokeStyle = "rgba(0,0,0,0.25)";
+    ctx.lineWidth = 2 * cs;
+    drawMajor();
+    ctx.strokeStyle = "rgba(255,255,255,0.35)";
+    ctx.lineWidth = 0.75 * cs;
+    drawMajor();
   }
 
-  private renderFireLines(cs: number, w: number, h: number): void {
+  private renderFireLines(dt: number, cs: number, w: number, h: number): void {
+    if (this.fireLines.length === 0) return;
     const ctx = this.ctx;
+    const interpDur = this.interpDurationSec > 0 ? this.interpDurationSec : 1;
+    const ax = this.projAx;
+    const bx = this.projBx;
+    const cx = this.projCx;
+    const ay = this.projAy;
+    const by = this.projBy;
+    const cy = this.projCy;
 
     for (const fl of this.fireLines) {
       let fromPx: number;
@@ -631,16 +749,10 @@ export class EntityCanvasLayer {
         toPx = fl.cachedToPx;
         toPy = fl.cachedToPy;
       } else {
-        const fp = this.map.latLngToContainerPoint(
-          this.config.armaToLatLng([fl.fromX, fl.fromY]),
-        );
-        const tp = this.map.latLngToContainerPoint(
-          this.config.armaToLatLng([fl.toX, fl.toY]),
-        );
-        fromPx = fp.x;
-        fromPy = fp.y;
-        toPx = tp.x;
-        toPy = tp.y;
+        fromPx = ax * fl.fromX + bx * fl.fromY + cx;
+        fromPy = ay * fl.fromX + by * fl.fromY + cy;
+        toPx = ax * fl.toX + bx * fl.toY + cx;
+        toPy = ay * fl.toX + by * fl.toY + cy;
 
         fl.cachedFromPx = fromPx;
         fl.cachedFromPy = fromPy;
@@ -658,6 +770,71 @@ export class EntityCanvasLayer {
         continue;
       }
 
+      if (fl.animated) {
+        const captureDelaySec = fl.captureDelaySec && fl.captureDelaySec > 0 ? fl.captureDelaySec : 1;
+        const speedMps = fl.speedMps && fl.speedMps > 0 ? fl.speedMps : DEFAULT_BULLET_SPEED_MPS;
+        const airFriction = fl.airFriction ?? DEFAULT_AIR_FRICTION;
+        const distance = fl.distanceMeters ?? Math.hypot(fl.toX - fl.fromX, fl.toY - fl.fromY);
+        const flightTime = fl.flightTimeSec ?? ballisticFlightTime(distance, speedMps, airFriction);
+        const launchOffset = fl.launchOffsetSec ?? 0;
+
+        if (this.smoothing) {
+          // Advance elapsed mission time proportional to current playback speed
+          // (captureDelaySec / interpDurationSec === playbackSpeed).
+          fl.elapsedSec = (fl.elapsedSec ?? 0) + dt * (captureDelaySec / interpDur);
+          fl.started = true;
+        }
+
+        // If playback was running and the user paused (or a multi-frame shot
+        // already had elapsed flight time), freeze the bullet at its exact
+        // current position with its tracer tip intact. Only freshly-seeked
+        // shots on a paused frame (never played yet) fall through to full line.
+        if (fl.started || (fl.elapsedSec ?? 0) > 0) {
+          const flightElapsed = (fl.elapsedSec ?? 0) - launchOffset;
+          if (flightElapsed < 0) continue;
+
+          const headT = ballisticProgress(flightElapsed, distance, speedMps, airFriction);
+          if (headT <= 0) continue;
+
+          const settleSec = Math.max(0.25, captureDelaySec * 0.45);
+          const postImpact = flightElapsed - flightTime;
+          if (postImpact >= settleSec) continue;
+
+          const fade = postImpact > 0 ? 1 - postImpact / settleSec : 1;
+          const headPx = fromPx + (toPx - fromPx) * headT;
+          const headPy = fromPy + (toPy - fromPy) * headT;
+
+          // Extending trajectory path from muzzle to current projectile position.
+          ctx.globalAlpha = Math.min(0.85, fl.opacity * 1.15) * fade;
+          ctx.strokeStyle = fl.color;
+          ctx.lineWidth = fl.weight * cs;
+          ctx.beginPath();
+          ctx.moveTo(fromPx, fromPy);
+          ctx.lineTo(headPx, headPy);
+          ctx.stroke();
+
+          // Bright leading tracer segment + projectile tip while in flight.
+          if (headT < 1) {
+            const streakTailT = Math.max(0, headT - 0.14);
+            const streakX = fromPx + (toPx - fromPx) * streakTailT;
+            const streakY = fromPy + (toPy - fromPy) * streakTailT;
+            ctx.globalAlpha = Math.min(1, fl.opacity * 2.1);
+            ctx.strokeStyle = "#fff4c2";
+            ctx.lineWidth = Math.max(1.5, fl.weight * 1.1) * cs;
+            ctx.beginPath();
+            ctx.moveTo(streakX, streakY);
+            ctx.lineTo(headPx, headPy);
+            ctx.stroke();
+
+            ctx.fillStyle = "#ffffff";
+            ctx.beginPath();
+            ctx.arc(headPx, headPy, 2.2 * cs, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          continue;
+        }
+      }
+
       ctx.globalAlpha = fl.opacity;
       ctx.strokeStyle = fl.color;
       ctx.lineWidth = fl.weight * cs;
@@ -669,15 +846,29 @@ export class EntityCanvasLayer {
     ctx.globalAlpha = 1;
   }
 
-  private renderProjectiles(dt: number, cs: number, w: number, h: number): void {
+  private renderProjectiles(
+    dt: number,
+    cs: number,
+    w: number,
+    h: number,
+    showLabels: boolean,
+  ): void {
+    if (this.projectiles.size === 0) return;
     const ctx = this.ctx;
     const dpr = this.dpr;
     const iconCache = this.config.iconCache;
     const interpDur = this.interpDurationSec;
-    const labelFontSize = Math.round(11 * cs);
-    const fontNormal =
-      `${labelFontSize}px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif`;
+    const ax = this.projAx;
+    const bx = this.projBx;
+    const cx = this.projCx;
+    const ay = this.projAy;
+    const by = this.projBy;
+    const cy = this.projCy;
 
+    const labels = this.projectileLabelQueue;
+    labels.length = 0;
+
+    // Pass 1: draw all visible projectile icons without resetting transform/font per icon
     for (const p of this.projectiles.values()) {
       if (p.opacity === 0) continue;
 
@@ -699,8 +890,8 @@ export class EntityCanvasLayer {
         const y = p.prevY + (p.targetY - p.prevY) * t;
         dir = p.prevDir + (p.targetDir - p.prevDir) * t;
 
-        px = this.projAx * x + this.projBx * y + this.projCx;
-        py = this.projAy * x + this.projBy * y + this.projCy;
+        px = ax * x + bx * y + cx;
+        py = ay * x + by * y + cy;
 
         p.cachedPx = px;
         p.cachedPy = py;
@@ -709,7 +900,7 @@ export class EntityCanvasLayer {
 
       if (px < -40 || px > w + 40 || py < -40 || py > h + 40) continue;
 
-      const img = iconCache.getOrLoad(p.iconUrl);
+      const img = iconCache.getOrLoad(p.iconUrl, p.iconSize);
       if (!img) continue;
 
       const [iw, ih] = p.iconSize;
@@ -725,40 +916,75 @@ export class EntityCanvasLayer {
       ctx.globalAlpha = p.opacity;
       ctx.drawImage(img, -dw / 2, -dh / 2, dw, dh);
 
-      // Draw label above icon (matching Leaflet popup placement)
-      if (p.text && this.config.projectileLabelsVisible()) {
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        ctx.font = fontNormal;
-        ctx.textAlign = "center";
-        ctx.textBaseline = "bottom";
-        ctx.lineWidth = 3 * cs;
-        ctx.strokeStyle = "rgba(0,0,0,0.7)";
-        ctx.fillStyle = "#ffffff";
-        const labelY = py - dh / 2 - 2 * cs;
-        ctx.strokeText(p.text, px, labelY);
-        ctx.fillText(p.text, px, labelY);
+      if (p.text && showLabels) {
+        labels.push({
+          text: p.text,
+          px,
+          labelY: py - dh / 2 - 2 * cs,
+          opacity: p.opacity,
+        });
       }
     }
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // Pass 2: draw all projectile labels with a single font/style setup
+    if (labels.length > 0) {
+      const labelFontSize = Math.round(11 * cs);
+      ctx.font =
+        `${labelFontSize}px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "bottom";
+      ctx.lineWidth = 3 * cs;
+      ctx.strokeStyle = "rgba(0,0,0,0.7)";
+      ctx.fillStyle = "#ffffff";
+      let lastAlpha = -1;
+      for (let i = 0; i < labels.length; i++) {
+        const item = labels[i];
+        if (item.opacity !== lastAlpha) {
+          ctx.globalAlpha = item.opacity;
+          lastAlpha = item.opacity;
+        }
+        ctx.strokeText(item.text, item.px, item.labelY);
+        ctx.fillText(item.text, item.px, item.labelY);
+      }
+    }
+
     ctx.globalAlpha = 1;
   }
 
-  private renderEntities(dt: number, cs: number, w: number, h: number): void {
+  private renderEntities(
+    dt: number,
+    cs: number,
+    w: number,
+    h: number,
+    nameMode: "players" | "all" | "none",
+  ): void {
+    if (this.entities.size === 0) return;
     const ctx = this.ctx;
     const dpr = this.dpr;
     const hideThreshold = this.config.isMapLibreMode ? 14 : 4;
     const hideLabels = this.config.getZoom() <= hideThreshold;
-    const nameMode = this.config.nameDisplayMode();
+    const drawAnyLabels = !hideLabels && nameMode !== "none";
     const iconCache = this.config.iconCache;
     const interpDur = this.interpDurationSec;
-    const labelFontSize = Math.round(11 * cs);
-    const labelLineHeight = labelFontSize * 1.3;
-    const fontNormal =
-      `${labelFontSize}px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif`;
-    const fontBold =
-      `bold ${labelFontSize}px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif`;
+    const ax = this.projAx;
+    const bx = this.projBx;
+    const cx = this.projCx;
+    const ay = this.projAy;
+    const by = this.projBy;
+    const cy = this.projCy;
 
+    const simpleLabels = this.simpleLabelQueue;
+    const crewLabels = this.crewLabelQueue;
+    simpleLabels.length = 0;
+    crewLabels.length = 0;
+
+    let now = -1;
+    let anyActiveHitFlash = false;
+
+    // Pass 1: draw Zeus FOV cones and entity icons back-to-back without
+    // per-entity identity transform resets or CSS font parsing.
     for (const e of this.entities.values()) {
       // Skip hidden (in vehicle) entities
       if (e.opacity === 0) continue;
@@ -784,8 +1010,8 @@ export class EntityCanvasLayer {
         const y = e.prevY + (e.targetY - e.prevY) * t;
         dir = e.prevDir + (e.targetDir - e.prevDir) * t;
 
-        px = this.projAx * x + this.projBx * y + this.projCx;
-        py = this.projAy * x + this.projBy * y + this.projCy;
+        px = ax * x + bx * y + cx;
+        py = ay * x + by * y + cy;
 
         // Cache for zoom animation
         e.cachedPx = px;
@@ -811,10 +1037,10 @@ export class EntityCanvasLayer {
         const leftY = armaY + Math.cos(heading - half) * range;
         const rightX = armaX + Math.sin(heading + half) * range;
         const rightY = armaY + Math.cos(heading + half) * range;
-        const lpx = this.projAx * leftX + this.projBx * leftY + this.projCx;
-        const lpy = this.projAy * leftX + this.projBy * leftY + this.projCy;
-        const rpx = this.projAx * rightX + this.projBx * rightY + this.projCx;
-        const rpy = this.projAy * rightX + this.projBy * rightY + this.projCy;
+        const lpx = ax * leftX + bx * leftY + cx;
+        const lpy = ay * leftX + by * leftY + cy;
+        const rpx = ax * rightX + bx * rightY + cx;
+        const rpy = ay * rightX + by * rightY + cy;
         const fill = e.side ? SIDE_COLORS[e.side] : "#c9a227";
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.beginPath();
@@ -845,9 +1071,11 @@ export class EntityCanvasLayer {
         // to just this icon's pixels, avoiding bleed onto other canvas content).
         let hitAlpha = 0;
         if (e.hitStartTime > 0) {
-          const elapsed = performance.now() - e.hitStartTime;
+          if (now < 0) now = performance.now();
+          const elapsed = now - e.hitStartTime;
           if (elapsed < HIT_FLASH_DURATION_MS) {
             hitAlpha = 1 - elapsed / HIT_FLASH_DURATION_MS;
+            anyActiveHitFlash = true;
           } else {
             e.hitStartTime = 0;
           }
@@ -883,60 +1111,78 @@ export class EntityCanvasLayer {
         } else {
           ctx.drawImage(img, -dw / 2, -dh / 2 + offy, dw, dh);
         }
-
-        // Reset to base DPR transform for label drawing
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       }
 
-      // Draw label (not rotated, positioned above icon, counter-scaled during zoom).
-      // Vehicle types stay visible in "players" mode so AI vehicles can still be
-      // identified without showing every AI infantry name.
-      const isVehicle = e.crew !== undefined;
-      const crewHasPlayer = isVehicle && e.crew!.names.length > 0;
-      if (
-        !hideLabels &&
-        nameMode !== "none" &&
-        !e.isInVehicle &&
-        (nameMode === "all" || e.isPlayer || (isVehicle && crewHasPlayer))
-      ) {
-        const [, ih] = e.iconSize;
+      if (drawAnyLabels && !e.isInVehicle) {
         const crew = e.crew;
-        const hasCrew = crew && crew.names.length > 0;
-        // Stack lines upward from just above the icon
-        const baseY = py - (ih * cs) / 2 - 4 * cs;
+        const hasCrew = !!(crew && crew.names.length > 0);
+        if (nameMode === "all" || e.isPlayer || hasCrew) {
+          const baseY = py - (e.iconSize[1] * cs) / 2 - 4 * cs;
+          if (hasCrew) {
+            crewLabels.push({ e, px, baseY });
+          } else {
+            simpleLabels.push({ e, px, baseY });
+          }
+        }
+      }
+    }
 
-        ctx.globalAlpha = e.opacity;
-        ctx.textBaseline = "bottom";
+    this.hasActiveHitFlash = anyActiveHitFlash;
 
-        if (!hasCrew) {
-          // Unit label (or vehicle with no player crew): text outline, no background
-          const label = crew
-            ? `${e.name} (${crew.count})`
-            : e.name;
-          ctx.font = fontNormal;
-          ctx.textAlign = "center";
-          ctx.lineWidth = 3 * cs;
-          ctx.strokeStyle = "rgba(0,0,0,0.7)";
-          ctx.fillStyle = "#ffffff";
+    // Reset to base DPR transform once for all labels
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // Pass 2: draw all visible entity labels with minimal canvas state changes
+    if (simpleLabels.length > 0 || crewLabels.length > 0) {
+      const labelFontSize = Math.round(11 * cs);
+      const labelLineHeight = labelFontSize * 1.3;
+      const fontNormal =
+        `${labelFontSize}px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif`;
+      const fontBold =
+        `bold ${labelFontSize}px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif`;
+
+      ctx.textBaseline = "bottom";
+
+      if (simpleLabels.length > 0) {
+        ctx.font = fontNormal;
+        ctx.textAlign = "center";
+        ctx.lineWidth = 3 * cs;
+        ctx.strokeStyle = "rgba(0,0,0,0.7)";
+        ctx.fillStyle = "#ffffff";
+        let lastAlpha = -1;
+        for (let i = 0; i < simpleLabels.length; i++) {
+          const { e, px, baseY } = simpleLabels[i];
+          if (e.opacity !== lastAlpha) {
+            ctx.globalAlpha = e.opacity;
+            lastAlpha = e.opacity;
+          }
+          const label = e.crew ? `${e.name} (${e.crew.count})` : e.name;
           ctx.strokeText(label, px, baseY);
           ctx.fillText(label, px, baseY);
-        } else {
-          // Vehicle with player crew: background pill + side-colored crew names
+        }
+      }
+
+      if (crewLabels.length > 0) {
+        ctx.textAlign = "left";
+        const padX = 4 * cs;
+        const padY = 2 * cs;
+        const r = 3 * cs;
+        for (let i = 0; i < crewLabels.length; i++) {
+          const { e, px, baseY } = crewLabels[i];
+          const crew = e.crew!;
           const titleLine = `${e.name} (${crew.count})`;
           const lines = [titleLine, ...crew.names];
           const sideColor = (e.side && SIDE_COLORS[e.side]) || "#ffffff";
-          const padX = 4 * cs;
-          const padY = 2 * cs;
 
-          ctx.textAlign = "left";
+          ctx.globalAlpha = e.opacity;
           let maxW: number;
           if (e.cachedLabelFontSize === labelFontSize) {
             maxW = e.cachedLabelMaxW;
           } else {
             maxW = 0;
-            for (let i = 0; i < lines.length; i++) {
-              ctx.font = i === 0 ? fontBold : fontNormal;
-              const mw = ctx.measureText(lines[i]).width;
+            for (let j = 0; j < lines.length; j++) {
+              ctx.font = j === 0 ? fontBold : fontNormal;
+              const mw = ctx.measureText(lines[j]).width;
               if (mw > maxW) maxW = mw;
             }
             e.cachedLabelMaxW = maxW;
@@ -948,7 +1194,6 @@ export class EntityCanvasLayer {
           const bgH = lines.length * labelLineHeight + padY * 2;
           const bgX = px - bgW / 2;
           const bgY = baseY - bgH + padY;
-          const r = 3 * cs;
           ctx.fillStyle = "rgba(0,0,0,0.55)";
           ctx.beginPath();
           ctx.roundRect(bgX, bgY, bgW, bgH, r);
@@ -956,15 +1201,16 @@ export class EntityCanvasLayer {
 
           // Text lines
           const leftX = px - maxW / 2;
-          for (let i = lines.length - 1; i >= 0; i--) {
-            ctx.font = i === 0 ? fontBold : fontNormal;
-            ctx.fillStyle = i === 0 ? "#ffffff" : sideColor;
-            const y = baseY - (lines.length - 1 - i) * labelLineHeight;
-            ctx.fillText(lines[i], leftX, y);
+          for (let j = lines.length - 1; j >= 0; j--) {
+            ctx.font = j === 0 ? fontBold : fontNormal;
+            ctx.fillStyle = j === 0 ? "#ffffff" : sideColor;
+            const y = baseY - (lines.length - 1 - j) * labelLineHeight;
+            ctx.fillText(lines[j], leftX, y);
           }
         }
       }
     }
+
     ctx.globalAlpha = 1;
   }
 }

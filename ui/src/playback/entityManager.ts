@@ -72,6 +72,11 @@ export class EntityManager {
     return this.entities.get(id) ?? null;
   }
 
+  /** Iterate registered entities without allocating an intermediate array. */
+  values(): IterableIterator<Entity> {
+    return this.entities.values();
+  }
+
   /** Return all registered entities. */
   getAll(): Entity[] {
     return Array.from(this.entities.values());

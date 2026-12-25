@@ -1129,5 +1129,64 @@ describe("EventManager", () => {
       expect(counts.vehicleKills.get(5)).toBe(1);
       expect((entities.getEntity(5) as Unit).teamKillCount).toBe(1);
     });
+
+    it("reuses cached getKillDeathCounts result between kills and invalidates on new kills", () => {
+      const entities = new EntityManager();
+      entities.addEntity(unitDef({ id: 1, side: "WEST", name: "A" }));
+      entities.addEntity(unitDef({ id: 2, side: "EAST", name: "B" }));
+      mgr.addEvent(new HitKilledEvent(10, "killed", 1, 2, 1, 50, "MX"));
+      mgr.resolveReferences(entities);
+
+      const at15 = mgr.getKillDeathCounts(15);
+      const at20 = mgr.getKillDeathCounts(20);
+      expect(at20).toBe(at15);
+      expect(at20.kills.get(1)).toBe(1);
+
+      // Before the kill has different count -> different object
+      const at5 = mgr.getKillDeathCounts(5);
+      expect(at5).not.toBe(at15);
+      expect(at5.kills.size).toBe(0);
+
+      // Adding a new kill invalidates cache
+      mgr.addEvent(new HitKilledEvent(12, "killed", 2, 1, 2, 30, "AK"));
+      const at20After = mgr.getKillDeathCounts(20);
+      expect(at20After).not.toBe(at15);
+      expect(at20After.deaths.get(1)).toBe(1);
+    });
+
+    it("supports getLatestPlayerSnapshot and getActiveEventCount with lazy sorting", () => {
+      const snapLate = new PlayerSnapshotEvent(30, "inventorySnapshot", 1, {
+        unitId: 9,
+        playerUid: "uid",
+        reason: "periodic",
+        massUnits: 100,
+        load: 0.1,
+        weapons: [],
+        magazines: [],
+        assignedItems: [],
+        uniform: { class: "", items: [] },
+        vest: { class: "", items: [] },
+        backpack: { class: "", items: [] },
+        headgear: { class: "" },
+        goggles: { class: "" },
+      });
+      const snapEarly = new PlayerSnapshotEvent(10, "inventorySnapshot", 2, {
+        ...snapLate.payload,
+      });
+      mgr.addEvent(snapLate);
+      mgr.addEvent(snapEarly);
+
+      expect(mgr.getLatestPlayerSnapshot(9, "inventorySnapshot", 5)).toBeUndefined();
+      expect(mgr.getLatestPlayerSnapshot(9, "inventorySnapshot", 15)).toBe(snapEarly);
+      expect(mgr.getLatestPlayerSnapshot(9, "inventorySnapshot", 30)).toBe(snapLate);
+      expect(mgr.getLatestPlayerSnapshot(99, "inventorySnapshot", 30)).toBeUndefined();
+
+      mgr.addEvent(new GameEvent(20, "hit", 3));
+      mgr.addEvent(new GameEvent(5, "hit", 4));
+      expect(mgr.getActiveEventCount(4)).toBe(0);
+      expect(mgr.getActiveEventCount(5)).toBe(1);
+      expect(mgr.getActiveEventCount(20)).toBe(2);
+      expect(mgr.getActiveEvents(20).map((e) => e.frameNum)).toEqual([5, 20]);
+    });
   });
 });

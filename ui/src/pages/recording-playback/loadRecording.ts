@@ -23,12 +23,21 @@ export async function loadRecording(
   rec: Recording,
   onWorldResolved?: (world: WorldConfig) => void,
 ): Promise<LoadResult> {
-  const world = await api.getWorldConfig(rec.worldName);
+  const munitionsPromise =
+    typeof api.getMunitionsCatalog === "function"
+      ? api.getMunitionsCatalog().catch(() => null)
+      : Promise.resolve(null);
+
+  const [world, munitionsCatalog] = await Promise.all([
+    api.getWorldConfig(rec.worldName),
+    munitionsPromise,
+  ]);
 
   // Notify caller so the renderer can be initialized before
   // engine.loadRecording triggers snapshot effects.
   onWorldResolved?.(world);
   engine.setWorldConfig(world);
+  engine.setMunitionsCatalog?.(munitionsCatalog);
 
   const filename = rec.filename ?? String(rec.id);
   let manifest: Manifest;

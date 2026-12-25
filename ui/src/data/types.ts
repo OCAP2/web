@@ -427,8 +427,9 @@ export interface ZeusModulePayload {
 }
 
 /**
- * A detonation. `radius` is the ammo's indirectHitRange straight out of CfgAmmo,
- * so it is the area the blast could damage, not a rendering choice.
+ * A detonation. `radius` is the ammo's core indirectHitRange in metres, while
+ * optional `outerRadius` holds the effective splash/fragmentation zone resolved
+ * from the optional munitions catalog or built-in Arma 3 fallbacks.
  */
 export interface ExplosionPayload {
   x: number;
@@ -436,6 +437,8 @@ export interface ExplosionPayload {
   ammo: string;
   name: string;
   radius: number;
+  outerRadius?: number;
+  category?: string;
   power: number;
   firerId: number;
   vehicleId: number;

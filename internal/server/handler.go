@@ -28,6 +28,7 @@ import (
 
 	"github.com/OCAP2/web/internal/ingestion"
 	"github.com/OCAP2/web/internal/maptool"
+	"github.com/OCAP2/web/internal/munitions"
 	"github.com/OCAP2/web/internal/storage"
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/go-fuego/fuego"
@@ -84,6 +85,7 @@ type Handler struct {
 	repoOperation     *RepoOperation
 	repoMarker        *RepoMarker
 	repoAmmo          *RepoAmmo
+	munitionsCatalog  *munitions.Catalog
 	setting           Setting
 	databaseFiles     databaseFiles
 	jwt               *JWTManager
@@ -252,6 +254,9 @@ func newHandler(
 	if hdlr.chatRedactor == nil {
 		hdlr.chatRedactor = NewChatRedactor(repoOperation, setting.Data)
 	}
+	if hdlr.munitionsCatalog == nil {
+		hdlr.munitionsCatalog = loadMunitionsCatalog(setting.Munitions)
+	}
 	if repoOperation != nil {
 		hdlr.apiKeys = newAPIKeyStore(repoOperation)
 		hdlr.databaseFiles = protectedDatabaseFiles(repoOperation.dbPath)
@@ -298,6 +303,7 @@ func newHandler(
 	fuego.Get(viewer, "/api/v1/operations/{id}/statistics", hdlr.GetMissionStatistics, fuego.OptionTags("Recordings"))
 	fuego.Get(viewer, "/api/v1/operations/{id}/marker-blacklist", hdlr.GetMarkerBlacklist, fuego.OptionTags("Recordings"))
 	fuego.Get(viewer, "/api/v1/worlds", hdlr.GetWorlds, fuego.OptionTags("Recordings"))
+	fuego.Get(viewer, "/api/v1/munitions", hdlr.GetMunitions, fuego.OptionTags("Recordings"))
 	fuego.Get(viewer, "/api/v1/players", hdlr.SearchPlayers, fuego.OptionTags("Players"))
 	fuego.Get(viewer, "/api/v1/players/leaderboard", hdlr.GetPlayerLeaderboard, fuego.OptionTags("Players"))
 	fuego.Get(viewer, "/api/v1/players/summary", hdlr.GetPlayersSummary, fuego.OptionTags("Players"))

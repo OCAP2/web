@@ -16,6 +16,9 @@ export const EXPLOSION_FADE_SECONDS = 4;
  */
 export const EXPLOSION_PEAK_ALPHA = 0.3;
 
+/** Peak fill opacity of the outer effective splash/fragmentation ring. */
+export const EXPLOSION_OUTER_PEAK_ALPHA = 0.14;
+
 /**
  * The blast lifetime in frames. Derived rather than hardcoded, because
  * captureDelayMs comes from the manifest and is not always 1000.
@@ -44,6 +47,20 @@ export function explosionAlpha(
   const remaining = lifetimeFrames - age;
   if (remaining >= fade) return EXPLOSION_PEAK_ALPHA;
   return EXPLOSION_PEAK_ALPHA * (remaining / fade);
+}
+
+/**
+ * Opacity for the outer effective blast/fragmentation ring at `frame`,
+ * proportional to the core circle's fade curve.
+ */
+export function explosionOuterAlpha(
+  frame: number,
+  eventFrame: number,
+  lifetimeFrames: number,
+): number {
+  const core = explosionAlpha(frame, eventFrame, lifetimeFrames);
+  if (core <= 0) return 0;
+  return core * (EXPLOSION_OUTER_PEAK_ALPHA / EXPLOSION_PEAK_ALPHA);
 }
 
 /**

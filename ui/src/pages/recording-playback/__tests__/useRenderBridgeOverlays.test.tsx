@@ -389,19 +389,22 @@ describe("useRenderBridge — zeus module overlay", () => {
 });
 
 describe("useRenderBridge — explosion blast circles", () => {
-  it("draws a blast circle sized by the ammo radius", async () => {
+  it("draws core and concentric outer blast rings sized by the ammo radius", async () => {
     const h = harness([unitDef({ id: 1 })], [explosionEvent(10, { radius: 25 })]);
     try {
       h.engine.seekTo(10);
       await flushMany();
 
       const circles = ellipses(h.created());
-      expect(circles).toHaveLength(1);
-      expect(circles[0].size).toEqual([25, 25]);
-      expect(circles[0].brush).toBe("Solid");
-      expect(circles[0].layer).toBe("systemMarkers");
+      expect(circles).toHaveLength(2);
+      const outer = circles.find((c) => c.brush === "SolidBorder")!;
+      const core = circles.find((c) => c.brush === "Solid")!;
+      expect(core.size).toEqual([25, 25]);
+      expect(core.layer).toBe("systemMarkers");
+      expect(outer.size![0]).toBeGreaterThan(25);
+      expect(outer.dashArray).toBe("6 4");
       // The biggest class of blast gets the most alarming colour.
-      expect(circles[0].color).toBe("ff2d2d");
+      expect(core.color).toBe("ff2d2d");
 
       const latest = last(h.updates())!;
       expect(latest.state.position).toEqual([120, 240]);
@@ -411,20 +414,21 @@ describe("useRenderBridge — explosion blast circles", () => {
     }
   });
 
-  it("colours small and medium blasts differently", async () => {
+  it("colours small and medium core blasts differently", async () => {
     for (const [radius, color] of [[8, "ff9d3d"], [12, "ff5c2d"], [30, "ff2d2d"]] as const) {
       const h = harness([unitDef({ id: 1 })], [explosionEvent(10, { radius })]);
       try {
         h.engine.seekTo(10);
         await flushMany();
-        expect(ellipses(h.created())[0].color).toBe(color);
+        const core = ellipses(h.created()).find((c) => c.brush === "Solid")!;
+        expect(core.color).toBe(color);
       } finally {
         h.dispose();
       }
     }
   });
 
-  it("fades a blast as the playhead moves past it and removes it after 6 s", async () => {
+  it("fades a blast as the playhead moves past it and removes both rings after 6 s", async () => {
     const h = harness([unitDef({ id: 1 })], [explosionEvent(10)]);
     try {
       h.engine.seekTo(10);
@@ -439,13 +443,13 @@ describe("useRenderBridge — explosion blast circles", () => {
       const before = h.removedHandles().length;
       h.engine.seekTo(16);
       await flushMany();
-      expect(h.removedHandles().length).toBe(before + 1);
+      expect(h.removedHandles().length).toBe(before + 2);
     } finally {
       h.dispose();
     }
   });
 
-  it("draws one circle per blast in a barrage", async () => {
+  it("draws core and outer rings per blast in a barrage", async () => {
     const h = harness([unitDef({ id: 1 })], [
       explosionEvent(10, { x: 100, y: 100 }),
       explosionEvent(11, { x: 500, y: 500 }),
@@ -453,7 +457,9 @@ describe("useRenderBridge — explosion blast circles", () => {
     try {
       h.engine.seekTo(11);
       await flushMany();
-      expect(ellipses(h.created())).toHaveLength(2);
+      const circles = ellipses(h.created());
+      expect(circles.filter((c) => c.brush === "Solid")).toHaveLength(2);
+      expect(circles.filter((c) => c.brush === "SolidBorder")).toHaveLength(2);
     } finally {
       h.dispose();
     }
@@ -847,10 +853,10 @@ describe("useRenderBridge — renderer plumbing", () => {
       engine.pause();
       await flushMany();
 
-      // Speed is clamped, so the tween never targets a zero-length interval.
+      // Speed is clamped to 0.1x, so the tween never targets a zero-length interval.
       engine.setSpeed(0);
       await flushMany();
-      expect(smoothing).toHaveBeenLastCalledWith(false, 1);
+      expect(smoothing).toHaveBeenLastCalledWith(false, 10);
     } finally {
       dispose();
       engine.dispose();

@@ -10,6 +10,11 @@
 	"ammo": "assets/ammo",
 	"fonts": "assets/fonts",
 	"maps": "maps",
+	"munitions": {
+		"dir": "munitions-catalogs",
+		"explosives": true,
+		"ballistics": true
+	},
 	"logger": false,
 	"logLevel": "info",
 	"trustedProxies": [],

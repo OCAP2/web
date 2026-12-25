@@ -566,13 +566,29 @@ describe("EntityCanvasLayer", () => {
   });
 
   describe("updateEntity — label cache invalidation", () => {
-    it("resets cachedLabelFontSize on update", () => {
+    it("preserves cachedLabelFontSize when name and crew are unchanged", () => {
       layer.addEntity(1, DEFAULT_OPTS);
       const e = getEntity(1);
-      // Simulate a cached value
       e.cachedLabelFontSize = 11;
       e.cachedLabelMaxW = 50;
       layer.updateEntity(1, makeState());
+      expect(e.cachedLabelFontSize).toBe(11);
+    });
+
+    it("resets cachedLabelFontSize when name or crew changes", () => {
+      layer.addEntity(1, { ...DEFAULT_OPTS, crew: { count: 1, names: ["Alice"] } });
+      const e = getEntity(1);
+      e.cachedLabelFontSize = 11;
+      e.cachedLabelMaxW = 50;
+      layer.updateEntity(1, makeState({ name: "Renamed", crew: { count: 1, names: ["Alice"] } }));
+      expect(e.cachedLabelFontSize).toBe(0);
+
+      e.cachedLabelFontSize = 11;
+      layer.updateEntity(1, makeState({ name: "Renamed", crew: { count: 1, names: ["Bob"] } }));
+      expect(e.cachedLabelFontSize).toBe(0);
+
+      e.cachedLabelFontSize = 11;
+      layer.updateEntity(1, makeState({ name: "Renamed", crew: undefined }));
       expect(e.cachedLabelFontSize).toBe(0);
     });
   });
@@ -1442,6 +1458,113 @@ describe("EntityCanvasLayer — render paths", () => {
       expect((layer as any).zoomScale).toBe(1);
       expect(canvas.style.transition).toBe("");
       expect(canvas.style.transform).toBe("");
+    });
+  });
+
+  describe("animated fire lines and pause freeze", () => {
+    it("freezes an in-flight bullet at its current position and keeps its tracer tip when paused", () => {
+      const ctx = (layer as any).ctx;
+      const arcSpy = vi.fn();
+      ctx.arc = arcSpy;
+
+      // Linear projection: 1px per metre so from=(0,0) -> to=(400,0) is on screen.
+      (mockMap as any).latLngToContainerPoint = (ll: L.LatLng) => ({ x: ll.lng, y: ll.lat });
+      (mockMap as any).getCenter = () => L.latLng(0, 0);
+
+      const line = {
+        fromX: 0, fromY: 0, toX: 400, toY: 0,
+        color: "#ff0000", weight: 2, opacity: 0.4,
+        cachedFromPx: 0, cachedFromPy: 0, cachedToPx: 0, cachedToPy: 0,
+        animated: true,
+        speedMps: 800,
+        airFriction: 0,
+        launchOffsetSec: 0,
+        captureDelaySec: 1,
+        distanceMeters: 400,
+        flightTimeSec: 0.5,
+        elapsedSec: 0,
+      };
+      layer.setFireLines([line]);
+
+      // Advance 0.25s at 1x speed -> bullet should be halfway (200m) with tracer tip drawn.
+      layer.setSmoothingEnabled(true, 1);
+      (layer as any).render(0.25);
+      expect(line.elapsedSec).toBeCloseTo(0.25, 5);
+      expect(arcSpy).toHaveBeenCalledTimes(1);
+      expect(arcSpy.mock.calls[0][0]).toBeCloseTo(200, 1);
+
+      // Pause playback -> elapsedSec must freeze and tracer tip must still render at 200m.
+      arcSpy.mockClear();
+      layer.setSmoothingEnabled(false);
+      (layer as any).render(0.1);
+      (layer as any).render(0.1);
+      expect(line.elapsedSec).toBeCloseTo(0.25, 5);
+      expect(arcSpy).toHaveBeenCalledTimes(2);
+      expect(arcSpy.mock.calls[0][0]).toBeCloseTo(200, 1);
+      expect(arcSpy.mock.calls[1][0]).toBeCloseTo(200, 1);
+    });
+
+    it("draws full static line when seeking onto a fresh unplayed shot while paused", () => {
+      const ctx = (layer as any).ctx;
+      const arcSpy = vi.fn();
+      ctx.arc = arcSpy;
+      const lineToSpy = vi.spyOn(ctx, "lineTo");
+
+      (mockMap as any).latLngToContainerPoint = (ll: L.LatLng) => ({ x: ll.lng, y: ll.lat });
+      (mockMap as any).getCenter = () => L.latLng(0, 0);
+
+      layer.setSmoothingEnabled(false);
+      layer.setFireLines([{
+        fromX: 0, fromY: 0, toX: 300, toY: 0,
+        color: "#ff0000", weight: 2, opacity: 0.4,
+        cachedFromPx: 0, cachedFromPy: 0, cachedToPx: 0, cachedToPy: 0,
+        animated: true,
+        speedMps: 800,
+        airFriction: 0,
+        captureDelaySec: 1,
+        distanceMeters: 300,
+        flightTimeSec: 0.375,
+        elapsedSec: 0,
+      }]);
+
+      (layer as any).render(0.016);
+      expect(arcSpy).not.toHaveBeenCalled();
+      expect(lineToSpy).toHaveBeenCalledWith(300, 0);
+    });
+  });
+
+  describe("idle render skipping", () => {
+    it("skips redundant renders while paused and unchanged, and resumes on state/view change", () => {
+      let center = L.latLng(0, 0);
+      let zoom = 5;
+      (mockMap as any).getCenter = () => center;
+      (mockMap as any).getZoom = () => zoom;
+      (layer as any).config.getZoom = () => zoom;
+
+      layer.addEntity(1, DEFAULT_OPTS);
+      expect((layer as any).needsRender()).toBe(true);
+      (layer as any).render(0.016);
+
+      // Paused, nothing changed -> skip render
+      expect((layer as any).needsRender()).toBe(false);
+
+      // Pan map -> needsRender becomes true
+      center = L.latLng(1, 2);
+      expect((layer as any).needsRender()).toBe(true);
+      (layer as any).render(0.016);
+      expect((layer as any).needsRender()).toBe(false);
+
+      // Zoom change -> needsRender becomes true
+      zoom = 6;
+      expect((layer as any).needsRender()).toBe(true);
+      (layer as any).render(0.016);
+      expect((layer as any).needsRender()).toBe(false);
+
+      // Smoothing enabled -> paces pure between-frame interpolation to ~60 FPS
+      layer.setSmoothingEnabled(true, 1);
+      (layer as any).render(0.016);
+      expect((layer as any).needsRender(4)).toBe(false);
+      expect((layer as any).needsRender(16)).toBe(true);
     });
   });
 });

@@ -1,6 +1,12 @@
-import { createSignal, type Accessor } from "solid-js";
+import { batch, createSignal, type Accessor } from "solid-js";
 
 import type { EntityState, Manifest, EventDef, CounterEventDef, Side, WorldConfig } from "../data/types";
+import {
+  MunitionsCatalogIndex,
+  deriveMarkerExplosions,
+  resolveExplosionPayload,
+  type MunitionsCatalog,
+} from "../data/munitions";
 import type { ArmaCoord } from "../utils/coordinates";
 import {
   resolveAcrePropagation,
@@ -49,7 +55,10 @@ import { formatZeusOccupancyName } from "./zeus";
 
 let nextEventId = 0;
 
-function createGameEvent(def: EventDef): GameEvent | null {
+function createGameEvent(
+  def: EventDef,
+  munitionsCatalog?: MunitionsCatalogIndex | null,
+): GameEvent | null {
   const id = nextEventId++;
   switch (def.type) {
     case "hit":
@@ -107,7 +116,11 @@ function createGameEvent(def: EventDef): GameEvent | null {
     case "zeusModule":
       return new ZeusModuleEvent(def.frameNum, id, def.payload);
     case "explosion":
-      return new ExplosionEvent(def.frameNum, id, def.payload);
+      return new ExplosionEvent(
+        def.frameNum,
+        id,
+        resolveExplosionPayload(def.payload, munitionsCatalog),
+      );
     case "serviceEvent":
       return new ServiceEvent(def.frameNum, id, def.payload);
     case "staticWeapon":
@@ -138,6 +151,7 @@ export class PlaybackEngine {
   private renderer: MapRenderer;
   private chunkManager: ChunkManager | null = null;
   private manifest: Manifest | null = null;
+  private munitionsCatalog: MunitionsCatalogIndex | null = null;
   private eventSides: EventSideIndex | null = null;
   private _worldConfig: Accessor<WorldConfig | undefined>;
   private _setWorldConfig: (world: WorldConfig | undefined) => void;
@@ -184,6 +198,8 @@ export class PlaybackEngine {
   private animFrameId: number | null = null;
   private lastTickTime = 0;
   private accumulatedMs = 0;
+  private lastActiveEventCount = -1;
+  private lastActiveEventVersion = -1;
 
   constructor(renderer: MapRenderer) {
     this.renderer = renderer;
@@ -295,6 +311,12 @@ export class PlaybackEngine {
   setWorldConfig(world: WorldConfig | undefined): void {
     this._setWorldConfig(world);
   }
+  setMunitionsCatalog(catalog: MunitionsCatalog | null | undefined): void {
+    this.munitionsCatalog = catalog ? new MunitionsCatalogIndex(catalog) : null;
+  }
+  getMunitionsCatalog(): MunitionsCatalogIndex | null {
+    return this.munitionsCatalog;
+  }
   get radioPropagation(): TfarRadioPropagation {
     return resolveTfarPropagation(this.manifest?.radioPropagation);
   }
@@ -338,22 +360,25 @@ export class PlaybackEngine {
 
   seekTo(frame: number): void {
     const clamped = Math.max(0, Math.min(frame, this._endFrame()));
-    this._setCurrentFrame(clamped);
-
-    // Compute with whatever chunk data is already in memory
-    this.computeSnapshots(clamped);
-    this._setActiveEvents(this.eventManager.getActiveEvents(clamped));
+    batch(() => {
+      this._setCurrentFrame(clamped);
+      // Compute with whatever chunk data is already in memory
+      this.computeSnapshots(clamped);
+      this.syncActiveEvents(clamped);
+    });
 
     // If the needed chunk isn't loaded yet, load it then recompute
     const chunks = this.chunkManager;
     if (chunks) {
       void chunks.ensureLoaded(clamped).then(() => {
         if (this.chunkManager === chunks && this._currentFrame() === clamped) {
-          this.computeSnapshots(clamped);
-          this._setActiveEvents(this.eventManager.getActiveEvents(clamped));
-            // A paused shared link may begin following before its chunk exists.
-            const target = this._followTarget();
-            if (target !== null) this.panToEntity(target);
+          batch(() => {
+            this.computeSnapshots(clamped);
+            this.syncActiveEvents(clamped);
+          });
+          // A paused shared link may begin following before its chunk exists.
+          const target = this._followTarget();
+          if (target !== null) this.panToEntity(target);
         }
       }).catch((error) => {
         if (this.chunkManager === chunks) console.error(`Failed to load playback frame ${clamped}`, error);
@@ -362,7 +387,7 @@ export class PlaybackEngine {
   }
 
   setSpeed(multiplier: number): void {
-    const clamped = Math.max(1, Math.min(60, multiplier));
+    const clamped = Math.max(0.1, Math.min(60, Math.round(multiplier * 100) / 100));
     this._setPlaybackSpeed(clamped);
     // Restart timer with new interval if playing
     if (this._isPlaying()) {
@@ -431,8 +456,10 @@ export class PlaybackEngine {
           const chunkSize = this.manifest?.chunkSize || 300;
           const currentChunkIndex = Math.floor(frame / chunkSize);
           if (chunkIndex !== currentChunkIndex) return;
-          this.computeSnapshots(frame);
-          this._setActiveEvents(this.eventManager.getActiveEvents(frame));
+          batch(() => {
+            this.computeSnapshots(frame);
+            this.syncActiveEvents(frame);
+          });
         },
       });
     }
@@ -447,9 +474,29 @@ export class PlaybackEngine {
     // Populate events
     nextEventId = 0;
     for (const def of manifest.events) {
-      const event = createGameEvent(def);
+      const event = createGameEvent(def, this.munitionsCatalog);
       if (event) {
         this.eventManager.addEvent(event);
+      }
+    }
+
+    // Derive missing detonations from explosive projectile/mine markers (for
+    // placed explosives whose Explode EH did not fire, or older recordings
+    // without native explosion events). Deduplicated against recorded blasts.
+    if (manifest.markers.length > 0 && this.munitionsCatalog?.features.explosives !== false) {
+      const derived = deriveMarkerExplosions(
+        manifest.markers,
+        this.eventManager.getExplosions(),
+        this.munitionsCatalog,
+        (entityId) => {
+          const entity = this.entityManager.getEntity(entityId);
+          return entity instanceof Unit ? entity.side : undefined;
+        },
+      );
+      for (const item of derived) {
+        this.eventManager.addEvent(
+          new ExplosionEvent(item.frameNum, nextEventId++, item.payload),
+        );
       }
     }
 
@@ -489,12 +536,13 @@ export class PlaybackEngine {
 
     // Set endFrame AFTER events are populated so reactive computations
     // (e.g. timeline event ticks) see the events when they re-run.
-    this._setEndFrame(manifest.endFrame);
-
-    // Initial snapshot computation
-    this.computeSnapshots(0);
-    this._setActiveEvents(this.eventManager.getActiveEvents(0));
-    this._setRecordingVersion((version) => version + 1);
+    batch(() => {
+      this._setEndFrame(manifest.endFrame);
+      // Initial snapshot computation
+      this.computeSnapshots(0);
+      this.syncActiveEvents(0, true);
+      this._setRecordingVersion((version) => version + 1);
+    });
   }
 
   private resolveCombatReferences(): void {
@@ -679,8 +727,21 @@ export class PlaybackEngine {
     this.eventSides = null;
     this.chunkManager = null;
     this.manifest = null;
+    this.lastActiveEventCount = -1;
+    this.lastActiveEventVersion = -1;
     this._setWorldConfig(undefined);
     this._setRecordingVersion((version) => version + 1);
+  }
+
+  private syncActiveEvents(frame: number, force = false): void {
+    const version = this.eventManager.eventsVersion;
+    const count = this.eventManager.getActiveEventCount(frame);
+    if (!force && count === this.lastActiveEventCount && version === this.lastActiveEventVersion) {
+      return;
+    }
+    this.lastActiveEventCount = count;
+    this.lastActiveEventVersion = version;
+    this._setActiveEvents(this.eventManager.getActiveEvents(frame));
   }
 
   // ─── Playback loop ───
@@ -731,7 +792,6 @@ export class PlaybackEngine {
     }
 
     const nextFrame = Math.min(frame + framesToAdvance, end);
-    this._setCurrentFrame(nextFrame);
 
     // Ensure current chunk is loaded (async — the onChunkLoaded callback
     // will recompute snapshots if this triggers a new load).
@@ -742,11 +802,13 @@ export class PlaybackEngine {
       });
     }
 
-    // Compute entity snapshots with whatever chunk data is in memory
-    this.computeSnapshots(nextFrame);
-
-    // Update events
-    this._setActiveEvents(this.eventManager.getActiveEvents(nextFrame));
+    batch(() => {
+      this._setCurrentFrame(nextFrame);
+      // Compute entity snapshots with whatever chunk data is in memory
+      this.computeSnapshots(nextFrame);
+      // Update events only when the active prefix actually changed
+      this.syncActiveEvents(nextFrame);
+    });
 
     // Handle camera follow
     const target = this._followTarget();
@@ -785,8 +847,12 @@ export class PlaybackEngine {
     const chunkStart = Math.floor(frame / chunkSize) * chunkSize;
 
     const chunkData = this.chunkManager?.getChunkForFrame(frame) ?? null;
+    const zeusEntities: Unit[] = [];
 
-    for (const entity of this.entityManager.getAll()) {
+    for (const entity of this.entityManager.values()) {
+      if (entity instanceof Unit && entity.type === "zeus") {
+        zeusEntities.push(entity);
+      }
       const state = chunkStateAt(chunkData, entity, frame, chunkStart, this.manifest.version);
       if (state) {
         let side: Side | null = entity instanceof Unit ? (state.side ?? entity.side) : null;
@@ -845,8 +911,7 @@ export class PlaybackEngine {
       }
     }
 
-    for (const entity of this.entityManager.getAll()) {
-      if (!(entity instanceof Unit) || entity.type !== "zeus") continue;
+    for (const entity of zeusEntities) {
       if (frame < entity.startFrame || frame > entity.endFrame) continue;
 
       const zeus = this.eventManager.getZeusState(entity.id, frame);

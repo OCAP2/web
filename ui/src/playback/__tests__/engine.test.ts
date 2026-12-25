@@ -824,13 +824,16 @@ describe("PlaybackEngine", () => {
       expect(engine.playbackSpeed()).toBe(10);
     });
 
-    it("clamps speed to range 1-60", () => {
+    it("clamps speed to range 0.1-60", () => {
       const manifest = makeManifest({ endFrame: 99 });
       const cm = makeMockChunkManager();
       engine.loadRecording(manifest, cm);
 
       engine.setSpeed(0);
-      expect(engine.playbackSpeed()).toBe(1);
+      expect(engine.playbackSpeed()).toBe(0.1);
+
+      engine.setSpeed(0.1);
+      expect(engine.playbackSpeed()).toBe(0.1);
 
       engine.setSpeed(100);
       expect(engine.playbackSpeed()).toBe(60);

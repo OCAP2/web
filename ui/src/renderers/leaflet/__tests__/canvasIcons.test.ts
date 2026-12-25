@@ -383,4 +383,45 @@ describe("CanvasIconCache.getOrLoad", () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(cache.getOrLoad("http://example.com/bad.png")).toBeNull();
   });
+
+  it("pre-rasterizes SVG icons to offscreen canvas bitmaps when 2D context is available and bumps version", async () => {
+    const drawImageCalls: unknown[][] = [];
+    const origCreateElement = document.createElement.bind(document);
+    const origImage = globalThis.Image;
+    globalThis.Image = class MockImage {
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      private _src = "";
+      get src() { return this._src; }
+      set src(val: string) {
+        this._src = val;
+        queueMicrotask(() => this.onload?.());
+      }
+    } as any;
+    const createSpy = (tag: string, ...rest: unknown[]) => {
+      const el = (origCreateElement as any)(tag, ...rest);
+      if (tag === "canvas") {
+        el.getContext = () => ({
+          drawImage: (...args: unknown[]) => drawImageCalls.push(args),
+        });
+      }
+      return el;
+    };
+    const originalCreate = document.createElement;
+    (document as any).createElement = createSpy;
+
+    try {
+      const c = new CanvasIconCache();
+      expect(c.version).toBe(0);
+      await c.preloadAll();
+      expect(c.version).toBeGreaterThan(0);
+      const manIcon = c.get("man", "blufor");
+      expect(manIcon).toBeInstanceOf(HTMLCanvasElement);
+      expect((manIcon as HTMLCanvasElement).width).toBeGreaterThanOrEqual(32);
+      expect(drawImageCalls.length).toBeGreaterThan(0);
+    } finally {
+      document.createElement = originalCreate;
+      globalThis.Image = origImage;
+    }
+  });
 });

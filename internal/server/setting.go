@@ -23,8 +23,9 @@ type Setting struct {
 	Markers    string     `json:"markers" yaml:"markers"`
 	Ammo       string     `json:"ammo" yaml:"ammo"`
 	Fonts      string     `json:"fonts" yaml:"fonts"`
-	Maps       string     `json:"maps" yaml:"maps"`
-	Data       string     `json:"data" yaml:"data"`
+	Maps       string          `json:"maps" yaml:"maps"`
+	Munitions  MunitionsConfig `json:"munitions" yaml:"munitions"`
+	Data       string          `json:"data" yaml:"data"`
 	Static     string     `json:"static" yaml:"static"`
 	Tmp        string     `json:"tmp" yaml:"tmp"`
 	Logger     bool       `json:"logger" yaml:"logger"`
@@ -41,6 +42,14 @@ type Setting struct {
 	// RemoteIPHeaders are believed. Empty: headers are ignored.
 	TrustedProxies  []string `json:"trustedProxies" yaml:"trustedProxies"`
 	RemoteIPHeaders []string `json:"remoteIPHeaders" yaml:"remoteIPHeaders"`
+}
+
+// MunitionsConfig controls the optional munitions-catalogs folder and whether
+// explosive blast-radius metadata and ballistic bullet-speed metadata are loaded.
+type MunitionsConfig struct {
+	Dir        string `json:"dir" yaml:"dir"`
+	Explosives bool   `json:"explosives" yaml:"explosives"`
+	Ballistics bool   `json:"ballistics" yaml:"ballistics"`
 }
 
 type Conversion struct {
@@ -183,6 +192,9 @@ func NewSetting() (setting Setting, err error) {
 	viper.SetDefault("ammo", "assets/ammo")
 	viper.SetDefault("fonts", "assets/fonts")
 	viper.SetDefault("maps", "maps")
+	viper.SetDefault("munitions.dir", "munitions-catalogs")
+	viper.SetDefault("munitions.explosives", true)
+	viper.SetDefault("munitions.ballistics", true)
 	viper.SetDefault("data", "data")
 	viper.SetDefault("static", "")
 	viper.SetDefault("tmp", "")

@@ -11,14 +11,20 @@ import type { WorldConfig } from "../../../data/types";
 import {
   constructionLabelsVisible,
   deathHeatmapVisible,
+  explosionsVisible,
   setConstructionLabelsVisible,
   setDeathHeatmapVisible,
+  setExplosionsVisible,
   setTrailMode,
+  setTrajectoryMode,
   setTransmissionsVisible,
   trailMode,
+  trajectoryMode,
   transmissionsVisible,
   type TrailMode,
+  type TrajectoryMode,
 } from "../viewOptions";
+import { hasTrajectoryMetadata } from "../../../playback/ballistics";
 import styles from "./ViewSettings.module.css";
 
 type NameMode = "all" | "players" | "none";
@@ -39,6 +45,13 @@ const TRAIL_MODE_KEYS: Record<TrailMode, string> = {
   off: "trails_off",
   followed: "trails_followed",
   players: "trails_players",
+};
+
+const TRAJECTORY_MODES: TrajectoryMode[] = ["advanced", "simple"];
+
+const TRAJECTORY_MODE_KEYS: Record<TrajectoryMode, string> = {
+  advanced: "trajectories_advanced",
+  simple: "trajectories_simple",
 };
 const NAME_MODE_KEYS: Record<NameMode, string> = {
   all: "names_all",
@@ -96,6 +109,15 @@ export function ViewSettings(props: ViewSettingsProps): JSX.Element {
     }
     return !!engine.timeConfig.missionDate;
   };
+
+  const explosivesFeatureEnabled = () =>
+    engine.getMunitionsCatalog()?.features.explosives !== false;
+
+  const advancedTrajectoriesAvailable = () =>
+    hasTrajectoryMetadata(engine.captureDelayMs(), engine.getMunitionsCatalog());
+
+  const effectiveTrajectoryMode = (): TrajectoryMode =>
+    advancedTrajectoriesAvailable() ? trajectoryMode() : "simple";
 
   return (
     <div
@@ -208,6 +230,34 @@ export function ViewSettings(props: ViewSettingsProps): JSX.Element {
             {t("section_overlays")}
           </div>
 
+          <Show when={explosivesFeatureEnabled()}>
+            <button
+              class={styles.checkItem}
+              onClick={() => setExplosionsVisible(!explosionsVisible())}
+            >
+              <div
+                class={styles.checkbox}
+                classList={{
+                  [styles.checkboxActive]: explosionsVisible(),
+                  [styles.checkboxInactive]: !explosionsVisible(),
+                }}
+              >
+                <Show when={explosionsVisible()}>
+                  <div class={styles.checkboxDot} />
+                </Show>
+              </div>
+              <span
+                class={styles.itemText}
+                classList={{
+                  [styles.itemTextActive]: explosionsVisible(),
+                  [styles.itemTextInactive]: !explosionsVisible(),
+                }}
+              >
+                {t("overlay_explosions")}
+              </span>
+            </button>
+          </Show>
+
           <button
             class={styles.checkItem}
             onClick={() => setDeathHeatmapVisible(!deathHeatmapVisible())}
@@ -288,6 +338,49 @@ export function ViewSettings(props: ViewSettingsProps): JSX.Element {
                     }}
                   >
                     {t(TRAIL_MODE_KEYS[mode])}
+                  </span>
+                </button>
+              );
+            }}
+          </For>
+
+          {/* ── Bullet Trajectories ── */}
+          <div class={`${styles.sectionLabel} ${styles.sectionBorder}`}>
+            {t("section_bullet_trajectories")}
+          </div>
+          <For each={TRAJECTORY_MODES}>
+            {(mode) => {
+              const active = () => effectiveTrajectoryMode() === mode;
+              const disabled = () => mode === "advanced" && !advancedTrajectoriesAvailable();
+              return (
+                <button
+                  class={styles.radioItem}
+                  classList={{
+                    [styles.radioItemActive]: active(),
+                    [styles.radioItemDisabled]: disabled(),
+                  }}
+                  disabled={disabled()}
+                  onClick={() => setTrajectoryMode(mode)}
+                >
+                  <div
+                    class={styles.radio}
+                    classList={{
+                      [styles.radioActive]: active(),
+                      [styles.radioInactive]: !active(),
+                    }}
+                  >
+                    <Show when={active()}>
+                      <div class={styles.radioDot} />
+                    </Show>
+                  </div>
+                  <span
+                    class={styles.itemText}
+                    classList={{
+                      [styles.itemTextActive]: active(),
+                      [styles.itemTextInactive]: !active(),
+                    }}
+                  >
+                    {t(TRAJECTORY_MODE_KEYS[mode])}
                   </span>
                 </button>
               );

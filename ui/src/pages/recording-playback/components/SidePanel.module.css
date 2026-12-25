@@ -520,9 +520,11 @@
   border: none;
   cursor: pointer;
   background: transparent;
-  transition: all 0.15s;
+  transition: background 0.15s;
   font: inherit;
   text-align: left;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 54px;
 }
 
 .eventRow:hover {
@@ -829,6 +831,7 @@
   flex: 1;
   overflow-y: auto;
   overflow-x: hidden;
+  contain: layout style;
 }
 
 .tabContent::-webkit-scrollbar {

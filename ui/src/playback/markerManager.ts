@@ -459,6 +459,14 @@ export class MarkerManager {
    */
   updateFrame(frame: number): void {
     for (const tracked of this.markers) {
+      if (
+        !tracked.handle &&
+        (frame < tracked.def.startFrame ||
+          (tracked.def.endFrame !== FRAME_FOREVER && frame > tracked.def.endFrame))
+      ) {
+        continue;
+      }
+
       const posIndex = findPositionIndex(
         tracked.def.positions,
         frame,

@@ -19,6 +19,34 @@ import type { KillState } from "./eventSides";
 import type { PlayerSnapshotPayload, PlayerSnapshotType, Side, WeatherPayload } from "../data/types";
 import { ZEUS_RC_KILL_GRACE_FRAMES, type ZeusCameraSample, type ZeusEntityInfo, type ZeusFrameState } from "./zeus";
 
+function upperBoundByFrame<T extends { frameNum: number }>(
+  arr: readonly T[],
+  frame: number,
+): number {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid].frameNum <= frame) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function lowerBoundByFrame<T extends { frameNum: number }>(
+  arr: readonly T[],
+  frame: number,
+): number {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid].frameNum < frame) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 /**
  * Manages all mission events for a playback session.
  * Indexes events by frame number for O(1) lookup.
@@ -26,25 +54,54 @@ import { ZEUS_RC_KILL_GRACE_FRAMES, type ZeusCameraSample, type ZeusEntityInfo, 
  */
 export class EventManager {
   private events: GameEvent[] = [];
+  private sortedEvents: GameEvent[] | null = null;
+  private eventsMutationVersion = 0;
   private frameIndex: Map<number, GameEvent[]> = new Map();
   private playerSnapshots = new Map<number, Map<PlayerSnapshotType, PlayerSnapshotEvent[]>>();
+  private playerSnapshotsSorted = new Set<PlayerSnapshotEvent[]>();
   private serverFpsEvents: ServerFpsEvent[] = [];
+  private serverFpsSorted = true;
   private serverFpsFrames = new Set<number>();
   private weatherEvents: WeatherEvent[] = [];
+  private weatherSorted = true;
   private zeusEntities = new Map<number, ZeusEntityInfo>();
   private zeusRemoteControl: ZeusRemoteControlEvent[] = [];
+  private zeusRemoteControlByCurator = new Map<number, ZeusRemoteControlEvent[]>();
+  private zeusRemoteControlByUnit = new Map<number, ZeusRemoteControlEvent[]>();
+  private zeusRemoteControlSorted = true;
   private zeusCameras = new Map<number, ZeusCameraEvent[]>();
+  private zeusCamerasUnsorted = new Set<number>();
   private zeusPings: ZeusPingEvent[] = [];
+  private zeusPingsSorted = true;
   private zeusModules: ZeusModuleEvent[] = [];
+  private zeusModulesSorted = true;
   private explosions: ExplosionEvent[] = [];
   private transmissions: RadioTransmissionEvent[] = [];
+  private killEvents: HitKilledEvent[] = [];
+  private killEventsSorted = true;
+  private killStatsVersion = 0;
+  private cachedKillCounts: {
+    version: number;
+    count: number;
+    result: {
+      kills: Map<number, number>;
+      deaths: Map<number, number>;
+      vehicleKills: Map<number, number>;
+      teamKills: Map<number, number>;
+    };
+  } | null = null;
 
-  // Both arrays are ordered lazily, on the first read after an insert. Events
-  // normally arrive in frame order and the sort is then a no-op scan, but
-  // nothing guarantees it -- a sidecar or a late chunk can interleave -- so
-  // order is established on read instead of assumed.
+  // Arrays are ordered lazily on first read after an insert. Events normally
+  // arrive in frame order and the sort is then a no-op scan, but nothing
+  // guarantees it -- a sidecar or a late chunk can interleave -- so order is
+  // established on read instead of per-insert O(N^2) sorting.
   private explosionsSorted = true;
   private transmissionsSorted = true;
+
+  /** Monotonic counter incremented whenever this.events changes. */
+  get eventsVersion(): number {
+    return this.eventsMutationVersion;
+  }
 
   /** Add an event and index it by frame number. */
   addEvent(event: GameEvent): void {
@@ -56,8 +113,14 @@ export class EventManager {
       }
       const type = event.type as PlayerSnapshotType;
       const series = unitSnapshots.get(type);
-      if (series) series.push(event);
-      else unitSnapshots.set(type, [event]);
+      if (series) {
+        series.push(event);
+        this.playerSnapshotsSorted.delete(series);
+      } else {
+        const created = [event];
+        unitSnapshots.set(type, created);
+        this.playerSnapshotsSorted.add(created);
+      }
       return;
     }
     if (event instanceof ServerFpsEvent) {
@@ -69,12 +132,12 @@ export class EventManager {
       if (this.serverFpsFrames.has(sample.frameNum)) return;
       this.serverFpsFrames.add(sample.frameNum);
       this.serverFpsEvents.push(sample);
-      this.serverFpsEvents.sort((a, b) => a.frameNum - b.frameNum);
+      this.serverFpsSorted = false;
       return;
     }
     if (event instanceof WeatherEvent) {
       this.weatherEvents.push(event);
-      this.weatherEvents.sort((a, b) => a.frameNum - b.frameNum);
+      this.weatherSorted = false;
       return;
     }
     if (event instanceof ZeusEntityEvent) {
@@ -85,34 +148,43 @@ export class EventManager {
         bodyUnitId: event.payload.bodyUnitId,
         startFrame: event.frameNum,
       });
+      this.killStatsVersion++;
       return;
     }
     if (event instanceof ZeusRemoteControlEvent) {
       this.zeusRemoteControl.push(event);
-      this.zeusRemoteControl.sort((a, b) => a.frameNum - b.frameNum);
+      const byCurator = this.zeusRemoteControlByCurator.get(event.payload.curatorId);
+      if (byCurator) byCurator.push(event);
+      else this.zeusRemoteControlByCurator.set(event.payload.curatorId, [event]);
+      const byUnit = this.zeusRemoteControlByUnit.get(event.payload.unitId);
+      if (byUnit) byUnit.push(event);
+      else this.zeusRemoteControlByUnit.set(event.payload.unitId, [event]);
+      this.zeusRemoteControlSorted = false;
+      this.killStatsVersion++;
       return;
     }
     if (event instanceof ZeusCameraEvent) {
-      const series = this.zeusCameras.get(event.payload.curatorId) ?? [];
-      series.push(event);
-      series.sort((a, b) => a.frameNum - b.frameNum);
-      this.zeusCameras.set(event.payload.curatorId, series);
+      let series = this.zeusCameras.get(event.payload.curatorId);
+      if (!series) {
+        series = [event];
+        this.zeusCameras.set(event.payload.curatorId, series);
+      } else {
+        if (series[series.length - 1].frameNum > event.frameNum) {
+          this.zeusCamerasUnsorted.add(event.payload.curatorId);
+        }
+        series.push(event);
+      }
       return;
     }
     if (event instanceof RadioTransmissionEvent) {
       // Deliberately no early return: a transmission is indexed for the comms
       // rollup and still belongs in this.events so it shows in the event log.
-      //
-      // Sorted on read rather than here. Zeus pings below sort per insert, which
-      // is fine at a few dozen; a talkative operation keys up thousands of times
-      // and sorting the whole array once per arrival is quadratic.
       this.transmissions.push(event);
       this.transmissionsSorted = false;
     }
     if (event instanceof ExplosionEvent) {
       // Deliberately no early return: a blast is indexed for the map overlay and
       // still belongs in this.events so it shows in the event log.
-      // Sorted on read, as above: a mortar mission writes one per round.
       this.explosions.push(event);
       this.explosionsSorted = false;
     }
@@ -120,13 +192,20 @@ export class EventManager {
       // Deliberately no early return: a ping is indexed for the map overlay and
       // still belongs in this.events so it shows in the event log.
       this.zeusPings.push(event);
-      this.zeusPings.sort((a, b) => a.frameNum - b.frameNum);
+      this.zeusPingsSorted = false;
     }
     if (event instanceof ZeusModuleEvent) {
       this.zeusModules.push(event);
-      this.zeusModules.sort((a, b) => a.frameNum - b.frameNum);
+      this.zeusModulesSorted = false;
+    }
+    if (event instanceof HitKilledEvent && event.type === "killed") {
+      this.killEvents.push(event);
+      this.killEventsSorted = false;
+      this.killStatsVersion++;
     }
     this.events.push(event);
+    this.sortedEvents = null;
+    this.eventsMutationVersion++;
 
     const existing = this.frameIndex.get(event.frameNum);
     if (existing) {
@@ -136,16 +215,40 @@ export class EventManager {
     }
   }
 
+  private ensureSortedEvents(): GameEvent[] {
+    if (!this.sortedEvents) {
+      this.sortedEvents = this.events.slice().sort((a, b) => a.frameNum - b.frameNum);
+    }
+    return this.sortedEvents;
+  }
+
+  private ensureZeusRemoteControlSorted(): void {
+    if (this.zeusRemoteControlSorted) return;
+    this.zeusRemoteControl.sort((a, b) => a.frameNum - b.frameNum);
+    for (const series of this.zeusRemoteControlByCurator.values()) {
+      series.sort((a, b) => a.frameNum - b.frameNum);
+    }
+    for (const series of this.zeusRemoteControlByUnit.values()) {
+      series.sort((a, b) => a.frameNum - b.frameNum);
+    }
+    this.zeusRemoteControlSorted = true;
+  }
+
   /** Return events that occur exactly at the given frame. O(1) lookup. */
   getEventsAtFrame(frame: number): GameEvent[] {
     return this.frameIndex.get(frame) ?? [];
   }
 
+  /** Number of events where frameNum <= frame. O(log N) after lazy sort. */
+  getActiveEventCount(frame: number): number {
+    return upperBoundByFrame(this.ensureSortedEvents(), frame);
+  }
+
   /** Return all events where frameNum <= frame (for the event log), sorted ascending by frame. */
   getActiveEvents(frame: number): GameEvent[] {
-    return this.events
-      .filter((event) => event.frameNum <= frame)
-      .sort((a, b) => a.frameNum - b.frameNum);
+    const sorted = this.ensureSortedEvents();
+    const count = upperBoundByFrame(sorted, frame);
+    return sorted.slice(0, count);
   }
 
   /** Return all registered events. */
@@ -173,6 +276,7 @@ export class EventManager {
     if (!byType) return;
     for (const series of byType.values()) {
       series.sort((a, b) => a.frameNum - b.frameNum);
+      this.playerSnapshotsSorted.add(series);
       let previous: PlayerSnapshotPayload | undefined;
       for (const event of series) {
         if (isSnapshotDiff(event.raw)) {
@@ -200,7 +304,29 @@ export class EventManager {
 
   /** Frame of a player's first snapshot of a type, so the UI can explain an empty card. */
   getFirstPlayerSnapshotFrame(unitId: number, type: PlayerSnapshotType): number | undefined {
-    return this.playerSnapshots.get(unitId)?.get(type)?.[0]?.frameNum;
+    const series = this.playerSnapshots.get(unitId)?.get(type);
+    if (!series || series.length === 0) return undefined;
+    if (!this.playerSnapshotsSorted.has(series)) {
+      series.sort((a, b) => a.frameNum - b.frameNum);
+      this.playerSnapshotsSorted.add(series);
+    }
+    return series[0].frameNum;
+  }
+
+  /** Latest snapshot of one type for a player at or before the given frame. O(log N), zero allocations. */
+  getLatestPlayerSnapshot(
+    unitId: number,
+    type: PlayerSnapshotType,
+    frame: number,
+  ): PlayerSnapshotEvent | undefined {
+    const series = this.playerSnapshots.get(unitId)?.get(type);
+    if (!series || series.length === 0) return undefined;
+    if (!this.playerSnapshotsSorted.has(series)) {
+      series.sort((a, b) => a.frameNum - b.frameNum);
+      this.playerSnapshotsSorted.add(series);
+    }
+    const idx = upperBoundByFrame(series, frame) - 1;
+    return idx >= 0 ? series[idx] : undefined;
   }
 
   /** Latest snapshot of each requested type for a player at the given frame. */
@@ -209,11 +335,14 @@ export class EventManager {
     const unitSnapshots = this.playerSnapshots.get(unitId);
     if (!unitSnapshots) return result;
     for (const [type, series] of unitSnapshots) {
-      for (let i = series.length - 1; i >= 0; i--) {
-        if (series[i].frameNum <= frame) {
-          result.set(type, series[i]);
-          break;
-        }
+      if (series.length === 0) continue;
+      if (!this.playerSnapshotsSorted.has(series)) {
+        series.sort((a, b) => a.frameNum - b.frameNum);
+        this.playerSnapshotsSorted.add(series);
+      }
+      const idx = upperBoundByFrame(series, frame) - 1;
+      if (idx >= 0) {
+        result.set(type, series[idx]);
       }
     }
     return result;
@@ -221,31 +350,47 @@ export class EventManager {
 
   /** Current and aggregate server FPS through the requested playback frame. */
   getServerFpsStats(frame: number): { current: number; average: number; median: number } | undefined {
-    const samples = this.serverFpsEvents.filter((event) => event.frameNum <= frame);
-    if (samples.length === 0) return undefined;
+    if (!this.serverFpsSorted) {
+      this.serverFpsEvents.sort((a, b) => a.frameNum - b.frameNum);
+      this.serverFpsSorted = true;
+    }
+    const count = upperBoundByFrame(this.serverFpsEvents, frame);
+    if (count === 0) return undefined;
 
-    const values = samples.map((event) => event.fps);
-    const average = values.reduce((sum, value) => sum + value, 0) / values.length;
-    const sorted = [...values].sort((a, b) => a - b);
-    const middle = Math.floor(sorted.length / 2);
-    const median = sorted.length % 2 === 1
-      ? sorted[middle]
-      : (sorted[middle - 1] + sorted[middle]) / 2;
+    const values = new Array<number>(count);
+    let sum = 0;
+    for (let i = 0; i < count; i++) {
+      const fps = this.serverFpsEvents[i].fps;
+      values[i] = fps;
+      sum += fps;
+    }
+    const average = sum / count;
+    values.sort((a, b) => a - b);
+    const middle = Math.floor(count / 2);
+    const median = count % 2 === 1
+      ? values[middle]
+      : (values[middle - 1] + values[middle]) / 2;
 
-    return { current: samples[samples.length - 1].fps, average, median };
+    return { current: this.serverFpsEvents[count - 1].fps, average, median };
   }
 
   /** Every server FPS sample in the recording, in frame order. */
   getServerFpsSamples(): { frame: number; fps: number }[] {
+    if (!this.serverFpsSorted) {
+      this.serverFpsEvents.sort((a, b) => a.frameNum - b.frameNum);
+      this.serverFpsSorted = true;
+    }
     return this.serverFpsEvents.map((event) => ({ frame: event.frameNum, fps: event.fps }));
   }
 
   /** Latest weather sample at or before the requested playback frame. */
   getWeatherAt(frame: number): WeatherPayload | undefined {
-    for (let i = this.weatherEvents.length - 1; i >= 0; i--) {
-      if (this.weatherEvents[i].frameNum <= frame) return this.weatherEvents[i].payload;
+    if (!this.weatherSorted) {
+      this.weatherEvents.sort((a, b) => a.frameNum - b.frameNum);
+      this.weatherSorted = true;
     }
-    return undefined;
+    const idx = upperBoundByFrame(this.weatherEvents, frame) - 1;
+    return idx >= 0 ? this.weatherEvents[idx].payload : undefined;
   }
 
   /**
@@ -253,9 +398,8 @@ export class EventManager {
    * A ping is drawn from its own frame until `frameNum + lifetimeFrames`.
    */
   getActivePings(frame: number, lifetimeFrames: number): ZeusPingEvent[] {
-    return this.zeusPings.filter(
-      (ping) => ping.frameNum <= frame && frame < ping.frameNum + lifetimeFrames,
-    );
+    const pings = this.getZeusPings();
+    return sliceActiveWindow(pings, frame, lifetimeFrames);
   }
 
   /**
@@ -263,9 +407,11 @@ export class EventManager {
    * Drawn from the placement frame until `frameNum + lifetimeFrames`.
    */
   getActiveZeusModules(frame: number, lifetimeFrames: number): ZeusModuleEvent[] {
-    return this.zeusModules.filter(
-      (event) => event.frameNum <= frame && frame < event.frameNum + lifetimeFrames,
-    );
+    if (!this.zeusModulesSorted) {
+      this.zeusModules.sort((a, b) => a.frameNum - b.frameNum);
+      this.zeusModulesSorted = true;
+    }
+    return sliceActiveWindow(this.zeusModules, frame, lifetimeFrames);
   }
 
   /**
@@ -273,9 +419,7 @@ export class EventManager {
    * from its own frame until `frameNum + lifetimeFrames`.
    */
   getActiveExplosions(frame: number, lifetimeFrames: number): ExplosionEvent[] {
-    return this.getExplosions().filter(
-      (blast) => blast.frameNum <= frame && frame < blast.frameNum + lifetimeFrames,
-    );
+    return sliceActiveWindow(this.getExplosions(), frame, lifetimeFrames);
   }
 
   /**
@@ -301,6 +445,10 @@ export class EventManager {
 
   /** Every ping in the recording, oldest first. */
   getZeusPings(): ZeusPingEvent[] {
+    if (!this.zeusPingsSorted) {
+      this.zeusPings.sort((a, b) => a.frameNum - b.frameNum);
+      this.zeusPingsSorted = true;
+    }
     return this.zeusPings;
   }
 
@@ -316,33 +464,39 @@ export class EventManager {
 
     let controllingUnitId: number | null = null;
     let controllingName: string | null = null;
-    for (const event of this.zeusRemoteControl) {
-      if (event.frameNum > frame) break;
-      if (event.payload.curatorId !== curatorId) continue;
-      if (event.payload.active) {
-        controllingUnitId = event.payload.unitId;
-        controllingName = event.payload.playerName ?? info.name;
-      } else if (event.payload.unitId === controllingUnitId) {
-        controllingUnitId = null;
-        controllingName = null;
+    const rcSeries = this.zeusRemoteControlByCurator.get(curatorId);
+    if (rcSeries && rcSeries.length > 0) {
+      this.ensureZeusRemoteControlSorted();
+      const limit = upperBoundByFrame(rcSeries, frame);
+      for (let i = 0; i < limit; i++) {
+        const event = rcSeries[i];
+        if (event.payload.active) {
+          controllingUnitId = event.payload.unitId;
+          controllingName = event.payload.playerName ?? info.name;
+        } else if (event.payload.unitId === controllingUnitId) {
+          controllingUnitId = null;
+          controllingName = null;
+        }
       }
     }
 
     let camera: ZeusCameraSample | null = null;
     const series = this.zeusCameras.get(curatorId);
-    if (series) {
-      for (let i = series.length - 1; i >= 0; i--) {
-        const sample = series[i];
-        if (sample.frameNum <= frame) {
-          camera = {
-            x: sample.payload.x,
-            y: sample.payload.y,
-            dir: sample.payload.dir,
-            fov: sample.payload.fov,
-            pitch: sample.payload.pitch ?? 0,
-          };
-          break;
-        }
+    if (series && series.length > 0) {
+      if (this.zeusCamerasUnsorted.has(curatorId)) {
+        series.sort((a, b) => a.frameNum - b.frameNum);
+        this.zeusCamerasUnsorted.delete(curatorId);
+      }
+      const idx = upperBoundByFrame(series, frame) - 1;
+      if (idx >= 0) {
+        const sample = series[idx];
+        camera = {
+          x: sample.payload.x,
+          y: sample.payload.y,
+          dir: sample.payload.dir,
+          fov: sample.payload.fov,
+          pitch: sample.payload.pitch ?? 0,
+        };
       }
     }
 
@@ -360,13 +514,13 @@ export class EventManager {
 
   /** Curator who was remote-controlling `unitId` at `frame`, if any. */
   getZeusControllingUnit(unitId: number, frame: number): number | null {
-    let curatorId: number | null = null;
-    for (const event of this.zeusRemoteControl) {
-      if (event.frameNum > frame) break;
-      if (event.payload.unitId !== unitId) continue;
-      curatorId = event.payload.active ? event.payload.curatorId : null;
-    }
-    return curatorId;
+    const series = this.zeusRemoteControlByUnit.get(unitId);
+    if (!series || series.length === 0) return null;
+    this.ensureZeusRemoteControlSorted();
+    const idx = upperBoundByFrame(series, frame) - 1;
+    if (idx < 0) return null;
+    const latest = series[idx];
+    return latest.payload.active ? latest.payload.curatorId : null;
   }
 
   /**
@@ -395,22 +549,15 @@ export class EventManager {
 
   /** Last curator who released `unitId`, if `frame` is still inside the kill grace. */
   private getZeusRecentlyControllingUnit(unitId: number, frame: number): number | null {
-    let stopCuratorId: number | null = null;
-    let stopFrame = -1;
-    for (const event of this.zeusRemoteControl) {
-      if (event.frameNum > frame) break;
-      if (event.payload.unitId !== unitId) continue;
-      if (event.payload.active) {
-        stopCuratorId = null;
-        stopFrame = -1;
-      } else {
-        stopCuratorId = event.payload.curatorId;
-        stopFrame = event.frameNum;
-      }
-    }
-    if (stopCuratorId === null || stopFrame < 0) return null;
-    if (frame - stopFrame > ZEUS_RC_KILL_GRACE_FRAMES) return null;
-    return stopCuratorId;
+    const series = this.zeusRemoteControlByUnit.get(unitId);
+    if (!series || series.length === 0) return null;
+    this.ensureZeusRemoteControlSorted();
+    const idx = upperBoundByFrame(series, frame) - 1;
+    if (idx < 0) return null;
+    const latest = series[idx];
+    if (latest.payload.active) return null;
+    if (frame - latest.frameNum > ZEUS_RC_KILL_GRACE_FRAMES) return null;
+    return latest.payload.curatorId;
   }
 
   /**
@@ -428,6 +575,8 @@ export class EventManager {
     sideAt?: (unitId: number, frame: number) => Side | undefined,
     killedStateAt?: (id: number, frame: number) => KillState | undefined,
   ): void {
+    this.killStatsVersion++;
+    this.cachedKillCounts = null;
     // Resolution may run again as streamed faction data arrives. Rebuild scores
     // from events instead of incrementing counters left by the previous pass.
     for (const unit of entityManager.getUnits()) {
@@ -438,8 +587,7 @@ export class EventManager {
     // Arma can credit the crew for destroying their own vehicle, or record
     // each occupant as their own killer. Match only confirmed crew at impact.
     const crewAttacks = new Map<number, Map<number, HitKilledEvent>>();
-    for (const event of this.events) {
-      if (!(event instanceof HitKilledEvent) || event.type !== "killed") continue;
+    for (const event of this.killEvents) {
       const victim = entityManager.getEntity(event.victimId);
       if (!victim) continue;
       const state = killedStateAt?.(victim.id, event.frameNum)
@@ -485,10 +633,7 @@ export class EventManager {
     }
 
     // Second pass: compute kill counts (events are already sorted by frame)
-    for (const event of this.events) {
-      if (!(event instanceof HitKilledEvent)) continue;
-      if (event.type !== "killed") continue;
-
+    for (const event of this.killEvents) {
       const victim = entityManager.getEntity(event.victimId);
       const causer = entityManager.getEntity(event.causedById);
 
@@ -532,15 +677,26 @@ export class EventManager {
     vehicleKills: Map<number, number>;
     teamKills: Map<number, number>;
   } {
+    if (!this.killEventsSorted) {
+      this.killEvents.sort((a, b) => a.frameNum - b.frameNum);
+      this.killEventsSorted = true;
+    }
+    const count = upperBoundByFrame(this.killEvents, frame);
+    if (
+      this.cachedKillCounts &&
+      this.cachedKillCounts.version === this.killStatsVersion &&
+      this.cachedKillCounts.count === count
+    ) {
+      return this.cachedKillCounts.result;
+    }
+
     const kills = new Map<number, number>();
     const deaths = new Map<number, number>();
     const vehicleKills = new Map<number, number>();
     const teamKills = new Map<number, number>();
 
-    for (const event of this.events) {
-      if (event.frameNum > frame) continue;
-      if (!(event instanceof HitKilledEvent)) continue;
-      if (event.type !== "killed") continue;
+    for (let i = 0; i < count; i++) {
+      const event = this.killEvents[i];
 
       if (event.victimIsVehicle) {
         // Vehicle kill for causer (non-self kills only)
@@ -573,25 +729,58 @@ export class EventManager {
       }
     }
 
-    return { kills, deaths, vehicleKills, teamKills };
+    const result = { kills, deaths, vehicleKills, teamKills };
+    this.cachedKillCounts = { version: this.killStatsVersion, count, result };
+    return result;
   }
 
   /** Remove all events and clear the frame index. */
   clear(): void {
     this.events = [];
+    this.sortedEvents = null;
+    this.eventsMutationVersion++;
     this.frameIndex = new Map();
     this.playerSnapshots = new Map();
+    this.playerSnapshotsSorted.clear();
     this.serverFpsEvents = [];
+    this.serverFpsSorted = true;
     this.serverFpsFrames.clear();
     this.weatherEvents = [];
+    this.weatherSorted = true;
     this.zeusEntities = new Map();
     this.zeusRemoteControl = [];
+    this.zeusRemoteControlByCurator.clear();
+    this.zeusRemoteControlByUnit.clear();
+    this.zeusRemoteControlSorted = true;
     this.zeusCameras = new Map();
+    this.zeusCamerasUnsorted.clear();
     this.zeusPings = [];
+    this.zeusPingsSorted = true;
     this.zeusModules = [];
+    this.zeusModulesSorted = true;
     this.explosions = [];
     this.transmissions = [];
+    this.killEvents = [];
+    this.killEventsSorted = true;
+    this.killStatsVersion++;
+    this.cachedKillCounts = null;
     this.explosionsSorted = true;
     this.transmissionsSorted = true;
   }
+}
+
+function sliceActiveWindow<T extends { frameNum: number }>(
+  sorted: readonly T[],
+  frame: number,
+  lifetimeFrames: number,
+): T[] {
+  if (sorted.length === 0 || lifetimeFrames <= 0) return [];
+  const end = upperBoundByFrame(sorted, frame);
+  if (end === 0) return [];
+  const minFrame = frame - lifetimeFrames;
+  let start = lowerBoundByFrame(sorted, Math.floor(minFrame));
+  while (start < end && !(frame < sorted[start].frameNum + lifetimeFrames)) {
+    start++;
+  }
+  return start < end ? sorted.slice(start, end) : [];
 }

@@ -17,6 +17,8 @@ export class Unit extends Entity {
   deathCount: number;
   isInVehicle: boolean;
   private _framesFired: Array<[number, ArmaCoord]> | null;
+  private _firedByFrame: Map<number, ArmaCoord[]> | null = null;
+  private _firedFramesSorted: number[] | null = null;
 
   constructor(
     id: number,
@@ -47,25 +49,35 @@ export class Unit extends Entity {
 
   /** Return all projectile target positions if this unit fired on the given absolute frame. */
   firedOnFrame(frame: number): ArmaCoord[] | null {
-    if (!this._framesFired) return null;
-    let targets: ArmaCoord[] | null = null;
-    for (const [f, pos] of this._framesFired) {
-      if (f === frame) {
-        if (!targets) targets = [];
-        targets.push(pos);
+    if (!this._framesFired || this._framesFired.length === 0) return null;
+    if (!this._firedByFrame) {
+      const index = new Map<number, ArmaCoord[]>();
+      for (const [f, pos] of this._framesFired) {
+        const list = index.get(f);
+        if (list) list.push(pos);
+        else index.set(f, [pos]);
       }
+      this._firedByFrame = index;
     }
-    return targets;
+    return this._firedByFrame.get(frame) ?? null;
   }
 
   /** Number of recorded shots at or before this absolute frame. */
   firedCountThrough(frame: number): number {
-    if (!this._framesFired) return 0;
-    let count = 0;
-    for (const [f] of this._framesFired) {
-      if (f <= frame) count++;
+    if (!this._framesFired || this._framesFired.length === 0) return 0;
+    if (!this._firedFramesSorted) {
+      const frames = this._framesFired.map(([f]) => f);
+      frames.sort((a, b) => a - b);
+      this._firedFramesSorted = frames;
     }
-    return count;
+    let lo = 0;
+    let hi = this._firedFramesSorted.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this._firedFramesSorted[mid] <= frame) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
   }
 
   /**

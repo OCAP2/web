@@ -714,6 +714,11 @@ describe("useRenderBridge", () => {
   it("sets hit flag on victim marker when hit event fires", async () => {
     const { engine, renderer, markerManager } = createTestSetup();
     const updateSpy = vi.spyOn(renderer, "updateEntityMarker");
+    const pos = Array.from({ length: 6 }, () => ({
+      position: [100, 200] as [number, number],
+      direction: 0,
+      alive: 1 as const,
+    }));
 
     let dispose!: () => void;
     createRoot((d) => {
@@ -722,8 +727,8 @@ describe("useRenderBridge", () => {
       engine.loadRecording(
         makeManifest(
           [
-            unitDef({ id: 1, name: "Victim", startFrame: 0, endFrame: 50 }),
-            unitDef({ id: 2, name: "Shooter", startFrame: 0, endFrame: 50 }),
+            unitDef({ id: 1, name: "Victim", startFrame: 0, endFrame: 50, positions: pos }),
+            unitDef({ id: 2, name: "Shooter", startFrame: 0, endFrame: 50, positions: pos }),
           ],
           [hitEvent(5, 1, 2)],
           50,

@@ -47,7 +47,7 @@ export interface BottomBarProps {
   onSaveFocus: () => void;
 }
 
-const SPEEDS = [1, 2, 5, 10, 20, 60];
+const SPEEDS = [0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 60];
 
 export function BottomBar(props: BottomBarProps): JSX.Element {
   const engine = useEngine();
