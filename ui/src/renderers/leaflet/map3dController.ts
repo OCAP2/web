@@ -411,6 +411,7 @@ export class Map3DController {
         pitch: DEFAULT_PITCH,
         bearing: 0,
         maxPitch: MAX_PITCH,
+        dragRotate: { around: "center", movement: "linear" },
         renderWorldCopies: false,
         attributionControl: false,
         antialias: true,
