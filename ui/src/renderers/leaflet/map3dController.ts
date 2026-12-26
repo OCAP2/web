@@ -1,3 +1,6 @@
+import L from "leaflet";
+import { distance2D } from "../../utils/math";
+import { formatMeasurementDistance } from "../../utils/measurement";
 import type { ArmaCoord } from "../../utils/coordinates";
 import { METERS_PER_DEGREE } from "../../utils/coordinates";
 import type { WorldConfig, AliveState, Side } from "../../data/types";
@@ -230,6 +233,7 @@ export class Map3DController {
   private options: Map3DOptions;
   private selectedGrid: GridCell | null = null;
   private measurementPoints: readonly ArmaCoord[] = [];
+  private measurementLabels: string[] = [];
   private activeStyleUrl: string;
   private styleLoadSeq = 0;
   private rightDown: {
@@ -318,6 +322,8 @@ export class Map3DController {
     this.overlayCtx = this.overlayCanvas.getContext("2d")!;
     this.wrapper.appendChild(this.overlayCanvas);
 
+    // Leaflet would otherwise emit a second click using the hidden 2D camera.
+    L.DomEvent.disableClickPropagation(this.wrapper);
     parentContainer.appendChild(this.wrapper);
     this.resizeCanvas();
 
@@ -452,12 +458,17 @@ export class Map3DController {
         if (!this.disposed) this.callbacks.onZoom();
       });
 
+      glMap.on("dblclick", (ev: unknown) => {
+        if (this.wrapper.parentElement?.classList.contains("ocap-measuring")) {
+          (ev as { preventDefault(): void }).preventDefault();
+        }
+      });
+
       glMap.on("click", (ev: unknown) => {
         if (this.disposed) return;
-        const lngLat = (ev as { lngLat?: { lng: number; lat: number } })?.lngLat;
-        if (lngLat) {
-          this.callbacks.onClick(lngLatToArma(lngLat.lng, lngLat.lat));
-        }
+        const { originalEvent, lngLat } = ev as { originalEvent: MouseEvent; lngLat: { lng: number; lat: number } };
+        if (originalEvent.detail > 1 && this.wrapper.parentElement?.classList.contains("ocap-measuring")) return;
+        this.callbacks.onClick(lngLatToArma(lngLat.lng, lngLat.lat));
       });
 
       this.startLoop();
@@ -808,6 +819,7 @@ export class Map3DController {
 
   setMeasurementPath(points: readonly ArmaCoord[]): void {
     this.measurementPoints = points;
+    this.measurementLabels = points.slice(1).map((to, i) => formatMeasurementDistance(distance2D(points[i], to)));
     this.syncMeasurementGeoJson();
   }
 
@@ -1051,7 +1063,7 @@ export class Map3DController {
     }
 
     // 4. Entities (units & vehicles)
-    if (vis.entities === false) return;
+    if (vis.entities === false) return this.drawMeasurementAnnotations(ctx);
     const nameMode = this.callbacks.getNameDisplayMode();
     const entities = this.callbacks.getEntities();
 
@@ -1154,6 +1166,37 @@ export class Map3DController {
       ctx.fillText(full, lbl.x, lbl.y);
     }
     ctx.restore();
+    this.drawMeasurementAnnotations(ctx);
+  }
+
+  private drawMeasurementAnnotations(ctx: CanvasRenderingContext2D): void {
+    if (!this.measurementPoints.length) return;
+    ctx.save();
+    ctx.font = "600 12px ui-monospace, monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.strokeStyle = "#18212c";
+    ctx.fillStyle = "#ffd36a";
+    ctx.lineJoin = "round";
+    for (const [i, point] of this.measurementPoints.entries()) {
+      const pos = this.projectGround(point[0], point[1]);
+      if (pos) {
+        ctx.beginPath();
+        ctx.arc(pos.x, pos.y, 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+      if (!i) continue;
+      const from = this.measurementPoints[i - 1];
+      const mid = this.projectGround((from[0] + point[0]) / 2, (from[1] + point[1]) / 2);
+      if (!mid) continue;
+      const label = this.measurementLabels[i - 1];
+      ctx.lineWidth = 4;
+      ctx.strokeText(label, mid.x, mid.y - 12);
+      ctx.fillText(label, mid.x, mid.y - 12);
+    }
+    ctx.restore();
   }
 
   dispose(): void {
@@ -1175,6 +1218,7 @@ export class Map3DController {
       }
       this.glMap = null;
     }
+    L.DomEvent.off(this.wrapper);
     this.wrapper.remove();
   }
 }

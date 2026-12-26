@@ -63,7 +63,8 @@ body {
   z-index: 0;
 }
 
-.map-container.ocap-measuring {
+.map-container.ocap-measuring,
+.map-container.ocap-measuring .ocap-3d-wrapper .maplibregl-canvas {
   cursor: crosshair;
 }
 
