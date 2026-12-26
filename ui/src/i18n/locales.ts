@@ -3923,5 +3923,9 @@ export const translations: Record<string, Record<Locale, string>> = {
   option_3d_sky: { en: "3D Sky & Atmosphere", ru: "Небо и атмосфера 3D", de: "3D-Himmel & Atmosphäre", cs: "3D obloha a atmosféra", it: "Cielo e atmosfera 3D", fr: "Ciel et atmosphère 3D", fi: "3D-taivas ja ilmakehä", uk: "Небо та атмосфера 3D" },
   option_3d_altitude: { en: "3D Unit Altitude & Drop-Lines", ru: "Высота юнитов 3D и линии", de: "3D-Einheitenhöhe & Hilfslinien", cs: "3D výška jednotek a svislice", it: "Altitudine unità 3D e linee", fr: "Altitude 3D et lignes verticales", fi: "3D-korkeus ja pystyviivat", uk: "Висота юнітів 3D і лінії" },
   option_3d_firelines: { en: "3D Shot Lines", ru: "3D-линии выстрелов", de: "3D-Schusslinien", cs: "3D čáry výstřelů", it: "Linee di tiro 3D", fr: "Lignes de tir 3D", fi: "3D-laukauslinjat", uk: "3D-лінії пострілів" },
+  option_3d_quality: { en: "Quality", ru: "Качество", de: "Qualität", cs: "Kvalita", it: "Qualità", fr: "Qualité", fi: "Laatu", uk: "Якість" },
+  quality_low: { en: "Low", ru: "Низкое", de: "Niedrig", cs: "Nízká", it: "Bassa", fr: "Basse", fi: "Matala", uk: "Низька" },
+  quality_medium: { en: "Medium", ru: "Среднее", de: "Mittel", cs: "Střední", it: "Media", fr: "Moyenne", fi: "Keskitaso", uk: "Середня" },
+  quality_high: { en: "High", ru: "Высокое", de: "Hoch", cs: "Vysoká", it: "Alta", fr: "Haute", fi: "Korkea", uk: "Висока" },
   option_3d_exaggeration: { en: "Terrain Scale", ru: "Масштаб рельефа", de: "Geländefaktor", cs: "Měřítko terénu", it: "Scala terreno", fr: "Échelle relief", fi: "Maaston korostus", uk: "Масштаб рельєфу" },
 };

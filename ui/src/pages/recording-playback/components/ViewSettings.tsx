@@ -23,12 +23,14 @@ import {
   setSky3DEnabled,
   setTerrain3DEnabled,
   setTerrain3DExaggeration,
+  setTerrainQuality,
   setTrailMode,
   setTrajectoryMode,
   setTransmissionsVisible,
   sky3DEnabled,
   terrain3DEnabled,
   terrain3DExaggeration,
+  terrainQualityFor,
   trailMode,
   trajectoryMode,
   transmissionsVisible,
@@ -373,6 +375,29 @@ export function ViewSettings(props: ViewSettingsProps): JSX.Element {
                 {t("option_3d_firelines")}
               </span>
             </button>
+
+            <Show when={props.worldConfig()?.terrainQualities?.length}>
+              <div class={styles.exagRow} role="group" aria-label={t("option_3d_quality")}>
+                <span class={styles.exagLabel}>{t("option_3d_quality")}</span>
+                <div class={styles.exagButtons}>
+                  <For each={["low", "medium", "high"] as const}>
+                    {(value) => (
+                      <Show when={value === "low" || props.worldConfig()?.terrainQualities?.includes(value)}>
+                        <button
+                          class={styles.exagBtn}
+                          classList={{ [styles.exagBtnActive]: terrainQualityFor(props.worldConfig()) === value }}
+                          aria-pressed={terrainQualityFor(props.worldConfig()) === value}
+                          data-testid={`terrain-quality-${value}`}
+                          onClick={() => setTerrainQuality(value)}
+                        >
+                          {t(`quality_${value}`)}
+                        </button>
+                      </Show>
+                    )}
+                  </For>
+                </div>
+              </div>
+            </Show>
 
             <Show when={hasHeightmap() && terrain3DEnabled()}>
               <div class={styles.exagRow}>

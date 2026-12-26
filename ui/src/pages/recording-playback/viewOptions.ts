@@ -1,4 +1,5 @@
 import { createSignal } from "solid-js";
+import type { WorldConfig } from "../../data/types";
 
 /**
  * Map overlays that are computed in the UI rather than drawn from the
@@ -98,6 +99,32 @@ function writePref(key: string, value: string): void {
 }
 
 export const TERRAIN_EXAGGERATION_VALUES = [1, 1.5, 2] as const;
+
+const qualityKey = "ocap-3d-quality";
+type Quality = "low" | "medium" | "high";
+
+function readQuality(): Quality {
+  try {
+    const saved = localStorage.getItem(qualityKey);
+    if (saved === "low" || saved === "high") return saved;
+  } catch {
+    // Storage may be disabled.
+  }
+  return "medium";
+}
+
+const [preferredQuality, setPreferredQuality] = createSignal<Quality>(readQuality());
+
+export function terrainQualityFor(world?: WorldConfig): Quality {
+  const choice = preferredQuality();
+  if (choice === "low" || world?.terrainQualities?.includes(choice)) return choice;
+  return world?.terrainQualities?.includes("medium") ? "medium" : "low";
+}
+
+export function setTerrainQuality(value: Quality): void {
+  setPreferredQuality(value);
+  writePref(qualityKey, value);
+}
 
 const [_terrain3D, _setTerrain3D] = createSignal<boolean>(
   readBoolPref("ocap-3d-terrain", true),

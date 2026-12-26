@@ -123,7 +123,7 @@ interface MapLibreMapLike {
   getZoom: () => number;
   getPitch: () => number;
   getBearing: () => number;
-  setStyle: (style: Record<string, unknown>) => void;
+  setStyle: (style: Record<string, unknown>, options?: { diff: boolean }) => void;
   getStyle: () => { layers?: Array<Record<string, unknown>> } | undefined;
   getSource: (id: string) => { setData?: (data: unknown) => void } | undefined;
   addSource: (id: string, source: Record<string, unknown>) => void;
@@ -373,6 +373,19 @@ export class Map3DController {
       };
     }
 
+    const quality = this.options.terrainQuality;
+    if (quality && quality !== "low" && this.world.terrainQualities?.includes(quality)) {
+      for (const id of ["heightmap", "satellite"]) {
+        const source = cloned.sources[id];
+        if (typeof source?.url === "string") {
+          source.url = source.url.replace(/\.pmtiles(?=\?|$)/, `-${quality}.pmtiles`);
+        }
+      }
+      if (cloned.sources.satellite) {
+        cloned.layers = cloned.layers?.filter((layer) => layer.id !== "rock");
+      }
+    }
+
     // Make extruded buildings visible earlier in tilted 3D camera views and
     // coalesce null height properties so MapLibre logs zero paint warnings.
     if (Array.isArray(cloned.layers)) {
@@ -495,14 +508,20 @@ export class Map3DController {
     void this.callbacks.fetchStyle(styleUrl).then((rawStyle) => {
       if (this.disposed || !this.glMap || seq !== this.styleLoadSeq) return;
       this.styleLoaded = false;
-      this.glMap.setStyle(this.patchStyleFor3D(rawStyle));
+      this.glMap.setTerrain(null);
+      this.glMap.setStyle(this.patchStyleFor3D(rawStyle), { diff: false });
     }).catch((err) => {
       console.error("[Map3DController] Failed to switch style:", err);
     });
   }
 
   setOptions(partial: Partial<Map3DOptions>): void {
+    const previousQuality = this.options.terrainQuality;
     this.options = { ...this.options, ...partial };
+    if (previousQuality !== this.options.terrainQuality && this.glMap) {
+      this.setStyleUrl(this.activeStyleUrl);
+      return;
+    }
     this.applyAllOptions();
   }
 

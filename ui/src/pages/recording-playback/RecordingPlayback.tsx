@@ -58,6 +58,7 @@ import {
   sky3DEnabled,
   terrain3DEnabled,
   terrain3DExaggeration,
+  terrainQualityFor,
 } from "./viewOptions";
 
 interface LocationState {
@@ -139,6 +140,7 @@ export function RecordingPlayback(): JSX.Element {
     renderer.set3DOptions?.({
       terrain: terrain3DEnabled(),
       terrainExaggeration: terrain3DExaggeration(),
+      terrainQuality: terrainQualityFor(worldConfig()),
       sky: sky3DEnabled(),
       altitude: altitude3DEnabled(),
       firelines: firelines3DEnabled(),
