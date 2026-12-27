@@ -1,4 +1,4 @@
-import { onMount, onCleanup, createSignal, createMemo, createEffect, batch, Show } from "solid-js";
+import { onMount, onCleanup, createSignal, createMemo, createEffect, batch, untrack, Show } from "solid-js";
 import type { JSX } from "solid-js";
 import { useParams, useNavigate, useLocation } from "@solidjs/router";
 import type { WorldConfig } from "../../data/types";
@@ -263,6 +263,14 @@ export function RecordingPlayback(): JSX.Element {
     })();
   });
 
+  const stylesReady = createMemo(() => renderer.mapStyles().length > 0);
+  createEffect(() => {
+    const camera = sharedGrid()?.camera;
+    if (camera && stylesReady() && renderer.supports3D?.()) {
+      untrack(() => renderer.restoreGridCamera?.(camera));
+    }
+  });
+
   const currentDeepLinkState = (): DeepLinkState => {
     const followed = engine.followTarget();
     return {
@@ -368,7 +376,11 @@ export function RecordingPlayback(): JSX.Element {
           worldConfig={worldConfig}
           timeMode={timeMode}
           onTimeMode={setTimeMode}
-          shareState={currentDeepLinkState}
+          shareState={() => {
+            const state = currentDeepLinkState();
+            if (state.grid) state.grid = { ...state.grid, camera: renderer.getGridCamera?.() };
+            return state;
+          }}
           onInfoClick={() => setAboutOpen(true)}
           onBack={() => navigate("/")}
         />

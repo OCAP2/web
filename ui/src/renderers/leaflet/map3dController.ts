@@ -8,6 +8,7 @@ import type {
   BriefingMarkerDef,
   BriefingMarkerState,
   CrewInfo,
+  GridCamera,
   Map3DOptions,
 } from "../renderer.types";
 import type { GridCell } from "./gridUtils";
@@ -226,6 +227,7 @@ export class Map3DController {
   private width = 1;
   private height = 1;
   private lastBearing = 0;
+  private pendingCamera?: GridCamera;
 
   private world: WorldConfig;
   private iconCache: CanvasIconCache;
@@ -440,6 +442,7 @@ export class Map3DController {
       });
 
       this.glMap = glMap;
+      if (this.pendingCamera) this.restoreCamera(this.pendingCamera);
 
       glMap.on("style.load", () => {
         if (this.disposed) return;
@@ -606,6 +609,22 @@ export class Map3DController {
   }
 
   // ==================== Camera ====================
+
+  gridCamera(style: number): GridCamera | undefined {
+    if (!this.glMap) return this.pendingCamera;
+    const [x, y] = this.getCenter();
+    return { x, y, zoom: this.glMap.getZoom(), bearing: this.glMap.getBearing(), pitch: this.glMap.getPitch(), style };
+  }
+
+  restoreCamera(camera: GridCamera): void {
+    if (!this.glMap) {
+      this.pendingCamera = camera;
+      return;
+    }
+    this.pendingCamera = undefined;
+    const { x, y, zoom, bearing, pitch } = camera;
+    this.glMap.jumpTo({ center: armaToLngLat(x, y), zoom, bearing, pitch });
+  }
 
   getCenter(): ArmaCoord {
     if (!this.glMap) {

@@ -49,7 +49,7 @@ export function GridSharePanel(props: Props): JSX.Element {
   const share = async () => {
     const selected = selection();
     if (!selected) return;
-    const url = deepLinkUrl({ frame: engine.currentFrame(), grid: { cell: selected.cell } });
+    const url = deepLinkUrl({ frame: engine.currentFrame(), grid: { cell: selected.cell, camera: renderer.getGridCamera?.() } });
     setLink(url);
     setCopied(false);
     try {
@@ -68,7 +68,10 @@ export function GridSharePanel(props: Props): JSX.Element {
             <button type="button" class={styles.recenter} onClick={() => {
               setSelection(null);
               engine.unfollowEntity();
-              renderer.setSelectedGrid(shared().cell, true);
+              const { cell, camera } = shared();
+              const restore = camera && renderer.restoreGridCamera;
+              renderer.setSelectedGrid(cell, !restore);
+              if (camera && restore) renderer.restoreGridCamera?.(camera);
             }}>
               <strong>{t("grid")} {formatGridCell(shared().cell)}</strong>
               <span>

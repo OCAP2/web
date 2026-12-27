@@ -12,6 +12,7 @@ import type {
   LineOpts,
   RenderLayer,
   MapStyleInfo,
+  GridCamera,
   Map3DOptions,
   RendererEvent,
   RendererControls,
@@ -93,6 +94,8 @@ export interface MapRenderer {
   supports3D?: () => boolean;
   is3DMode?: () => boolean;
   set3DMode?: (enabled: boolean) => void;
+  getGridCamera?: () => GridCamera | undefined;
+  restoreGridCamera?: (camera: GridCamera) => void;
   get3DBearing?: () => number;
   reset3DCamera?: () => void;
   adjust3DPitch?: (deltaDeg: number) => void;

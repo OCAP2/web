@@ -199,7 +199,7 @@ export class LeafletRenderer implements MapRenderer {
   private buildings3DLayer: L.LayerGroup | null = null;
 
   // Map style state
-  private _styleSwitchFn: ((index: number) => void) | null = null;
+  private _styleSwitchFn: ((index: number, persist?: boolean) => void) | null = null;
 
   // Legacy-mode state
   private imageSize = 0;
@@ -505,11 +505,12 @@ export class LeafletRenderer implements MapRenderer {
           label: styleLabels[i] ?? c.label,
           available: false, // updated after probes
         })));
-        this._styleSwitchFn = (index: number) => {
+        this._styleSwitchFn = (index: number, persist = true) => {
           const glMap2 = mlLayer.getMaplibreMap?.();
           if (!glMap2 || index < 0 || index >= styleCandidates.length) return;
           fetchStyle(styleCandidates[index].url).then((s) => glMap2.setStyle(s));
           this._setActiveStyleIndexSig(index);
+          if (!persist) return;
           try { localStorage.setItem("ocap-maplibre-style", String(index)); } catch { /* noop */ }
         };
         Promise.all(probes).then((results) => {
@@ -1607,9 +1608,9 @@ export class LeafletRenderer implements MapRenderer {
 
   // ==================== Map styles ====================
 
-  setMapStyle(index: number): void {
+  setMapStyle(index: number, persist = true): void {
     if (this._styleSwitchFn) {
-      this._styleSwitchFn(index);
+      this._styleSwitchFn(index, persist);
     }
   }
 

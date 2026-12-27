@@ -11,6 +11,7 @@ import type {
   EntityMarkerOpts,
   EntityMarkerState,
   LineOpts,
+  GridCamera,
   Map3DOptions,
   RenderLayer,
 } from "../renderer.types";
@@ -310,8 +311,20 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
     super.fitBounds(sw, ne);
   }
 
-  override setMapStyle(index: number): void {
-    super.setMapStyle(index);
+  getGridCamera(): GridCamera | undefined {
+    return this.map3d?.gridCamera(this.activeStyleIndex());
+  }
+
+  restoreGridCamera(camera: GridCamera): void {
+    if (camera.style !== this.activeStyleIndex() && camera.style < this.mapStyles().length) {
+      this.setMapStyle(camera.style, false);
+    }
+    this.set3DMode(true);
+    this.map3d?.restoreCamera(camera);
+  }
+
+  override setMapStyle(index: number, persist = true): void {
+    super.setMapStyle(index, persist);
     const url = this.maplibreStyleUrls[index];
     if (this.map3d && url) {
       this.map3d.setStyleUrl(url);
