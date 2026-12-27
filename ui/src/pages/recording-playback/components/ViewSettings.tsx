@@ -376,23 +376,21 @@ export function ViewSettings(props: ViewSettingsProps): JSX.Element {
               </span>
             </button>
 
-            <Show when={props.worldConfig()?.terrainQualities?.length}>
+            <Show when={props.worldConfig()?.terrainQualities?.includes("high")}>
               <div class={styles.exagRow} role="group" aria-label={t("option_3d_quality")}>
                 <span class={styles.exagLabel}>{t("option_3d_quality")}</span>
                 <div class={styles.exagButtons}>
-                  <For each={["low", "medium", "high"] as const}>
+                  <For each={["low", "high"] as const}>
                     {(value) => (
-                      <Show when={value === "low" || props.worldConfig()?.terrainQualities?.includes(value)}>
-                        <button
-                          class={styles.exagBtn}
-                          classList={{ [styles.exagBtnActive]: terrainQualityFor(props.worldConfig()) === value }}
-                          aria-pressed={terrainQualityFor(props.worldConfig()) === value}
-                          data-testid={`terrain-quality-${value}`}
-                          onClick={() => setTerrainQuality(value)}
-                        >
-                          {t(`quality_${value}`)}
-                        </button>
-                      </Show>
+                      <button
+                        class={styles.exagBtn}
+                        classList={{ [styles.exagBtnActive]: terrainQualityFor(props.worldConfig()) === value }}
+                        aria-pressed={terrainQualityFor(props.worldConfig()) === value}
+                        data-testid={`terrain-quality-${value}`}
+                        onClick={() => setTerrainQuality(value)}
+                      >
+                        {t(`quality_${value}`)}
+                      </button>
                     )}
                   </For>
                 </div>

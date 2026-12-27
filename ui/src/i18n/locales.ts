@@ -3925,7 +3925,6 @@ export const translations: Record<string, Record<Locale, string>> = {
   option_3d_firelines: { en: "3D Shot Lines", ru: "3D-линии выстрелов", de: "3D-Schusslinien", cs: "3D čáry výstřelů", it: "Linee di tiro 3D", fr: "Lignes de tir 3D", fi: "3D-laukauslinjat", uk: "3D-лінії пострілів" },
   option_3d_quality: { en: "Quality", ru: "Качество", de: "Qualität", cs: "Kvalita", it: "Qualità", fr: "Qualité", fi: "Laatu", uk: "Якість" },
   quality_low: { en: "Low", ru: "Низкое", de: "Niedrig", cs: "Nízká", it: "Bassa", fr: "Basse", fi: "Matala", uk: "Низька" },
-  quality_medium: { en: "Medium", ru: "Среднее", de: "Mittel", cs: "Střední", it: "Media", fr: "Moyenne", fi: "Keskitaso", uk: "Середня" },
   quality_high: { en: "High", ru: "Высокое", de: "Hoch", cs: "Vysoká", it: "Alta", fr: "Haute", fi: "Korkea", uk: "Висока" },
   option_3d_exaggeration: { en: "Terrain Scale", ru: "Масштаб рельефа", de: "Geländefaktor", cs: "Měřítko terénu", it: "Scala terreno", fr: "Échelle relief", fi: "Maaston korostus", uk: "Масштаб рельєфу" },
 };

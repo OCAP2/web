@@ -135,7 +135,7 @@ export interface RendererControls {
 export interface Map3DOptions {
   terrain: boolean;
   terrainExaggeration: number;
-  terrainQuality?: "low" | "medium" | "high";
+  terrainQuality?: "low" | "high";
   buildings: boolean;
   sky: boolean;
   altitude: boolean;

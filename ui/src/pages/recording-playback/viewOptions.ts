@@ -100,8 +100,8 @@ function writePref(key: string, value: string): void {
 
 export const TERRAIN_EXAGGERATION_VALUES = [1, 1.5, 2] as const;
 
-const qualityKey = "ocap-3d-quality";
-type Quality = "low" | "medium" | "high";
+const qualityKey = "ocap-3d-quality-v2";
+type Quality = "low" | "high";
 
 function readQuality(): Quality {
   try {
@@ -110,15 +110,14 @@ function readQuality(): Quality {
   } catch {
     // Storage may be disabled.
   }
-  return "medium";
+  return "high";
 }
 
 const [preferredQuality, setPreferredQuality] = createSignal<Quality>(readQuality());
 
 export function terrainQualityFor(world?: WorldConfig): Quality {
   const choice = preferredQuality();
-  if (choice === "low" || world?.terrainQualities?.includes(choice)) return choice;
-  return world?.terrainQualities?.includes("medium") ? "medium" : "low";
+  return choice === "high" && world?.terrainQualities?.includes("high") ? "high" : "low";
 }
 
 export function setTerrainQuality(value: Quality): void {

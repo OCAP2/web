@@ -937,7 +937,8 @@ export interface WorldConfig {
   hasTopoRelief?: boolean;
   hasColorRelief?: boolean;
   hasHeightmap?: boolean;
-  terrainQualities?: ("medium" | "high")[];
+  terrainQualities?: ("low" | "high")[];
+  terrainTileSizes?: Partial<Record<"low" | "high", { heightmap: number; satellite: number }>>;
   hasDem?: boolean;
   attribution?: string;
   /** Only in map.json from one generation of the raster tile renderer. */

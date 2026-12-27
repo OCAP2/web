@@ -374,10 +374,12 @@ export class Map3DController {
     }
 
     const quality = this.options.terrainQuality;
-    if (quality && quality !== "low" && this.world.terrainQualities?.includes(quality)) {
-      for (const id of ["heightmap", "satellite"]) {
+    if (quality && this.world.terrainQualities?.includes(quality)) {
+      for (const id of ["heightmap", "satellite"] as const) {
         const source = cloned.sources[id];
-        if (typeof source?.url === "string") {
+        const pixels = this.world.terrainTileSizes?.[quality]?.[id];
+        if (source && pixels) source.tileSize = pixels;
+        if (quality === "high" && typeof source?.url === "string") {
           source.url = source.url.replace(/\.pmtiles(?=\?|$)/, `-${quality}.pmtiles`);
         }
       }
