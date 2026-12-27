@@ -501,10 +501,6 @@ export class LeafletRenderer implements MapRenderer {
         });
         const activeIdx = savedIdx >= 0 && savedIdx < styleCandidates.length ? savedIdx : 0;
         this._setActiveStyleIndexSig(activeIdx);
-        this._setMapStylesSig(styleCandidates.map((c, i) => ({
-          label: styleLabels[i] ?? c.label,
-          available: false, // updated after probes
-        })));
         this._styleSwitchFn = (index: number, persist = true) => {
           const glMap2 = mlLayer.getMaplibreMap?.();
           if (!glMap2 || index < 0 || index >= styleCandidates.length) return;
@@ -513,6 +509,10 @@ export class LeafletRenderer implements MapRenderer {
           if (!persist) return;
           try { localStorage.setItem("ocap-maplibre-style", String(index)); } catch { /* noop */ }
         };
+        this._setMapStylesSig(styleCandidates.map((c, i) => ({
+          label: styleLabels[i] ?? c.label,
+          available: false, // updated after probes
+        })));
         Promise.all(probes).then((results) => {
           this._setMapStylesSig((prev) => {
             const updated = [...prev];
