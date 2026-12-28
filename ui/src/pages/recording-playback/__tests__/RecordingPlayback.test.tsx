@@ -1716,4 +1716,51 @@ describe("RecordingPlayback", () => {
     expect(withoutGrid.searchParams.get("u")).toBe("7");
     expect(withoutGrid.searchParams.get("grid")).toBeNull();
   });
+
+  it("restores a shared cam3d camera once styles load and includes getGridCamera when sharing", async () => {
+    const { LeafletRenderer } = await import("../../../renderers/leaflet/leafletRenderer");
+    const restoreGridCamera = vi.fn();
+    const sharedCamera = { x: 2500, y: 3500, zoom: 14, bearing: 30, pitch: 55, style: 2 };
+    const liveCamera = { x: 2600, y: 3600, zoom: 15, bearing: 45, pitch: 60, style: 2 };
+    const getGridCamera = vi.fn(() => liveCamera);
+    vi.mocked(LeafletRenderer).mockImplementationOnce(function () {
+      const mock = new MockRenderer();
+      mock.setMapStylesForTest([{ label: "Topo", available: true }]);
+      return Object.assign(mock, {
+        supports3D: () => true,
+        restoreGridCamera,
+        getGridCamera,
+      });
+    });
+
+    mockLoadRecording.mockImplementationOnce(async (...args: any[]) => {
+      const engine = args[1] as PlaybackEngine;
+      engine.loadRecording(makeManifest([], [], 120));
+      return {
+        worldConfig: { worldName: "Altis", worldSize: 30720, maxZoom: 6, minZoom: 0, maplibre: true },
+        missionName: "Op Alpha",
+        recordingId: "42",
+        recordingFilename: "test-42",
+        extensionVersion: "1.0.0",
+        addonVersion: "2.0.0",
+      };
+    });
+
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText: writeTextMock } });
+
+    renderPlayback({
+      initialPath: "/recording/42/test-42?renderer=dom&t=20&grid=2000,3000,1000,10,60&cam3d=2500,3500,14,30,55,2",
+    });
+
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("loading-screen").style.opacity).toBe("0");
+    });
+    expect(restoreGridCamera).toHaveBeenCalledWith(sharedCamera);
+
+    fireEvent.click(screen.getByTitle("Share"));
+    const copied = new URL(writeTextMock.mock.calls[0][0] as string);
+    expect(copied.searchParams.get("cam3d")).toBe("2600,3600,15,45,60,2");
+    expect(copied.searchParams.get("grid")).toBe("2000,3000,1000,10,60");
+  });
 });

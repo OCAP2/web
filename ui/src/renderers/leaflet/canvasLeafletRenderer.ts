@@ -242,6 +242,7 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
             this.map3d = null;
             this._setIs3DMode(false);
             this._setBearing3D(0);
+            this.scaleControl?.addTo(this.map);
           },
           onBearingChange: (b) => this._setBearing3D(b),
           onDragStart: () => this.fireEvent("dragstart"),
@@ -264,6 +265,7 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
       if (this.measurementPoints3D.length > 0) {
         this.map3d.setMeasurementPath(this.measurementPoints3D);
       }
+      this.scaleControl?.remove();
       this._setBearing3D(0);
       this._setIs3DMode(true);
     } else {
@@ -276,6 +278,7 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
       if (center) {
         super.setView(center, zoom, false);
       }
+      this.scaleControl?.addTo(this.map);
     }
   }
 

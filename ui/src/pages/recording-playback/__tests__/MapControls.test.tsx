@@ -93,6 +93,18 @@ describe("MapControls", () => {
     expect(screen.queryByTestId("reset-3d-camera-btn")).toBeNull();
   });
 
+  it("defaults the 3D compass bearing to 0 when get3DBearing is omitted", () => {
+    const { engine, renderer } = createTestEngine();
+    Object.assign(renderer, { supports3D: () => true, is3DMode: () => true });
+    engine.loadRecording(makeManifest([]));
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <MapControls />
+      </TestProviders>
+    ));
+    expect(screen.getByTestId("reset-3d-camera-btn").querySelector("span")?.style.transform).toBe("rotate(0deg)");
+  });
+
   it("renders zoom in and zoom out buttons", () => {
     const { engine, renderer } = createTestEngine();
     engine.loadRecording(makeManifest([]));

@@ -1649,5 +1649,106 @@ describe("EntityCanvasLayer — render paths", () => {
         loopLayer.dispose();
       }
     });
+
+    it("invalidates idle state when icon version, layer visibility, projectile toggles, or name mode change", () => {
+      let iconVersion = 0;
+      let layerVisible = true;
+      let projectileVisible = true;
+      let projectileLabels = true;
+      let nameMode: "all" | "players" | "none" = "all";
+      const dynamicLayer = new EntityCanvasLayer(mockMap, makeConfig({
+        iconCache: {
+          resolveType: (t: string) => t,
+          get: () => null,
+          getSize: () => [24, 24] as [number, number],
+          preloadAll: () => Promise.resolve(),
+          get version() { return iconVersion; },
+        } as unknown as CanvasIconCache,
+        layerVisible: () => layerVisible,
+        projectileLayerVisible: () => projectileVisible,
+        projectileLabelsVisible: () => projectileLabels,
+        nameDisplayMode: () => nameMode,
+      }));
+      try {
+        dynamicLayer.addEntity(1, DEFAULT_OPTS);
+        (dynamicLayer as any).render(0.016);
+        expect((dynamicLayer as any).needsRender()).toBe(false);
+
+        iconVersion = 1;
+        expect((dynamicLayer as any).needsRender()).toBe(true);
+        (dynamicLayer as any).render(0.016);
+
+        layerVisible = false;
+        expect((dynamicLayer as any).needsRender()).toBe(true);
+        (dynamicLayer as any).render(0.016);
+
+        projectileVisible = false;
+        expect((dynamicLayer as any).needsRender()).toBe(true);
+        (dynamicLayer as any).render(0.016);
+
+        projectileLabels = false;
+        expect((dynamicLayer as any).needsRender()).toBe(true);
+        (dynamicLayer as any).render(0.016);
+
+        nameMode = "none";
+        expect((dynamicLayer as any).needsRender()).toBe(true);
+        (dynamicLayer as any).render(0.016);
+
+        (dynamicLayer as any).markDirty();
+        expect((dynamicLayer as any).needsRender()).toBe(true);
+      } finally {
+        dynamicLayer.dispose();
+      }
+    });
+
+    it("compares crew equality, handles zero interp duration, and skips pre-launch or expired animated fire lines", () => {
+      layer.addEntity(1, { ...DEFAULT_OPTS, crew: { count: 1, names: ["A"] } });
+      const e = getEntity(1);
+      e.cachedLabelFontSize = 11;
+      layer.updateEntity(1, makeState({ crew: { count: 2, names: ["A", "B"] } }));
+      expect(e.cachedLabelFontSize).toBe(0);
+      e.cachedLabelFontSize = 11;
+      layer.updateEntity(1, makeState({ crew: { count: 1, names: ["A"] } }));
+      expect(e.cachedLabelFontSize).toBe(0);
+      e.cachedLabelFontSize = 11;
+      layer.updateEntity(1, makeState({ crew: { count: 1, names: ["A"] } }));
+      expect(e.cachedLabelFontSize).toBe(11);
+
+      const ctx = (layer as any).ctx;
+      ctx.arc = vi.fn();
+      const staticLine = {
+        fromX: 0, fromY: 0, toX: 100, toY: 0,
+        color: "#ff0000", weight: 2, opacity: 0.5,
+        cachedFromPx: 0, cachedFromPy: 0, cachedToPx: 0, cachedToPy: 0,
+        animated: false,
+      };
+      const preLaunchLine = {
+        ...staticLine,
+        animated: true,
+        elapsedSec: 0,
+        started: true,
+        launchOffsetSec: 0.5,
+        captureDelaySec: 0,
+        distanceMeters: 100,
+        flightTimeSec: 0.2,
+      };
+      const expiredLine = {
+        ...staticLine,
+        animated: true,
+        elapsedSec: 5,
+        started: true,
+        launchOffsetSec: 0,
+        captureDelaySec: 1,
+        distanceMeters: 100,
+        flightTimeSec: 0.2,
+      };
+      layer.setFireLines([staticLine, preLaunchLine, expiredLine]);
+      (layer as any).smoothing = true;
+      (layer as any).interpDurationSec = 0;
+      (layer as any).render(0.01);
+      expect(preLaunchLine.elapsedSec).toBeCloseTo(0.01, 5);
+      // Only the non-animated static line is stroked; pre-launch and expired are skipped.
+      expect(ctx.stroke).toHaveBeenCalledOnce();
+    });
   });
 });

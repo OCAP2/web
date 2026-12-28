@@ -239,7 +239,7 @@ export function ViewSettings(props: ViewSettingsProps): JSX.Element {
           </button>
 
           {/* ── 3D View Options ── */}
-          <Show when={isMapLibre()}>
+          <Show when={isMapLibre() && !!renderer.supports3D?.()}>
             <div class={`${styles.sectionLabel} ${styles.sectionBorder}`}>
               {t("section_3d_view")}
             </div>

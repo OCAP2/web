@@ -194,6 +194,7 @@ export class LeafletRenderer implements MapRenderer {
 
   // Grid and MapLibre toggle layers for overlay control
   protected gridLayer: L.LayerGroup | null = null;
+  protected scaleControl: L.Control | null = null;
   protected usesCanvasGrid = false;
   private selectedGridLayer: L.Rectangle | null = null;
   private mapIconsLayer: L.LayerGroup | null = null;
@@ -261,7 +262,7 @@ export class LeafletRenderer implements MapRenderer {
     }
 
     // Scale bar in Arma metres (Leaflet's own scale uses CRS units, not metres).
-    createScaleControl((ll) => this.latLngToArma(ll)).addTo(this.map);
+    this.scaleControl = createScaleControl((ll) => this.latLngToArma(ll)).addTo(this.map);
 
     // SVG renderer for briefing marker shapes — avoids canvas bitmap scaling
     // during zoom animation (the old frontend does the same: window.svgRenderer = L.svg())
@@ -804,6 +805,7 @@ export class LeafletRenderer implements MapRenderer {
     }
 
     this.listeners.clear();
+    this.scaleControl = null;
     this.map.remove();
   }
 
