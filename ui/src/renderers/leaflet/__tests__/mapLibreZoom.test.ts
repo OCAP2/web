@@ -241,6 +241,38 @@ describe("LeafletRenderer MapLibre zoom", () => {
     return renderer;
   }
 
+  it("falls back to Topo when a saved Satellite style is absent and keeps Topo on a failed switch", async () => {
+    const topo = { version: 8, sources: {}, layers: [] };
+    const setStyle = vi.fn();
+    const makeLayer = vi.fn(() => ({
+      addTo() { return this; },
+      getMaplibreMap: () => ({ on: vi.fn(), setStyle, getStyle: () => topo, resize: vi.fn(), jumpTo: vi.fn() }),
+    }));
+    Object.assign(L, { maplibreGL: makeLayer });
+    Object.assign(window, { _pmtilesRegistered: true });
+    localStorage.setItem("ocap-maplibre-style", "4");
+    const mockFetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("satellite.json")) return new Response("Not found", { status: 404 });
+      if (init?.method === "HEAD") return new Response(null);
+      return Response.json(topo);
+    });
+    vi.stubGlobal("fetch", mockFetch);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      mount({ tileBaseUrl: "http://tiles.test/maps/synthetic" });
+      await vi.waitFor(() => expect(renderer.mapStyles()[0]?.available).toBe(true));
+      expect(makeLayer).toHaveBeenCalledWith(expect.objectContaining({ style: topo }));
+      expect(renderer.activeStyleIndex()).toBe(0);
+      expect(renderer.mapStyles()[4]?.available).toBe(false);
+      renderer.setMapStyle(4);
+      await vi.waitFor(() => expect(warn).toHaveBeenCalled());
+      expect(setStyle).not.toHaveBeenCalled();
+      expect(renderer.activeStyleIndex()).toBe(0);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("limits the camera to the world's tile pyramid and does not animate the GL zoom", () => {
     const map = (mount() as any).map;
     expect(map.getMinZoom()).toBe(10);

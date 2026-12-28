@@ -154,6 +154,9 @@ func TestNewGenerateStylesStage_SubDirs(t *testing.T) {
 	stylesDir := filepath.Join(dir, "styles")
 	_, err = os.Stat(filepath.Join(stylesDir, "topo.json"))
 	assert.NoError(t, err, "styles should be in styles/ subdir")
+	data, err := os.ReadFile(filepath.Join(stylesDir, "satellite.json"))
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "pmtiles://images/maps/testworld/tiles/satellite.pmtiles")
 }
 
 func TestNewGenerateGradMehMetadataStage(t *testing.T) {

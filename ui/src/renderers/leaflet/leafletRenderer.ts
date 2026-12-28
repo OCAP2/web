@@ -1,3 +1,4 @@
+import { briefingIcon } from "./briefingIcon";
 import L from "leaflet";
 import "leaflet-rotatedmarker";
 import { createSignal, type Accessor, type Setter } from "solid-js";
@@ -401,6 +402,7 @@ export class LeafletRenderer implements MapRenderer {
         // underlying Map constructor, so we must resolve URLs ourselves.
         const fetchStyle = async (url: string) => {
           const resp = await fetch(url);
+          if (!resp.ok) throw new Error(`Map style request failed (${resp.status}): ${url}`);
           const style = await resp.json();
           if (typeof style.sprite === "string") {
             style.sprite = makeAbsolute(style.sprite);
@@ -437,11 +439,25 @@ export class LeafletRenderer implements MapRenderer {
             localStorage.getItem("ocap-maplibre-style") ?? "0",
             10,
           ) || 0;
-        const initialCandidate =
-          styleCandidates[
-            savedIdx >= 0 && savedIdx < styleCandidates.length ? savedIdx : 0
-          ];
-        const initialStyle = await fetchStyle(initialCandidate.url);
+        let activeIdx = savedIdx >= 0 && savedIdx < styleCandidates.length ? savedIdx : 0;
+        let initialStyle;
+        try {
+          initialStyle = await fetchStyle(styleCandidates[activeIdx].url);
+        } catch (preferredError) {
+          let fallback;
+          for (const [index, candidate] of styleCandidates.entries()) {
+            if (index === activeIdx) continue;
+            try {
+              fallback = { index, style: await fetchStyle(candidate.url) };
+              break;
+            } catch {
+              // Try the next style in display order.
+            }
+          }
+          if (!fallback) throw preferredError;
+          activeIdx = fallback.index;
+          initialStyle = fallback.style;
+        }
 
         // Set the worker URL even if PMTiles registration above failed.
         await loadMaplibre();
@@ -499,15 +515,25 @@ export class LeafletRenderer implements MapRenderer {
             .then((res) => { ctrl.abort(); return { index: i, ok: res.ok }; })
             .catch(() => ({ index: i, ok: false }));
         });
-        const activeIdx = savedIdx >= 0 && savedIdx < styleCandidates.length ? savedIdx : 0;
         this._setActiveStyleIndexSig(activeIdx);
+        let styleRequest = 0;
         this._styleSwitchFn = (index: number, persist = true) => {
           const glMap2 = mlLayer.getMaplibreMap?.();
           if (!glMap2 || index < 0 || index >= styleCandidates.length) return;
-          fetchStyle(styleCandidates[index].url).then((s) => glMap2.setStyle(s));
-          this._setActiveStyleIndexSig(index);
-          if (!persist) return;
-          try { localStorage.setItem("ocap-maplibre-style", String(index)); } catch { /* noop */ }
+          const seq = ++styleRequest;
+          const url = styleCandidates[index].url;
+          void fetchStyle(url).then((style) => {
+            if (seq !== styleRequest || this.maplibreLayer !== mlLayer) return;
+            glMap2.setStyle(style);
+            this._setActiveStyleIndexSig(index);
+            this.onMapLibreStyleChange(url);
+            if (!persist) return;
+            try { localStorage.setItem("ocap-maplibre-style", String(index)); } catch { /* noop */ }
+          }).catch((err) => {
+            if (seq === styleRequest && this.maplibreLayer === mlLayer) {
+              console.warn("[LeafletRenderer] Failed to switch map style:", err);
+            }
+          });
         };
         this._setMapStylesSig(styleCandidates.map((c, i) => ({
           label: styleLabels[i] ?? c.label,
@@ -1133,18 +1159,7 @@ export class LeafletRenderer implements MapRenderer {
       });
     } else {
       // ICON shape — load actual marker image from server
-      const isMagIcon = def.type.indexOf("magIcons") > -1;
-      const b = basePath;
-      let iconUrl: string;
-      if (isMagIcon) {
-        iconUrl = `${b}images/markers/${def.type.toLowerCase()}.png`;
-      } else {
-        iconUrl = `${b}images/markers/${def.type}/${def.color}.png`;
-      }
-      const iconSize: [number, number] = def.size
-        ? [def.size[0] * 35, def.size[1] * 35]
-        : [35, 35];
-
+      const { iconUrl, iconSize } = briefingIcon(def);
       layer = L.marker([0, 0], {
         icon: L.icon({ iconUrl, iconSize }),
         interactive: false,
@@ -1607,6 +1622,8 @@ export class LeafletRenderer implements MapRenderer {
   }
 
   // ==================== Map styles ====================
+
+  protected onMapLibreStyleChange(_url: string): void {}
 
   setMapStyle(index: number, persist = true): void {
     if (this._styleSwitchFn) {

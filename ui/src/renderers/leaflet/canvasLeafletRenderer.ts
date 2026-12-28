@@ -1,3 +1,4 @@
+import { briefingIcon } from "./briefingIcon";
 import { createSignal, type Accessor, type Setter } from "solid-js";
 import type { WorldConfig } from "../../data/types";
 import type { ArmaCoord } from "../../utils/coordinates";
@@ -236,6 +237,12 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
           getLayerVisibility: () => this.layerVisibility(),
           fetchStyle,
           transformRequest,
+          onInitFailure: () => {
+            this.map3d?.dispose();
+            this.map3d = null;
+            this._setIs3DMode(false);
+            this._setBearing3D(0);
+          },
           onBearingChange: (b) => this._setBearing3D(b),
           onDragStart: () => this.fireEvent("dragstart"),
           onZoom: () => this.fireEvent("zoom"),
@@ -323,12 +330,8 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
     this.map3d?.restoreCamera(camera);
   }
 
-  override setMapStyle(index: number, persist = true): void {
-    super.setMapStyle(index, persist);
-    const url = this.maplibreStyleUrls[index];
-    if (this.map3d && url) {
-      this.map3d.setStyleUrl(url);
-    }
+  protected override onMapLibreStyleChange(url: string): void {
+    this.map3d?.setStyleUrl(url);
   }
 
   override setSelectedGrid(cell: GridCell | null, fit = false): void {
@@ -345,7 +348,7 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
 
   override setMarkerDisplayMode(mode: "all" | "noLabels" | "none"): void {
     super.setMarkerDisplayMode(mode);
-    this.map3d?.syncBriefingGeoJson();
+    this.map3d?.invalidateBriefing();
   }
 
   override addLine(from: ArmaCoord, to: ArmaCoord, opts: LineOpts): LineHandle {
@@ -390,15 +393,7 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
 
   override createBriefingMarker(def: BriefingMarkerDef): BriefingMarkerHandle {
     if (def.layer === "projectileMarkers" && def.shape === "ICON") {
-      const isMagIcon = def.type.indexOf("magIcons") > -1;
-      const b = basePath;
-      const iconUrl = isMagIcon
-        ? `${b}images/markers/${def.type.toLowerCase()}.png`
-        : `${b}images/markers/${def.type}/${def.color}.png`;
-      const iconSize: [number, number] = def.size
-        ? [def.size[0] * 35, def.size[1] * 35]
-        : [35, 35];
-
+      const { iconUrl, iconSize } = briefingIcon(def);
       const id = this.nextProjectileId++;
       this.canvasLayer.addProjectile(id, { iconUrl, iconSize, text: def.text });
       return wrapProjectileHandle(id);
@@ -429,7 +424,7 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
     const rec = this.briefing3DRecords?.get(handle);
     if (rec) {
       rec.state = state;
-      this.map3d?.syncBriefingGeoJson();
+      this.map3d?.invalidateBriefing();
     }
   }
 
@@ -440,7 +435,7 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
       return;
     }
     this.briefing3DRecords?.delete(handle);
-    this.map3d?.syncBriefingGeoJson();
+    this.map3d?.invalidateBriefing();
     super.removeBriefingMarker(handle);
   }
 

@@ -535,6 +535,8 @@ export class EntityCanvasLayer {
       distanceMeters: fl.distanceMeters,
       flightTimeSec: fl.flightTimeSec,
       elapsedSec: fl.elapsedSec,
+      started: fl.started,
+      captureDelaySec: fl.captureDelaySec,
     }));
   }
 
@@ -665,6 +667,16 @@ export class EntityCanvasLayer {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
+    if (this.smoothing) {
+      const interpDur = this.interpDurationSec > 0 ? this.interpDurationSec : 1;
+      for (const fl of this.fireLines) {
+        if (!fl.animated) continue;
+        const captureDelaySec = fl.captureDelaySec && fl.captureDelaySec > 0 ? fl.captureDelaySec : 1;
+        fl.elapsedSec = (fl.elapsedSec ?? 0) + dt * (captureDelaySec / interpDur);
+        fl.started = true;
+      }
+    }
+
     if (!entityLayerVisible && !projectileLayerVisible && !this.gridVisible) return;
     if (this.entities.size === 0 && this.fireLines.length === 0 && this.projectiles.size === 0 && !this.gridVisible) return;
 
@@ -690,7 +702,7 @@ export class EntityCanvasLayer {
     }
 
     if (this.gridVisible) this.renderGrid(cs);
-    this.renderFireLines(dt, cs, w, h);
+    this.renderFireLines(cs, w, h);
     if (projectileLayerVisible) this.renderProjectiles(dt, cs, w, h, projectileLabelsVisible);
     if (entityLayerVisible) this.renderEntities(dt, cs, w, h, nameDisplayMode);
 
@@ -801,10 +813,9 @@ export class EntityCanvasLayer {
     drawMajor();
   }
 
-  private renderFireLines(dt: number, cs: number, w: number, h: number): void {
+  private renderFireLines(cs: number, w: number, h: number): void {
     if (this.fireLines.length === 0) return;
     const ctx = this.ctx;
-    const interpDur = this.interpDurationSec > 0 ? this.interpDurationSec : 1;
     const ax = this.projAx;
     const bx = this.projBx;
     const cx = this.projCx;
@@ -852,13 +863,6 @@ export class EntityCanvasLayer {
         const distance = fl.distanceMeters ?? Math.hypot(fl.toX - fl.fromX, fl.toY - fl.fromY);
         const flightTime = fl.flightTimeSec ?? ballisticFlightTime(distance, speedMps, airFriction);
         const launchOffset = fl.launchOffsetSec ?? 0;
-
-        if (this.smoothing) {
-          // Advance elapsed mission time proportional to current playback speed
-          // (captureDelaySec / interpDurationSec === playbackSpeed).
-          fl.elapsedSec = (fl.elapsedSec ?? 0) + dt * (captureDelaySec / interpDur);
-          fl.started = true;
-        }
 
         // If playback was running and the user paused (or a multi-frame shot
         // already had elapsed flight time), freeze the bullet at its exact

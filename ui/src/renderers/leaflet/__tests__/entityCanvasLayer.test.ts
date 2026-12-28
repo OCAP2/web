@@ -1461,7 +1461,38 @@ describe("EntityCanvasLayer — render paths", () => {
     });
   });
 
+  it("preserves recorded and interpolated heights in the 3D entity and projectile snapshots", () => {
+    (mockMap as any).getCenter = () => L.latLng(0, 0);
+    layer.addEntity(9, { ...DEFAULT_OPTS, position: [10, 20, 200] });
+    layer.addProjectile(8, { iconUrl: "grenade.png", iconSize: [20, 20] });
+    layer.updateProjectile(8, { position: [50, 60, 200], direction: 0, alpha: 1 });
+    layer.setSmoothingEnabled(true, 1);
+    layer.updateEntity(9, makeState({ position: [12, 24, 300] }));
+    layer.updateProjectile(8, { position: [54, 68, 300], direction: 0, alpha: 1 });
+    (layer as any).render(0.5);
+    expect(layer.get3DEntities()).toMatchObject([{ id: 9, x: 11, y: 22, z: 250 }]);
+    expect(layer.get3DProjectiles()).toMatchObject([{ x: 52, y: 64, z: 250 }]);
+  });
+
   describe("animated fire lines and pause freeze", () => {
+    it("advances 3D shot snapshots even when the shot is outside the 2D viewport", () => {
+      (mockMap as any).latLngToContainerPoint = (ll: L.LatLng) => ({ x: ll.lng, y: ll.lat });
+      (mockMap as any).getCenter = () => L.latLng(0, 0);
+      layer.setFireLines([{
+        fromX: 2000, fromY: 50, fromZ: 200, toX: 2400, toY: 50, toZ: 500,
+        color: "#ff0000", weight: 2, opacity: 0.4,
+        cachedFromPx: 0, cachedFromPy: 0, cachedToPx: 0, cachedToPy: 0,
+        animated: true, captureDelaySec: 1, elapsedSec: 0,
+      }]);
+
+      layer.setSmoothingEnabled(true, 0.5);
+      (layer as any).render(0.1);
+      expect(layer.get3DFireLines()).toMatchObject([{ fromZ: 200, toZ: 500, elapsedSec: 0.2, started: true }]);
+      layer.setSmoothingEnabled(false);
+      (layer as any).render(0.1);
+      expect(layer.get3DFireLines()[0].elapsedSec).toBe(0.2);
+    });
+
     it("freezes an in-flight bullet at its current position and keeps its tracer tip when paused", () => {
       const ctx = (layer as any).ctx;
       const arcSpy = vi.fn();

@@ -89,7 +89,7 @@ func TestRestyleWorld_ProbesTileFiles(t *testing.T) {
 	require.NoError(t, err)
 
 	// Should have generated styles
-	for _, name := range []string{"topo.json", "topo-dark.json", "topo-relief.json", "color-relief.json"} {
+	for _, name := range []string{"topo.json", "topo-dark.json", "topo-relief.json", "color-relief.json", "satellite.json"} {
 		info, err := os.Stat(filepath.Join(worldDir, "styles", name))
 		require.NoError(t, err, "expected %s to exist", name)
 		assert.Greater(t, info.Size(), int64(0))

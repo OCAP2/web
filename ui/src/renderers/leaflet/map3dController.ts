@@ -1,3 +1,5 @@
+import { briefingIcon } from "./briefingIcon";
+import type { CustomRenderMethodInput, MapMouseEvent } from "maplibre-gl";
 import L from "leaflet";
 import { distance2D } from "../../utils/math";
 import { formatMeasurementDistance } from "../../utils/measurement";
@@ -77,6 +79,8 @@ export interface FireLine3DSnapshot {
   distanceMeters?: number;
   flightTimeSec?: number;
   elapsedSec?: number;
+  started?: boolean;
+  captureDelaySec?: number;
 }
 
 export interface Briefing3DRecord {
@@ -100,6 +104,7 @@ export interface Map3DControllerCallbacks {
   onDragStart: () => void;
   onZoom: () => void;
   onClick: (armaPos: ArmaCoord) => void;
+  onInitFailure: () => void;
   onContextMenu: (armaPos: ArmaCoord, clientX: number, clientY: number) => void;
 }
 
@@ -136,16 +141,12 @@ interface MapLibreMapLike {
   setSky?: (sky: Record<string, unknown> | undefined) => void;
   queryTerrainElevation?: (lngLat: [number, number]) => number | null;
   project: (lngLat: [number, number]) => { x: number; y: number };
-  unproject: (point: [number, number]) => { lng: number; lat: number };
   jumpTo: (opts: Record<string, unknown>) => void;
   easeTo: (opts: Record<string, unknown>) => void;
   fitBounds: (bounds: [[number, number], [number, number]], opts?: Record<string, unknown>) => void;
   resize: () => void;
   remove: () => void;
   on: (event: string, cb: (...args: unknown[]) => void) => void;
-  transform?: {
-    mercatorMatrix?: ArrayLike<number>;
-  };
 }
 
 function armaToLngLat(x: number, y: number): [number, number] {
@@ -171,8 +172,8 @@ function buildBriefingPolygonRing(
   }
 
   const [cx, cy] = state.position;
-  const rx = def.size?.[0] ?? 50;
-  const ry = def.size?.[1] ?? 50;
+  const rx = def.size?.[0] ?? 100;
+  const ry = def.size?.[1] ?? 100;
   const rad = (-state.direction * Math.PI) / 180;
   const cos = Math.cos(rad);
   const sin = Math.sin(rad);
@@ -222,6 +223,7 @@ export class Map3DController {
   private maplibregl: MapLibreRuntime | null = null;
   private disposed = false;
   private styleLoaded = false;
+  private projectionMatrix: ArrayLike<number> | null = null;
   private animFrameId: number | null = null;
   private dpr = 1;
   private width = 1;
@@ -264,34 +266,25 @@ export class Map3DController {
       this.rightDown.moved = true;
     }
   };
-  private readonly onContextMenuBubble = (ev: MouseEvent): void => {
-    // Keep 3D right-clicks inside the 3D wrapper so Leaflet's hidden 2D layer
-    // never fires a stale-coordinate grid popup (and never opens after rotating).
-    ev.preventDefault();
-    ev.stopPropagation();
+  private onContextMenu(event: MapMouseEvent): void {
     const down = this.rightDown;
     this.rightDown = null;
-    if (!this.glMap) return;
+    if (!this.glMap || this.disposed) return;
+    if (down && (
+      down.moved ||
+      Math.abs(this.glMap.getBearing() - down.bearing) > 0.1 ||
+      Math.abs(this.glMap.getPitch() - down.pitch) > 0.1
+    )) return;
 
-    const bearingChanged =
-      down !== null && Math.abs(this.glMap.getBearing() - down.bearing) > 0.1;
-    const pitchChanged =
-      down !== null && Math.abs(this.glMap.getPitch() - down.pitch) > 0.1;
-    const dragged = down !== null && down.moved;
-    if (bearingChanged || pitchChanged || dragged) {
-      return;
-    }
-
-    const rect = this.wrapper.getBoundingClientRect();
-    const lngLat = this.glMap.unproject([ev.clientX - rect.left, ev.clientY - rect.top]);
+    const { lngLat, originalEvent } = event;
     if (Number.isFinite(lngLat.lng) && Number.isFinite(lngLat.lat)) {
       this.callbacks.onContextMenu(
         lngLatToArma(lngLat.lng, lngLat.lat),
-        ev.clientX,
-        ev.clientY,
+        originalEvent.clientX,
+        originalEvent.clientY,
       );
     }
-  };
+  }
 
   constructor(
     parentContainer: HTMLElement,
@@ -326,12 +319,12 @@ export class Map3DController {
 
     // Leaflet would otherwise emit a second click using the hidden 2D camera.
     L.DomEvent.disableClickPropagation(this.wrapper);
+    L.DomEvent.disableScrollPropagation(this.wrapper);
     parentContainer.appendChild(this.wrapper);
     this.resizeCanvas();
 
     this.wrapper.addEventListener("mousedown", this.onMouseDownCapture, true);
     this.wrapper.addEventListener("mousemove", this.onMouseMoveCapture, true);
-    this.wrapper.addEventListener("contextmenu", this.onContextMenuBubble);
 
     this.resizeObserver = new ResizeObserver(() => {
       this.resizeCanvas();
@@ -422,6 +415,10 @@ export class Map3DController {
       ]);
       if (this.disposed || seq !== this.styleLoadSeq) return;
 
+      if (styleUrl !== this.activeStyleUrl) {
+        return this.initMap(this.activeStyleUrl, center, leafletZoom);
+      }
+
       this.maplibregl = maplibregl as unknown as MapLibreRuntime;
       const style = this.patchStyleFor3D(rawStyle);
       const glZoom = Math.max(8, leafletZoom - 1);
@@ -446,6 +443,14 @@ export class Map3DController {
 
       glMap.on("style.load", () => {
         if (this.disposed) return;
+        glMap.addLayer({
+          id: "ocap-3d-projection",
+          type: "custom",
+          renderingMode: "3d",
+          render: (_gl: WebGL2RenderingContext, args: CustomRenderMethodInput) => {
+            this.projectionMatrix = args.defaultProjectionData.mainMatrix;
+          },
+        });
         this.styleLoaded = true;
         this.ensureOverlayGeoJsonLayers();
         this.applyAllOptions();
@@ -454,6 +459,8 @@ export class Map3DController {
         this.syncMeasurementGeoJson();
         this.drawOverlay();
       });
+
+      glMap.on("contextmenu", (ev) => this.onContextMenu(ev as MapMouseEvent));
 
       glMap.on("render", () => {
         if (!this.disposed) this.drawOverlay();
@@ -491,13 +498,22 @@ export class Map3DController {
 
       this.startLoop();
     } catch (err) {
+      if (this.disposed || seq !== this.styleLoadSeq) return;
       console.error("[Map3DController] Failed to initialize 3D map:", err);
+      this.callbacks.onInitFailure();
     }
+  }
+
+  private briefingDirty = false;
+
+  invalidateBriefing(): void {
+    this.briefingDirty = true;
   }
 
   private startLoop(): void {
     const tick = () => {
       if (this.disposed) return;
+      if (this.briefingDirty) this.syncBriefingGeoJson();
       this.drawOverlay();
       this.animFrameId = requestAnimationFrame(tick);
     };
@@ -513,6 +529,7 @@ export class Map3DController {
     void this.callbacks.fetchStyle(styleUrl).then((rawStyle) => {
       if (this.disposed || !this.glMap || seq !== this.styleLoadSeq) return;
       this.styleLoaded = false;
+      this.projectionMatrix = null;
       this.glMap.setTerrain(null);
       this.glMap.setStyle(this.patchStyleFor3D(rawStyle), { diff: false });
     }).catch((err) => {
@@ -761,7 +778,8 @@ export class Map3DController {
     }
   }
 
-  syncBriefingGeoJson(): void {
+  private syncBriefingGeoJson(): void {
+    this.briefingDirty = false;
     if (!this.glMap || !this.styleLoaded) return;
     const src = this.glMap.getSource("ocap-3d-briefing");
     if (!src?.setData) return;
@@ -901,7 +919,7 @@ export class Map3DController {
     altitudeMeters: number,
   ): ProjectedPoint | null {
     if (!this.glMap || !this.maplibregl) return null;
-    const matrix = this.glMap.transform?.mercatorMatrix;
+    const matrix = this.projectionMatrix;
     if (!matrix || matrix.length < 16) {
       return this.projectGround(armaX, armaY);
     }
@@ -929,12 +947,12 @@ export class Map3DController {
     };
   }
 
-  private queryGroundElevation(armaX: number, armaY: number): number {
+  private queryGroundElevation(armaX: number, armaY: number): number | null {
     if (!this.glMap || !this.options.terrain || !this.world.hasHeightmap) {
-      return 0;
+      return null;
     }
     const elev = this.glMap.queryTerrainElevation?.(armaToLngLat(armaX, armaY));
-    return typeof elev === "number" && Number.isFinite(elev) ? elev : 0;
+    return typeof elev === "number" && Number.isFinite(elev) ? elev : null;
   }
 
   private drawOverlay(): void {
@@ -963,23 +981,16 @@ export class Map3DController {
       for (const fl of fireLines) {
         const fromGround = this.queryGroundElevation(fl.fromX, fl.fromY);
         const toGround = this.queryGroundElevation(fl.toX, fl.toY);
-        const fromAlt =
-          this.options.altitude && fl.fromZ > 0
-            ? Math.max(fl.fromZ * exag, fromGround + 1.5)
-            : fromGround + 1.5;
-        const toAlt =
-          this.options.altitude && fl.toZ > 0
-            ? Math.max(fl.toZ * exag, toGround + 1.5)
-            : toGround + 1.5;
-
-        const pFrom =
-          this.options.altitude || this.options.terrain
-            ? this.projectAltitude(fl.fromX, fl.fromY, fromAlt)
-            : this.projectGround(fl.fromX, fl.fromY);
-        const pTo =
-          this.options.altitude || this.options.terrain
-            ? this.projectAltitude(fl.toX, fl.toY, toAlt)
-            : this.projectGround(fl.toX, fl.toY);
+        const pFrom = fromGround === null
+          ? this.projectGround(fl.fromX, fl.fromY)
+          : this.projectAltitude(fl.fromX, fl.fromY, Math.max(
+            this.options.altitude && fl.fromZ !== 0 ? fl.fromZ * exag : fromGround, fromGround + 1.5,
+          ));
+        const pTo = toGround === null
+          ? this.projectGround(fl.toX, fl.toY)
+          : this.projectAltitude(fl.toX, fl.toY, Math.max(
+            this.options.altitude && fl.toZ !== 0 ? fl.toZ * exag : toGround, toGround + 1.5,
+          ));
 
         if (!pFrom || !pTo) continue;
         if (!inBounds(pFrom) && !inBounds(pTo)) continue;
@@ -989,9 +1000,11 @@ export class Map3DController {
         ctx.lineWidth = Math.max(1.5, fl.weight);
         ctx.globalAlpha = Math.min(1, fl.opacity + 0.25);
 
-        if (fl.animated && fl.distanceMeters && fl.flightTimeSec) {
+        if (fl.animated && fl.distanceMeters && fl.flightTimeSec && (fl.started || (fl.elapsedSec ?? 0) > 0)) {
           const elapsed = (fl.elapsedSec ?? 0) - (fl.launchOffsetSec ?? 0);
-          if (elapsed < 0) {
+          const settleSec = Math.max(0.25, (fl.captureDelaySec ?? 1) * 0.45);
+          const postImpact = elapsed - fl.flightTimeSec;
+          if (elapsed <= 0 || postImpact >= settleSec) {
             ctx.restore();
             continue;
           }
@@ -1001,6 +1014,7 @@ export class Map3DController {
             fl.speedMps ?? 800,
             fl.airFriction ?? -0.0005,
           );
+          if (postImpact > 0) ctx.globalAlpha *= 1 - postImpact / settleSec;
           const tailT = Math.max(0, headT - 0.22);
           const hx = pFrom.x + (pTo.x - pFrom.x) * headT;
           const hy = pFrom.y + (pTo.y - pFrom.y) * headT;
@@ -1045,13 +1059,24 @@ export class Map3DController {
           ctx.fillText(rec.def.text, pt.x + 8, pt.y + 4);
         }
       } else {
-        ctx.fillStyle = `#${rec.def.color.replace(/^#/, "")}`;
-        ctx.strokeStyle = "rgba(10, 14, 20, 0.9)";
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.arc(pt.x, pt.y, 4.5, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
+        const { iconUrl, iconSize } = briefingIcon(rec.def);
+        const image = this.iconCache.getOrLoad(iconUrl, iconSize);
+        if (image) {
+          const [w, h] = iconSize;
+          ctx.save();
+          ctx.translate(pt.x, pt.y);
+          ctx.rotate((st.direction * Math.PI) / 180 - bearingRad);
+          ctx.drawImage(image, -w / 2, -h / 2, w, h);
+          ctx.restore();
+        } else {
+          ctx.fillStyle = `#${rec.def.color.replace(/^#/, "")}`;
+          ctx.strokeStyle = "rgba(10, 14, 20, 0.9)";
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
         if (rec.def.text && markerMode !== "noLabels") {
           ctx.font = "500 11px ui-monospace, SFMono-Regular, Menlo, monospace";
           ctx.fillStyle = "#e6edf3";
@@ -1069,7 +1094,7 @@ export class Map3DController {
         if (proj.opacity <= 0) continue;
         const groundElev = this.queryGroundElevation(proj.x, proj.y);
         const alt =
-          this.options.altitude && proj.z > 0
+          this.options.altitude && groundElev !== null && proj.z !== 0
             ? Math.max(proj.z * exag, groundElev + 1)
             : null;
         const pt =
@@ -1121,9 +1146,10 @@ export class Map3DController {
       const groundPt = this.projectGround(e.x, e.y);
       const groundElev = this.queryGroundElevation(e.x, e.y);
       const scaledZ = e.z * exag;
-      const agl = e.z - groundElev / exag;
+      const agl = groundElev === null ? null : e.z - groundElev / exag;
       const isElevated =
         this.options.altitude &&
+        groundElev !== null && agl !== null && e.z !== 0 &&
         (AIRBORNE_TYPES.has(e.iconType) || agl > 8) &&
         scaledZ > groundElev + 4;
 
@@ -1189,7 +1215,7 @@ export class Map3DController {
           y: drawPt.y + 4,
           text: `${e.name}${crewSuffix}`,
           color: e.alive === 0 ? "#8b949e" : e.side ? SIDE_COLORS[e.side] : "#e6edf3",
-          altText: isElevated && agl > 5 ? `${Math.round(agl)}m` : undefined,
+          altText: isElevated && agl !== null && agl > 5 ? `${Math.round(agl)}m` : undefined,
         });
       }
     }
@@ -1247,7 +1273,6 @@ export class Map3DController {
     }
     this.wrapper.removeEventListener("mousedown", this.onMouseDownCapture, true);
     this.wrapper.removeEventListener("mousemove", this.onMouseMoveCapture, true);
-    this.wrapper.removeEventListener("contextmenu", this.onContextMenuBubble);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     if (this.glMap) {
