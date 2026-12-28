@@ -812,7 +812,7 @@ describe("JsonDecoder.decodeManifest", () => {
     expect(entity.framesFired![0][0]).toBe(50);
     expect(entity.framesFired![0][1]).toEqual([100.5, 200.5]);
     expect(entity.framesFired![1][0]).toBe(75);
-    expect(entity.framesFired![1][1]).toEqual([110.0, 210.0]);
+    expect(entity.framesFired![1][1]).toEqual([110.0, 210.0, 5.0]);
   });
 
   it("decodes hit/killed events", () => {

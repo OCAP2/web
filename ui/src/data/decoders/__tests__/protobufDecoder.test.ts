@@ -452,16 +452,18 @@ describe("ProtobufDecoder.decodeManifest", () => {
         startFrame: 0,
         endFrame: 500,
         isPlayer: true,
-        framesFired: [{ frameNum: 50, posX: 100.5, posY: 200.5, posZ: 10.0 }],
+        framesFired: [
+          { frameNum: 50, posX: 100.5, posY: 200.5, posZ: 10 },
+          { frameNum: 51, posX: 120, posY: 210, posZ: 0 },
+        ],
       }],
     });
 
     const manifest = decoder.decodeManifest(buffer);
-    const entity = manifest.entities[0];
-    expect(entity.framesFired).toHaveLength(1);
-    expect(entity.framesFired![0][0]).toBe(50);
-    expect(entity.framesFired![0][1][0]).toBeCloseTo(100.5);
-    expect(entity.framesFired![0][1][1]).toBeCloseTo(200.5);
+    expect(manifest.entities[0].framesFired).toEqual([
+      [50, [100.5, 200.5, 10]],
+      [51, [120, 210]],
+    ]);
   });
 
   it("decodes hit/killed events", () => {

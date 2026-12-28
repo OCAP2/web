@@ -103,7 +103,7 @@ function convertEntityDef(pb: PbEntityDef): AppEntityDef {
   if (pb.framesFired.length > 0) {
     def.framesFired = pb.framesFired.map((ff) => [
       ff.frameNum,
-      [ff.posX, ff.posY] as ArmaCoord,
+      (ff.posZ !== 0 ? [ff.posX, ff.posY, ff.posZ] : [ff.posX, ff.posY]) as ArmaCoord,
     ]);
   }
   return def;

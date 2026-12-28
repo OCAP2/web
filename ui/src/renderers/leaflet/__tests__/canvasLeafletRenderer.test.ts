@@ -1,10 +1,90 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import L from "leaflet";
 import { CanvasLeafletRenderer } from "../canvasLeafletRenderer";
+import { LeafletRenderer } from "../leafletRenderer";
+import type { Map3DControllerCallbacks } from "../map3dController";
 import type {
   EntityMarkerOpts,
   EntityMarkerState,
 } from "../../renderer.types";
 import type { ArmaCoord } from "../../../utils/coordinates";
+
+const map3dInstances: MockMap3D[] = [];
+
+class MockMap3D {
+  constructor(
+    public container: HTMLElement,
+    public world: any,
+    public iconCache: any,
+    public styleUrl: string,
+    public center: ArmaCoord,
+    public zoom: number,
+    public options: any,
+    public callbacks: Map3DControllerCallbacks,
+  ) {
+    map3dInstances.push(this);
+  }
+  dispose = vi.fn();
+  getCenter = vi.fn<() => ArmaCoord>(() => [1200, 3400]);
+  getZoom = vi.fn(() => 14.6);
+  getPixelsPerMeter = vi.fn(() => 2);
+  setView = vi.fn();
+  fitBounds = vi.fn();
+  resetCamera = vi.fn();
+  adjustPitch = vi.fn();
+  setOptions = vi.fn();
+  setStyleUrl = vi.fn();
+  setSelectedGrid = vi.fn();
+  setMeasurementPath = vi.fn();
+  invalidateBriefing = vi.fn();
+  syncLayerVisibility = vi.fn();
+  gridCamera = vi.fn((style: number) => ({ x: 1200, y: 3400, zoom: 13.6, bearing: 20, pitch: 55, style }));
+  restoreCamera = vi.fn();
+}
+
+vi.mock("../map3dController", () => ({
+  Map3DController: vi.fn().mockImplementation(function (
+    container: HTMLElement,
+    world: any,
+    iconCache: any,
+    styleUrl: string,
+    center: ArmaCoord,
+    zoom: number,
+    options: any,
+    callbacks: Map3DControllerCallbacks,
+  ) {
+    return new MockMap3D(container, world, iconCache, styleUrl, center, zoom, options, callbacks);
+  }),
+}));
+
+vi.mock("../entityCanvasLayer", () => ({
+  EntityCanvasLayer: vi.fn().mockImplementation(function () {
+    return {
+      addEntity: vi.fn(),
+      updateEntity: vi.fn(),
+      removeEntity: vi.fn(),
+      setSmoothingEnabled: vi.fn(),
+      dispose: vi.fn(),
+      setFireLines: vi.fn(),
+      clearFireLines: vi.fn(),
+      setGridVisible: vi.fn(),
+      addProjectile: vi.fn(),
+      updateProjectile: vi.fn(),
+      removeProjectile: vi.fn(),
+      get3DEntities: vi.fn(() => []),
+      get3DProjectiles: vi.fn(() => []),
+      get3DFireLines: vi.fn(() => []),
+    };
+  }),
+}));
+
+vi.mock("../canvasIcons", () => ({
+  CanvasIconCache: vi.fn().mockImplementation(function () {
+    return {
+      preloadAll: vi.fn().mockResolvedValue(undefined),
+    };
+  }),
+}));
 
 // --------------- Helpers ---------------
 
@@ -561,5 +641,273 @@ describe("CanvasLeafletRenderer", () => {
       expect(mockCanvasLayer.removeProjectile).not.toHaveBeenCalled();
       expect(superRemove).toHaveBeenCalledOnce();
     });
+  });
+});
+
+describe("CanvasLeafletRenderer 3D lifecycle and scale bar", () => {
+  let container: HTMLDivElement;
+  let realRenderer: CanvasLeafletRenderer;
+  const origFetch = globalThis.fetch;
+
+  beforeEach(() => {
+    map3dInstances.length = 0;
+    container = document.createElement("div");
+    Object.defineProperty(container, "clientWidth", { value: 800, configurable: true });
+    Object.defineProperty(container, "clientHeight", { value: 600, configurable: true });
+    document.body.appendChild(container);
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ sprite: "sprites/sprite", glyphs: "https://fonts.test/{fontstack}/{range}.pbf" }),
+    }) as any;
+    realRenderer = new CanvasLeafletRenderer();
+  });
+
+  afterEach(() => {
+    realRenderer.dispose();
+    container.remove();
+    globalThis.fetch = origFetch;
+    vi.restoreAllMocks();
+    // Restore prototype methods mutated by the earlier describe block if any
+    delete (CanvasLeafletRenderer.prototype as any)._mutated;
+  });
+
+  it("initializes in MapLibre mode, hides the 2D scale bar in 3D, restores it on exit and init failure, and forwards 3D callbacks", async () => {
+    // Use real LeafletRenderer lifecycle methods for this test suite.
+    const r = Object.create(CanvasLeafletRenderer.prototype) as CanvasLeafletRenderer;
+    const superInit = vi.spyOn(LeafletRenderer.prototype, "init").mockImplementation(function (this: any, c: HTMLElement, w: any) {
+      this.world = w;
+      this.useMapLibreMode = Boolean(w.maplibre);
+      this.map = {
+        getContainer: () => c,
+        getZoom: () => 14,
+        on: vi.fn(),
+        off: vi.fn(),
+        remove: vi.fn(),
+      } as unknown as L.Map;
+      this.scaleControl = { addTo: vi.fn().mockReturnThis(), remove: vi.fn() };
+    });
+    const superSetView = vi.spyOn(LeafletRenderer.prototype, "setView").mockImplementation(() => {});
+    const superFitBounds = vi.spyOn(LeafletRenderer.prototype, "fitBounds").mockImplementation(() => {});
+    const superGetCenter = vi.spyOn(LeafletRenderer.prototype, "getCenter").mockReturnValue([500, 600]);
+    const superGetZoom = vi.spyOn(LeafletRenderer.prototype, "getZoom").mockReturnValue(14);
+    const superSetSelectedGrid = vi.spyOn(LeafletRenderer.prototype, "setSelectedGrid").mockImplementation(() => {});
+    const superSetMeasurementPath = vi.spyOn(LeafletRenderer.prototype, "setMeasurementPath").mockImplementation(() => {});
+    const superSetMarkerDisplayMode = vi.spyOn(LeafletRenderer.prototype, "setMarkerDisplayMode").mockImplementation(function (this: any, mode: "all" | "noLabels" | "none") {
+      this._setMarkerDisplayMode(mode);
+    });
+    const superSetLayerVisible = vi.spyOn(LeafletRenderer.prototype, "setLayerVisible").mockImplementation(() => {});
+    const superCreateBriefing = vi.spyOn(LeafletRenderer.prototype, "createBriefingMarker").mockImplementation(() => ({ _brand: undefined, _internal: {} } as any));
+    const superUpdateBriefing = vi.spyOn(LeafletRenderer.prototype, "updateBriefingMarker").mockImplementation(() => {});
+    const superRemoveBriefing = vi.spyOn(LeafletRenderer.prototype, "removeBriefingMarker").mockImplementation(() => {});
+    const superDispose = vi.spyOn(LeafletRenderer.prototype, "dispose").mockImplementation(() => {});
+    superDispose.mockClear();
+    const superSetMapStyle = vi.spyOn(LeafletRenderer.prototype, "setMapStyle").mockImplementation(() => {});
+    void r;
+
+    realRenderer = new CanvasLeafletRenderer();
+    realRenderer.init(container, {
+      worldName: "synthetic",
+      worldSize: 4000,
+      minZoom: 8,
+      maxZoom: 18,
+      maplibre: true,
+      tileBaseUrl: "/maps/synthetic",
+    });
+    expect(superInit).toHaveBeenCalledOnce();
+    expect(realRenderer.supports3D()).toBe(true);
+    expect(realRenderer.is3DMode()).toBe(false);
+    expect(realRenderer.get3DBearing()).toBe(0);
+    expect(realRenderer.getZoom()).toBe(14);
+    expect(realRenderer.getCenter()).toEqual([500, 600]);
+    expect(realRenderer.getGridCamera()).toBeUndefined();
+
+    // Test canvasLayer callback wrappers passed to EntityCanvasLayer
+    const { EntityCanvasLayer } = await import("../entityCanvasLayer");
+    const ecConfig = vi.mocked(EntityCanvasLayer).mock.lastCall![1];
+    expect(ecConfig.getZoom()).toBe(14);
+    expect(ecConfig.nameDisplayMode()).toBe("players");
+    expect(ecConfig.layerVisible()).toBe(true);
+    expect(ecConfig.projectileLayerVisible()).toBe(true);
+    expect(ecConfig.projectileLabelsVisible()).toBe(true);
+    const superArmaToLatLng = vi.spyOn(LeafletRenderer.prototype as any, "armaToLatLng").mockReturnValue(L.latLng(1, 2));
+    const superLatLngToArma = vi.spyOn(LeafletRenderer.prototype as any, "latLngToArma").mockReturnValue([1, 2]);
+    expect(ecConfig.armaToLatLng([1, 2])).toEqual(L.latLng(1, 2));
+    expect(ecConfig.latLngToArma(L.latLng(1, 2))).toEqual([1, 2]);
+    expect(superArmaToLatLng).toHaveBeenCalledOnce();
+    expect(superLatLngToArma).toHaveBeenCalledOnce();
+
+    // Pre-select grid and measurement path before entering 3D
+    const preCell = { x: 1000, y: 2000, size: 1000 };
+    realRenderer.setSelectedGrid(preCell, true);
+    expect(superSetSelectedGrid).toHaveBeenCalledWith(preCell, true);
+    realRenderer.setMeasurementPath([[0, 0], [100, 0]], true);
+    expect(superSetMeasurementPath).toHaveBeenCalledWith([[0, 0], [100, 0]], true);
+    realRenderer.setLayerVisible("buildings3D", false);
+    expect(superSetLayerVisible).toHaveBeenCalledWith("buildings3D", false);
+    realRenderer.setView([10, 20], 13, false);
+    expect(superSetView).toHaveBeenCalledWith([10, 20], 13, false);
+    realRenderer.fitBounds([0, 0], [100, 100]);
+    expect(superFitBounds).toHaveBeenCalledWith([0, 0], [100, 100]);
+
+    // Briefing records created before and updated/removed during 3D
+    const handle = realRenderer.createBriefingMarker({
+      shape: "ELLIPSE", type: "ell", color: "ff0000", side: "WEST",
+    });
+    expect(superCreateBriefing).toHaveBeenCalledOnce();
+    realRenderer.updateBriefingMarker(handle, { position: [50, 60], direction: 0, alpha: 1 });
+    expect(superUpdateBriefing).toHaveBeenCalledOnce();
+
+    // Enter 3D mode: scale control must be hidden
+    const scaleCtrl = (realRenderer as any).scaleControl;
+    realRenderer.set3DMode(true);
+    realRenderer.set3DMode(true); // idempotent no-op
+    expect(realRenderer.is3DMode()).toBe(true);
+    expect(scaleCtrl.remove).toHaveBeenCalledOnce();
+    const m3d = map3dInstances[0];
+    expect(m3d.setSelectedGrid).toHaveBeenCalledWith(preCell, false);
+    expect(m3d.setMeasurementPath).toHaveBeenCalledWith([[0, 0], [100, 0]]);
+    expect(m3d.styleUrl).toContain("/maps/synthetic/styles/topo.json");
+
+    // Fallback fetchStyle and transformRequest resolve relative paths
+    const fetched = await m3d.callbacks.fetchStyle("http://tiles.test/styles/topo.json");
+    expect(String(fetched.sprite)).toMatch(/^http:\/\/.+\/sprites\/sprite$/);
+    expect(fetched.glyphs).toBe("https://fonts.test/{fontstack}/{range}.pbf");
+    expect(m3d.callbacks.transformRequest("tiles/a.pmtiles").url).toMatch(/^http:\/\/.+\/tiles\/a\.pmtiles$/);
+
+    // 3D delegations and getters
+    expect(realRenderer.getZoom()).toBe(14.6);
+    expect(realRenderer.getCenter()).toEqual([1200, 3400]);
+    realRenderer.setView([100, 200], 15, true);
+    expect(m3d.setView).toHaveBeenCalledWith([100, 200], 15, true);
+    realRenderer.fitBounds([0, 0], [200, 200]);
+    expect(m3d.fitBounds).toHaveBeenCalledWith([0, 0], [200, 200]);
+    realRenderer.reset3DCamera();
+    expect(m3d.resetCamera).toHaveBeenCalledOnce();
+    realRenderer.adjust3DPitch(15);
+    expect(m3d.adjustPitch).toHaveBeenCalledWith(15);
+    realRenderer.set3DOptions({ sky: false });
+    expect(m3d.setOptions).toHaveBeenCalledWith(expect.objectContaining({ sky: false }));
+    expect(realRenderer.getGridCamera()).toEqual({ x: 1200, y: 3400, zoom: 13.6, bearing: 20, pitch: 55, style: 0 });
+    realRenderer.setSelectedGrid(preCell, true);
+    expect(superSetSelectedGrid).toHaveBeenLastCalledWith(preCell, false);
+    realRenderer.setMeasurementPath([[1, 2]], false);
+    expect(m3d.setMeasurementPath).toHaveBeenLastCalledWith([[1, 2]]);
+    realRenderer.setMarkerDisplayMode("noLabels");
+    expect(superSetMarkerDisplayMode).toHaveBeenCalledWith("noLabels");
+    expect(m3d.invalidateBriefing).toHaveBeenCalled();
+    realRenderer.updateBriefingMarker(handle, { position: [70, 80], direction: 10, alpha: 0.5 });
+    expect(m3d.callbacks.getBriefingMarkers()).toHaveLength(1);
+    realRenderer.removeBriefingMarker(handle);
+    expect(superRemoveBriefing).toHaveBeenCalledWith(handle);
+    expect(m3d.callbacks.getBriefingMarkers()).toHaveLength(0);
+    (realRenderer as any).onMapLibreStyleChange("http://tiles.test/styles/satellite.json");
+    expect(m3d.setStyleUrl).toHaveBeenCalledWith("http://tiles.test/styles/satellite.json");
+    realRenderer.setLayerVisible("buildings3D", true);
+    expect(m3d.syncLayerVisibility).toHaveBeenCalledOnce();
+
+    // 3D callbacks
+    expect(m3d.callbacks.getEntities()).toEqual([]);
+    expect(m3d.callbacks.getProjectiles()).toEqual([]);
+    expect(m3d.callbacks.getFireLines()).toEqual([]);
+    expect(m3d.callbacks.getNameDisplayMode()).toBe("players");
+    expect(m3d.callbacks.getMarkerDisplayMode()).toBe("noLabels");
+    expect(m3d.callbacks.getProjectileLabelsVisible()).toBe(true);
+    expect(m3d.callbacks.getLayerVisibility()).toBeDefined();
+    const onDrag = vi.fn();
+    const onZoom = vi.fn();
+    const onClick = vi.fn();
+    const onGridCtx = vi.fn();
+    realRenderer.on("dragstart", onDrag);
+    realRenderer.on("zoom", onZoom);
+    realRenderer.on("click", onClick);
+    realRenderer.on("gridcontext", onGridCtx);
+    m3d.callbacks.onBearingChange(42);
+    expect(realRenderer.get3DBearing()).toBe(42);
+    m3d.callbacks.onDragStart();
+    m3d.callbacks.onZoom();
+    m3d.callbacks.onClick([111, 222]);
+    expect(onDrag).toHaveBeenCalledOnce();
+    expect(onZoom).toHaveBeenCalledOnce();
+    expect(onClick).toHaveBeenCalledWith([111, 222]);
+
+    // Right-click fires gridcontext when grid visible and not measuring; skipped while measuring or grid hidden
+    m3d.callbacks.onContextMenu([1000, 2000], 300, 400);
+    expect(onGridCtx).toHaveBeenCalledOnce();
+    container.classList.add("ocap-measuring");
+    m3d.callbacks.onContextMenu([1000, 2000], 300, 400);
+    expect(onGridCtx).toHaveBeenCalledOnce();
+    container.classList.remove("ocap-measuring");
+    (realRenderer as any)._setLayerVisibility({ ...(realRenderer as any).layerVisibility(), grid: false });
+    m3d.callbacks.onContextMenu([1000, 2000], 300, 400);
+    expect(onGridCtx).toHaveBeenCalledOnce();
+    (realRenderer as any)._setLayerVisibility({ ...(realRenderer as any).layerVisibility(), grid: true });
+
+    // Exit 3D: restores 2D camera and re-adds scale control
+    realRenderer.set3DMode(false);
+    expect(realRenderer.is3DMode()).toBe(false);
+    expect(realRenderer.get3DBearing()).toBe(0);
+    expect(m3d.dispose).toHaveBeenCalledOnce();
+    expect(superSetView).toHaveBeenLastCalledWith([1200, 3400], 15, false);
+    expect(scaleCtrl.addTo).toHaveBeenCalledOnce();
+
+    // restoreGridCamera switches style when available and enters 3D
+    (realRenderer as any)._setMapStylesSig([{ label: "Topo", available: true }, { label: "Sat", available: true }]);
+    realRenderer.restoreGridCamera({ x: 500, y: 600, zoom: 13, bearing: 10, pitch: 50, style: 1 });
+    expect(superSetMapStyle).toHaveBeenCalledWith(1, false);
+    expect(realRenderer.is3DMode()).toBe(true);
+    const m3d2 = map3dInstances[1];
+    expect(m3d2.restoreCamera).toHaveBeenCalledOnce();
+
+    // Init failure exits 3D and restores the 2D scale control
+    scaleCtrl.addTo.mockClear();
+    m3d2.callbacks.onInitFailure();
+    expect(realRenderer.is3DMode()).toBe(false);
+    expect(m3d2.dispose).toHaveBeenCalledOnce();
+    expect(scaleCtrl.addTo).toHaveBeenCalledOnce();
+
+    realRenderer.dispose();
+    expect(superDispose).toHaveBeenCalledOnce();
+    expect(superGetCenter).toHaveBeenCalled();
+    expect(superGetZoom).toHaveBeenCalled();
+  });
+
+  it("uses absolute tileBaseUrl and skips missing scaleControl without throwing", () => {
+    vi.spyOn(LeafletRenderer.prototype, "init").mockImplementation(function (this: any, c: HTMLElement, w: any) {
+      this.world = w;
+      this.useMapLibreMode = true;
+      this.map = { getContainer: () => c, getZoom: () => 14, on: vi.fn(), off: vi.fn(), remove: vi.fn() } as unknown as L.Map;
+      this.maplibreStyleUrls = [];
+    });
+    vi.spyOn(LeafletRenderer.prototype, "getCenter").mockReturnValue([0, 0]);
+    vi.spyOn(LeafletRenderer.prototype, "getZoom").mockReturnValue(14);
+    vi.spyOn(LeafletRenderer.prototype, "setView").mockImplementation(() => {});
+    vi.spyOn(LeafletRenderer.prototype, "dispose").mockImplementation(() => {});
+    realRenderer = new CanvasLeafletRenderer();
+    realRenderer.init(container, {
+      worldName: "synthetic",
+      worldSize: 4000,
+      minZoom: 8,
+      maxZoom: 18,
+      maplibre: true,
+      tileBaseUrl: "http://tiles.test/map",
+    });
+    realRenderer.set3DMode(true);
+    expect(map3dInstances[0].styleUrl).toBe("http://tiles.test/map/styles/topo.json");
+    realRenderer.set3DMode(false);
+  });
+
+  it("ignores set3DMode when not in MapLibre mode", () => {
+    vi.spyOn(LeafletRenderer.prototype, "init").mockImplementation(function (this: any, c: HTMLElement, w: any) {
+      this.world = w;
+      this.useMapLibreMode = false;
+      this.map = { getContainer: () => c, getZoom: () => 4, on: vi.fn(), off: vi.fn(), remove: vi.fn() } as unknown as L.Map;
+    });
+    vi.spyOn(LeafletRenderer.prototype, "dispose").mockImplementation(() => {});
+    realRenderer = new CanvasLeafletRenderer();
+    realRenderer.init(container, { worldName: "legacy", worldSize: 4000, minZoom: 0, maxZoom: 6 });
+    realRenderer.set3DMode(true);
+    expect(realRenderer.supports3D()).toBe(false);
+    expect(realRenderer.is3DMode()).toBe(false);
+    expect(map3dInstances).toHaveLength(0);
   });
 });

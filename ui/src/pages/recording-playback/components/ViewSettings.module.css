@@ -181,3 +181,45 @@
 .itemTextInactive {
   color: var(--text-muted);
 }
+
+/* ─── 3D terrain exaggeration selector ─── */
+
+.exagRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+}
+
+.exagLabel {
+  font-size: var(--font-size-md);
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+}
+
+.exagButtons {
+  display: flex;
+  gap: 4px;
+}
+
+.exagBtn {
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: var(--border-subtle);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--font-size-xs);
+  font-family: var(--font-mono);
+  cursor: pointer;
+}
+
+.exagBtn:hover {
+  background: var(--bg-interactive);
+}
+
+.exagBtnActive {
+  color: var(--accent-primary);
+  border-color: color-mix(in srgb, var(--accent-primary) 40%, transparent);
+  background: color-mix(in srgb, var(--accent-primary) 15%, transparent);
+}

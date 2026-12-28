@@ -47,9 +47,11 @@ interface CanvasEntity {
   // Interpolation (Arma coordinate space, meters)
   prevX: number;
   prevY: number;
+  prevZ: number;
   prevDir: number;
   targetX: number;
   targetY: number;
+  targetZ: number;
   targetDir: number;
   interpProgress: number; // 0 → 1
 
@@ -88,9 +90,11 @@ interface CanvasProjectile {
   id: number;
   prevX: number;
   prevY: number;
+  prevZ: number;
   prevDir: number;
   targetX: number;
   targetY: number;
+  targetZ: number;
   targetDir: number;
   interpProgress: number;
   iconUrl: string;
@@ -118,8 +122,10 @@ export interface FireLine {
   // Arma coordinate space (meters)
   fromX: number;
   fromY: number;
+  fromZ?: number;
   toX: number;
   toY: number;
+  toZ?: number;
 
   // Visual
   color: string;
@@ -276,9 +282,11 @@ export class EntityCanvasLayer {
       id,
       prevX: opts.position[0],
       prevY: opts.position[1],
+      prevZ: opts.position[2] ?? 0,
       prevDir: opts.direction,
       targetX: opts.position[0],
       targetY: opts.position[1],
+      targetZ: opts.position[2] ?? 0,
       targetDir: opts.direction,
       interpProgress: 1, // start at target
       iconType,
@@ -311,11 +319,13 @@ export class EntityCanvasLayer {
     const t = e.interpProgress;
     e.prevX = e.prevX + (e.targetX - e.prevX) * t;
     e.prevY = e.prevY + (e.targetY - e.prevY) * t;
+    e.prevZ = e.prevZ + (e.targetZ - e.prevZ) * t;
     e.prevDir = e.prevDir + (e.targetDir - e.prevDir) * t;
 
     // Set new target
     e.targetX = state.position[0];
     e.targetY = state.position[1];
+    e.targetZ = state.position[2] ?? 0;
     e.targetDir = closestEquivalentAngle(e.prevDir, state.direction);
 
     // Snap immediately for teleports, smoothing off, or vehicle exit
@@ -328,6 +338,7 @@ export class EntityCanvasLayer {
     if (dist > SKIP_ANIMATION_DISTANCE || !this.smoothing || exitingVehicle) {
       e.prevX = e.targetX;
       e.prevY = e.targetY;
+      e.prevZ = e.targetZ;
       e.prevDir = e.targetDir;
       e.interpProgress = 1;
     } else {
@@ -402,8 +413,8 @@ export class EntityCanvasLayer {
   addProjectile(id: number, opts: ProjectileOpts): void {
     this.projectiles.set(id, {
       id,
-      prevX: 0, prevY: 0, prevDir: 0,
-      targetX: 0, targetY: 0, targetDir: 0,
+      prevX: 0, prevY: 0, prevZ: 0, prevDir: 0,
+      targetX: 0, targetY: 0, targetZ: 0, targetDir: 0,
       interpProgress: 1,
       iconUrl: opts.iconUrl,
       iconSize: opts.iconSize,
@@ -425,10 +436,12 @@ export class EntityCanvasLayer {
     const t = p.interpProgress;
     p.prevX = p.prevX + (p.targetX - p.prevX) * t;
     p.prevY = p.prevY + (p.targetY - p.prevY) * t;
+    p.prevZ = p.prevZ + (p.targetZ - p.prevZ) * t;
     p.prevDir = p.prevDir + (p.targetDir - p.prevDir) * t;
 
     p.targetX = state.position[0];
     p.targetY = state.position[1];
+    p.targetZ = state.position[2] ?? 0;
     p.targetDir = closestEquivalentAngle(p.prevDir, state.direction);
     p.opacity = state.alpha;
 
@@ -441,6 +454,7 @@ export class EntityCanvasLayer {
     if (dist > SKIP_ANIMATION_DISTANCE || !this.smoothing) {
       p.prevX = p.targetX;
       p.prevY = p.targetY;
+      p.prevZ = p.targetZ;
       p.prevDir = p.targetDir;
       p.interpProgress = 1;
     } else {
@@ -453,6 +467,77 @@ export class EntityCanvasLayer {
     if (this.projectiles.delete(id)) {
       this.dirty = true;
     }
+  }
+
+  /** Current interpolated entity snapshots for 3D overlay rendering. */
+  get3DEntities(): import("./map3dController").Entity3DSnapshot[] {
+    const now = performance.now();
+    const out: import("./map3dController").Entity3DSnapshot[] = [];
+    for (const e of this.entities.values()) {
+      const t = e.interpProgress;
+      out.push({
+        id: e.id,
+        x: e.prevX + (e.targetX - e.prevX) * t,
+        y: e.prevY + (e.targetY - e.prevY) * t,
+        z: e.prevZ + (e.targetZ - e.prevZ) * t,
+        direction: e.prevDir + (e.targetDir - e.prevDir) * t,
+        iconType: e.iconType,
+        iconVariant: e.iconVariant,
+        iconSize: e.iconSize,
+        opacity: e.opacity,
+        name: e.name,
+        side: e.side,
+        crew: e.crew,
+        isPlayer: e.isPlayer,
+        isInVehicle: e.isInVehicle,
+        alive: e.alive,
+        hitActive: e.hitStartTime > 0 && now - e.hitStartTime < HIT_FLASH_DURATION_MS,
+      });
+    }
+    return out;
+  }
+
+  /** Current interpolated projectile snapshots for 3D overlay rendering. */
+  get3DProjectiles(): import("./map3dController").Projectile3DSnapshot[] {
+    const out: import("./map3dController").Projectile3DSnapshot[] = [];
+    for (const p of this.projectiles.values()) {
+      const t = p.interpProgress;
+      out.push({
+        x: p.prevX + (p.targetX - p.prevX) * t,
+        y: p.prevY + (p.targetY - p.prevY) * t,
+        z: p.prevZ + (p.targetZ - p.prevZ) * t,
+        direction: p.prevDir + (p.targetDir - p.prevDir) * t,
+        iconUrl: p.iconUrl,
+        iconSize: p.iconSize,
+        opacity: p.opacity,
+        text: p.text,
+      });
+    }
+    return out;
+  }
+
+  /** Current fireline snapshots for 3D overlay rendering. */
+  get3DFireLines(): import("./map3dController").FireLine3DSnapshot[] {
+    return this.fireLines.map((fl) => ({
+      fromX: fl.fromX,
+      fromY: fl.fromY,
+      fromZ: fl.fromZ ?? 0,
+      toX: fl.toX,
+      toY: fl.toY,
+      toZ: fl.toZ ?? 0,
+      color: fl.color,
+      weight: fl.weight,
+      opacity: fl.opacity,
+      animated: fl.animated,
+      speedMps: fl.speedMps,
+      airFriction: fl.airFriction,
+      launchOffsetSec: fl.launchOffsetSec,
+      distanceMeters: fl.distanceMeters,
+      flightTimeSec: fl.flightTimeSec,
+      elapsedSec: fl.elapsedSec,
+      started: fl.started,
+      captureDelaySec: fl.captureDelaySec,
+    }));
   }
 
   dispose(): void {
@@ -582,6 +667,16 @@ export class EntityCanvasLayer {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
+    if (this.smoothing) {
+      const interpDur = this.interpDurationSec > 0 ? this.interpDurationSec : 1;
+      for (const fl of this.fireLines) {
+        if (!fl.animated) continue;
+        const captureDelaySec = fl.captureDelaySec && fl.captureDelaySec > 0 ? fl.captureDelaySec : 1;
+        fl.elapsedSec = (fl.elapsedSec ?? 0) + dt * (captureDelaySec / interpDur);
+        fl.started = true;
+      }
+    }
+
     if (!entityLayerVisible && !projectileLayerVisible && !this.gridVisible) return;
     if (this.entities.size === 0 && this.fireLines.length === 0 && this.projectiles.size === 0 && !this.gridVisible) return;
 
@@ -607,7 +702,7 @@ export class EntityCanvasLayer {
     }
 
     if (this.gridVisible) this.renderGrid(cs);
-    this.renderFireLines(dt, cs, w, h);
+    this.renderFireLines(cs, w, h);
     if (projectileLayerVisible) this.renderProjectiles(dt, cs, w, h, projectileLabelsVisible);
     if (entityLayerVisible) this.renderEntities(dt, cs, w, h, nameDisplayMode);
 
@@ -718,10 +813,9 @@ export class EntityCanvasLayer {
     drawMajor();
   }
 
-  private renderFireLines(dt: number, cs: number, w: number, h: number): void {
+  private renderFireLines(cs: number, w: number, h: number): void {
     if (this.fireLines.length === 0) return;
     const ctx = this.ctx;
-    const interpDur = this.interpDurationSec > 0 ? this.interpDurationSec : 1;
     const ax = this.projAx;
     const bx = this.projBx;
     const cx = this.projCx;
@@ -769,13 +863,6 @@ export class EntityCanvasLayer {
         const distance = fl.distanceMeters ?? Math.hypot(fl.toX - fl.fromX, fl.toY - fl.fromY);
         const flightTime = fl.flightTimeSec ?? ballisticFlightTime(distance, speedMps, airFriction);
         const launchOffset = fl.launchOffsetSec ?? 0;
-
-        if (this.smoothing) {
-          // Advance elapsed mission time proportional to current playback speed
-          // (captureDelaySec / interpDurationSec === playbackSpeed).
-          fl.elapsedSec = (fl.elapsedSec ?? 0) + dt * (captureDelaySec / interpDur);
-          fl.started = true;
-        }
 
         // If playback was running and the user paused (or a multi-frame shot
         // already had elapsed flight time), freeze the bullet at its exact

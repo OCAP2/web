@@ -1,4 +1,5 @@
 import { createSignal } from "solid-js";
+import type { WorldConfig } from "../../data/types";
 
 /**
  * Map overlays that are computed in the UI rather than drawn from the
@@ -62,3 +63,109 @@ export const [deathHeatmapVisible, setDeathHeatmapVisible] = createSignal(false)
  * a 500-death mission from drawing 500 overlapping circles.
  */
 export const DEATH_HEATMAP_CELL_M = 60;
+
+// --------------- 3D view options ---------------
+
+function readBoolPref(key: string, fallback: boolean): boolean {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw === "true") return true;
+    if (raw === "false") return false;
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+  return fallback;
+}
+
+function readNumPref(key: string, fallback: number, allowed: readonly number[]): number {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw !== null) {
+      const parsed = Number(raw);
+      if (allowed.includes(parsed)) return parsed;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return fallback;
+}
+
+function writePref(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export const TERRAIN_EXAGGERATION_VALUES = [1, 1.5, 2] as const;
+
+const qualityKey = "ocap-3d-quality-v2";
+type Quality = "low" | "high";
+
+function readQuality(): Quality {
+  try {
+    const saved = localStorage.getItem(qualityKey);
+    if (saved === "low" || saved === "high") return saved;
+  } catch {
+    // Storage may be disabled.
+  }
+  return "high";
+}
+
+const [preferredQuality, setPreferredQuality] = createSignal<Quality>(readQuality());
+
+export function terrainQualityFor(world?: WorldConfig): Quality {
+  const choice = preferredQuality();
+  return choice === "high" && world?.terrainQualities?.includes("high") ? "high" : "low";
+}
+
+export function setTerrainQuality(value: Quality): void {
+  setPreferredQuality(value);
+  writePref(qualityKey, value);
+}
+
+const [_terrain3D, _setTerrain3D] = createSignal<boolean>(
+  readBoolPref("ocap-3d-terrain", true),
+);
+export const terrain3DEnabled = _terrain3D;
+export function setTerrain3DEnabled(v: boolean): void {
+  _setTerrain3D(v);
+  writePref("ocap-3d-terrain", String(v));
+}
+
+const [_terrain3DExag, _setTerrain3DExag] = createSignal<number>(
+  readNumPref("ocap-3d-exaggeration", 1, TERRAIN_EXAGGERATION_VALUES),
+);
+export const terrain3DExaggeration = _terrain3DExag;
+export function setTerrain3DExaggeration(v: number): void {
+  _setTerrain3DExag(v);
+  writePref("ocap-3d-exaggeration", String(v));
+}
+
+const [_sky3D, _setSky3D] = createSignal<boolean>(
+  readBoolPref("ocap-3d-sky", true),
+);
+export const sky3DEnabled = _sky3D;
+export function setSky3DEnabled(v: boolean): void {
+  _setSky3D(v);
+  writePref("ocap-3d-sky", String(v));
+}
+
+const [_altitude3D, _setAltitude3D] = createSignal<boolean>(
+  readBoolPref("ocap-3d-altitude", true),
+);
+export const altitude3DEnabled = _altitude3D;
+export function setAltitude3DEnabled(v: boolean): void {
+  _setAltitude3D(v);
+  writePref("ocap-3d-altitude", String(v));
+}
+
+const [_firelines3D, _setFirelines3D] = createSignal<boolean>(
+  readBoolPref("ocap-3d-firelines", true),
+);
+export const firelines3DEnabled = _firelines3D;
+export function setFirelines3DEnabled(v: boolean): void {
+  _setFirelines3D(v);
+  writePref("ocap-3d-firelines", String(v));
+}

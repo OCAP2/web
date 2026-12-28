@@ -101,6 +101,54 @@ describe("readDeepLink", () => {
   it.each(["", "100,200,100,1", "100,200,50,1,2", "101,200,100,1,2", "100,200,100,2,1", "-100,200,100,1,2", "100,200,100,1,99999999999999999999", "100,200,100,99999999999999999999,99999999999999999999"])("drops malformed grid %s while retaining the playhead", (grid) => {
     expect(readDeepLink(`?t=10&grid=${grid}`)).toEqual({ frame: 10 });
   });
+
+  it("round-trips cam3d on a shared grid link and strips trailing decimal zeros", () => {
+    const state = {
+      frame: 42,
+      grid: {
+        cell: { x: 2000, y: 3000, size: 1000 },
+        camera: { x: 2500.5, y: 3100.25, zoom: 14.125, bearing: -45, pitch: 55, style: 4 },
+      },
+    };
+    const search = buildDeepLinkSearch(state, "?renderer=canvas");
+    expect(search).toContain("cam3d=2500.5%2C3100.25%2C14.125%2C-45%2C55%2C4");
+    expect(readDeepLink(search)).toEqual(state);
+    expect(buildDeepLinkSearch({ frame: 42, grid: { cell: { x: 2000, y: 3000, size: 1000 } } }, search)).not.toContain("cam3d=");
+  });
+
+  it("accepts cam3d boundary values", () => {
+    expect(readDeepLink("?grid=0,0,1000&cam3d=-1000000,1000000,0,-180,0,0").grid?.camera).toEqual({
+      x: -1000000, y: 1000000, zoom: 0, bearing: -180, pitch: 0, style: 0,
+    });
+    expect(readDeepLink("?grid=0,0,1000&cam3d=1000000,-1000000,24,180,80,4").grid?.camera).toEqual({
+      x: 1000000, y: -1000000, zoom: 24, bearing: 180, pitch: 80, style: 4,
+    });
+  });
+
+  it.each([
+    "",
+    "1".repeat(181),
+    "1,2,10,0,45",
+    "1,2,10,0,45,0,9",
+    "1,2,10,abc,45,0",
+    "1,2,10,0,45,1.5",
+    "1000001,2,10,0,45,0",
+    "1,-1000001,10,0,45,0",
+    "1,2,-0.1,0,45,0",
+    "1,2,24.1,0,45,0",
+    "1,2,10,180.1,45,0",
+    "1,2,10,0,-1,0",
+    "1,2,10,0,80.1,0",
+    "1,2,10,0,45,-1",
+    "1,2,10,0,45,5",
+  ])("drops invalid cam3d %s while retaining the grid", (cam3d) => {
+    const state = readDeepLink(`?grid=1000,2000,1000&cam3d=${encodeURIComponent(cam3d)}`);
+    expect(state).toEqual({ grid: { cell: { x: 1000, y: 2000, size: 1000 } } });
+  });
+
+  it("ignores cam3d when no valid grid is present", () => {
+    expect(readDeepLink("?t=7&cam3d=100,200,12,0,55,0")).toEqual({ frame: 7 });
+  });
 });
 
 describe("asDeepLinkTab", () => {

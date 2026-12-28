@@ -1,3 +1,4 @@
+import { briefingIcon } from "./briefingIcon";
 import L from "leaflet";
 import "leaflet-rotatedmarker";
 import { createSignal, type Accessor, type Setter } from "solid-js";
@@ -150,8 +151,11 @@ function isTransparent(marker: L.Marker): boolean {
 
 export class LeafletRenderer implements MapRenderer {
   protected map!: L.Map;
-  private world!: WorldConfig;
+  protected world!: WorldConfig;
   protected useMapLibreMode = false;
+  protected maplibreStyleUrls: string[] = [];
+  protected maplibreFetchStyle: ((url: string) => Promise<Record<string, unknown>>) | null = null;
+  protected maplibreTransformRequest: ((url: string) => { url: string }) | null = null;
 
   // Signal-backed display mode state
   private readonly _nameDisplayMode: Accessor<"players" | "all" | "none">;
@@ -190,13 +194,14 @@ export class LeafletRenderer implements MapRenderer {
 
   // Grid and MapLibre toggle layers for overlay control
   protected gridLayer: L.LayerGroup | null = null;
+  protected scaleControl: L.Control | null = null;
   protected usesCanvasGrid = false;
   private selectedGridLayer: L.Rectangle | null = null;
   private mapIconsLayer: L.LayerGroup | null = null;
   private buildings3DLayer: L.LayerGroup | null = null;
 
   // Map style state
-  private _styleSwitchFn: ((index: number) => void) | null = null;
+  private _styleSwitchFn: ((index: number, persist?: boolean) => void) | null = null;
 
   // Legacy-mode state
   private imageSize = 0;
@@ -257,7 +262,7 @@ export class LeafletRenderer implements MapRenderer {
     }
 
     // Scale bar in Arma metres (Leaflet's own scale uses CRS units, not metres).
-    createScaleControl((ll) => this.latLngToArma(ll)).addTo(this.map);
+    this.scaleControl = createScaleControl((ll) => this.latLngToArma(ll)).addTo(this.map);
 
     // SVG renderer for briefing marker shapes — avoids canvas bitmap scaling
     // during zoom animation (the old frontend does the same: window.svgRenderer = L.svg())
@@ -398,6 +403,7 @@ export class LeafletRenderer implements MapRenderer {
         // underlying Map constructor, so we must resolve URLs ourselves.
         const fetchStyle = async (url: string) => {
           const resp = await fetch(url);
+          if (!resp.ok) throw new Error(`Map style request failed (${resp.status}): ${url}`);
           const style = await resp.json();
           if (typeof style.sprite === "string") {
             style.sprite = makeAbsolute(style.sprite);
@@ -424,17 +430,35 @@ export class LeafletRenderer implements MapRenderer {
           { label: "Topographic Dark", url: styleBase + "topo-dark.json" },
           { label: "Color Relief", url: styleBase + "color-relief.json" },
           { label: "Topographic Relief", url: styleBase + "topo-relief.json" },
+          { label: "Satellite", url: styleBase + "satellite.json" },
         ];
+        this.maplibreStyleUrls = styleCandidates.map((c) => c.url);
+        this.maplibreFetchStyle = fetchStyle;
+        this.maplibreTransformRequest = transformRequest;
         const savedIdx =
           parseInt(
             localStorage.getItem("ocap-maplibre-style") ?? "0",
             10,
           ) || 0;
-        const initialCandidate =
-          styleCandidates[
-            savedIdx >= 0 && savedIdx < styleCandidates.length ? savedIdx : 0
-          ];
-        const initialStyle = await fetchStyle(initialCandidate.url);
+        let activeIdx = savedIdx >= 0 && savedIdx < styleCandidates.length ? savedIdx : 0;
+        let initialStyle;
+        try {
+          initialStyle = await fetchStyle(styleCandidates[activeIdx].url);
+        } catch (preferredError) {
+          let fallback;
+          for (const [index, candidate] of styleCandidates.entries()) {
+            if (index === activeIdx) continue;
+            try {
+              fallback = { index, style: await fetchStyle(candidate.url) };
+              break;
+            } catch {
+              // Try the next style in display order.
+            }
+          }
+          if (!fallback) throw preferredError;
+          activeIdx = fallback.index;
+          initialStyle = fallback.style;
+        }
 
         // Set the worker URL even if PMTiles registration above failed.
         await loadMaplibre();
@@ -485,26 +509,37 @@ export class LeafletRenderer implements MapRenderer {
           worldSizeDeg / 2,
           worldSizeDeg / 2,
         ];
-        const styleLabels = ["Topo", "Topo Dark", "Color Relief", "Topo Relief"];
+        const styleLabels = ["Topo", "Topo Dark", "Color Relief", "Topo Relief", "Satellite"];
         const probes = styleCandidates.map((c, i) => {
           const ctrl = new AbortController();
           return fetch(c.url, { method: "HEAD", signal: ctrl.signal })
             .then((res) => { ctrl.abort(); return { index: i, ok: res.ok }; })
             .catch(() => ({ index: i, ok: false }));
         });
-        const activeIdx = savedIdx >= 0 && savedIdx < styleCandidates.length ? savedIdx : 0;
         this._setActiveStyleIndexSig(activeIdx);
+        let styleRequest = 0;
+        this._styleSwitchFn = (index: number, persist = true) => {
+          const glMap2 = mlLayer.getMaplibreMap?.();
+          if (!glMap2 || index < 0 || index >= styleCandidates.length) return;
+          const seq = ++styleRequest;
+          const url = styleCandidates[index].url;
+          void fetchStyle(url).then((style) => {
+            if (seq !== styleRequest || this.maplibreLayer !== mlLayer) return;
+            glMap2.setStyle(style);
+            this._setActiveStyleIndexSig(index);
+            this.onMapLibreStyleChange(url);
+            if (!persist) return;
+            try { localStorage.setItem("ocap-maplibre-style", String(index)); } catch { /* noop */ }
+          }).catch((err) => {
+            if (seq === styleRequest && this.maplibreLayer === mlLayer) {
+              console.warn("[LeafletRenderer] Failed to switch map style:", err);
+            }
+          });
+        };
         this._setMapStylesSig(styleCandidates.map((c, i) => ({
           label: styleLabels[i] ?? c.label,
           available: false, // updated after probes
         })));
-        this._styleSwitchFn = (index: number) => {
-          const glMap2 = mlLayer.getMaplibreMap?.();
-          if (!glMap2 || index < 0 || index >= styleCandidates.length) return;
-          fetchStyle(styleCandidates[index].url).then((s) => glMap2.setStyle(s));
-          this._setActiveStyleIndexSig(index);
-          try { localStorage.setItem("ocap-maplibre-style", String(index)); } catch { /* noop */ }
-        };
         Promise.all(probes).then((results) => {
           this._setMapStylesSig((prev) => {
             const updated = [...prev];
@@ -770,6 +805,7 @@ export class LeafletRenderer implements MapRenderer {
     }
 
     this.listeners.clear();
+    this.scaleControl = null;
     this.map.remove();
   }
 
@@ -1125,18 +1161,7 @@ export class LeafletRenderer implements MapRenderer {
       });
     } else {
       // ICON shape — load actual marker image from server
-      const isMagIcon = def.type.indexOf("magIcons") > -1;
-      const b = basePath;
-      let iconUrl: string;
-      if (isMagIcon) {
-        iconUrl = `${b}images/markers/${def.type.toLowerCase()}.png`;
-      } else {
-        iconUrl = `${b}images/markers/${def.type}/${def.color}.png`;
-      }
-      const iconSize: [number, number] = def.size
-        ? [def.size[0] * 35, def.size[1] * 35]
-        : [35, 35];
-
+      const { iconUrl, iconSize } = briefingIcon(def);
       layer = L.marker([0, 0], {
         icon: L.icon({ iconUrl, iconSize }),
         interactive: false,
@@ -1600,9 +1625,11 @@ export class LeafletRenderer implements MapRenderer {
 
   // ==================== Map styles ====================
 
-  setMapStyle(index: number): void {
+  protected onMapLibreStyleChange(_url: string): void {}
+
+  setMapStyle(index: number, persist = true): void {
     if (this._styleSwitchFn) {
-      this._styleSwitchFn(index);
+      this._styleSwitchFn(index, persist);
     }
   }
 
@@ -1744,7 +1771,7 @@ export class LeafletRenderer implements MapRenderer {
     this.listeners.get(event)?.delete(cb);
   }
 
-  private fireEvent(event: RendererEvent, ...args: any[]): void {
+  protected fireEvent(event: RendererEvent, ...args: any[]): void {
     const set = this.listeners.get(event);
     if (set) {
       for (const cb of set) {

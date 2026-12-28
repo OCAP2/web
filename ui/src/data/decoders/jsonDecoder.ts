@@ -241,7 +241,11 @@ function convertEntity(raw: RawJsonEntity): EntityDef {
     def.framesFired = raw.framesFired.map((ff) => {
       const frameNum = ff[0] as number;
       const coords = ff[1] as number[];
-      return [frameNum, [coords[0], coords[1]] as ArmaCoord];
+      const pos: ArmaCoord =
+        coords.length >= 3 && coords[2] !== 0
+          ? [coords[0], coords[1], coords[2]]
+          : [coords[0], coords[1]];
+      return [frameNum, pos];
     });
   }
 

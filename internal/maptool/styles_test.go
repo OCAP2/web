@@ -309,6 +309,7 @@ func TestGenerateStyleDocument_SourcesPerVariant(t *testing.T) {
 		{StyleTopoDark, []string{"features"}, []string{"color-relief", "bathymetry", "heightmap", "satellite"}},
 		{StyleTopoRelief, []string{"features", "bathymetry"}, []string{"satellite", "color-relief"}},
 		{StyleColorRelief, []string{"features", "color-relief", "hillshade", "satellite"}, []string{"heightmap", "bathymetry"}},
+		{StyleSatellite, []string{"features", "satellite", "hillshade"}, []string{"color-relief", "heightmap", "bathymetry"}},
 	}
 
 	for _, tt := range tests {

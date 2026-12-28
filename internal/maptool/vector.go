@@ -363,16 +363,37 @@ func NewGradMehVectorTilesStage(tools ToolSet) Stage {
 			for _, lf := range job.LayerFiles {
 				g.Go(func() error {
 					mbPath := filepath.Join(mbtilesDir, lf.Name+".mbtiles")
+					layerMinZoom := vectorMin
+					switch lf.Name {
+					case "rock", "tree":
+						if layerMinZoom < 15 {
+							layerMinZoom = 15
+						}
+					case "contours05":
+						if layerMinZoom < 14 {
+							layerMinZoom = 14
+						}
+					case "contours10":
+						if layerMinZoom < 12 {
+							layerMinZoom = 12
+						}
+					case "contours50":
+						if layerMinZoom < 10 {
+							layerMinZoom = 10
+						}
+					}
 					args := []string{
 						"-o", mbPath,
 						"-f",
-						minZoomArg,
+						fmt.Sprintf("--minimum-zoom=%d", layerMinZoom),
 						maxZoomArg,
 					}
 					if categorizeLayer(lf.Name) == "icons" {
 						args = append(args, "-r1", "--no-feature-limit", "--no-tile-size-limit")
+					} else if categorizeLayer(lf.Name) == "contours" {
+						args = append(args, "--simplification=4", "--maximum-tile-bytes=2000000", "--coalesce-densest-as-needed", "--extend-zooms-if-still-dropping")
 					} else {
-						args = append(args, "--coalesce-densest-as-needed", "--extend-zooms-if-still-dropping")
+						args = append(args, "--maximum-tile-bytes=2000000", "--coalesce-densest-as-needed", "--extend-zooms-if-still-dropping")
 					}
 					args = append(args, "--layer="+lf.Name, lf.Path)
 

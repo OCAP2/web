@@ -12,6 +12,8 @@ import type {
   LineOpts,
   RenderLayer,
   MapStyleInfo,
+  GridCamera,
+  Map3DOptions,
   RendererEvent,
   RendererControls,
 } from "./renderer.types";
@@ -87,4 +89,15 @@ export interface MapRenderer {
 
   // Controls
   getControls(): RendererControls;
+
+  // Optional 3D view mode (available on MapLibre/PMTiles maps)
+  supports3D?: () => boolean;
+  is3DMode?: () => boolean;
+  set3DMode?: (enabled: boolean) => void;
+  getGridCamera?: () => GridCamera | undefined;
+  restoreGridCamera?: (camera: GridCamera) => void;
+  get3DBearing?: () => number;
+  reset3DCamera?: () => void;
+  adjust3DPitch?: (deltaDeg: number) => void;
+  set3DOptions?: (opts: Partial<Map3DOptions>) => void;
 }

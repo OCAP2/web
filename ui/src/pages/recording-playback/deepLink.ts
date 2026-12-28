@@ -4,13 +4,13 @@
  * The point is that "watch from 14:32, following Alpha-2" is a link you can
  * paste to someone. Only state that survives a reload is encoded: the frame, the
  * followed unit, the open panel tab, the side filter and a shared grid.
- * The shared grid carries a world-space square so the recipient can fit it to
- * their own viewport independently of the sender's zoom and renderer.
+ * Grid links without a 3D camera fit the world-space square to the viewport.
  *
  * Written with replaceState, not pushState: scrubbing must not fill the back
  * button with every frame you passed through.
  */
 
+import type { GridCamera } from "../../renderers/renderer.types";
 import type { Side } from "../../data/types";
 import { isGridCell, type GridCell } from "../../renderers/leaflet/gridUtils";
 
@@ -31,7 +31,18 @@ export interface DeepLinkState {
 
 export interface GridShare {
   cell: GridCell;
+  camera?: GridCamera;
   range?: { inFrame: number; outFrame: number };
+}
+
+function readGridCamera(raw: string | null): GridCamera | undefined {
+  if (!raw || raw.length > 180) return;
+  const fields = raw.split(",");
+  if (fields.length !== 6 || fields.some((v) => !/^-?\d+(\.\d+)?$/.test(v))) return;
+  const [x, y, zoom, bearing, pitch, style] = fields.map(Number);
+  if (Math.abs(x) > 1e6 || Math.abs(y) > 1e6 || zoom < 0 || zoom > 24 ||
+      Math.abs(bearing) > 180 || pitch < 0 || pitch > 80 || !Number.isInteger(style) || style < 0 || style > 4) return;
+  return { x, y, zoom, bearing, pitch, style };
 }
 
 function readGridShare(raw: string | null): GridShare | undefined {
@@ -105,7 +116,10 @@ export function readDeepLink(search: string = window.location.search): DeepLinkS
     state.side = side as Side;
   }
   const grid = readGridShare(params.get("grid"));
-  if (grid) state.grid = grid;
+  if (grid) {
+    const camera = readGridCamera(params.get("cam3d"));
+    state.grid = camera ? { ...grid, camera } : grid;
+  }
 
   return state;
 }
@@ -134,6 +148,9 @@ export function buildDeepLinkSearch(
   const gridValues = grid ? [grid.cell.x, grid.cell.y, grid.cell.size] : undefined;
   if (grid?.range) gridValues?.push(grid.range.inFrame, grid.range.outFrame);
   set("grid", gridValues?.join(","));
+  const c = grid?.camera;
+  const values = c && [c.x, c.y, c.zoom, c.bearing, c.pitch, c.style];
+  set("cam3d", values?.map((v) => v.toFixed(8).replace(/\.?0+$/, "")).join(","));
 
   const query = params.toString();
   return query ? `?${query}` : "";

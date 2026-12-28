@@ -1,5 +1,8 @@
+import { briefingIcon } from "./briefingIcon";
+import { createSignal, type Accessor, type Setter } from "solid-js";
 import type { WorldConfig } from "../../data/types";
 import type { ArmaCoord } from "../../utils/coordinates";
+import { getGridLevelsForScale, gridCellAt, type GridCell } from "./gridUtils";
 import type {
   MarkerHandle,
   LineHandle,
@@ -9,12 +12,15 @@ import type {
   EntityMarkerOpts,
   EntityMarkerState,
   LineOpts,
+  GridCamera,
+  Map3DOptions,
   RenderLayer,
 } from "../renderer.types";
 import { basePath } from "../../data/basePath";
 import { LeafletRenderer } from "./leafletRenderer";
 import { EntityCanvasLayer, type FireLine } from "./entityCanvasLayer";
 import { CanvasIconCache } from "./canvasIcons";
+import { Map3DController, type Briefing3DRecord } from "./map3dController";
 import {
   DEFAULT_AIR_FRICTION,
   DEFAULT_BULLET_SPEED_MPS,
@@ -73,9 +79,49 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
   private iconCache = new CanvasIconCache();
   private pendingFireLines: FireLine[] = [];
   private nextProjectileId = 1;
+  private nextBriefing3DId = 1;
+  private briefing3DRecords = new Map<BriefingMarkerHandle, Briefing3DRecord>();
+  private map3d: Map3DController | null = null;
+  private selectedGrid3D: GridCell | null = null;
+  private measurementPoints3D: readonly ArmaCoord[] = [];
+  private options3D: Map3DOptions = {
+    terrain: true,
+    terrainExaggeration: 1,
+    buildings: true,
+    sky: true,
+    altitude: true,
+    firelines: true,
+  };
+
+  private readonly _supports3D: Accessor<boolean>;
+  private readonly _setSupports3D: Setter<boolean>;
+  private readonly _is3DMode: Accessor<boolean>;
+  private readonly _setIs3DMode: Setter<boolean>;
+  private readonly _bearing3D: Accessor<number>;
+  private readonly _setBearing3D: Setter<number>;
+
+  constructor() {
+    super();
+    const [s3d, setS3d] = createSignal(false);
+    this._supports3D = s3d;
+    this._setSupports3D = setS3d;
+
+    const [m3d, setM3d] = createSignal(false);
+    this._is3DMode = m3d;
+    this._setIs3DMode = setM3d;
+
+    const [b3d, setB3d] = createSignal(0);
+    this._bearing3D = b3d;
+    this._setBearing3D = setB3d;
+  }
+
+  supports3D = (): boolean => this._supports3D();
+  is3DMode = (): boolean => this._is3DMode();
+  get3DBearing = (): number => this._bearing3D();
 
   override init(container: HTMLElement, world: WorldConfig): void {
     super.init(container, world);
+    this._setSupports3D(Boolean(world.maplibre));
 
     this.canvasLayer = new EntityCanvasLayer(this.map, {
       armaToLatLng: (c) => this.armaToLatLng(c),
@@ -126,8 +172,186 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
   }
 
   override dispose(): void {
+    this.map3d?.dispose();
+    this.map3d = null;
+    this._setIs3DMode?.(false);
+    this.briefing3DRecords?.clear();
     this.canvasLayer?.dispose();
     super.dispose();
+  }
+
+  set3DMode(enabled: boolean): void {
+    if (!this.useMapLibreMode || !this.map || !this.world) return;
+    if (enabled === this._is3DMode()) return;
+
+    if (enabled) {
+      const center = super.getCenter();
+      const zoom = super.getZoom();
+      const activeIdx = this.activeStyleIndex();
+      const rawBase = this.world.tileBaseUrl ?? "";
+      const tileBase = rawBase.startsWith("http")
+        ? rawBase
+        : new URL(rawBase, window.location.origin).href;
+      const styleUrl =
+        this.maplibreStyleUrls[activeIdx] ?? `${tileBase}/styles/topo.json`;
+
+      const absBase = new URL(basePath, window.location.origin).href;
+      const isAbs = (u: string) => /^(\w+:)?\/\/|^data:/.test(u);
+      const makeAbs = (u: string) =>
+        isAbs(u) ? u : absBase + u.replace(/^\//, "");
+      const transformRequest =
+        this.maplibreTransformRequest ?? ((url: string) => ({ url: makeAbs(url) }));
+      const fetchStyle =
+        this.maplibreFetchStyle ??
+        (async (url: string) => {
+          const resp = await fetch(url);
+          const style = (await resp.json()) as Record<string, unknown>;
+          if (typeof style.sprite === "string") {
+            style.sprite = makeAbs(style.sprite);
+          }
+          if (typeof style.glyphs === "string") {
+            style.glyphs = makeAbs(style.glyphs);
+          }
+          return style;
+        });
+
+      const currentBuildings = this.layerVisibility().buildings3D !== false;
+      this.options3D = { ...this.options3D, buildings: currentBuildings };
+
+      this.map3d = new Map3DController(
+        this.map.getContainer(),
+        this.world,
+        this.iconCache,
+        styleUrl,
+        center,
+        zoom,
+        this.options3D,
+        {
+          getEntities: () => this.canvasLayer?.get3DEntities() ?? [],
+          getProjectiles: () => this.canvasLayer?.get3DProjectiles() ?? [],
+          getFireLines: () => this.canvasLayer?.get3DFireLines() ?? [],
+          getBriefingMarkers: () => Array.from(this.briefing3DRecords.values()),
+          getNameDisplayMode: () => this.nameDisplayMode(),
+          getMarkerDisplayMode: () => this.markerDisplayMode(),
+          getProjectileLabelsVisible: () => this.projectileLabelsVisible(),
+          getLayerVisibility: () => this.layerVisibility(),
+          fetchStyle,
+          transformRequest,
+          onInitFailure: () => {
+            this.map3d?.dispose();
+            this.map3d = null;
+            this._setIs3DMode(false);
+            this._setBearing3D(0);
+            this.scaleControl?.addTo(this.map);
+          },
+          onBearingChange: (b) => this._setBearing3D(b),
+          onDragStart: () => this.fireEvent("dragstart"),
+          onZoom: () => this.fireEvent("zoom"),
+          onClick: (armaPos) => this.fireEvent("click", armaPos),
+          onContextMenu: (armaPos, clientX, clientY) => {
+            if (!this.layerVisibility().grid || this.map.getContainer().classList.contains("ocap-measuring")) {
+              return;
+            }
+            const pixelsPerMeter = this.map3d?.getPixelsPerMeter() ?? 1;
+            const { major, minor } = getGridLevelsForScale(pixelsPerMeter);
+            const cell = gridCellAt(armaPos[0], armaPos[1], minor ?? major, this.world.worldSize);
+            if (cell) this.fireEvent("gridcontext", cell, clientX, clientY);
+          },
+        },
+      );
+      if (this.selectedGrid3D) {
+        this.map3d.setSelectedGrid(this.selectedGrid3D, false);
+      }
+      if (this.measurementPoints3D.length > 0) {
+        this.map3d.setMeasurementPath(this.measurementPoints3D);
+      }
+      this.scaleControl?.remove();
+      this._setBearing3D(0);
+      this._setIs3DMode(true);
+    } else {
+      const center = this.map3d?.getCenter();
+      const zoom = this.map3d ? Math.round(this.map3d.getZoom()) : undefined;
+      this.map3d?.dispose();
+      this.map3d = null;
+      this._setIs3DMode(false);
+      this._setBearing3D(0);
+      if (center) {
+        super.setView(center, zoom, false);
+      }
+      this.scaleControl?.addTo(this.map);
+    }
+  }
+
+  reset3DCamera(): void {
+    this.map3d?.resetCamera();
+  }
+
+  adjust3DPitch(deltaDeg: number): void {
+    this.map3d?.adjustPitch(deltaDeg);
+  }
+
+  set3DOptions(opts: Partial<Map3DOptions>): void {
+    this.options3D = { ...this.options3D, ...opts };
+    this.map3d?.setOptions(this.options3D);
+  }
+
+  override getZoom(): number {
+    if (this.map3d) return this.map3d.getZoom();
+    return super.getZoom();
+  }
+
+  override getCenter(): ArmaCoord {
+    if (this.map3d) return this.map3d.getCenter();
+    return super.getCenter();
+  }
+
+  override setView(armaPos: ArmaCoord, zoom?: number, animate?: boolean): void {
+    if (this.map3d) {
+      this.map3d.setView(armaPos, zoom, animate);
+      return;
+    }
+    super.setView(armaPos, zoom, animate);
+  }
+
+  override fitBounds(sw: ArmaCoord, ne: ArmaCoord): void {
+    if (this.map3d) {
+      this.map3d.fitBounds(sw, ne);
+      return;
+    }
+    super.fitBounds(sw, ne);
+  }
+
+  getGridCamera(): GridCamera | undefined {
+    return this.map3d?.gridCamera(this.activeStyleIndex());
+  }
+
+  restoreGridCamera(camera: GridCamera): void {
+    if (camera.style !== this.activeStyleIndex() && camera.style < this.mapStyles().length) {
+      this.setMapStyle(camera.style, false);
+    }
+    this.set3DMode(true);
+    this.map3d?.restoreCamera(camera);
+  }
+
+  protected override onMapLibreStyleChange(url: string): void {
+    this.map3d?.setStyleUrl(url);
+  }
+
+  override setSelectedGrid(cell: GridCell | null, fit = false): void {
+    this.selectedGrid3D = cell;
+    super.setSelectedGrid(cell, fit && !this.map3d);
+    this.map3d?.setSelectedGrid(cell, fit);
+  }
+
+  override setMeasurementPath(points: readonly ArmaCoord[], drawing: boolean): void {
+    this.measurementPoints3D = points;
+    super.setMeasurementPath(points, drawing);
+    this.map3d?.setMeasurementPath(points);
+  }
+
+  override setMarkerDisplayMode(mode: "all" | "noLabels" | "none"): void {
+    super.setMarkerDisplayMode(mode);
+    this.map3d?.invalidateBriefing();
   }
 
   override addLine(from: ArmaCoord, to: ArmaCoord, opts: LineOpts): LineHandle {
@@ -138,8 +362,8 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
     const speedMps = opts.speedMps ?? DEFAULT_BULLET_SPEED_MPS;
     const airFriction = opts.airFriction ?? DEFAULT_AIR_FRICTION;
     this.pendingFireLines.push({
-      fromX: from[0], fromY: from[1],
-      toX: to[0], toY: to[1],
+      fromX: from[0], fromY: from[1], fromZ: from[2] ?? 0,
+      toX: to[0], toY: to[1], toZ: to[2] ?? 0,
       color: opts.color, weight: opts.weight, opacity: opts.opacity,
       cachedFromPx: 0, cachedFromPy: 0,
       cachedToPx: 0, cachedToPy: 0,
@@ -172,20 +396,18 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
 
   override createBriefingMarker(def: BriefingMarkerDef): BriefingMarkerHandle {
     if (def.layer === "projectileMarkers" && def.shape === "ICON") {
-      const isMagIcon = def.type.indexOf("magIcons") > -1;
-      const b = basePath;
-      const iconUrl = isMagIcon
-        ? `${b}images/markers/${def.type.toLowerCase()}.png`
-        : `${b}images/markers/${def.type}/${def.color}.png`;
-      const iconSize: [number, number] = def.size
-        ? [def.size[0] * 35, def.size[1] * 35]
-        : [35, 35];
-
+      const { iconUrl, iconSize } = briefingIcon(def);
       const id = this.nextProjectileId++;
       this.canvasLayer.addProjectile(id, { iconUrl, iconSize, text: def.text });
       return wrapProjectileHandle(id);
     }
-    return super.createBriefingMarker(def);
+    const handle = super.createBriefingMarker(def);
+    this.briefing3DRecords?.set(handle, {
+      id: this.nextBriefing3DId++,
+      def,
+      state: null,
+    });
+    return handle;
   }
 
   override updateBriefingMarker(
@@ -202,6 +424,11 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
       return;
     }
     super.updateBriefingMarker(handle, state);
+    const rec = this.briefing3DRecords?.get(handle);
+    if (rec) {
+      rec.state = state;
+      this.map3d?.invalidateBriefing();
+    }
   }
 
   override removeBriefingMarker(handle: BriefingMarkerHandle): void {
@@ -210,6 +437,8 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
       this.canvasLayer.removeProjectile(id);
       return;
     }
+    this.briefing3DRecords?.delete(handle);
+    this.map3d?.invalidateBriefing();
     super.removeBriefingMarker(handle);
   }
 
@@ -217,7 +446,11 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
     if (layer === "grid") {
       this.canvasLayer?.setGridVisible(visible);
     }
+    if (layer === "buildings3D") {
+      this.options3D = { ...this.options3D, buildings: visible };
+    }
     // Both renderers use the same edge labels.
     super.setLayerVisible(layer, visible);
+    this.map3d?.syncLayerVisibility();
   }
 }

@@ -136,6 +136,12 @@ func NewGenerateStylesStage() Stage {
 				{StyleTopoRelief, "topo-relief.json"},
 				{StyleColorRelief, "color-relief.json"},
 			}
+			if styleCfg.HasSatellite {
+				variants = append(variants, struct {
+					variant  StyleVariant
+					filename string
+				}{StyleSatellite, "satellite.json"})
+			}
 
 			for _, v := range variants {
 				styleDoc := GenerateStyleDocument(styleCfg, v.variant)

@@ -1,4 +1,4 @@
-import { onMount, onCleanup, createSignal, createMemo, createEffect, batch, Show } from "solid-js";
+import { onMount, onCleanup, createSignal, createMemo, createEffect, batch, untrack, Show } from "solid-js";
 import type { JSX } from "solid-js";
 import { useParams, useNavigate, useLocation } from "@solidjs/router";
 import type { WorldConfig } from "../../data/types";
@@ -52,6 +52,14 @@ import {
 } from "./deepLink";
 import { loadRecording } from "./loadRecording";
 import { useRenderBridge } from "./useRenderBridge";
+import {
+  altitude3DEnabled,
+  firelines3DEnabled,
+  sky3DEnabled,
+  terrain3DEnabled,
+  terrain3DExaggeration,
+  terrainQualityFor,
+} from "./viewOptions";
 
 interface LocationState {
   missionName?: string;
@@ -126,6 +134,18 @@ export function RecordingPlayback(): JSX.Element {
   };
 
   useRenderBridge(engine, renderer, markerManager, timeMode);
+
+  // Sync 3D view tickboxes to the renderer whenever any 3D preference changes.
+  createEffect(() => {
+    renderer.set3DOptions?.({
+      terrain: terrain3DEnabled(),
+      terrainExaggeration: terrain3DExaggeration(),
+      terrainQuality: terrainQualityFor(worldConfig()),
+      sky: sky3DEnabled(),
+      altitude: altitude3DEnabled(),
+      firelines: firelines3DEnabled(),
+    });
+  });
 
   // ─── Focus editing callbacks (defined before onMount so shortcuts can reference them) ───
 
@@ -243,6 +263,14 @@ export function RecordingPlayback(): JSX.Element {
     })();
   });
 
+  const stylesReady = createMemo(() => renderer.mapStyles().length > 0);
+  createEffect(() => {
+    const camera = sharedGrid()?.camera;
+    if (camera && stylesReady() && renderer.supports3D?.()) {
+      untrack(() => renderer.restoreGridCamera?.(camera));
+    }
+  });
+
   const currentDeepLinkState = (): DeepLinkState => {
     const followed = engine.followTarget();
     return {
@@ -348,7 +376,11 @@ export function RecordingPlayback(): JSX.Element {
           worldConfig={worldConfig}
           timeMode={timeMode}
           onTimeMode={setTimeMode}
-          shareState={currentDeepLinkState}
+          shareState={() => {
+            const state = currentDeepLinkState();
+            if (state.grid) state.grid = { ...state.grid, camera: renderer.getGridCamera?.() };
+            return state;
+          }}
           onInfoClick={() => setAboutOpen(true)}
           onBack={() => navigate("/")}
         />

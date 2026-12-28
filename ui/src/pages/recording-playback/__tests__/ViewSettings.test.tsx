@@ -11,12 +11,24 @@ import {
   makeManifest,
 } from "./testHelpers";
 import {
+  altitude3DEnabled,
   constructionLabelsVisible,
   explosionsVisible,
+  firelines3DEnabled,
+  setAltitude3DEnabled,
   setConstructionLabelsVisible,
   setExplosionsVisible,
+  setFirelines3DEnabled,
+  setSky3DEnabled,
+  setTerrain3DEnabled,
+  setTerrain3DExaggeration,
+  setTerrainQuality,
   setTrajectoryMode,
   setTransmissionsVisible,
+  sky3DEnabled,
+  terrain3DEnabled,
+  terrain3DExaggeration,
+  terrainQualityFor,
   trajectoryMode,
   transmissionsVisible,
 } from "../viewOptions";
@@ -364,5 +376,116 @@ describe("ViewSettings - trajectories and explosions", () => {
 
     const advBtn = screen.getByText("Advanced (ballistic)").closest("button")!;
     expect(advBtn.disabled).toBe(true);
+  });
+});
+
+describe("ViewSettings - 3D view options", () => {
+  afterEach(() => {
+    setTerrain3DEnabled(true);
+    setTerrain3DExaggeration(1);
+    setTerrainQuality("high");
+    setSky3DEnabled(true);
+    setAltitude3DEnabled(true);
+    setFirelines3DEnabled(true);
+    localStorage.clear();
+  });
+
+  it("hides 3D view settings when the renderer does not support 3D (e.g. DOM mode)", () => {
+    renderViewSettings({
+      worldConfig: {
+        worldName: "Altis",
+        worldSize: 30720,
+        imageSize: 30720,
+        maxZoom: 18,
+        minZoom: 10,
+        maplibre: true,
+        hasHeightmap: true,
+      },
+    });
+    openPanel();
+
+    expect(screen.queryByText("3D VIEW")).toBeNull();
+  });
+
+  it("toggles 3D mode, terrain, sky, altitude, firelines, quality, and exaggeration", () => {
+    const { engine, renderer } = createTestEngine();
+    engine.loadRecording(makeManifest([], [], 200));
+    const [active3D, setActive3D] = createSignal(false);
+    const set3DMode = vi.fn(setActive3D);
+    Object.assign(renderer, {
+      supports3D: () => true,
+      is3DMode: active3D,
+      set3DMode,
+    });
+    const worldConfig: WorldConfig = {
+      worldName: "Altis",
+      worldSize: 30720,
+      imageSize: 30720,
+      maxZoom: 18,
+      minZoom: 10,
+      maplibre: true,
+      hasHeightmap: true,
+      terrainQualities: ["low", "high"],
+    };
+
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <ViewSettings timeMode={() => "elapsed"} onTimeMode={() => {}} worldConfig={() => worldConfig} />
+      </TestProviders>
+    ));
+    openPanel();
+
+    fireEvent.click(screen.getByText("3D Map Mode"));
+    expect(set3DMode).toHaveBeenCalledWith(true);
+    fireEvent.click(screen.getByText("3D Map Mode"));
+    expect(set3DMode).toHaveBeenCalledWith(false);
+
+    fireEvent.click(screen.getByText("3D Sky & Atmosphere"));
+    expect(sky3DEnabled()).toBe(false);
+    fireEvent.click(screen.getByText("3D Unit Altitude & Drop-Lines"));
+    expect(altitude3DEnabled()).toBe(false);
+    fireEvent.click(screen.getByText("3D Shot Lines"));
+    expect(firelines3DEnabled()).toBe(false);
+
+    fireEvent.click(screen.getByTestId("terrain-quality-low"));
+    expect(terrainQualityFor(worldConfig)).toBe("low");
+    fireEvent.click(screen.getByTestId("terrain-quality-high"));
+    expect(terrainQualityFor(worldConfig)).toBe("high");
+
+    fireEvent.click(screen.getByText("1.5x"));
+    expect(terrain3DExaggeration()).toBe(1.5);
+    fireEvent.click(screen.getByText("2x"));
+    expect(terrain3DExaggeration()).toBe(2);
+
+    fireEvent.click(screen.getByText("3D Terrain Elevation"));
+    expect(terrain3DEnabled()).toBe(false);
+    expect(screen.queryByText("1.5x")).toBeNull();
+  });
+
+  it("disables terrain and hides quality/exaggeration when heightmap and high quality are absent", () => {
+    const { engine, renderer } = createTestEngine();
+    engine.loadRecording(makeManifest([], [], 200));
+    Object.assign(renderer, { supports3D: () => true, is3DMode: () => false });
+    const worldConfig: WorldConfig = {
+      worldName: "Flat",
+      worldSize: 4096,
+      imageSize: 4096,
+      maxZoom: 18,
+      minZoom: 10,
+      maplibre: true,
+      hasHeightmap: false,
+    };
+
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <ViewSettings timeMode={() => "elapsed"} onTimeMode={() => {}} worldConfig={() => worldConfig} />
+      </TestProviders>
+    ));
+    openPanel();
+
+    const terrainBtn = screen.getByText("3D Terrain Elevation").closest("button") as HTMLButtonElement;
+    expect(terrainBtn.disabled).toBe(true);
+    expect(screen.queryByTestId("terrain-quality-high")).toBeNull();
+    expect(screen.queryByText("2x")).toBeNull();
   });
 });

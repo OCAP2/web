@@ -1151,6 +1151,7 @@ const (
 	StyleTopo        StyleVariant = "topo"
 	StyleTopoDark    StyleVariant = "topo-dark"
 	StyleTopoRelief  StyleVariant = "topo-relief"
+	StyleSatellite   StyleVariant = "satellite"
 )
 
 // StyleConfig holds the parameters for generating a style document.
@@ -1192,6 +1193,8 @@ func GenerateStyleDocument(cfg StyleConfig, variant StyleVariant) map[string]int
 		layers = append(layers, buildTopoDarkLayers(cfg)...)
 	case StyleTopoRelief:
 		layers = append(layers, buildTopoReliefLayers(cfg)...)
+	case StyleSatellite:
+		layers = append(layers, buildSatelliteLayers(cfg)...)
 	}
 
 	// Only include sources that are actually referenced by layers
@@ -1518,6 +1521,29 @@ func buildTopoReliefLayers(cfg StyleConfig) []interface{} {
 	return layers
 }
 
+// --- Satellite style layers (satellite imagery + vector roads/buildings/labels) ---
+
+func buildSatelliteLayers(cfg StyleConfig) []interface{} {
+	var layers []interface{}
+
+	if cfg.HasSatellite {
+		layers = append(layers, map[string]interface{}{
+			"id": "satellite", "type": "raster", "source": "satellite",
+		})
+	}
+
+	if cfg.HasHillshade {
+		layers = append(layers, map[string]interface{}{
+			"id": "hillshade-raster", "type": "raster", "source": "hillshade",
+			"paint": map[string]interface{}{"raster-opacity": 0.2},
+		})
+	}
+
+	layers = append(layers, buildVectorFeatureLayers(cfg.VectorLayers, layerVisSatellite)...)
+
+	return layers
+}
+
 // layerVisibility controls per-layer visibility across style variants.
 type layerVisibility struct {
 	seaLand    bool
@@ -1547,6 +1573,13 @@ var layerVisStandard = layerVisibility{
 	seaLand: true, seaWater: true,
 	forest: true, rocks: true, roads: true, buildings: true,
 	contours: true, labels: true, icons: true,
+	bridges: true, railway: true, powerline: true, vegetation: false,
+}
+
+var layerVisSatellite = layerVisibility{
+	seaLand: false, seaWater: false,
+	forest: false, rocks: false, roads: true, buildings: true,
+	contours: false, labels: true, icons: true,
 	bridges: true, railway: true, powerline: true, vegetation: false,
 }
 

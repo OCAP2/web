@@ -9,15 +9,28 @@ import type { TimeMode } from "../../../playback/time";
 import type { RenderLayer } from "../../../renderers/renderer.types";
 import type { WorldConfig } from "../../../data/types";
 import {
+  TERRAIN_EXAGGERATION_VALUES,
+  altitude3DEnabled,
   constructionLabelsVisible,
   deathHeatmapVisible,
   explosionsVisible,
+  firelines3DEnabled,
+  setAltitude3DEnabled,
   setConstructionLabelsVisible,
   setDeathHeatmapVisible,
   setExplosionsVisible,
+  setFirelines3DEnabled,
+  setSky3DEnabled,
+  setTerrain3DEnabled,
+  setTerrain3DExaggeration,
+  setTerrainQuality,
   setTrailMode,
   setTrajectoryMode,
   setTransmissionsVisible,
+  sky3DEnabled,
+  terrain3DEnabled,
+  terrain3DExaggeration,
+  terrainQualityFor,
   trailMode,
   trajectoryMode,
   transmissionsVisible,
@@ -82,6 +95,8 @@ export function ViewSettings(props: ViewSettingsProps): JSX.Element {
   useClickOutside(() => panelRef, setOpen);
 
   const isMapLibre = () => !!props.worldConfig()?.maplibre;
+  const hasHeightmap = () => !!props.worldConfig()?.hasHeightmap;
+  const is3D = () => !!renderer.is3DMode?.();
 
   const layerItems = createMemo(() => {
     const items: Array<{ key: string; label: string }> = [
@@ -222,6 +237,187 @@ export function ViewSettings(props: ViewSettingsProps): JSX.Element {
               {t("layer_construction_labels")}
             </span>
           </button>
+
+          {/* ── 3D View Options ── */}
+          <Show when={isMapLibre() && !!renderer.supports3D?.()}>
+            <div class={`${styles.sectionLabel} ${styles.sectionBorder}`}>
+              {t("section_3d_view")}
+            </div>
+
+            <button
+              class={styles.checkItem}
+              onClick={() => renderer.set3DMode?.(!is3D())}
+            >
+              <div
+                class={styles.checkbox}
+                classList={{
+                  [styles.checkboxActive]: is3D(),
+                  [styles.checkboxInactive]: !is3D(),
+                }}
+              >
+                <Show when={is3D()}>
+                  <div class={styles.checkboxDot} />
+                </Show>
+              </div>
+              <span
+                class={styles.itemText}
+                classList={{
+                  [styles.itemTextActive]: is3D(),
+                  [styles.itemTextInactive]: !is3D(),
+                }}
+              >
+                {t("option_3d_mode")}
+              </span>
+            </button>
+
+            <button
+              class={styles.checkItem}
+              classList={{ [styles.radioItemDisabled]: !hasHeightmap() }}
+              disabled={!hasHeightmap()}
+              onClick={() => setTerrain3DEnabled(!terrain3DEnabled())}
+            >
+              <div
+                class={styles.checkbox}
+                classList={{
+                  [styles.checkboxActive]: hasHeightmap() && terrain3DEnabled(),
+                  [styles.checkboxInactive]: !hasHeightmap() || !terrain3DEnabled(),
+                }}
+              >
+                <Show when={hasHeightmap() && terrain3DEnabled()}>
+                  <div class={styles.checkboxDot} />
+                </Show>
+              </div>
+              <span
+                class={styles.itemText}
+                classList={{
+                  [styles.itemTextActive]: hasHeightmap() && terrain3DEnabled(),
+                  [styles.itemTextInactive]: !hasHeightmap() || !terrain3DEnabled(),
+                }}
+              >
+                {t("option_3d_terrain")}
+              </span>
+            </button>
+
+            <button
+              class={styles.checkItem}
+              onClick={() => setSky3DEnabled(!sky3DEnabled())}
+            >
+              <div
+                class={styles.checkbox}
+                classList={{
+                  [styles.checkboxActive]: sky3DEnabled(),
+                  [styles.checkboxInactive]: !sky3DEnabled(),
+                }}
+              >
+                <Show when={sky3DEnabled()}>
+                  <div class={styles.checkboxDot} />
+                </Show>
+              </div>
+              <span
+                class={styles.itemText}
+                classList={{
+                  [styles.itemTextActive]: sky3DEnabled(),
+                  [styles.itemTextInactive]: !sky3DEnabled(),
+                }}
+              >
+                {t("option_3d_sky")}
+              </span>
+            </button>
+
+            <button
+              class={styles.checkItem}
+              onClick={() => setAltitude3DEnabled(!altitude3DEnabled())}
+            >
+              <div
+                class={styles.checkbox}
+                classList={{
+                  [styles.checkboxActive]: altitude3DEnabled(),
+                  [styles.checkboxInactive]: !altitude3DEnabled(),
+                }}
+              >
+                <Show when={altitude3DEnabled()}>
+                  <div class={styles.checkboxDot} />
+                </Show>
+              </div>
+              <span
+                class={styles.itemText}
+                classList={{
+                  [styles.itemTextActive]: altitude3DEnabled(),
+                  [styles.itemTextInactive]: !altitude3DEnabled(),
+                }}
+              >
+                {t("option_3d_altitude")}
+              </span>
+            </button>
+
+            <button
+              class={styles.checkItem}
+              onClick={() => setFirelines3DEnabled(!firelines3DEnabled())}
+            >
+              <div
+                class={styles.checkbox}
+                classList={{
+                  [styles.checkboxActive]: firelines3DEnabled(),
+                  [styles.checkboxInactive]: !firelines3DEnabled(),
+                }}
+              >
+                <Show when={firelines3DEnabled()}>
+                  <div class={styles.checkboxDot} />
+                </Show>
+              </div>
+              <span
+                class={styles.itemText}
+                classList={{
+                  [styles.itemTextActive]: firelines3DEnabled(),
+                  [styles.itemTextInactive]: !firelines3DEnabled(),
+                }}
+              >
+                {t("option_3d_firelines")}
+              </span>
+            </button>
+
+            <Show when={props.worldConfig()?.terrainQualities?.includes("high")}>
+              <div class={styles.exagRow} role="group" aria-label={t("option_3d_quality")}>
+                <span class={styles.exagLabel}>{t("option_3d_quality")}</span>
+                <div class={styles.exagButtons}>
+                  <For each={["low", "high"] as const}>
+                    {(value) => (
+                      <button
+                        class={styles.exagBtn}
+                        classList={{ [styles.exagBtnActive]: terrainQualityFor(props.worldConfig()) === value }}
+                        aria-pressed={terrainQualityFor(props.worldConfig()) === value}
+                        data-testid={`terrain-quality-${value}`}
+                        onClick={() => setTerrainQuality(value)}
+                      >
+                        {t(`quality_${value}`)}
+                      </button>
+                    )}
+                  </For>
+                </div>
+              </div>
+            </Show>
+
+            <Show when={hasHeightmap() && terrain3DEnabled()}>
+              <div class={styles.exagRow}>
+                <span class={styles.exagLabel}>{t("option_3d_exaggeration")}</span>
+                <div class={styles.exagButtons}>
+                  <For each={TERRAIN_EXAGGERATION_VALUES}>
+                    {(val) => (
+                      <button
+                        class={styles.exagBtn}
+                        classList={{
+                          [styles.exagBtnActive]: terrain3DExaggeration() === val,
+                        }}
+                        onClick={() => setTerrain3DExaggeration(val)}
+                      >
+                        {val}x
+                      </button>
+                    )}
+                  </For>
+                </div>
+              </div>
+            </Show>
+          </Show>
 
           {/* ── Analysis overlays ── */}
           <div class={`${styles.sectionLabel} ${styles.sectionBorder}`}>

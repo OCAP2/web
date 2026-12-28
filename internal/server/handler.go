@@ -15,6 +15,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"math"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -51,6 +52,12 @@ var OpenAPISecuritySchemes = openapi3.SecuritySchemes{
 }
 
 const CacheDuration = 7 * 24 * time.Hour
+
+func init() {
+	// Windows lacks a default registry entry for .mjs (or maps it to text/plain),
+	// which causes strict browsers to reject the embedded MapLibre GL ES module worker.
+	_ = mime.AddExtensionType(".mjs", "text/javascript; charset=utf-8")
+}
 
 var (
 	BuildVersion = "dev"

@@ -59,12 +59,16 @@ describe("GridSharePanel", () => {
     expect(renderer.listenerCount("gridcontext")).toBe(0);
   });
 
-  it("keeps a manually copyable URL when clipboard access fails", async () => {
+  it("keeps a manually copyable URL when clipboard access fails and selects the link on focus", async () => {
     Object.assign(navigator, { clipboard: { writeText: vi.fn().mockRejectedValue(new Error("unavailable")) } });
     const { open } = setup();
     open();
     fireEvent.click(screen.getByRole("button", { name: "Share grid" }));
-    expect((screen.getByLabelText("Copy link") as HTMLInputElement).value).toContain("grid=");
+    const input = screen.getByLabelText("Copy link") as HTMLInputElement;
+    expect(input.value).toContain("grid=");
+    const selectSpy = vi.spyOn(input, "select");
+    fireEvent.focus(input);
+    expect(selectSpy).toHaveBeenCalledOnce();
     await Promise.resolve();
     expect(screen.queryByText("Link copied!")).toBeNull();
   });
@@ -84,5 +88,36 @@ describe("GridSharePanel", () => {
     expect(select).toHaveBeenLastCalledWith(shared.cell, true);
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(screen.queryByText(/01 02/)).toBeNull();
+  });
+
+  it("restores a shared 3D camera on recenter and falls back to fitting the cell without restoreGridCamera", () => {
+    const camera = { x: 1500, y: 2500, zoom: 14, bearing: 30, pitch: 55, style: 2 };
+    const shared: GridShare = {
+      cell: { x: 1000, y: 2000, size: 1000 },
+      camera,
+      range: { inFrame: 10, outFrame: 60 },
+    };
+    const restoreGridCamera = vi.fn();
+    const { renderer, select } = setup(true, shared);
+    Object.assign(renderer, { restoreGridCamera });
+    fireEvent.click(screen.getByRole("button", { name: /01 02/ }));
+    expect(select).toHaveBeenLastCalledWith(shared.cell, false);
+    expect(restoreGridCamera).toHaveBeenCalledWith(camera);
+
+    cleanup();
+    const { select: fallbackSelect } = setup(true, shared);
+    fireEvent.click(screen.getByRole("button", { name: /01 02/ }));
+    expect(fallbackSelect).toHaveBeenLastCalledWith(shared.cell, true);
+  });
+
+  it("ignores a stale share click when nothing is selected", () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText } });
+    const { open } = setup();
+    open();
+    const shareButton = screen.getByRole("button", { name: "Share grid" });
+    fireEvent.keyDown(document, { key: "Escape" });
+    fireEvent.click(shareButton);
+    expect(writeText).not.toHaveBeenCalled();
   });
 });

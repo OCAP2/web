@@ -1,3 +1,4 @@
+import { createSignal } from "solid-js";
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { render, screen, cleanup, fireEvent } from "@solidjs/testing-library";
 import { MapControls } from "../components/MapControls";
@@ -55,6 +56,53 @@ describe("MapControls", () => {
     expect(panel.style.width).toBe("304px");
     fireEvent.click(screen.getByTitle("Measure distance"));
     expect(disconnect).toHaveBeenCalledOnce();
+  });
+
+  it("toggles 3D and only shows the compass and pitch controls in 3D", () => {
+    const { engine, renderer } = createTestEngine();
+    const [active, setActive] = createSignal(false);
+    const set3DMode = vi.fn(setActive);
+    const reset3DCamera = vi.fn();
+    const adjust3DPitch = vi.fn();
+    Object.assign(renderer, {
+      supports3D: () => true, is3DMode: active, get3DBearing: () => 45,
+      set3DMode, reset3DCamera, adjust3DPitch,
+    });
+    engine.loadRecording(makeManifest([]));
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <MapControls />
+      </TestProviders>
+    ));
+
+    const toggle = screen.getByTestId("toggle-3d-btn");
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(screen.queryByTestId("reset-3d-camera-btn")).toBeNull();
+    fireEvent.click(toggle);
+    expect(set3DMode).toHaveBeenLastCalledWith(true);
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    const compass = screen.getByTestId("reset-3d-camera-btn");
+    expect(compass.querySelector("span")?.style.transform).toBe("rotate(-45deg)");
+    fireEvent.click(compass);
+    fireEvent.click(screen.getByTestId("tilt-3d-up-btn"));
+    fireEvent.click(screen.getByTestId("tilt-3d-down-btn"));
+    expect(reset3DCamera).toHaveBeenCalledOnce();
+    expect(adjust3DPitch.mock.calls).toEqual([[15], [-15]]);
+    fireEvent.click(toggle);
+    expect(set3DMode).toHaveBeenLastCalledWith(false);
+    expect(screen.queryByTestId("reset-3d-camera-btn")).toBeNull();
+  });
+
+  it("defaults the 3D compass bearing to 0 when get3DBearing is omitted", () => {
+    const { engine, renderer } = createTestEngine();
+    Object.assign(renderer, { supports3D: () => true, is3DMode: () => true });
+    engine.loadRecording(makeManifest([]));
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <MapControls />
+      </TestProviders>
+    ));
+    expect(screen.getByTestId("reset-3d-camera-btn").querySelector("span")?.style.transform).toBe("rotate(0deg)");
   });
 
   it("renders zoom in and zoom out buttons", () => {

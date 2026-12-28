@@ -6,13 +6,16 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"image"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -157,6 +160,40 @@ func TestStages_WithMockRunCmd(t *testing.T) {
 	}
 	require.NoError(t, NewGradMehVectorTilesStage(tools).Run(ctx, job))
 	assert.True(t, job.HasVector)
+}
+
+func TestVectorLayerZoomAndTileBudget(t *testing.T) {
+	original := runCmdHook
+	t.Cleanup(func() { runCmdHook = original })
+	var mu sync.Mutex
+	calls := make(map[string][]string)
+	runCmdHook = func(_ context.Context, _ string, name string, args ...string) error {
+		if filepath.Base(name) == "tippecanoe" {
+			for _, arg := range args {
+				if layer, ok := strings.CutPrefix(arg, "--layer="); ok {
+					mu.Lock()
+					calls[layer] = slices.Clone(args)
+					mu.Unlock()
+				}
+			}
+		}
+		return nil
+	}
+
+	for _, minZoom := range []int{8, 17} {
+		layers := []LayerFile{{Name: "rock"}, {Name: "tree"}, {Name: "contours05"}, {Name: "contours10"}, {Name: "contours50"}, {Name: "house"}}
+		job := &Job{WorldName: "synthetic", TempDir: t.TempDir(), OutputDir: t.TempDir(), MinZoom: minZoom, LayerFiles: layers}
+		require.NoError(t, NewGradMehVectorTilesStage(allFakeTools()).Run(context.Background(), job))
+		vectorMin, _ := VectorTileZoom(minZoom)
+		for layer, floor := range map[string]int{"rock": 15, "tree": 15, "contours05": 14, "contours10": 12, "contours50": 10, "house": vectorMin} {
+			assert.Contains(t, calls[layer], fmt.Sprintf("--minimum-zoom=%d", max(vectorMin, floor)), "%s", layer)
+			if layer == "rock" {
+				assert.Contains(t, calls[layer], "--no-tile-size-limit", "%s", layer)
+			} else {
+				assert.Contains(t, calls[layer], "--maximum-tile-bytes=2000000", "%s", layer)
+			}
+		}
+	}
 }
 
 func TestStages_ErrorBranches(t *testing.T) {
