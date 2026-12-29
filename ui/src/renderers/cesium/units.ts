@@ -1,0 +1,1372 @@
+import type { CesiumModule } from "./cesiumLoader";
+import type {
+  Billboard,
+  BillboardCollection,
+  Color,
+  Label,
+  LabelCollection,
+  Primitive,
+  Scene,
+} from "cesium";
+import { basePath } from "../../data/basePath";
+import type { Side } from "../../data/types";
+import type { CanvasIconCache } from "../leaflet/canvasIcons";
+import { resolveVariant } from "../leaflet/canvasIcons";
+import type { Entity3DSnapshot } from "../map3d.types";
+import type { LocalWorldFrame } from "./coordinates";
+import type { CesiumTerrainManager } from "./terrain";
+import { createSurfaceAppearance } from "./surfaceAppearance";
+import { normalizeStance, type SoldierWeaponCategory } from "./soldierKit";
+
+/** Entity types & pose variants backed by shared low-poly GLB silhouettes. */
+export const UNIT_MODEL_TYPES = [
+  "man",
+  "manStand",
+  "manCrouch",
+  "manProne",
+  "manUnconscious",
+  "manDead",
+  "car",
+  "truck",
+  "apc",
+  "tank",
+  "staticWeapon",
+  "staticMortar",
+  "heli",
+  "plane",
+  "ship",
+  "parachute",
+] as const;
+
+export type UnitModelType = (typeof UNIT_MODEL_TYPES)[number];
+
+export type ModularKitAsset =
+  | "weaponPistol"
+  | "weaponRifle"
+  | "weaponMarksman"
+  | "weaponMg"
+  | "kitRtoBackpack"
+  | "kitLauncher";
+
+type UnitAssetName = UnitModelType | ModularKitAsset;
+
+type ModularSoldierPose = "manStand" | "manCrouch" | "manProne";
+
+interface SocketSpec {
+  x: number;
+  y: number;
+  z: number;
+  pitchDeg: number;
+}
+
+/**
+ * Verified attachment sockets from scripts/generate-unit-models.mjs (glTF metres,
+ * +Y up, +Z forward, +X left; pitchDeg rotates around +X tipping +Y toward +Z).
+ */
+const SOLDIER_SOCKETS: Record<
+  ModularSoldierPose,
+  { weapon: SocketSpec; rto: SocketSpec; launcher: SocketSpec }
+> = {
+  manStand: {
+    weapon: { x: -0.069, y: 1.365, z: 0.228, pitchDeg: 0 },
+    rto: { x: 0.046, y: 1.32, z: -0.364, pitchDeg: 0 },
+    launcher: { x: 0.046, y: 1.2, z: -0.536, pitchDeg: 0 },
+  },
+  manCrouch: {
+    weapon: { x: -0.069, y: 0.811, z: 0.283, pitchDeg: 0 },
+    rto: { x: 0.046, y: 0.773, z: -0.328, pitchDeg: 12 },
+    launcher: { x: 0.046, y: 0.692, z: -0.521, pitchDeg: 12 },
+  },
+  manProne: {
+    weapon: { x: -0.173, y: 0.212, z: 0.651, pitchDeg: 0 },
+    rto: { x: 0.007, y: 0.323, z: 0.17, pitchDeg: 84 },
+    launcher: { x: 0.007, y: 0.482, z: 0.033, pitchDeg: 84 },
+  },
+};
+
+const WEAPON_ASSET_BY_CATEGORY: Record<SoldierWeaponCategory, ModularKitAsset> = {
+  pistol: "weaponPistol",
+  rifle: "weaponRifle",
+  marksman: "weaponMarksman",
+  mg: "weaponMg",
+};
+
+const UNIT_MODEL_SET = new Set<string>(UNIT_MODEL_TYPES);
+const AIRBORNE_TYPES = new Set(["heli", "plane", "parachute"]);
+
+/**
+ * Effective visual switching radius (metres) used for projected-pixel LOD
+ * transitions. Smaller assets use a generous floor so soldiers, mortars, and
+ * static weapons remain visible as 3D models at normal mid-range zoom (~400m)
+ * instead of disappearing into icons unless zoomed right onto the street.
+ */
+const UNIT_VISUAL_RADIUS_M: Record<UnitModelType, number> = {
+  man: 3.4,
+  manStand: 3.4,
+  manCrouch: 3.4,
+  manProne: 3.4,
+  manUnconscious: 3.4,
+  manDead: 3.4,
+  car: 4.2,
+  truck: 5.0,
+  apc: 5.0,
+  tank: 5.6,
+  staticWeapon: 3.6,
+  staticMortar: 3.6,
+  heli: 7.0,
+  plane: 8.5,
+  ship: 6.0,
+  parachute: 4.2,
+};
+
+/** Max mid-range tactical scale boost per category (1.0x up close <= 55m). */
+const UNIT_MAX_DISTANCE_SCALE: Record<UnitModelType, number> = {
+  man: 2.4,
+  manStand: 2.4,
+  manCrouch: 2.4,
+  manProne: 2.4,
+  manUnconscious: 2.4,
+  manDead: 2.4,
+  staticWeapon: 2.3,
+  staticMortar: 2.4,
+  car: 1.45,
+  truck: 1.3,
+  apc: 1.3,
+  tank: 1.25,
+  heli: 1.25,
+  plane: 1.25,
+  ship: 1.25,
+  parachute: 1.5,
+};
+
+/** Approximate base pick sphere [centerZ, radius] in local metres (scaled by unit distance scale). */
+const UNIT_PICK_SPHERE: Record<UnitModelType, [number, number]> = {
+  man: [1.0, 1.05],
+  manStand: [1.0, 1.05],
+  manCrouch: [0.7, 0.95],
+  manProne: [0.35, 1.05],
+  manUnconscious: [0.3, 0.95],
+  manDead: [0.25, 0.95],
+  staticWeapon: [1.0, 1.4],
+  staticMortar: [0.8, 1.2],
+  car: [1.1, 2.5],
+  truck: [1.6, 3.6],
+  apc: [1.5, 3.6],
+  tank: [1.6, 4.2],
+  heli: [2.0, 5.5],
+  plane: [2.2, 6.5],
+  ship: [1.5, 4.5],
+  parachute: [2.5, 2.8],
+};
+
+const SIDE_HEX: Record<Side, string> = {
+  WEST: "#00a8ff",
+  EAST: "#ff3333",
+  GUER: "#00cc44",
+  CIV: "#c940ff",
+  VIRTUAL: "#c9a227",
+};
+
+const MAX_ACTIVE_MODELS = 260;
+const ICON_SWITCH_DOWN_PX = 4.5;
+const ICON_SWITCH_UP_PX = 6.5;
+
+export function resolveUnitModelType(
+  iconType: string,
+  alive: number,
+  stance?: string,
+): UnitModelType | null {
+  if (iconType === "man") {
+    if (alive === 0) return "manDead";
+    if (alive === 2) return "manUnconscious";
+    const st = normalizeStance(stance);
+    if (st === "crouch") return "manCrouch";
+    if (st === "prone") return "manProne";
+    return "man";
+  }
+  if (UNIT_MODEL_SET.has(iconType)) return iconType as UnitModelType;
+  return null;
+}
+
+function isModularPose(type: UnitModelType): ModularSoldierPose | null {
+  if (type === "man" || type === "manStand") return "manStand";
+  if (type === "manCrouch") return "manCrouch";
+  if (type === "manProne") return "manProne";
+  return null;
+}
+
+function computeUnitDistanceScale(modelType: UnitModelType, distMeters: number): number {
+  const maxScale = UNIT_MAX_DISTANCE_SCALE[modelType];
+  if (distMeters <= 55 || maxScale <= 1) return 1;
+  const t = Math.min(1, (distMeters - 55) / 320);
+  return 1 + (maxScale - 1) * t;
+}
+
+export interface UnitRenderCounts {
+  models: number;
+  billboards: number;
+  fallbacks: number;
+}
+
+export interface DropLineSegment {
+  from: [number, number, number];
+  to: [number, number, number];
+  color: string;
+}
+
+interface DecodedGltfMesh {
+  /** Raw glTF Y-up, Z-forward positions (Float32 triplets). */
+  positions: Float32Array;
+  /** Raw glTF Y-up, Z-forward unit normals (Float32 triplets). */
+  normals: Float32Array;
+  indices: Uint16Array | Uint32Array;
+}
+
+interface GlbJson {
+  accessors?: Array<{
+    bufferView?: number;
+    byteOffset?: number;
+    componentType: number;
+    count: number;
+    type: string;
+  }>;
+  bufferViews?: Array<{
+    byteOffset?: number;
+    byteLength: number;
+    byteStride?: number;
+  }>;
+  meshes?: Array<{
+    primitives?: Array<{
+      attributes?: Record<string, number>;
+      indices?: number;
+    }>;
+  }>;
+}
+
+/** Decode a single-mesh unit or modular kit GLB in its native glTF (+Y up, +Z forward, +X left) space. */
+function decodeUnitGlbMesh(arrayBuffer: ArrayBuffer): DecodedGltfMesh | null {
+  if (arrayBuffer.byteLength < 20) return null;
+  const view = new DataView(arrayBuffer);
+  if (view.getUint32(0, true) !== 0x46546c67) return null;
+  const jsonLen = view.getUint32(12, true);
+  if (view.getUint32(16, true) !== 0x4e4f534a || 20 + jsonLen > arrayBuffer.byteLength) {
+    return null;
+  }
+  const jsonText = new TextDecoder().decode(new Uint8Array(arrayBuffer, 20, jsonLen));
+  const gltf = JSON.parse(jsonText) as GlbJson;
+
+  const binChunkOffset = 20 + jsonLen;
+  if (binChunkOffset + 8 > arrayBuffer.byteLength) return null;
+  const binLen = view.getUint32(binChunkOffset, true);
+  if (view.getUint32(binChunkOffset + 4, true) !== 0x004e4942) return null;
+  const binStart = binChunkOffset + 8;
+  if (binStart + binLen > arrayBuffer.byteLength) return null;
+
+  const prim = gltf.meshes?.[0]?.primitives?.[0];
+  const accessors = gltf.accessors;
+  const bufferViews = gltf.bufferViews;
+  if (!prim?.attributes || !accessors || !bufferViews) return null;
+
+  const posAccIdx = prim.attributes.POSITION;
+  const normAccIdx = prim.attributes.NORMAL;
+  const idxAccIdx = prim.indices;
+  if (posAccIdx === undefined || idxAccIdx === undefined) return null;
+
+  const posAcc = accessors[posAccIdx];
+  const posBv = posAcc?.bufferView !== undefined ? bufferViews[posAcc.bufferView] : undefined;
+  if (!posAcc || !posBv) return null;
+
+  const vCount = posAcc.count;
+  const posBase = binStart + (posBv.byteOffset ?? 0) + (posAcc.byteOffset ?? 0);
+  const posStride = posBv.byteStride && posBv.byteStride >= 12 ? posBv.byteStride : 12;
+
+  const positions = new Float32Array(vCount * 3);
+  for (let i = 0; i < vCount; i++) {
+    const off = posBase + i * posStride;
+    positions[i * 3] = view.getFloat32(off, true);
+    positions[i * 3 + 1] = view.getFloat32(off + 4, true);
+    positions[i * 3 + 2] = view.getFloat32(off + 8, true);
+  }
+
+  const normals = new Float32Array(vCount * 3);
+  if (normAccIdx !== undefined) {
+    const normAcc = accessors[normAccIdx];
+    const normBv = normAcc?.bufferView !== undefined ? bufferViews[normAcc.bufferView] : undefined;
+    if (normAcc && normBv) {
+      const normBase = binStart + (normBv.byteOffset ?? 0) + (normAcc.byteOffset ?? 0);
+      const normStride = normBv.byteStride && normBv.byteStride >= 12 ? normBv.byteStride : 12;
+      for (let i = 0; i < vCount; i++) {
+        const off = normBase + i * normStride;
+        normals[i * 3] = view.getFloat32(off, true);
+        normals[i * 3 + 1] = view.getFloat32(off + 4, true);
+        normals[i * 3 + 2] = view.getFloat32(off + 8, true);
+      }
+    }
+  } else {
+    for (let i = 0; i < vCount; i++) normals[i * 3 + 1] = 1;
+  }
+
+  const idxAcc = accessors[idxAccIdx];
+  const idxBv = idxAcc?.bufferView !== undefined ? bufferViews[idxAcc.bufferView] : undefined;
+  if (!idxAcc || !idxBv) return null;
+  const idxCount = idxAcc.count;
+  const idxBase = binStart + (idxBv.byteOffset ?? 0) + (idxAcc.byteOffset ?? 0);
+
+  let indices: Uint16Array | Uint32Array;
+  if (idxAcc.componentType === 5125) {
+    indices = new Uint32Array(idxCount);
+    for (let i = 0; i < idxCount; i++) indices[i] = view.getUint32(idxBase + i * 4, true);
+  } else if (idxAcc.componentType === 5123) {
+    indices = new Uint16Array(idxCount);
+    for (let i = 0; i < idxCount; i++) indices[i] = view.getUint16(idxBase + i * 2, true);
+  } else if (idxAcc.componentType === 5121) {
+    indices = new Uint16Array(idxCount);
+    for (let i = 0; i < idxCount; i++) indices[i] = view.getUint8(idxBase + i);
+  } else {
+    return null;
+  }
+
+  return { positions, normals, indices };
+}
+
+export function resolveUnitModelUrl(type: UnitAssetName): string {
+  const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost";
+  const absBase = new URL(basePath, origin).href.replace(/\/$/, "");
+  return `${absBase}/models/units/${type}.glb`;
+}
+
+/**
+ * Generate a synthetic showcase of every unit category, soldier stance (standing,
+ * crouching, prone, unconscious, dead), and modular kit (pistol, rifle, marksman,
+ * MG, RTO backpack, AT launcher) across all four factions at Stratis Air Base.
+ */
+export function buildModelYardEntities(worldSize: number): Entity3DSnapshot[] {
+  const originX = worldSize >= 4000 ? 1768 : worldSize * 0.4;
+  const originY = worldSize >= 4000 ? 5470 : worldSize * 0.5;
+  const sides: Side[] = ["WEST", "EAST", "GUER", "CIV"];
+  const yardRows: Array<{
+    iconType: string;
+    alive: 0 | 1 | 2;
+    label: string;
+    stance?: string;
+    weaponKind?: SoldierWeaponCategory;
+    hasLauncher?: boolean;
+    hasRtoBackpack?: boolean;
+  }> = [
+    { iconType: "man", alive: 1, label: "man (rifle)", stance: "STAND", weaponKind: "rifle" },
+    { iconType: "man", alive: 1, label: "man (pistol)", stance: "STAND", weaponKind: "pistol" },
+    { iconType: "man", alive: 1, label: "man (marksman)", stance: "STAND", weaponKind: "marksman" },
+    { iconType: "man", alive: 1, label: "man (MG)", stance: "STAND", weaponKind: "mg" },
+    { iconType: "man", alive: 1, label: "man (RTO + AT)", stance: "STAND", weaponKind: "rifle", hasRtoBackpack: true, hasLauncher: true },
+    { iconType: "man", alive: 1, label: "man (crouch + RTO)", stance: "CROUCH", weaponKind: "rifle", hasRtoBackpack: true },
+    { iconType: "man", alive: 1, label: "man (prone + marksman)", stance: "PRONE", weaponKind: "marksman", hasLauncher: true },
+    { iconType: "man", alive: 2, label: "man (unconscious)" },
+    { iconType: "man", alive: 0, label: "man (dead)" },
+    { iconType: "staticWeapon", alive: 1, label: "staticWeapon" },
+    { iconType: "staticMortar", alive: 1, label: "staticMortar" },
+    { iconType: "car", alive: 1, label: "car" },
+    { iconType: "truck", alive: 1, label: "truck" },
+    { iconType: "apc", alive: 1, label: "apc" },
+    { iconType: "tank", alive: 1, label: "tank" },
+    { iconType: "heli", alive: 1, label: "heli" },
+    { iconType: "plane", alive: 1, label: "plane" },
+    { iconType: "ship", alive: 1, label: "ship" },
+    { iconType: "parachute", alive: 1, label: "parachute" },
+    { iconType: "zeus", alive: 1, label: "zeus" },
+  ];
+  const result: Entity3DSnapshot[] = [];
+  let id = -1000;
+
+  for (let col = 0; col < sides.length; col++) {
+    const side = sides[col];
+    for (let row = 0; row < yardRows.length; row++) {
+      const spec = yardRows[row];
+      const x = originX + col * 14;
+      const y = originY + row * 12;
+      result.push({
+        id: id--,
+        x,
+        y,
+        z: 0,
+        direction: (col * 90 + row * 15) % 360,
+        iconType: spec.iconType,
+        iconVariant: spec.alive === 0 ? "dead" : spec.alive === 2 ? "unconscious" : side.toLowerCase(),
+        iconSize: [24, 24],
+        opacity: spec.alive === 0 ? 0.85 : 1,
+        name: `${spec.label} (${side})`,
+        side,
+        isPlayer: true,
+        isInVehicle: false,
+        alive: spec.alive,
+        hitActive: false,
+        stance: spec.stance,
+        weaponKind: spec.weaponKind,
+        hasLauncher: spec.hasLauncher,
+        hasRtoBackpack: spec.hasRtoBackpack,
+      });
+    }
+  }
+
+  result.push(
+    {
+      id: id--,
+      x: originX + 35,
+      y: originY + 110,
+      z: 70,
+      direction: 45,
+      iconType: "plane",
+      iconVariant: "west",
+      iconSize: [28, 28],
+      opacity: 1,
+      name: "Flying Plane (65m AGL)",
+      side: "WEST",
+      isPlayer: true,
+      isInVehicle: false,
+      alive: 1,
+      hitActive: false,
+    },
+    {
+      id: id--,
+      x: originX + 55,
+      y: originY + 135,
+      z: 55,
+      direction: 225,
+      iconType: "heli",
+      iconVariant: "east",
+      iconSize: [28, 28],
+      opacity: 1,
+      name: "Flying Heli (50m AGL)",
+      side: "EAST",
+      isPlayer: true,
+      isInVehicle: false,
+      alive: 1,
+      hitActive: false,
+    },
+    {
+      id,
+      x: originX - 115,
+      y: originY + 90,
+      z: 0,
+      direction: 315,
+      iconType: "ship",
+      iconVariant: "guer",
+      iconSize: [26, 26],
+      opacity: 1,
+      name: "Boat at Sea",
+      side: "GUER",
+      isPlayer: true,
+      isInVehicle: false,
+      alive: 1,
+      hitActive: false,
+    },
+  );
+
+  return result;
+}
+
+interface BillboardRecord {
+  bb: Billboard;
+  image: string;
+  w: number;
+  h: number;
+  lastX: number;
+  lastY: number;
+  lastZ: number;
+  lastRot: number;
+  lastDepth: number;
+  lastAlpha: number;
+}
+
+interface LabelRecord {
+  lbl: Label;
+  text: string;
+  fillHex: string;
+  lastX: number;
+  lastY: number;
+  lastZ: number;
+  lastDepth: number;
+}
+
+interface PickableUnitSphere {
+  id: number;
+  x: number;
+  y: number;
+  z: number;
+  r: number;
+}
+
+interface BatchPart {
+  mesh: DecodedGltfMesh;
+  socket: SocketSpec | null;
+  r: number;
+  g: number;
+  b: number;
+}
+
+interface BatchUnitItem {
+  id: number;
+  alive: number;
+  x: number;
+  y: number;
+  z: number;
+  direction: number;
+  scale: number;
+  sigKey: string;
+  parts: BatchPart[];
+}
+
+const MOVING_UNIT_REBUILD_MIN_MS = 45;
+
+/**
+ * Renders OCAP units and modular soldiers in CesiumJS by merging active 3D unit
+ * bodies and kit attachments into two flat-array GPU `Cesium.Primitive`s:
+ *   - `staticUnitPrimitive`: dead + stationary units (0 ms/frame during playback)
+ *   - `movingUnitPrimitive`: actively moving units (throttled to <=30 Hz with
+ *     `compressVertices: false`, avoiding full-scene rebuilds & GC spikes).
+ */
+export class CesiumUnitManager {
+  private readonly Cesium: CesiumModule;
+  private readonly scene: Scene;
+  private readonly frame: LocalWorldFrame;
+  private readonly terrain: CesiumTerrainManager;
+  private readonly iconCache: CanvasIconCache;
+  private readonly onDirty: () => void;
+
+  private readonly billboards: BillboardCollection;
+  private readonly labels: LabelCollection;
+  private readonly billboardById = new Map<number, BillboardRecord>();
+  private readonly labelById = new Map<number, LabelRecord>();
+  private readonly meshCache = new Map<UnitAssetName, DecodedGltfMesh | null>();
+  private readonly meshLoading = new Set<UnitAssetName>();
+  private staticUnitPrimitive: Primitive | null = null;
+  private movingUnitPrimitive: Primitive | null = null;
+  private lastStaticBatchKey = "";
+  private lastMovingBatchKey = "";
+  private lastMovingRebuildMs = 0;
+  private pickableUnits: PickableUnitSphere[] = [];
+  private texturesEnabled = true;
+  private readonly useModelMode = new Map<number, boolean>();
+  private readonly iconDataUrls = new Map<string, string>();
+  private counts: UnitRenderCounts = { models: 0, billboards: 0, fallbacks: 0 };
+  private disposed = false;
+
+  constructor(
+    Cesium: CesiumModule,
+    scene: Scene,
+    frame: LocalWorldFrame,
+    terrain: CesiumTerrainManager,
+    iconCache: CanvasIconCache,
+    onDirty: () => void,
+  ) {
+    this.Cesium = Cesium;
+    this.scene = scene;
+    this.frame = frame;
+    this.terrain = terrain;
+    this.iconCache = iconCache;
+    this.onDirty = onDirty;
+
+    this.billboards = scene.primitives.add(new Cesium.BillboardCollection({ scene }));
+    this.labels = scene.primitives.add(new Cesium.LabelCollection({ scene }));
+  }
+
+  getCounts(): UnitRenderCounts {
+    return this.counts;
+  }
+
+  setTexturesEnabled(enabled: boolean): void {
+    if (this.texturesEnabled === enabled) return;
+    this.texturesEnabled = enabled;
+    const app = createSurfaceAppearance(this.Cesium, this.scene, "unit", enabled);
+    if (this.staticUnitPrimitive) this.staticUnitPrimitive.appearance = app;
+    if (this.movingUnitPrimitive) this.movingUnitPrimitive.appearance = app;
+    if (this.staticUnitPrimitive || this.movingUnitPrimitive) {
+      this.onDirty();
+    }
+  }
+
+  /** Fast 3D ray-sphere picking against active batched 3D units in Arma metres. */
+  pickAtRay(
+    origin: [number, number, number],
+    dir: [number, number, number],
+  ): number | null {
+    let bestId: number | null = null;
+    let bestT = Infinity;
+    const [ox, oy, oz] = origin;
+    const [dx, dy, dz] = dir;
+
+    for (let i = 0; i < this.pickableUnits.length; i++) {
+      const u = this.pickableUnits[i];
+      const lx = u.x - ox;
+      const ly = u.y - oy;
+      const lz = u.z - oz;
+      const tca = lx * dx + ly * dy + lz * dz;
+      if (tca < 0) continue;
+      const d2 = lx * lx + ly * ly + lz * lz - tca * tca;
+      const r2 = u.r * u.r;
+      if (d2 > r2) continue;
+      const thc = Math.sqrt(r2 - d2);
+      const t = Math.max(0, tca - thc);
+      if (t < bestT) {
+        bestT = t;
+        bestId = u.id;
+      }
+    }
+    return bestId;
+  }
+
+  private getSideColor(side: Side | null, alive: number, hitActive: boolean): Color {
+    const C = this.Cesium;
+    if (hitActive) return C.Color.fromCssColorString("#ffe066");
+    const hex = side ? SIDE_HEX[side] : "#a8b3bd";
+    const base = C.Color.fromCssColorString(hex);
+    if (alive === 0) {
+      return C.Color.lerp(base, C.Color.fromCssColorString("#58616b"), 0.55, new C.Color());
+    }
+    if (alive === 2) {
+      return C.Color.lerp(base, C.Color.fromCssColorString("#f59e0b"), 0.42, new C.Color());
+    }
+    return base;
+  }
+
+  private getIconImage(iconType: string, variant: string): string | HTMLCanvasElement | undefined {
+    const key = `${iconType}|${variant}`;
+    const existing = this.iconDataUrls.get(key);
+    if (existing) return existing;
+
+    const img = this.iconCache.get(iconType, variant);
+    if (!img) return undefined;
+    try {
+      const c = document.createElement("canvas");
+      c.width = img.width || 24;
+      c.height = img.height || 24;
+      const ctx = c.getContext("2d");
+      if (!ctx) return undefined;
+      ctx.drawImage(img, 0, 0, c.width, c.height);
+      const url = c.toDataURL();
+      this.iconDataUrls.set(key, url);
+      return url;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private ensureAssetMesh(asset: UnitAssetName): DecodedGltfMesh | null {
+    if (this.meshCache.has(asset)) {
+      return this.meshCache.get(asset) ?? null;
+    }
+    if (this.meshLoading.has(asset)) return null;
+    this.meshLoading.add(asset);
+    const url = resolveUnitModelUrl(asset);
+    void fetch(url, { cache: "force-cache" })
+      .then(async (res) => {
+        if (!res.ok || this.disposed) {
+          this.meshCache.set(asset, null);
+          return;
+        }
+        const buf = await res.arrayBuffer();
+        if (this.disposed) return;
+        this.meshCache.set(asset, decodeUnitGlbMesh(buf));
+      })
+      .catch(() => {
+        if (!this.disposed) this.meshCache.set(asset, null);
+      })
+      .finally(() => {
+        this.meshLoading.delete(asset);
+        if (!this.disposed) this.onDirty();
+      });
+    return null;
+  }
+
+  private clearUnitBatch(): void {
+    if (this.staticUnitPrimitive) {
+      this.scene.primitives.remove(this.staticUnitPrimitive);
+      this.staticUnitPrimitive = null;
+    }
+    if (this.movingUnitPrimitive) {
+      this.scene.primitives.remove(this.movingUnitPrimitive);
+      this.movingUnitPrimitive = null;
+    }
+    this.lastStaticBatchKey = "";
+    this.lastMovingBatchKey = "";
+    this.pickableUnits = [];
+  }
+
+  /**
+   * Synchronize entity snapshots into one flat-batched 3D unit primitive,
+   * billboards, labels, and airborne vertical drop-lines.
+   */
+  sync(
+    entities: Entity3DSnapshot[],
+    opts: {
+      visible: boolean;
+      unitModelsEnabled: boolean;
+      altitudeEnabled: boolean;
+      labelsEnabled: boolean;
+      occludeIcons: boolean;
+      nameDisplayMode: "players" | "all" | "none";
+      cameraEyeArma: [number, number, number];
+      cameraBearingDeg: number;
+      cameraFwd?: [number, number];
+      viewportHeight: number;
+      fovy: number;
+    },
+  ): DropLineSegment[] {
+    const dropLines: DropLineSegment[] = [];
+    if (!opts.visible || entities.length === 0) {
+      this.clearUnitBatch();
+      for (const rec of this.billboardById.values()) rec.bb.show = false;
+      for (const rec of this.labelById.values()) rec.lbl.show = false;
+      this.counts = { models: 0, billboards: 0, fallbacks: 0 };
+      return dropLines;
+    }
+
+    const seenBillboards = new Set<number>();
+    const seenLabels = new Set<number>();
+
+    const C = this.Cesium;
+    const exag = this.terrain.getExaggeration();
+    const tanHalfFov = Math.tan(opts.fovy * 0.5);
+    const bearingRad = (opts.cameraBearingDeg * Math.PI) / 180;
+
+    interface PreparedEntity {
+      e: Entity3DSnapshot;
+      modelType: UnitModelType | null;
+      z: number;
+      groundZ: number;
+      agl: number;
+      isElevated: boolean;
+      dist: number;
+      priorityScore: number;
+      wantModel: boolean;
+    }
+
+    const fwdX = opts.cameraFwd ? opts.cameraFwd[0] : Math.sin(bearingRad);
+    const fwdY = opts.cameraFwd ? opts.cameraFwd[1] : Math.cos(bearingRad);
+    const hasFwd = Math.hypot(fwdX, fwdY) > 0.1;
+
+    const prepared: PreparedEntity[] = [];
+    for (const e of entities) {
+      if (e.isInVehicle || e.opacity <= 0) continue;
+
+      const rawGround = this.terrain.sampleRawHeight(e.x, e.y);
+      const renderedGround = this.terrain.sampleRenderedHeight(e.x, e.y);
+      const isShip = e.iconType === "ship";
+      const isAirborneType = AIRBORNE_TYPES.has(e.iconType);
+
+      let z: number;
+      let agl = 0;
+      let isElevated = false;
+
+      if (isShip) {
+        z = Math.max(0, renderedGround);
+      } else if (opts.altitudeEnabled && e.z !== 0) {
+        agl = e.z - rawGround;
+        if (isAirborneType || agl > 2.5) {
+          z = Math.max(renderedGround, e.z * exag);
+          isElevated = (isAirborneType || agl > 8) && z > renderedGround + 4;
+        } else {
+          z = renderedGround;
+        }
+      } else {
+        z = renderedGround;
+      }
+
+      const dist = Math.hypot(
+        e.x - opts.cameraEyeArma[0],
+        e.y - opts.cameraEyeArma[1],
+        z - opts.cameraEyeArma[2],
+      );
+
+      const modelType = resolveUnitModelType(e.iconType, e.alive, e.stance);
+      let wantModel = false;
+      if (opts.unitModelsEnabled && modelType !== null) {
+        const radius = UNIT_VISUAL_RADIUS_M[modelType];
+        const projectedPx = (radius * opts.viewportHeight) / Math.max(1, dist * tanHalfFov);
+        const wasModel = this.useModelMode.get(e.id) ?? false;
+        wantModel = wasModel
+          ? projectedPx >= ICON_SWITCH_DOWN_PX
+          : projectedPx >= ICON_SWITCH_UP_PX;
+        this.useModelMode.set(e.id, wantModel);
+      } else {
+        this.useModelMode.set(e.id, false);
+      }
+
+      const ahead = hasFwd
+        ? (e.x - opts.cameraEyeArma[0]) * fwdX + (e.y - opts.cameraEyeArma[1]) * fwdY
+        : 0;
+      const behindMul = hasFwd && ahead < -15 ? 3.2 : 1.0;
+      const deadMul = e.alive === 0 ? 1.45 : 1.0;
+      const priorityScore = dist * behindMul * deadMul;
+
+      prepared.push({
+        e,
+        modelType,
+        z,
+        groundZ: Math.max(0, renderedGround),
+        agl,
+        isElevated,
+        dist,
+        priorityScore,
+        wantModel,
+      });
+    }
+
+    prepared.sort((a, b) => a.priorityScore - b.priorityScore);
+
+    const batchItems: BatchUnitItem[] = [];
+    const nextPickable: PickableUnitSphere[] = [];
+
+    let modelCount = 0;
+    let billboardCount = 0;
+    let fallbackCount = 0;
+
+    for (const item of prepared) {
+      const { e, modelType, z, groundZ, agl, isElevated, dist } = item;
+
+      if (isElevated) {
+        dropLines.push({
+          from: [e.x, e.y, z],
+          to: [e.x, e.y, groundZ],
+          color: e.side ? SIDE_HEX[e.side] : "#c9d1d9",
+        });
+      }
+
+      let renderedAsModel = false;
+      if (item.wantModel && modelType !== null) {
+        if (modelCount < MAX_ACTIVE_MODELS) {
+          const modularPose = isModularPose(modelType);
+          const bodyAsset: UnitAssetName = modularPose ?? modelType;
+          const bodyMesh = this.ensureAssetMesh(bodyAsset);
+          if (bodyMesh) {
+            const scale = Math.round(computeUnitDistanceScale(modelType, dist) * 20) / 20;
+            const tint = this.getSideColor(e.side, e.alive, e.hitActive);
+            const r = Math.round(tint.red * 255);
+            const g = Math.round(tint.green * 255);
+            const b = Math.round(tint.blue * 255);
+            const parts: BatchPart[] = [{ mesh: bodyMesh, socket: null, r, g, b }];
+
+            let kitTag = "";
+            if (modularPose) {
+              const sockets = SOLDIER_SOCKETS[modularPose];
+              const weapCat: SoldierWeaponCategory = e.weaponKind ?? "rifle";
+              const weapAsset = WEAPON_ASSET_BY_CATEGORY[weapCat];
+              const weapMesh = this.ensureAssetMesh(weapAsset);
+              if (weapMesh) {
+                // Slightly darker gunmetal tint keeps weapons distinct from uniform color.
+                parts.push({
+                  mesh: weapMesh,
+                  socket: sockets.weapon,
+                  r: Math.min(255, Math.round(r * 0.42 + 44)),
+                  g: Math.min(255, Math.round(g * 0.42 + 46)),
+                  b: Math.min(255, Math.round(b * 0.42 + 48)),
+                });
+                kitTag += weapCat[0];
+              }
+              if (e.hasRtoBackpack) {
+                const rtoMesh = this.ensureAssetMesh("kitRtoBackpack");
+                if (rtoMesh) {
+                  parts.push({
+                    mesh: rtoMesh,
+                    socket: sockets.rto,
+                    r: Math.min(255, Math.round(r * 0.65 + 24)),
+                    g: Math.min(255, Math.round(g * 0.65 + 26)),
+                    b: Math.min(255, Math.round(b * 0.65 + 22)),
+                  });
+                  kitTag += "R";
+                }
+              }
+              if (e.hasLauncher) {
+                const lnchMesh = this.ensureAssetMesh("kitLauncher");
+                if (lnchMesh) {
+                  parts.push({
+                    mesh: lnchMesh,
+                    socket: sockets.launcher,
+                    r: Math.min(255, Math.round(r * 0.52 + 38)),
+                    g: Math.min(255, Math.round(g * 0.54 + 42)),
+                    b: Math.min(255, Math.round(b * 0.48 + 30)),
+                  });
+                  kitTag += "L";
+                }
+              }
+            }
+
+            const sigKey = `${e.id},${bodyAsset},${kitTag},${Math.round(e.x * 20)},${Math.round(e.y * 20)},${Math.round(z * 20)},${Math.round(e.direction * 2)},${scale},${r},${g},${b}`;
+            batchItems.push({
+              id: e.id,
+              alive: e.alive,
+              x: e.x,
+              y: e.y,
+              z,
+              direction: e.direction,
+              scale,
+              sigKey,
+              parts,
+            });
+            const [pickZOff, pickRad] = UNIT_PICK_SPHERE[modelType];
+            nextPickable.push({
+              id: e.id,
+              x: e.x,
+              y: e.y,
+              z: z + pickZOff * scale,
+              r: pickRad * scale,
+            });
+            modelCount++;
+            renderedAsModel = true;
+          } else {
+            fallbackCount++;
+          }
+        } else {
+          fallbackCount++;
+        }
+      }
+
+      if (!renderedAsModel) {
+        const variant = e.hitActive
+          ? resolveVariant(e.alive, e.side, true)
+          : e.iconVariant;
+        const iconImg = this.getIconImage(e.iconType, variant);
+        const tint = this.getSideColor(e.side, e.alive, e.hitActive);
+        tint.alpha = e.opacity;
+
+        const iconDepthDist = opts.occludeIcons ? 0 : Number.POSITIVE_INFINITY;
+        const imgKey = typeof iconImg === "string" ? iconImg : createDotCanvas(tint.toCssColorString());
+        const w = iconImg ? e.iconSize[0] : 12;
+        const h = iconImg ? e.iconSize[1] : 12;
+        const rot = iconImg ? -((e.direction * Math.PI) / 180 - bearingRad) : 0;
+        const bbZ = z + 1.2;
+
+        const existing = this.billboardById.get(e.id);
+        if (existing) {
+          if (existing.lastX !== e.x || existing.lastY !== e.y || existing.lastZ !== bbZ) {
+            existing.bb.position = this.frame.armaToFixed(e.x, e.y, bbZ);
+            existing.lastX = e.x;
+            existing.lastY = e.y;
+            existing.lastZ = bbZ;
+          }
+          if (Math.abs(existing.lastRot - rot) > 0.005) {
+            existing.bb.rotation = rot;
+            existing.lastRot = rot;
+          }
+          if (existing.lastAlpha !== e.opacity) {
+            existing.bb.color = iconImg ? new C.Color(1, 1, 1, e.opacity) : C.Color.WHITE;
+            existing.lastAlpha = e.opacity;
+          }
+          if (existing.lastDepth !== iconDepthDist) {
+            existing.bb.disableDepthTestDistance = iconDepthDist;
+            existing.lastDepth = iconDepthDist;
+          }
+          if (existing.image !== imgKey) {
+            existing.bb.image = imgKey;
+            existing.image = imgKey;
+          }
+          if (existing.w !== w || existing.h !== h) {
+            existing.bb.width = w;
+            existing.bb.height = h;
+            existing.w = w;
+            existing.h = h;
+          }
+          if (!existing.bb.show) existing.bb.show = true;
+        } else {
+          const bb = this.billboards.add({
+            position: this.frame.armaToFixed(e.x, e.y, bbZ),
+            image: imgKey,
+            width: w,
+            height: h,
+            rotation: rot,
+            color: iconImg ? new C.Color(1, 1, 1, e.opacity) : C.Color.WHITE,
+            disableDepthTestDistance: iconDepthDist,
+            id: { ocapEntityId: e.id },
+          });
+          this.billboardById.set(e.id, {
+            bb,
+            image: imgKey,
+            w,
+            h,
+            lastX: e.x,
+            lastY: e.y,
+            lastZ: bbZ,
+            lastRot: rot,
+            lastDepth: iconDepthDist,
+            lastAlpha: e.opacity,
+          });
+        }
+        seenBillboards.add(e.id);
+        billboardCount++;
+      }
+
+      const showLabel =
+        opts.labelsEnabled &&
+        (opts.nameDisplayMode === "all" ||
+          (opts.nameDisplayMode === "players" &&
+            (e.isPlayer || (e.crew !== undefined && e.crew.names.length > 0))));
+
+      if (showLabel && e.name) {
+        const crewSuffix =
+          e.crew && e.crew.count > 0
+            ? ` (${e.crew.names.length > 0 ? e.crew.names.join(", ") : e.crew.count})`
+            : "";
+        const altSuffix = isElevated && agl > 5 ? ` [${Math.round(agl)}m]` : "";
+        const text = `${e.name}${crewSuffix}${altSuffix}`;
+        const labelZ = z + (renderedAsModel ? 3.2 : 1.8);
+        const fillHex =
+          e.alive === 0
+            ? "#8b949e"
+            : e.side
+              ? SIDE_HEX[e.side]
+              : "#e6edf3";
+        const labelDepth = opts.occludeIcons ? 0 : Number.POSITIVE_INFINITY;
+
+        const existingLbl = this.labelById.get(e.id);
+        if (existingLbl) {
+          if (existingLbl.lastX !== e.x || existingLbl.lastY !== e.y || existingLbl.lastZ !== labelZ) {
+            existingLbl.lbl.position = this.frame.armaToFixed(e.x, e.y, labelZ);
+            existingLbl.lastX = e.x;
+            existingLbl.lastY = e.y;
+            existingLbl.lastZ = labelZ;
+          }
+          if (existingLbl.lastDepth !== labelDepth) {
+            existingLbl.lbl.disableDepthTestDistance = labelDepth;
+            existingLbl.lastDepth = labelDepth;
+          }
+          if (existingLbl.text !== text) {
+            existingLbl.lbl.text = text;
+            existingLbl.text = text;
+          }
+          if (existingLbl.fillHex !== fillHex) {
+            existingLbl.lbl.fillColor = C.Color.fromCssColorString(fillHex);
+            existingLbl.fillHex = fillHex;
+          }
+          if (!existingLbl.lbl.show) existingLbl.lbl.show = true;
+        } else {
+          const lbl = this.labels.add({
+            position: this.frame.armaToFixed(e.x, e.y, labelZ),
+            text,
+            font: "600 11px ui-monospace, SFMono-Regular, Menlo, monospace",
+            fillColor: C.Color.fromCssColorString(fillHex),
+            outlineColor: C.Color.fromCssColorString("rgba(8, 12, 18, 0.92)"),
+            outlineWidth: 3,
+            style: C.LabelStyle.FILL_AND_OUTLINE,
+            pixelOffset: new C.Cartesian2(12, -4),
+            disableDepthTestDistance: labelDepth,
+            showBackground: false,
+          });
+          this.labelById.set(e.id, {
+            lbl,
+            text,
+            fillHex,
+            lastX: e.x,
+            lastY: e.y,
+            lastZ: labelZ,
+            lastDepth: labelDepth,
+          });
+        }
+        seenLabels.add(e.id);
+      }
+    }
+
+    this.pickableUnits = nextPickable;
+
+    if (batchItems.length === 0) {
+      this.clearUnitBatch();
+    } else {
+      // Permanently dead units stay in staticUnitPrimitive (almost never rebuilt),
+      // while living units stay in movingUnitPrimitive so start/stop motion never
+      // forces a rebuild of all dead bodies.
+      const staticItems: BatchUnitItem[] = [];
+      const movingItems: BatchUnitItem[] = [];
+      for (let i = 0; i < batchItems.length; i++) {
+        const item = batchItems[i];
+        if (item.alive === 0) {
+          staticItems.push(item);
+        } else {
+          movingItems.push(item);
+        }
+      }
+
+      if (staticItems.length === 0) {
+        if (this.staticUnitPrimitive) {
+          this.scene.primitives.remove(this.staticUnitPrimitive);
+          this.staticUnitPrimitive = null;
+          this.lastStaticBatchKey = "";
+        }
+      } else {
+        let staticKey = `${staticItems.length}|${this.texturesEnabled ? 1 : 0}`;
+        for (let i = 0; i < staticItems.length; i++) {
+          staticKey += `|${staticItems[i].sigKey}`;
+        }
+        if (staticKey !== this.lastStaticBatchKey) {
+          const nextPrim = this.buildFlatUnitPrimitive(staticItems);
+          if (this.staticUnitPrimitive) {
+            this.scene.primitives.remove(this.staticUnitPrimitive);
+          }
+          this.staticUnitPrimitive = nextPrim;
+          if (nextPrim) this.scene.primitives.add(nextPrim);
+          this.lastStaticBatchKey = staticKey;
+        }
+      }
+
+      if (movingItems.length === 0) {
+        if (this.movingUnitPrimitive) {
+          this.scene.primitives.remove(this.movingUnitPrimitive);
+          this.movingUnitPrimitive = null;
+          this.lastMovingBatchKey = "";
+        }
+      } else {
+        const now = performance.now();
+        let movingKey = `${movingItems.length}|${this.texturesEnabled ? 1 : 0}`;
+        for (let i = 0; i < movingItems.length; i++) {
+          movingKey += `|${movingItems[i].sigKey}`;
+        }
+        const due =
+          !this.movingUnitPrimitive ||
+          now - this.lastMovingRebuildMs >= MOVING_UNIT_REBUILD_MIN_MS;
+        if (movingKey !== this.lastMovingBatchKey && due) {
+          const nextPrim = this.buildFlatUnitPrimitive(movingItems);
+          if (this.movingUnitPrimitive) {
+            this.scene.primitives.remove(this.movingUnitPrimitive);
+          }
+          this.movingUnitPrimitive = nextPrim;
+          if (nextPrim) this.scene.primitives.add(nextPrim);
+          this.lastMovingBatchKey = movingKey;
+          this.lastMovingRebuildMs = now;
+        }
+      }
+    }
+
+    for (const [id, rec] of this.billboardById) {
+      if (!seenBillboards.has(id) && rec.bb.show) rec.bb.show = false;
+    }
+    for (const [id, rec] of this.labelById) {
+      if (!seenLabels.has(id) && rec.lbl.show) rec.lbl.show = false;
+    }
+
+    this.counts = {
+      models: modelCount,
+      billboards: billboardCount,
+      fallbacks: fallbackCount,
+    };
+    return dropLines;
+  }
+
+  /**
+   * Merge a subset of 3D units and modular kit attachments directly into one flat
+   * ENU-local `Cesium.Geometry` with `compressVertices: false` so dynamic rebuilds
+   * skip expensive CPU oct-encoding and attribute compression.
+   */
+  private buildFlatUnitPrimitive(items: BatchUnitItem[]): Primitive | null {
+    let totalVerts = 0;
+    let totalIndices = 0;
+    for (let i = 0; i < items.length; i++) {
+      const parts = items[i].parts;
+      for (let p = 0; p < parts.length; p++) {
+        totalVerts += parts[p].mesh.positions.length / 3;
+        totalIndices += parts[p].mesh.indices.length;
+      }
+    }
+    if (totalVerts === 0 || totalIndices === 0) {
+      return null;
+    }
+
+    const C = this.Cesium;
+    const half = this.frame.halfSize;
+    const positions = new Float64Array(totalVerts * 3);
+    const normals = new Float32Array(totalVerts * 3);
+    const colors = new Uint8Array(totalVerts * 4);
+    const indices = totalVerts > 65535 ? new Uint32Array(totalIndices) : new Uint16Array(totalIndices);
+
+    let minX = Infinity;
+    let minY = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let maxZ = -Infinity;
+    let vCursor = 0;
+    let iCursor = 0;
+
+    for (let i = 0; i < items.length; i++) {
+      const u = items[i];
+      const h = (u.direction * Math.PI) / 180;
+      const rotZ = Math.PI * 0.5 - h;
+      const cosH = Math.cos(rotZ);
+      const sinH = Math.sin(rotZ);
+      const sc = u.scale;
+      const ux = u.x - half;
+      const uy = u.y - half;
+      const uz = u.z;
+
+      for (let p = 0; p < u.parts.length; p++) {
+        const part = u.parts[p];
+        const srcPos = part.mesh.positions;
+        const srcNorm = part.mesh.normals;
+        const srcIdx = part.mesh.indices;
+        const vCount = srcPos.length / 3;
+        const baseVertex = vCursor;
+        const sock = part.socket;
+        const pr = part.r;
+        const pg = part.g;
+        const pb = part.b;
+
+        if (sock) {
+          const pRad = (sock.pitchDeg * Math.PI) / 180;
+          const cosP = Math.cos(pRad);
+          const sinP = Math.sin(pRad);
+          const sx = sock.x;
+          const sy = sock.y;
+          const sz = sock.z;
+
+          for (let v = 0; v < vCount; v++) {
+            const gx = srcPos[v * 3];
+            const gy = srcPos[v * 3 + 1];
+            const gz = srcPos[v * 3 + 2];
+            // Pitch around glTF +X (+Y tips toward +Z), translate to socket, then map (gx,gy,gz)->(gz,gx,gy)
+            const mgx = gx + sx;
+            const mgy = gy * cosP - gz * sinP + sy;
+            const mgz = gy * sinP + gz * cosP + sz;
+            const lx = mgz;
+            const ly = mgx;
+            const lz = mgy;
+
+            const wx = ux + (cosH * lx - sinH * ly) * sc;
+            const wy = uy + (sinH * lx + cosH * ly) * sc;
+            const wz = uz + lz * sc;
+            positions[vCursor * 3] = wx;
+            positions[vCursor * 3 + 1] = wy;
+            positions[vCursor * 3 + 2] = wz;
+            if (wx < minX) minX = wx;
+            if (wy < minY) minY = wy;
+            if (wz < minZ) minZ = wz;
+            if (wx > maxX) maxX = wx;
+            if (wy > maxY) maxY = wy;
+            if (wz > maxZ) maxZ = wz;
+
+            const ngx = srcNorm[v * 3];
+            const ngy = srcNorm[v * 3 + 1];
+            const ngz = srcNorm[v * 3 + 2];
+            const mngy = ngy * cosP - ngz * sinP;
+            const mngz = ngy * sinP + ngz * cosP;
+            const nlx = mngz;
+            const nly = ngx;
+            const nlz = mngy;
+            normals[vCursor * 3] = cosH * nlx - sinH * nly;
+            normals[vCursor * 3 + 1] = sinH * nlx + cosH * nly;
+            normals[vCursor * 3 + 2] = nlz;
+
+            colors[vCursor * 4] = pr;
+            colors[vCursor * 4 + 1] = pg;
+            colors[vCursor * 4 + 2] = pb;
+            colors[vCursor * 4 + 3] = 255;
+            vCursor++;
+          }
+        } else {
+          for (let v = 0; v < vCount; v++) {
+            const lx = srcPos[v * 3 + 2];
+            const ly = srcPos[v * 3];
+            const lz = srcPos[v * 3 + 1];
+            const wx = ux + (cosH * lx - sinH * ly) * sc;
+            const wy = uy + (sinH * lx + cosH * ly) * sc;
+            const wz = uz + lz * sc;
+            positions[vCursor * 3] = wx;
+            positions[vCursor * 3 + 1] = wy;
+            positions[vCursor * 3 + 2] = wz;
+            if (wx < minX) minX = wx;
+            if (wy < minY) minY = wy;
+            if (wz < minZ) minZ = wz;
+            if (wx > maxX) maxX = wx;
+            if (wy > maxY) maxY = wy;
+            if (wz > maxZ) maxZ = wz;
+
+            const nlx = srcNorm[v * 3 + 2];
+            const nly = srcNorm[v * 3];
+            const nlz = srcNorm[v * 3 + 1];
+            normals[vCursor * 3] = cosH * nlx - sinH * nly;
+            normals[vCursor * 3 + 1] = sinH * nlx + cosH * nly;
+            normals[vCursor * 3 + 2] = nlz;
+
+            colors[vCursor * 4] = pr;
+            colors[vCursor * 4 + 1] = pg;
+            colors[vCursor * 4 + 2] = pb;
+            colors[vCursor * 4 + 3] = 255;
+            vCursor++;
+          }
+        }
+
+        for (let k = 0; k < srcIdx.length; k++) {
+          indices[iCursor++] = baseVertex + srcIdx[k];
+        }
+      }
+    }
+
+    const attrs = new C.GeometryAttributes();
+    attrs.position = new C.GeometryAttribute({
+      componentDatatype: C.ComponentDatatype.DOUBLE,
+      componentsPerAttribute: 3,
+      values: positions,
+    });
+    attrs.normal = new C.GeometryAttribute({
+      componentDatatype: C.ComponentDatatype.FLOAT,
+      componentsPerAttribute: 3,
+      values: normals,
+    });
+    attrs.color = new C.GeometryAttribute({
+      componentDatatype: C.ComponentDatatype.UNSIGNED_BYTE,
+      componentsPerAttribute: 4,
+      normalize: true,
+      values: colors,
+    });
+
+    const geom = new C.Geometry({
+      attributes: attrs,
+      indices,
+      primitiveType: C.PrimitiveType.TRIANGLES,
+      boundingSphere: C.BoundingSphere.fromCornerPoints(
+        new C.Cartesian3(minX, minY, minZ),
+        new C.Cartesian3(maxX, maxY, maxZ),
+      ),
+    });
+
+    return new C.Primitive({
+      geometryInstances: new C.GeometryInstance({
+        geometry: geom,
+        modelMatrix: this.frame.enuToFixed,
+      }),
+      appearance: createSurfaceAppearance(C, this.scene, "unit", this.texturesEnabled),
+      asynchronous: false,
+      compressVertices: false,
+      allowPicking: false,
+      releaseGeometryInstances: true,
+    });
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.clearUnitBatch();
+    this.meshCache.clear();
+    this.meshLoading.clear();
+    this.billboardById.clear();
+    this.labelById.clear();
+    this.scene.primitives.remove(this.billboards);
+    this.scene.primitives.remove(this.labels);
+  }
+}
+
+const dotCache = new Map<string, string>();
+function createDotCanvas(cssColor: string): string {
+  const cached = dotCache.get(cssColor);
+  if (cached) return cached;
+  const c = document.createElement("canvas");
+  c.width = 16;
+  c.height = 16;
+  const ctx = c.getContext("2d");
+  if (ctx) {
+    ctx.fillStyle = cssColor;
+    ctx.strokeStyle = "rgba(10, 14, 20, 0.9)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(8, 8, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+  const url = c.toDataURL();
+  dotCache.set(cssColor, url);
+  return url;
+}

@@ -25,6 +25,7 @@ type Setting struct {
 	Fonts      string     `json:"fonts" yaml:"fonts"`
 	Maps       string          `json:"maps" yaml:"maps"`
 	Munitions  MunitionsConfig `json:"munitions" yaml:"munitions"`
+	Buildings  BuildingsConfig `json:"buildings" yaml:"buildings"`
 	Data       string          `json:"data" yaml:"data"`
 	Static     string     `json:"static" yaml:"static"`
 	Tmp        string     `json:"tmp" yaml:"tmp"`
@@ -50,6 +51,11 @@ type MunitionsConfig struct {
 	Dir        string `json:"dir" yaml:"dir"`
 	Explosives bool   `json:"explosives" yaml:"explosives"`
 	Ballistics bool   `json:"ballistics" yaml:"ballistics"`
+}
+
+// BuildingsConfig controls the optional building-catalogs folder for 3D terrain models.
+type BuildingsConfig struct {
+	Dir string `json:"dir" yaml:"dir"`
 }
 
 type Conversion struct {
@@ -195,6 +201,7 @@ func NewSetting() (setting Setting, err error) {
 	viper.SetDefault("munitions.dir", "munitions-catalogs")
 	viper.SetDefault("munitions.explosives", true)
 	viper.SetDefault("munitions.ballistics", true)
+	viper.SetDefault("buildings.dir", "building-catalogs")
 	viper.SetDefault("data", "data")
 	viper.SetDefault("static", "")
 	viper.SetDefault("tmp", "")

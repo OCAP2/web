@@ -11,11 +11,13 @@ import type { WorldConfig } from "../../../data/types";
 import {
   TERRAIN_EXAGGERATION_VALUES,
   altitude3DEnabled,
+  buildingModels3DEnabled,
   constructionLabelsVisible,
   deathHeatmapVisible,
   explosionsVisible,
   firelines3DEnabled,
   setAltitude3DEnabled,
+  setBuildingModels3DEnabled,
   setConstructionLabelsVisible,
   setDeathHeatmapVisible,
   setExplosionsVisible,
@@ -24,16 +26,22 @@ import {
   setTerrain3DEnabled,
   setTerrain3DExaggeration,
   setTerrainQuality,
+  setTextures3DEnabled,
   setTrailMode,
   setTrajectoryMode,
   setTransmissionsVisible,
+  setUnitModels3DEnabled,
+  setVegetationModels3DEnabled,
   sky3DEnabled,
   terrain3DEnabled,
   terrain3DExaggeration,
   terrainQualityFor,
+  textures3DEnabled,
   trailMode,
   trajectoryMode,
   transmissionsVisible,
+  unitModels3DEnabled,
+  vegetationModels3DEnabled,
   type TrailMode,
   type TrajectoryMode,
 } from "../viewOptions";
@@ -375,6 +383,128 @@ export function ViewSettings(props: ViewSettingsProps): JSX.Element {
                 {t("option_3d_firelines")}
               </span>
             </button>
+
+            <button
+              class={styles.checkItem}
+              onClick={() => setUnitModels3DEnabled(!unitModels3DEnabled())}
+            >
+              <div
+                class={styles.checkbox}
+                classList={{
+                  [styles.checkboxActive]: unitModels3DEnabled(),
+                  [styles.checkboxInactive]: !unitModels3DEnabled(),
+                }}
+              >
+                <Show when={unitModels3DEnabled()}>
+                  <div class={styles.checkboxDot} />
+                </Show>
+              </div>
+              <span
+                class={styles.itemText}
+                classList={{
+                  [styles.itemTextActive]: unitModels3DEnabled(),
+                  [styles.itemTextInactive]: !unitModels3DEnabled(),
+                }}
+              >
+                {t("option_3d_unit_models")}
+              </span>
+            </button>
+
+            <button
+              class={styles.checkItem}
+              onClick={() => setBuildingModels3DEnabled(!buildingModels3DEnabled())}
+            >
+              <div
+                class={styles.checkbox}
+                classList={{
+                  [styles.checkboxActive]: buildingModels3DEnabled(),
+                  [styles.checkboxInactive]: !buildingModels3DEnabled(),
+                }}
+              >
+                <Show when={buildingModels3DEnabled()}>
+                  <div class={styles.checkboxDot} />
+                </Show>
+              </div>
+              <span
+                class={styles.itemText}
+                classList={{
+                  [styles.itemTextActive]: buildingModels3DEnabled(),
+                  [styles.itemTextInactive]: !buildingModels3DEnabled(),
+                }}
+              >
+                {t("option_3d_building_models")}
+              </span>
+            </button>
+
+            <button
+              class={styles.checkItem}
+              onClick={() => setVegetationModels3DEnabled(!vegetationModels3DEnabled())}
+              data-testid="toggle-3d-vegetation"
+            >
+              <div
+                class={styles.checkbox}
+                classList={{
+                  [styles.checkboxActive]: vegetationModels3DEnabled(),
+                  [styles.checkboxInactive]: !vegetationModels3DEnabled(),
+                }}
+              >
+                <Show when={vegetationModels3DEnabled()}>
+                  <div class={styles.checkboxDot} />
+                </Show>
+              </div>
+              <span
+                class={styles.itemText}
+                classList={{
+                  [styles.itemTextActive]: vegetationModels3DEnabled(),
+                  [styles.itemTextInactive]: !vegetationModels3DEnabled(),
+                }}
+              >
+                {t("option_3d_vegetation_models")}
+              </span>
+            </button>
+
+            <button
+              class={styles.checkItem}
+              onClick={() => setTextures3DEnabled(!textures3DEnabled())}
+              data-testid="toggle-3d-textures"
+            >
+              <div
+                class={styles.checkbox}
+                classList={{
+                  [styles.checkboxActive]: textures3DEnabled(),
+                  [styles.checkboxInactive]: !textures3DEnabled(),
+                }}
+              >
+                <Show when={textures3DEnabled()}>
+                  <div class={styles.checkboxDot} />
+                </Show>
+              </div>
+              <span
+                class={styles.itemText}
+                classList={{
+                  [styles.itemTextActive]: textures3DEnabled(),
+                  [styles.itemTextInactive]: !textures3DEnabled(),
+                }}
+              >
+                {t("option_3d_textures")}
+              </span>
+            </button>
+
+            <Show when={renderer.get3DDiagnostics?.()?.fallbackReason}>
+              {(reason) => (
+                <div
+                  data-testid="terrain-fallback-notice"
+                  style={{
+                    padding: "4px 10px 6px",
+                    "font-size": "11px",
+                    color: "#f5c451",
+                    "line-height": "1.35",
+                  }}
+                >
+                  {reason()}
+                </div>
+              )}
+            </Show>
 
             <Show when={props.worldConfig()?.terrainQualities?.includes("high")}>
               <div class={styles.exagRow} role="group" aria-label={t("option_3d_quality")}>

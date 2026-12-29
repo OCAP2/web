@@ -84,6 +84,10 @@ interface CanvasEntity {
 
   fov?: number;
   pitch?: number;
+  stance?: string;
+  weaponKind?: "pistol" | "rifle" | "marksman" | "mg";
+  hasLauncher?: boolean;
+  hasRtoBackpack?: boolean;
 }
 
 interface CanvasProjectile {
@@ -189,6 +193,7 @@ export class EntityCanvasLayer {
   private drawnZoom = 0;
   private fireLines: FireLine[] = [];
   private gridVisible = false;
+  private hiddenIn3D = false;
 
   // Cached grid state — frozen during zoom so the CSS transform handles
   // the animation instead of re-projecting every frame (same as entities).
@@ -368,6 +373,10 @@ export class EntityCanvasLayer {
     }
     e.fov = state.fov;
     e.pitch = state.pitch;
+    e.stance = state.stance;
+    e.weaponKind = state.weaponKind;
+    e.hasLauncher = state.hasLauncher;
+    e.hasRtoBackpack = state.hasRtoBackpack;
     this.dirty = true;
   }
 
@@ -406,6 +415,18 @@ export class EntityCanvasLayer {
   setGridVisible(visible: boolean): void {
     if (this.gridVisible !== visible) {
       this.gridVisible = visible;
+      this.dirty = true;
+    }
+  }
+
+  /**
+   * When CesiumJS 3D covers the viewport, skip expensive 2D canvas clears/draws
+   * while still advancing smooth entity/projectile/fireline interpolation.
+   */
+  setHiddenIn3D(hidden: boolean): void {
+    if (this.hiddenIn3D === hidden) return;
+    this.hiddenIn3D = hidden;
+    if (!hidden) {
       this.dirty = true;
     }
   }
@@ -470,9 +491,9 @@ export class EntityCanvasLayer {
   }
 
   /** Current interpolated entity snapshots for 3D overlay rendering. */
-  get3DEntities(): import("./map3dController").Entity3DSnapshot[] {
+  get3DEntities(): import("../map3d.types").Entity3DSnapshot[] {
     const now = performance.now();
-    const out: import("./map3dController").Entity3DSnapshot[] = [];
+    const out: import("../map3d.types").Entity3DSnapshot[] = [];
     for (const e of this.entities.values()) {
       const t = e.interpProgress;
       out.push({
@@ -492,14 +513,18 @@ export class EntityCanvasLayer {
         isInVehicle: e.isInVehicle,
         alive: e.alive,
         hitActive: e.hitStartTime > 0 && now - e.hitStartTime < HIT_FLASH_DURATION_MS,
+        stance: e.stance,
+        weaponKind: e.weaponKind,
+        hasLauncher: e.hasLauncher,
+        hasRtoBackpack: e.hasRtoBackpack,
       });
     }
     return out;
   }
 
   /** Current interpolated projectile snapshots for 3D overlay rendering. */
-  get3DProjectiles(): import("./map3dController").Projectile3DSnapshot[] {
-    const out: import("./map3dController").Projectile3DSnapshot[] = [];
+  get3DProjectiles(): import("../map3d.types").Projectile3DSnapshot[] {
+    const out: import("../map3d.types").Projectile3DSnapshot[] = [];
     for (const p of this.projectiles.values()) {
       const t = p.interpProgress;
       out.push({
@@ -517,7 +542,7 @@ export class EntityCanvasLayer {
   }
 
   /** Current fireline snapshots for 3D overlay rendering. */
-  get3DFireLines(): import("./map3dController").FireLine3DSnapshot[] {
+  get3DFireLines(): import("../map3d.types").FireLine3DSnapshot[] {
     return this.fireLines.map((fl) => ({
       fromX: fl.fromX,
       fromY: fl.fromY,
@@ -663,6 +688,31 @@ export class EntityCanvasLayer {
     this.lastProjectileLabelsVisible = projectileLabelsVisible;
     this.lastNameDisplayMode = nameDisplayMode;
     this.lastZoom = this.config.getZoom();
+
+    if (this.hiddenIn3D) {
+      this.dirty = false;
+      if (this.smoothing) {
+        const interpDur = this.interpDurationSec > 0 ? this.interpDurationSec : 1;
+        const step = dt / interpDur;
+        for (const fl of this.fireLines) {
+          if (!fl.animated) continue;
+          const captureDelaySec = fl.captureDelaySec && fl.captureDelaySec > 0 ? fl.captureDelaySec : 1;
+          fl.elapsedSec = (fl.elapsedSec ?? 0) + dt * (captureDelaySec / interpDur);
+          fl.started = true;
+        }
+        for (const e of this.entities.values()) {
+          if (e.interpProgress < 1) {
+            e.interpProgress = Math.min(1, e.interpProgress + step);
+          }
+        }
+        for (const p of this.projectiles.values()) {
+          if (p.interpProgress < 1) {
+            p.interpProgress = Math.min(1, p.interpProgress + step);
+          }
+        }
+      }
+      return;
+    }
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);

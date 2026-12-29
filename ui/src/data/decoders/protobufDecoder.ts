@@ -17,6 +17,11 @@ import {
   parseAcreSettingsPayload,
   parseTfarSettingsPayload,
 } from "../radioPropagation";
+import {
+  extractMissionStructures,
+  parseMissionStructurePayload,
+  parseMissionStructureRemovedPayload,
+} from "../missionStructures";
 import { parseWeatherPayload } from "../weather";
 import {
   Manifest as PbManifest,
@@ -188,6 +193,30 @@ export function convertEvent(pb: PbEvent): EventDef | null {
         const payload = parseAcreSettingsPayload(JSON.parse(pb.message));
         if (!payload) return null;
         return { frameNum, type, payload };
+      } catch {
+        return null;
+      }
+    }
+    case "missionStructure":
+    case "missionStructures": {
+      try {
+        const structures = parseMissionStructurePayload(JSON.parse(pb.message), frameNum);
+        if (!structures) return null;
+        return { frameNum, type: "missionStructure", structures };
+      } catch {
+        return null;
+      }
+    }
+    case "missionStructureRemoved": {
+      try {
+        const removed = parseMissionStructureRemovedPayload(JSON.parse(pb.message));
+        if (!removed) return null;
+        return {
+          frameNum,
+          type: "missionStructureRemoved",
+          structureId: removed.id,
+          reason: removed.reason,
+        };
       } catch {
         return null;
       }
@@ -372,9 +401,10 @@ export class ProtobufDecoder implements DecoderStrategy {
     for (const raw of pb.entities) {
       if (raw.playerControlRecorded) this.playerControlRecorded.add(raw.id);
     }
-    const extracted = extractRadioPropagation(
+    const radioExtracted = extractRadioPropagation(
       pb.events.map(convertEvent).filter((e): e is EventDef => e !== null),
     );
+    const extracted = extractMissionStructures(radioExtracted.events);
 
     return {
       version: pb.version,
@@ -397,8 +427,10 @@ export class ProtobufDecoder implements DecoderStrategy {
       })),
       extensionVersion: pb.extensionVersion || undefined,
       addonVersion: pb.addonVersion || undefined,
-      radioPropagation: extracted.radioPropagation,
-      acrePropagation: extracted.acrePropagation,
+      radioPropagation: radioExtracted.radioPropagation,
+      acrePropagation: radioExtracted.acrePropagation,
+      missionStructures:
+        extracted.missionStructures.length > 0 ? extracted.missionStructures : undefined,
       snapshotUnitIds: pb.snapshotUnitIds,
     };
   }

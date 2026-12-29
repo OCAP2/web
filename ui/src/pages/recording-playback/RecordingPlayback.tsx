@@ -22,6 +22,7 @@ import { TopBar } from "./components/TopBar";
 import { SidePanel } from "./components/SidePanel";
 import { BottomBar } from "./components/BottomBar";
 import { MapControls } from "./components/MapControls";
+import { Dev3DPanel } from "./components/Dev3DPanel";
 import { GridSharePanel } from "./components/GridSharePanel";
 import { AboutModal } from "./components/AboutModal";
 import { CounterDisplay } from "./components/CounterDisplay";
@@ -54,11 +55,22 @@ import { loadRecording } from "./loadRecording";
 import { useRenderBridge } from "./useRenderBridge";
 import {
   altitude3DEnabled,
+  buildingModels3DEnabled,
+  engine3D,
   firelines3DEnabled,
+  labels3DEnabled,
+  modelYard3DEnabled,
+  occludeIcons3DEnabled,
+  setModelYard3DEnabled,
   sky3DEnabled,
   terrain3DEnabled,
   terrain3DExaggeration,
+  terrainOnlyPicking3DEnabled,
   terrainQualityFor,
+  terrainWireframe3DEnabled,
+  textures3DEnabled,
+  unitModels3DEnabled,
+  vegetationModels3DEnabled,
 } from "./viewOptions";
 
 interface LocationState {
@@ -144,6 +156,16 @@ export function RecordingPlayback(): JSX.Element {
       sky: sky3DEnabled(),
       altitude: altitude3DEnabled(),
       firelines: firelines3DEnabled(),
+      engine: engine3D(),
+      unitModels: unitModels3DEnabled(),
+      buildingModels: buildingModels3DEnabled(),
+      vegetationModels: vegetationModels3DEnabled(),
+      textures3D: textures3DEnabled(),
+      labels: labels3DEnabled(),
+      terrainWireframe: terrainWireframe3DEnabled(),
+      terrainOnlyPicking: terrainOnlyPicking3DEnabled(),
+      occludeIcons: occludeIcons3DEnabled(),
+      modelYard: modelYard3DEnabled(),
     });
   });
 
@@ -264,10 +286,39 @@ export function RecordingPlayback(): JSX.Element {
   });
 
   const stylesReady = createMemo(() => renderer.mapStyles().length > 0);
+  let url3DApplied = false;
+  let urlStyleApplied = false;
   createEffect(() => {
     const camera = sharedGrid()?.camera;
     if (camera && stylesReady() && renderer.supports3D?.()) {
       untrack(() => renderer.restoreGridCamera?.(camera));
+    }
+    const styles = renderer.mapStyles();
+    if (styles.length > 0 && renderer.supports3D?.()) {
+      const search = new URLSearchParams(window.location.search);
+      const preset = search.get("preset3d");
+      const styleParam = search.get("style");
+      const yardParam = search.get("yard");
+      if (!urlStyleApplied && styleParam) {
+        const idx = styles.findIndex(
+          (s) => s.available && s.label.toLowerCase().includes(styleParam.toLowerCase()),
+        );
+        if (idx >= 0) {
+          urlStyleApplied = true;
+          untrack(() => renderer.setMapStyle(idx));
+        }
+      }
+      if (!url3DApplied && (preset || yardParam === "1")) {
+        url3DApplied = true;
+        untrack(() => {
+          if (yardParam === "1") {
+            setModelYard3DEnabled(true);
+          }
+          if (!renderer.is3DMode?.()) {
+            renderer.set3DMode?.(true);
+          }
+        });
+      }
     }
   });
 
@@ -415,6 +466,24 @@ export function RecordingPlayback(): JSX.Element {
           onSaveFocus={saveFocus}
         />
         <MapControls />
+        <Dev3DPanel
+          worldConfig={worldConfig}
+          recordingFilename={recordingFilename}
+          onApplySharedLink={({ frame, grid }) => {
+            batch(() => {
+              if (frame !== undefined) seekAnywhere(frame);
+              if (grid) {
+                setSharedGrid(grid);
+                engine.unfollowEntity();
+                renderer.setLayerVisible("grid", true);
+                renderer.setSelectedGrid(grid.cell, !grid.camera);
+                if (grid.camera && renderer.supports3D?.()) {
+                  renderer.restoreGridCamera?.(grid.camera);
+                }
+              }
+            });
+          }}
+        />
         <GridSharePanel ready={() => !loading() && recordingId() !== null} shared={sharedGrid} onClear={() => {
           if (sharedGrid()?.range) setShowFullTimeline(true);
           setSharedGrid(null);

@@ -20,6 +20,7 @@
     "@maplibre/maplibre-gl-leaflet": "^0.1.4",
     "@solidjs/router": "^0.16.3",
     "@tanstack/solid-virtual": "^3.13.59",
+    "cesium": "1.148.1",
     "leaflet": "^1.9.0",
     "leaflet-rotatedmarker": "^0.2.0",
     "maplibre-gl": "^6.21.0",

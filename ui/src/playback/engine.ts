@@ -1,6 +1,14 @@
 import { batch, createSignal, type Accessor } from "solid-js";
 
-import type { EntityState, Manifest, EventDef, CounterEventDef, Side, WorldConfig } from "../data/types";
+import type {
+  EntityState,
+  Manifest,
+  MissionStructureDef,
+  EventDef,
+  CounterEventDef,
+  Side,
+  WorldConfig,
+} from "../data/types";
 import {
   MunitionsCatalogIndex,
   resolveExplosionPayload,
@@ -99,6 +107,8 @@ function createGameEvent(
       return new PlayerSnapshotEvent(def.frameNum, def.type, id, def.payload);
     case "tfarSettings":
     case "acreSettings":
+    case "missionStructure":
+    case "missionStructureRemoved":
       return null;
     case "serverFps":
       return new ServerFpsEvent(def.frameNum, id, def.fps);
@@ -267,6 +277,9 @@ export class PlaybackEngine {
   }
   get entitySnapshots(): Accessor<Map<number, EntitySnapshot>> {
     return this._entitySnapshots;
+  }
+  getMissionStructures(): readonly MissionStructureDef[] {
+    return this.manifest?.missionStructures ?? [];
   }
   get activeEvents(): Accessor<GameEvent[]> {
     return this._activeEvents;
@@ -856,6 +869,7 @@ export class PlaybackEngine {
           iconType: entity.iconType,
           isPlayer,
           isInVehicle: state.isInVehicle ?? false,
+          stance: state.stance,
         };
         if (entity instanceof Unit) {
           const targets = entity.firedOnFrame(frame);

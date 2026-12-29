@@ -58,6 +58,14 @@ export interface EntityMarkerState {
   /** Arma getObjectFOV when drawing a Zeus camera cone. */
   fov?: number;
   pitch?: number;
+  /** Recorded soldier stance (STAND, CROUCH, PRONE). */
+  stance?: string;
+  /** Modular 3D soldier weapon category. */
+  weaponKind?: "pistol" | "rifle" | "marksman" | "mg";
+  /** Whether soldier carries an AT/AA rocket launcher. */
+  hasLauncher?: boolean;
+  /** Whether soldier carries an RTO long-range radio backpack. */
+  hasRtoBackpack?: boolean;
 }
 
 // --------------- Briefing markers ---------------
@@ -141,6 +149,27 @@ export interface GridCamera {
   style: number;
 }
 
+export type Map3DEngine = "cesium";
+
+export type Map3DPreset = "cesium-base" | "cesium-models";
+
+export interface Map3DDiagnostics {
+  engine: Map3DEngine;
+  preset: Map3DPreset;
+  mapProfile: "high" | "low" | "flat";
+  demResolutionM: number | null;
+  terrainPatches: number;
+  unitModels: number;
+  unitBillboards: number;
+  unitFallbacks: number;
+  buildingCount: number;
+  buildingCatalogModels?: number;
+  buildingMode: "none" | "extrusion" | "roofed" | "catalog";
+  frameTimeMs: number;
+  fps: number;
+  fallbackReason?: string;
+}
+
 export interface Map3DOptions {
   terrain: boolean;
   terrainExaggeration: number;
@@ -149,4 +178,14 @@ export interface Map3DOptions {
   sky: boolean;
   altitude: boolean;
   firelines: boolean;
+  engine?: Map3DEngine;
+  unitModels?: boolean;
+  buildingModels?: boolean;
+  vegetationModels?: boolean;
+  textures3D?: boolean;
+  labels?: boolean;
+  terrainWireframe?: boolean;
+  terrainOnlyPicking?: boolean;
+  occludeIcons?: boolean;
+  modelYard?: boolean;
 }

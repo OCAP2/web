@@ -1,0 +1,169 @@
+.container {
+  position: fixed;
+  top: 128px;
+  right: 54px;
+  z-index: 18;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  color: #e6edf3;
+}
+
+.toggleChip {
+  background: rgba(13, 19, 26, 0.88);
+  border: 1px solid rgba(139, 148, 158, 0.45);
+  color: #e6edf3;
+  border-radius: 6px;
+  padding: 5px 10px;
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  backdrop-filter: blur(6px);
+}
+
+.toggleChipActive {
+  border-color: #58a6ff;
+  color: #79c0ff;
+}
+
+.panel {
+  width: 288px;
+  background: rgba(13, 19, 26, 0.94);
+  border: 1px solid rgba(139, 148, 158, 0.35);
+  border-radius: 8px;
+  padding: 10px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.48);
+  backdrop-filter: blur(8px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-weight: 700;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #8b949e;
+}
+
+.presetRow {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 4px;
+}
+
+.presetBtn {
+  background: rgba(33, 38, 45, 0.9);
+  border: 1px solid rgba(139, 148, 158, 0.3);
+  color: #c9d1d9;
+  border-radius: 5px;
+  padding: 5px 4px;
+  cursor: pointer;
+  font-size: 10px;
+  font-weight: 600;
+  text-align: center;
+}
+
+.presetBtnActive {
+  background: rgba(31, 111, 235, 0.28);
+  border-color: #58a6ff;
+  color: #ffffff;
+}
+
+.switchGrid {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-top: 1px solid rgba(139, 148, 158, 0.2);
+  padding-top: 6px;
+}
+
+.switchRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.switchRow input {
+  accent-color: #58a6ff;
+  cursor: pointer;
+}
+
+.diagBox {
+  border-top: 1px solid rgba(139, 148, 158, 0.2);
+  padding-top: 6px;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  row-gap: 2px;
+  column-gap: 8px;
+  color: #9fb0c0;
+}
+
+.diagVal {
+  color: #e6edf3;
+  font-weight: 600;
+  text-align: right;
+}
+
+.fallbackBanner {
+  background: rgba(210, 153, 34, 0.18);
+  border: 1px solid rgba(210, 153, 34, 0.65);
+  color: #f2cc60;
+  border-radius: 5px;
+  padding: 4px 6px;
+  font-size: 10px;
+  line-height: 1.35;
+}
+
+.compareBox {
+  border-top: 1px solid rgba(139, 148, 158, 0.2);
+  padding-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.compareRow {
+  display: flex;
+  gap: 4px;
+}
+
+.compareInput {
+  flex: 1;
+  min-width: 0;
+  background: rgba(22, 27, 34, 0.95);
+  border: 1px solid rgba(139, 148, 158, 0.35);
+  border-radius: 4px;
+  color: #e6edf3;
+  padding: 4px 6px;
+  font-size: 10px;
+  font-family: inherit;
+}
+
+.compareBtn {
+  background: rgba(35, 134, 54, 0.3);
+  border: 1px solid rgba(63, 185, 80, 0.6);
+  color: #e6edf3;
+  border-radius: 4px;
+  padding: 4px 8px;
+  cursor: pointer;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.statusMsg {
+  font-size: 10px;
+  color: #8b949e;
+  line-height: 1.3;
+}

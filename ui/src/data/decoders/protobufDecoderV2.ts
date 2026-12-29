@@ -96,6 +96,7 @@ function convertSoldierDef(pb: PbSoldierDef): AppEntityDef {
   };
   if (pb.playerUid) def.playerUid = pb.playerUid;
   if (pb.role) def.role = pb.role;
+  if (pb.className) def.className = pb.className;
   if (pb.framesFired.length > 0) {
     def.framesFired = pb.framesFired.map((ff) =>
       ff.weapon || ff.magazine

@@ -38,6 +38,7 @@ export interface EntityDef {
   startFrame: number;
   endFrame: number;
   role?: string;
+  className?: string;
   framesFired?: FiredRecord[];
   /** Per-frame states, populated by JSON decoder (not used by streaming decoders). */
   positions?: EntityState[];
@@ -545,6 +546,33 @@ export interface ZeusPingEventDef {
   payload: ZeusPingPayload;
 }
 
+export interface MissionStructureDef {
+  id: number;
+  className: string;
+  /** Canonical normalized lowercase P3D path (matches /api/v1/buildings/catalog keys). */
+  model: string;
+  positionASL: [number, number, number];
+  vectorDir: [number, number, number];
+  vectorUp: [number, number, number];
+  scale: number;
+  bboxMin?: [number, number, number];
+  bboxMax?: [number, number, number];
+  startFrame: number;
+  endFrame: number;
+  removedReason?: "deleted" | "destroyed";
+}
+
+export interface MissionStructureEventDef {
+  type: "missionStructure";
+  structures: MissionStructureDef[];
+}
+
+export interface MissionStructureRemovedEventDef {
+  type: "missionStructureRemoved";
+  structureId: number;
+  reason: "deleted" | "destroyed";
+}
+
 export interface ZeusModuleEventDef {
   type: "zeusModule";
   payload: ZeusModulePayload;
@@ -573,6 +601,8 @@ export type EventDef = { frameNum: number } & (
   | ServiceEventDef
   | StaticWeaponEventDef
   | RadioTransmissionEventDef
+  | MissionStructureEventDef
+  | MissionStructureRemovedEventDef
 );
 
 // --------------- Markers ---------------
@@ -616,6 +646,8 @@ export interface Manifest {
   radioPropagation?: TfarRadioPropagation;
   /** ACRE coverage settings stamped by the recorder, or omitted on older files. */
   acrePropagation?: AcreRadioPropagation;
+  /** Eden/Zeus-placed static structures captured for 3D replay, if recorded. */
+  missionStructures?: MissionStructureDef[];
   /**
    * Units whose player snapshots live in their own file rather than in `events`.
    * Only chunked protobuf recordings converted since the sidecars existed set

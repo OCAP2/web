@@ -13,6 +13,7 @@ import type {
   RenderLayer,
   MapStyleInfo,
   GridCamera,
+  Map3DDiagnostics,
   Map3DOptions,
   RendererEvent,
   RendererControls,
@@ -100,4 +101,6 @@ export interface MapRenderer {
   reset3DCamera?: () => void;
   adjust3DPitch?: (deltaDeg: number) => void;
   set3DOptions?: (opts: Partial<Map3DOptions>) => void;
+  setMissionStructures3D?: (structures: readonly import("../data/types").MissionStructureDef[]) => void;
+  get3DDiagnostics?: () => Map3DDiagnostics | null;
 }

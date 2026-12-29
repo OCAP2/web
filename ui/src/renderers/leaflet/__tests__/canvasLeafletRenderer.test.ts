@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import L from "leaflet";
 import { CanvasLeafletRenderer } from "../canvasLeafletRenderer";
 import { LeafletRenderer } from "../leafletRenderer";
-import type { Map3DControllerCallbacks } from "../map3dController";
+import type { Map3DControllerCallbacks } from "../../map3d.types";
 import type {
   EntityMarkerOpts,
   EntityMarkerState,
@@ -42,8 +42,8 @@ class MockMap3D {
   restoreCamera = vi.fn();
 }
 
-vi.mock("../map3dController", () => ({
-  Map3DController: vi.fn().mockImplementation(function (
+vi.mock("../../cesium/cesium3dController", () => ({
+  Cesium3DController: vi.fn().mockImplementation(function (
     container: HTMLElement,
     world: any,
     iconCache: any,
