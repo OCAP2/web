@@ -16,6 +16,11 @@ import {
   parseAcreSettingsPayload,
   parseTfarSettingsPayload,
 } from "../radioPropagation";
+import {
+  extractMissionStructures,
+  parseMissionStructurePayload,
+  parseMissionStructureRemovedPayload,
+} from "../missionStructures";
 import { parseWeatherPayload } from "../weather";
 import { resolveMissionName } from "./missionName";
 
@@ -36,7 +41,8 @@ interface RawJsonEntity {
   playerUid?: string;
   startFrameNum: number;
   role?: string;
-  class?: string; // vehicle class
+  class?: string; // vehicle class (or unit classname if present)
+  className?: string;
   positions: unknown[][];
   framesFired?: Array<[number, number[]]>;
 }
@@ -198,6 +204,10 @@ function convertEntity(raw: RawJsonEntity): EntityDef {
     role: raw.role,
   };
   if (typeof raw.playerUid === "string" && raw.playerUid) def.playerUid = raw.playerUid;
+  if (isUnit) {
+    const unitClass = typeof raw.className === "string" ? raw.className : typeof raw.class === "string" ? raw.class : "";
+    if (unitClass) def.className = unitClass;
+  }
 
   // Parse positions into EntityState array
   if (raw.positions && raw.positions.length > 0) {
@@ -382,6 +392,22 @@ function convertEvent(raw: RawJsonEvent): EventDef | null {
       if (!payload) return null;
       return { frameNum, type, payload };
     }
+    case "missionStructure":
+    case "missionStructures": {
+      const structures = parseMissionStructurePayload(raw[2], frameNum);
+      if (!structures) return null;
+      return { frameNum, type: "missionStructure", structures };
+    }
+    case "missionStructureRemoved": {
+      const removed = parseMissionStructureRemovedPayload(raw[2]);
+      if (!removed) return null;
+      return {
+        frameNum,
+        type: "missionStructureRemoved",
+        structureId: removed.id,
+        reason: removed.reason,
+      };
+    }
     case "explosion": {
       const payload = raw[2];
       if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
@@ -491,11 +517,12 @@ export class JsonDecoder implements DecoderStrategy {
     const entities: EntityDef[] = (data.entities ?? [])
       .filter((raw) => Boolean(raw?.type) || Boolean(raw?.name))
       .map(convertEntity);
-    const extracted = extractRadioPropagation(
+    const radioExtracted = extractRadioPropagation(
       (data.events ?? [])
         .map(convertEvent)
         .filter((e): e is EventDef => e !== null),
     );
+    const extracted = extractMissionStructures(radioExtracted.events);
     const markers: MarkerDef[] = (data.Markers ?? [])
       .map(convertMarker)
       .filter((m): m is MarkerDef => m !== null);
@@ -521,8 +548,10 @@ export class JsonDecoder implements DecoderStrategy {
       times,
       extensionVersion: data.extensionVersion,
       addonVersion: data.addonVersion,
-      radioPropagation: extracted.radioPropagation,
-      acrePropagation: extracted.acrePropagation,
+      radioPropagation: radioExtracted.radioPropagation,
+      acrePropagation: radioExtracted.acrePropagation,
+      missionStructures:
+        extracted.missionStructures.length > 0 ? extracted.missionStructures : undefined,
     };
   }
 

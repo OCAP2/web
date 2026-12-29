@@ -52,11 +52,12 @@ import {
   transmissionsAtFrame,
 } from "../../playback/comms";
 import { loadWorldDem, type DemGrid } from "../../playback/radioRange/demGrid";
-import type { InventorySnapshot, RadioSnapshot } from "../../data/types";
+import { FRAME_FOREVER, type InventorySnapshot, type RadioSnapshot } from "../../data/types";
 import type { ArmaCoord } from "../../utils/coordinates";
 import { formatTime, type TimeMode } from "../../playback/time";
 import type { Side } from "../../data/types";
 import type { MapRenderer } from "../../renderers/renderer.interface";
+import { resolveSoldierKit } from "../../renderers/cesium/soldierKit";
 import { leftPanelVisible, activeSide } from "./shortcuts";
 import {
   DEATH_HEATMAP_CELL_M,
@@ -279,11 +280,53 @@ export function useRenderBridge(
     for (const [id, snap] of snapshots) {
       let isPlayer = snap.isPlayer;
       let crew: CrewInfo | undefined;
+      let weaponKind: "pistol" | "rifle" | "marksman" | "mg" | undefined;
+      let hasLauncher: boolean | undefined;
+      let hasRtoBackpack: boolean | undefined;
       const entity = engine.entityManager.getEntity(id);
       if (entity instanceof Vehicle) {
         crew = getCrewInfo(entity, engine.entityManager);
         // In "players" mode, show vehicle popup if any crew member is a player
         isPlayer = crew.names.length > 0;
+      } else if (entity instanceof Unit && !snap.isInVehicle && snap.iconType === "man") {
+        if (
+          renderer.is3DMode?.() &&
+          entity.isPlayer &&
+          !engine.eventManager.hasPlayerSnapshots(id) &&
+          engine.hasPlayerSnapshots(id) &&
+          !requestedSnapshotUnits.has(id)
+        ) {
+          requestedSnapshotUnits.add(id);
+          void engine.ensurePlayerSnapshots(id);
+        }
+        const inv = engine.eventManager
+          .getLatestPlayerSnapshot(id, "inventorySnapshot", frame)
+          ?.payload as InventorySnapshot | undefined;
+        const rad = engine.eventManager
+          .getLatestPlayerSnapshot(id, "radioSnapshot", frame)
+          ?.payload as RadioSnapshot | undefined;
+        let observedWeapons: readonly string[] | undefined;
+        if (!inv) {
+          const fired = entity.getObservedFiredWeapons();
+          const combat = engine.eventManager.getObservedWeaponsForUnit(id);
+          if (fired.length > 0 && combat && combat.length > 0) {
+            observedWeapons = [...fired, ...combat];
+          } else if (fired.length > 0) {
+            observedWeapons = fired;
+          } else if (combat && combat.length > 0) {
+            observedWeapons = combat;
+          }
+        }
+        const kit = resolveSoldierKit(
+          inv,
+          rad,
+          entity.roleAtFrame(frame) || entity.role,
+          entity.className,
+          observedWeapons,
+        );
+        weaponKind = kit.weapon;
+        hasLauncher = kit.hasLauncher;
+        hasRtoBackpack = kit.hasRtoBackpack;
       }
 
       let handle = markerHandles.get(id);
@@ -314,6 +357,10 @@ export function useRenderBridge(
         crew,
         fov: snap.fov,
         pitch: snap.pitch,
+        stance: snap.stance,
+        weaponKind,
+        hasLauncher,
+        hasRtoBackpack,
       });
 
       if (snap.firedTargets && snap.firedTargets.length > 0) {
@@ -991,6 +1038,21 @@ export function useRenderBridge(
     markerManager.setConstructionLabelsVisible(constructionLabelsVisible());
     const frame = engine.currentFrame();
     markerManager.updateFrame(frame);
+  });
+
+  // Frame → mission/Zeus-placed static structures for 3D view.
+  createEffect(() => {
+    void engine.recordingVersion();
+    const frame = engine.currentFrame();
+    const all = engine.getMissionStructures();
+    if (all.length === 0) {
+      renderer.setMissionStructures3D?.([]);
+      return;
+    }
+    const active = all.filter(
+      (s) => s.startFrame <= frame && (s.endFrame === FRAME_FOREVER || frame < s.endFrame),
+    );
+    renderer.setMissionStructures3D?.(active);
   });
 
   // Auto-unfollow on map drag

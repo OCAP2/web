@@ -20,6 +20,7 @@ export class Unit extends Entity {
   private _firedByFrame: Map<number, ArmaCoord[]> | null = null;
   private _firedMetaByFrame: Map<number, Array<FiredShotMeta | undefined>> | null = null;
   private _firedFramesSorted: number[] | null = null;
+  private _observedFiredWeapons: readonly string[] | null = null;
 
   constructor(
     id: number,
@@ -35,6 +36,7 @@ export class Unit extends Entity {
     iconType: string = "man",
     framesFired: FiredRecord[] | null = null,
     readonly playerUid?: string,
+    readonly className?: string,
   ) {
     super(id, name, type, startFrame, endFrame, positions, iconType);
     this.side = side;
@@ -80,6 +82,22 @@ export class Unit extends Entity {
     if (!this._framesFired || this._framesFired.length === 0) return null;
     this.ensureFiredIndex();
     return this._firedByFrame?.get(frame) ?? null;
+  }
+
+  /** Unique weapon strings observed across this unit's recorded shots (v2 framesFired). */
+  getObservedFiredWeapons(): readonly string[] {
+    if (this._observedFiredWeapons) return this._observedFiredWeapons;
+    if (!this._framesFired || this._framesFired.length === 0) {
+      this._observedFiredWeapons = [];
+      return this._observedFiredWeapons;
+    }
+    const seen = new Set<string>();
+    for (const rec of this._framesFired) {
+      const wep = rec[2];
+      if (wep) seen.add(wep);
+    }
+    this._observedFiredWeapons = Array.from(seen);
+    return this._observedFiredWeapons;
   }
 
   /** Return parallel per-shot weapon/magazine metadata for the given absolute frame, if recorded. */
@@ -161,6 +179,7 @@ export class Unit extends Entity {
       iconType: this.iconType,
       isPlayer: this.isPlayer,
       isInVehicle: state.isInVehicle ?? false,
+      stance: state.stance,
     };
   }
 }

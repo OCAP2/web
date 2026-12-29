@@ -28,4 +28,6 @@ export interface EntitySnapshot {
   pitch?: number;
   /** Unit being remote-controlled by this Zeus entity, if any. */
   controllingUnitId?: number;
+  /** Recorded soldier stance (STAND, CROUCH, PRONE) when present in v2 recordings. */
+  stance?: string;
 }

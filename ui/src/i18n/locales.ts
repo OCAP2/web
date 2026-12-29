@@ -3927,4 +3927,8 @@ export const translations: Record<string, Record<Locale, string>> = {
   quality_low: { en: "Low", ru: "Низкое", de: "Niedrig", cs: "Nízká", it: "Bassa", fr: "Basse", fi: "Matala", uk: "Низька" },
   quality_high: { en: "High", ru: "Высокое", de: "Hoch", cs: "Vysoká", it: "Alta", fr: "Haute", fi: "Korkea", uk: "Висока" },
   option_3d_exaggeration: { en: "Terrain Scale", ru: "Масштаб рельефа", de: "Geländefaktor", cs: "Měřítko terénu", it: "Scala terreno", fr: "Échelle relief", fi: "Maaston korostus", uk: "Масштаб рельєфу" },
+  option_3d_unit_models: { en: "3D Unit Models", ru: "3D-модели юнитов", de: "3D-Einheitenmodelle", cs: "3D modely jednotek", it: "Modelli 3D unità", fr: "Modèles 3D des unités", fi: "3D-yksikkömallit", uk: "3D-моделі юнітів" },
+  option_3d_building_models: { en: "3D Building Models", ru: "3D-модели зданий", de: "3D-Gebäudemodelle", cs: "3D modely budov", it: "Modelli 3D edifici", fr: "Modèles 3D des bâtiments", fi: "3D-rakennusmallit", uk: "3D-моделі будівель" },
+  option_3d_vegetation_models: { en: "3D Trees & Bushes", ru: "3D-деревья и кусты", de: "3D-Bäume & Büsche", cs: "3D stromy a keře", it: "Alberi e cespugli 3D", fr: "Arbres et buissons 3D", fi: "3D-puut ja pensaat", uk: "3D-дерева та кущі" },
+  option_3d_textures: { en: "3D Surface Textures", ru: "3D-текстуры поверхностей", de: "3D-Oberflächentexturen", cs: "3D textury objektů", it: "Texture superfici 3D", fr: "Textures de surface 3D", fi: "3D-pintatekstuurit", uk: "3D-текстури поверхонь" },
 };

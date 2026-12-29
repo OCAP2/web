@@ -1562,3 +1562,69 @@ it("decodes v1 playerUid, recorded AI control, and skips positionMissing frames 
     engine.dispose();
   }
 });
+
+it("extracts missionStructure and missionStructureRemoved events and ignores malformed payloads", () => {
+  const decoder = new ProtobufDecoder();
+  const manifest = decoder.decodeManifest(encodePb(PbManifest, {
+    version: 1,
+    worldName: "Altis",
+    missionName: "Structure Op",
+    endFrame: 200,
+    chunkSize: 100,
+    captureDelayMs: 1000,
+    chunkCount: 2,
+    events: [
+      {
+        frameNum: 1,
+        type: "missionStructure",
+        message: JSON.stringify({
+          id: 10,
+          class: "Land_Cargo_HQ_V1_F",
+          model: "\\A3/Structures_F/Mil/Cargo/Cargo_HQ_V1_F.p3d",
+          pos: [100, 200, 15],
+          dir: [0, 1, 0],
+          up: [0, 0, 1],
+          scale: 1.5,
+          bboxMin: [-5, -5, 0],
+          bboxMax: [5, 5, 6],
+        }),
+      },
+      {
+        frameNum: 5,
+        type: "missionStructures",
+        message: JSON.stringify({
+          structures: [
+            { id: 11, class: "Land_HBarrier_5_F", pos: [110, 210, 15] },
+          ],
+        }),
+      },
+      {
+        frameNum: 50,
+        type: "missionStructureRemoved",
+        message: JSON.stringify({ id: 11, reason: "destroyed" }),
+      },
+      { frameNum: 2, type: "missionStructure", message: "{not json" },
+      { frameNum: 3, type: "missionStructure", message: JSON.stringify({ id: -1 }) },
+      { frameNum: 4, type: "missionStructureRemoved", message: "{bad" },
+      { frameNum: 6, type: "missionStructureRemoved", message: JSON.stringify({ id: -5 }) },
+      { frameNum: 10, type: "connected", unitName: "Alpha1" },
+    ],
+  }));
+
+  expect(manifest.missionStructures).toHaveLength(2);
+  expect(manifest.missionStructures![0]).toMatchObject({
+    id: 10,
+    className: "Land_Cargo_HQ_V1_F",
+    model: "a3/structures_f/mil/cargo/cargo_hq_v1_f.p3d",
+    scale: 1.5,
+    startFrame: 1,
+  });
+  expect(manifest.missionStructures![1]).toMatchObject({
+    id: 11,
+    startFrame: 5,
+    endFrame: 50,
+    removedReason: "destroyed",
+  });
+  expect(manifest.events).toHaveLength(1);
+  expect(manifest.events[0].type).toBe("connected");
+});

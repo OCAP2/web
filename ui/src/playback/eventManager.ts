@@ -90,6 +90,10 @@ export class EventManager {
       teamKills: Map<number, number>;
     };
   } | null = null;
+  private cachedObservedWeapons: {
+    version: number;
+    byUnit: Map<number, string[]>;
+  } | null = null;
 
   // Arrays are ordered lazily on first read after an insert. Events normally
   // arrive in frame order and the sort is then a no-op scan, but nothing
@@ -734,6 +738,28 @@ export class EventManager {
     return result;
   }
 
+  /** Unique weapon strings observed on hit/killed events attributed to the given unit ID. */
+  getObservedWeaponsForUnit(unitId: number): readonly string[] | undefined {
+    if (!this.cachedObservedWeapons || this.cachedObservedWeapons.version !== this.eventsMutationVersion) {
+      const byUnit = new Map<number, string[]>();
+      for (const ev of this.events) {
+        if (!(ev instanceof HitKilledEvent)) continue;
+        const causerId = ev.causedById;
+        const wep = ev.weapon;
+        if (causerId < 0 || !wep) continue;
+        let list = byUnit.get(causerId);
+        if (!list) {
+          list = [wep];
+          byUnit.set(causerId, list);
+        } else if (!list.includes(wep)) {
+          list.push(wep);
+        }
+      }
+      this.cachedObservedWeapons = { version: this.eventsMutationVersion, byUnit };
+    }
+    return this.cachedObservedWeapons.byUnit.get(unitId);
+  }
+
   /** Remove all events and clear the frame index. */
   clear(): void {
     this.events = [];
@@ -764,6 +790,7 @@ export class EventManager {
     this.killEventsSorted = true;
     this.killStatsVersion++;
     this.cachedKillCounts = null;
+    this.cachedObservedWeapons = null;
     this.explosionsSorted = true;
     this.transmissionsSorted = true;
   }

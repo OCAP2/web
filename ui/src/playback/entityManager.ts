@@ -43,6 +43,7 @@ export class EntityManager {
         def.type === "zeus" ? "zeus" : "man",
         def.framesFired ?? null,
         def.playerUid,
+        def.className,
       );
     } else {
       entity = new Vehicle(

@@ -1,5 +1,6 @@
 import { createSignal } from "solid-js";
 import type { WorldConfig } from "../../data/types";
+import type { Map3DEngine, Map3DPreset } from "../../renderers/renderer.types";
 
 /**
  * Map overlays that are computed in the UI rather than drawn from the
@@ -168,4 +169,116 @@ export const firelines3DEnabled = _firelines3D;
 export function setFirelines3DEnabled(v: boolean): void {
   _setFirelines3D(v);
   writePref("ocap-3d-firelines", String(v));
+}
+
+// --------------- Better 3D trial presets & switches ---------------
+
+function readPresetFromUrl(): Map3DPreset | null {
+  try {
+    if (typeof window === "undefined") return null;
+    const raw = new URLSearchParams(window.location.search).get("preset3d");
+    if (raw === "cesium-base" || raw === "cesium-models") {
+      return raw;
+    }
+  } catch {
+    // Ignore restricted location contexts.
+  }
+  return null;
+}
+
+function readModelPref(key: string, defaultForModels: boolean): boolean {
+  const urlPreset = readPresetFromUrl();
+  if (urlPreset === "cesium-base") return false;
+  if (urlPreset === "cesium-models") return true;
+  return readBoolPref(key, defaultForModels);
+}
+
+export const engine3D = (): Map3DEngine => "cesium";
+
+const [_unitModels3D, _setUnitModels3D] = createSignal<boolean>(
+  readModelPref("ocap-3d-unit-models", true),
+);
+export const unitModels3DEnabled = _unitModels3D;
+export function setUnitModels3DEnabled(v: boolean): void {
+  _setUnitModels3D(v);
+  writePref("ocap-3d-unit-models", String(v));
+}
+
+const [_buildingModels3D, _setBuildingModels3D] = createSignal<boolean>(
+  readModelPref("ocap-3d-building-models", true),
+);
+export const buildingModels3DEnabled = _buildingModels3D;
+export function setBuildingModels3DEnabled(v: boolean): void {
+  _setBuildingModels3D(v);
+  writePref("ocap-3d-building-models", String(v));
+}
+
+const [_vegetationModels3D, _setVegetationModels3D] = createSignal<boolean>(
+  readModelPref("ocap-3d-vegetation-models", true),
+);
+export const vegetationModels3DEnabled = _vegetationModels3D;
+export function setVegetationModels3DEnabled(v: boolean): void {
+  _setVegetationModels3D(v);
+  writePref("ocap-3d-vegetation-models", String(v));
+}
+
+const [_textures3D, _setTextures3D] = createSignal<boolean>(
+  readBoolPref("ocap-3d-textures", true),
+);
+export const textures3DEnabled = _textures3D;
+export function setTextures3DEnabled(v: boolean): void {
+  _setTextures3D(v);
+  writePref("ocap-3d-textures", String(v));
+}
+
+const [_labels3D, _setLabels3D] = createSignal<boolean>(
+  readBoolPref("ocap-3d-labels", true),
+);
+export const labels3DEnabled = _labels3D;
+export function setLabels3DEnabled(v: boolean): void {
+  _setLabels3D(v);
+  writePref("ocap-3d-labels", String(v));
+}
+
+const [_terrainWireframe3D, _setTerrainWireframe3D] = createSignal<boolean>(false);
+export const terrainWireframe3DEnabled = _terrainWireframe3D;
+export function setTerrainWireframe3DEnabled(v: boolean): void {
+  _setTerrainWireframe3D(v);
+}
+
+const [_terrainOnlyPicking3D, _setTerrainOnlyPicking3D] = createSignal<boolean>(false);
+export const terrainOnlyPicking3DEnabled = _terrainOnlyPicking3D;
+export function setTerrainOnlyPicking3DEnabled(v: boolean): void {
+  _setTerrainOnlyPicking3D(v);
+}
+
+const [_occludeIcons3D, _setOccludeIcons3D] = createSignal<boolean>(
+  readBoolPref("ocap-3d-occlude-icons", false),
+);
+export const occludeIcons3DEnabled = _occludeIcons3D;
+export function setOccludeIcons3DEnabled(v: boolean): void {
+  _setOccludeIcons3D(v);
+  writePref("ocap-3d-occlude-icons", String(v));
+}
+
+const [_modelYard3D, _setModelYard3D] = createSignal<boolean>(false);
+export const modelYard3DEnabled = _modelYard3D;
+export function setModelYard3DEnabled(v: boolean): void {
+  _setModelYard3D(v);
+}
+
+export function active3DPreset(): Map3DPreset {
+  return _unitModels3D() || _buildingModels3D() ? "cesium-models" : "cesium-base";
+}
+
+export function apply3DPreset(preset: Map3DPreset): void {
+  if (preset === "cesium-base") {
+    setUnitModels3DEnabled(false);
+    setBuildingModels3DEnabled(false);
+    setVegetationModels3DEnabled(false);
+  } else {
+    setUnitModels3DEnabled(true);
+    setBuildingModels3DEnabled(true);
+    setVegetationModels3DEnabled(true);
+  }
 }

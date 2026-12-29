@@ -29,6 +29,7 @@ import (
 
 	"github.com/OCAP2/web/internal/ingestion"
 	"github.com/OCAP2/web/internal/maptool"
+	"github.com/OCAP2/web/internal/buildings"
 	"github.com/OCAP2/web/internal/munitions"
 	"github.com/OCAP2/web/internal/storage"
 	"github.com/getkin/kin-openapi/openapi3"
@@ -54,9 +55,12 @@ var OpenAPISecuritySchemes = openapi3.SecuritySchemes{
 const CacheDuration = 7 * 24 * time.Hour
 
 func init() {
-	// Windows lacks a default registry entry for .mjs (or maps it to text/plain),
-	// which causes strict browsers to reject the embedded MapLibre GL ES module worker.
+	// Windows lacks default registry entries for .mjs, .glb, and .wasm (or maps
+	// them to text/plain), which causes browsers to reject workers, WebAssembly,
+	// and binary glTF models served from the embedded frontend.
 	_ = mime.AddExtensionType(".mjs", "text/javascript; charset=utf-8")
+	_ = mime.AddExtensionType(".glb", "model/gltf-binary")
+	_ = mime.AddExtensionType(".wasm", "application/wasm")
 }
 
 var (
@@ -93,6 +97,7 @@ type Handler struct {
 	repoMarker        *RepoMarker
 	repoAmmo          *RepoAmmo
 	munitionsCatalog  *munitions.Catalog
+	buildingsCatalog  *buildings.Catalog
 	setting           Setting
 	databaseFiles     databaseFiles
 	jwt               *JWTManager
@@ -264,6 +269,9 @@ func newHandler(
 	if hdlr.munitionsCatalog == nil {
 		hdlr.munitionsCatalog = loadMunitionsCatalog(setting.Munitions)
 	}
+	if hdlr.buildingsCatalog == nil {
+		hdlr.buildingsCatalog = loadBuildingsCatalog(setting.Buildings)
+	}
 	if repoOperation != nil {
 		hdlr.apiKeys = newAPIKeyStore(repoOperation)
 		hdlr.databaseFiles = protectedDatabaseFiles(repoOperation.dbPath)
@@ -311,6 +319,8 @@ func newHandler(
 	fuego.Get(viewer, "/api/v1/operations/{id}/marker-blacklist", hdlr.GetMarkerBlacklist, fuego.OptionTags("Recordings"))
 	fuego.Get(viewer, "/api/v1/worlds", hdlr.GetWorlds, fuego.OptionTags("Recordings"))
 	fuego.Get(viewer, "/api/v1/munitions", hdlr.GetMunitions, fuego.OptionTags("Recordings"))
+	fuego.Get(viewer, "/api/v1/buildings/catalog", hdlr.GetBuildingsCatalog, fuego.OptionTags("Recordings"))
+	fuego.GetStd(viewer, "/api/v1/buildings/assets/{hash}", hdlr.ServeBuildingAsset, fuego.OptionTags("Assets"))
 	fuego.Get(viewer, "/api/v1/players", hdlr.SearchPlayers, fuego.OptionTags("Players"))
 	fuego.Get(viewer, "/api/v1/players/leaderboard", hdlr.GetPlayerLeaderboard, fuego.OptionTags("Players"))
 	fuego.Get(viewer, "/api/v1/players/summary", hdlr.GetPlayersSummary, fuego.OptionTags("Players"))
