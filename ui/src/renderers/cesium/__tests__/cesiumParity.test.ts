@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import * as Cesium from "cesium";
 import { LocalWorldFrame, orthonormalBasisFromDirUp } from "../coordinates";
+import { CesiumOverlayManager } from "../overlays";
 import { LocalOrbitCamera } from "../camera";
 import { resolveUnitModelType } from "../units";
 import { resolveImageryConfig } from "../imagery";
@@ -461,6 +462,162 @@ describe("buildingApiFetchInit", () => {
       });
     } finally {
       setAuthToken(null);
+    }
+  });
+});
+
+describe("CesiumOverlayManager laser rendering", () => {
+  it("adds 3D laser beam polylines, reticle billboard, and laser code label", () => {
+    const lineCollections: Array<{ items: unknown[] }> = [];
+    const billboardCollections: Array<{ items: unknown[] }> = [];
+    const labelCollections: Array<{ items: unknown[] }> = [];
+
+    const fakeCesium = {
+      PolylineCollection: class {
+        items: unknown[] = [];
+        constructor() {
+          lineCollections.push(this);
+        }
+        get length() {
+          return this.items.length;
+        }
+        add(item: unknown) {
+          this.items.push(item);
+          return item;
+        }
+        removeAll() {
+          this.items.length = 0;
+        }
+      },
+      BillboardCollection: class {
+        items: unknown[] = [];
+        constructor() {
+          billboardCollections.push(this);
+        }
+        get length() {
+          return this.items.length;
+        }
+        add(item: unknown) {
+          this.items.push(item);
+          return item;
+        }
+        removeAll() {
+          this.items.length = 0;
+        }
+      },
+      LabelCollection: class {
+        items: unknown[] = [];
+        constructor() {
+          labelCollections.push(this);
+        }
+        get length() {
+          return this.items.length;
+        }
+        add(item: unknown) {
+          this.items.push(item);
+          return item;
+        }
+        removeAll() {
+          this.items.length = 0;
+        }
+      },
+      Color: Cesium.Color,
+      Cartesian2: Cesium.Cartesian2,
+      LabelStyle: Cesium.LabelStyle,
+      HorizontalOrigin: Cesium.HorizontalOrigin,
+      VerticalOrigin: Cesium.VerticalOrigin,
+      Material: {
+        ColorType: "Color",
+        fromType: (_t: string, opts: unknown) => opts,
+      },
+    } as unknown as typeof Cesium;
+
+    const fakeScene = {
+      primitives: {
+        add: <T,>(p: T) => p,
+        remove: vi.fn(),
+      },
+    } as unknown as Cesium.Scene;
+
+    const fakeTerrain = {
+      sampleRenderedHeight: () => 10,
+      getExaggeration: () => 1,
+    } as unknown as import("../terrain").CesiumTerrainManager;
+
+    const fakeIconCache = {
+      getOrLoad: () => null,
+    } as unknown as import("../../leaflet/canvasIcons").CanvasIconCache;
+
+    const origCreate = document.createElement.bind(document);
+    const createSpy = vi.spyOn(document, "createElement").mockImplementation(((tag: string) => {
+      if (tag === "canvas") {
+        return {
+          width: 0,
+          height: 0,
+          getContext: () => ({
+            strokeStyle: "",
+            fillStyle: "",
+            lineWidth: 0,
+            beginPath: vi.fn(),
+            arc: vi.fn(),
+            moveTo: vi.fn(),
+            lineTo: vi.fn(),
+            stroke: vi.fn(),
+            fill: vi.fn(),
+          }),
+          toDataURL: () => "data:image/png;base64,RETICLE",
+        } as unknown as HTMLCanvasElement;
+      }
+      return origCreate(tag);
+    }) as typeof document.createElement);
+
+    try {
+      const frame = new LocalWorldFrame(Cesium, 8192);
+      const mgr = new CesiumOverlayManager(fakeCesium, fakeScene, frame, fakeTerrain, fakeIconCache);
+      mgr.sync({
+        fireLines: [],
+        dropLines: [],
+        projectiles: [],
+        lasers: [
+          {
+            id: 1,
+            sourcePos: [1000, 2000, 20],
+            targetPos: [1500, 2500, 35],
+            code: 1688,
+            side: "WEST",
+            emitterName: "JTAC",
+            label: "LASER 1688 - JTAC",
+          },
+        ],
+        briefingMarkers: [],
+        selectedGrid: null,
+        measurementPoints: [],
+        layerVisibility: { entities: true, projectileMarkers: true, systemMarkers: true },
+        markerDisplayMode: "all",
+        projectileLabelsVisible: true,
+        firelinesEnabled: true,
+        altitudeEnabled: true,
+        labelsEnabled: true,
+        occludeIcons: false,
+        cameraBearingDeg: 0,
+        worldSize: 8192,
+      });
+
+      // Outer glow + core beam on dynamicLines (collection 0)
+      expect(lineCollections[0].items).toHaveLength(2);
+      // Target reticle billboard on dynamicBillboards (collection 0)
+      expect(billboardCollections[0].items).toHaveLength(1);
+      expect((billboardCollections[0].items[0] as { image: string }).image).toBe(
+        "data:image/png;base64,RETICLE",
+      );
+      // Laser code label on dynamicLabels (collection 0)
+      expect(labelCollections[0].items).toHaveLength(1);
+      expect((labelCollections[0].items[0] as { text: string }).text).toBe(
+        "LASER 1688 - JTAC",
+      );
+      mgr.dispose();
+    } finally {
+      createSpy.mockRestore();
     }
   });
 });

@@ -21,6 +21,11 @@ import {
   parseMissionStructurePayload,
   parseMissionStructureRemovedPayload,
 } from "../missionStructures";
+import {
+  extractLaserTracks,
+  parseLaserOffPayload,
+  parseLaserStatePayload,
+} from "../lasers";
 import { parseWeatherPayload } from "../weather";
 import { resolveMissionName } from "./missionName";
 
@@ -408,6 +413,25 @@ function convertEvent(raw: RawJsonEvent): EventDef | null {
         reason: removed.reason,
       };
     }
+    case "laserState": {
+      const parsed = parseLaserStatePayload(raw[2], frameNum);
+      if (!parsed) return null;
+      return {
+        frameNum,
+        type: "laserState",
+        laserId: parsed.id,
+        keyframe: parsed.keyframe,
+      };
+    }
+    case "laserOff": {
+      const parsed = parseLaserOffPayload(raw[2]);
+      if (!parsed) return null;
+      return {
+        frameNum,
+        type: "laserOff",
+        laserId: parsed.id,
+      };
+    }
     case "explosion": {
       const payload = raw[2];
       if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
@@ -522,7 +546,8 @@ export class JsonDecoder implements DecoderStrategy {
         .map(convertEvent)
         .filter((e): e is EventDef => e !== null),
     );
-    const extracted = extractMissionStructures(radioExtracted.events);
+    const extractedStructures = extractMissionStructures(radioExtracted.events);
+    const extractedLasers = extractLaserTracks(extractedStructures.events);
     const markers: MarkerDef[] = (data.Markers ?? [])
       .map(convertMarker)
       .filter((m): m is MarkerDef => m !== null);
@@ -543,7 +568,7 @@ export class JsonDecoder implements DecoderStrategy {
       captureDelayMs: (data.captureDelay ?? 1) * 1000,
       chunkCount: 1,
       entities,
-      events: extracted.events,
+      events: extractedLasers.events,
       markers,
       times,
       extensionVersion: data.extensionVersion,
@@ -551,7 +576,10 @@ export class JsonDecoder implements DecoderStrategy {
       radioPropagation: radioExtracted.radioPropagation,
       acrePropagation: radioExtracted.acrePropagation,
       missionStructures:
-        extracted.missionStructures.length > 0 ? extracted.missionStructures : undefined,
+        extractedStructures.missionStructures.length > 0
+          ? extractedStructures.missionStructures
+          : undefined,
+      lasers: extractedLasers.lasers.length > 0 ? extractedLasers.lasers : undefined,
     };
   }
 

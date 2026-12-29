@@ -6,6 +6,7 @@ import { getGridLevelsForScale, gridCellAt, type GridCell } from "./gridUtils";
 import type {
   MarkerHandle,
   LineHandle,
+  LaserOverlay,
   BriefingMarkerHandle,
   BriefingMarkerDef,
   BriefingMarkerState,
@@ -21,6 +22,7 @@ import type {
   Briefing3DRecord,
   Entity3DSnapshot,
   FireLine3DSnapshot,
+  Laser3DSnapshot,
   Map3DControllerInterface,
   Projectile3DSnapshot,
 } from "../map3d.types";
@@ -86,6 +88,7 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
   private canvasLayer!: EntityCanvasLayer;
   private iconCache = new CanvasIconCache();
   private pendingFireLines: FireLine[] = [];
+  private activeLasers: readonly LaserOverlay[] = [];
   private nextProjectileId = 1;
   private nextBriefing3DId = 1;
   private briefing3DRecords = new Map<BriefingMarkerHandle, Briefing3DRecord>();
@@ -168,6 +171,9 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
       latLngToArma: (ll) => this.latLngToArma(ll),
     });
     this.canvasLayer.setGridVisible(this.layerVisibility().grid);
+    if (this.activeLasers.length > 0) {
+      this.canvasLayer.setLasers(this.activeLasers);
+    }
 
     void this.iconCache.preloadAll().then(() => {
       console.log("[CanvasRenderer] Icon cache loaded");
@@ -209,6 +215,7 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
     this._setIs3DMode?.(false);
     this._setDiagnostics3D?.(null);
     this.briefing3DRecords?.clear();
+    this.activeLasers = [];
     this.canvasLayer?.dispose();
     super.dispose();
   }
@@ -244,6 +251,7 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
       getEntities: (): Entity3DSnapshot[] => this.canvasLayer?.get3DEntities() ?? [],
       getProjectiles: (): Projectile3DSnapshot[] => this.canvasLayer?.get3DProjectiles() ?? [],
       getFireLines: (): FireLine3DSnapshot[] => this.canvasLayer?.get3DFireLines() ?? [],
+      getLasers: (): Laser3DSnapshot[] => this.canvasLayer?.get3DLasers() ?? [],
       getBriefingMarkers: () => Array.from(this.briefing3DRecords.values()),
       getNameDisplayMode: () => this.nameDisplayMode(),
       getMarkerDisplayMode: () => this.markerDisplayMode(),
@@ -418,6 +426,12 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
   ): void {
     this.missionStructures3D = structures;
     this.map3d?.setMissionStructures?.(structures);
+  }
+
+  setLasers(lasers: readonly LaserOverlay[]): void {
+    this.activeLasers = lasers;
+    this.canvasLayer?.setLasers(lasers);
+    this.map3d?.invalidateBriefing();
   }
 
   override setMarkerDisplayMode(mode: "all" | "noLabels" | "none"): void {

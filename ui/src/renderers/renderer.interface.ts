@@ -10,6 +10,7 @@ import type {
   BriefingMarkerState,
   LineHandle,
   LineOpts,
+  LaserOverlay,
   RenderLayer,
   MapStyleInfo,
   GridCamera,
@@ -102,5 +103,6 @@ export interface MapRenderer {
   adjust3DPitch?: (deltaDeg: number) => void;
   set3DOptions?: (opts: Partial<Map3DOptions>) => void;
   setMissionStructures3D?: (structures: readonly import("../data/types").MissionStructureDef[]) => void;
+  setLasers?: (lasers: readonly LaserOverlay[]) => void;
   get3DDiagnostics?: () => Map3DDiagnostics | null;
 }

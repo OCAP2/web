@@ -40,6 +40,16 @@ export const [transmissionsVisible, setTransmissionsVisible] = createSignal(fals
  */
 export const [constructionLabelsVisible, setConstructionLabelsVisible] = createSignal(true);
 
+const [_lasersVisible, _setLasersVisible] = createSignal<boolean>(
+  readBoolPref("ocap-lasers-visible", true),
+);
+/** Active laser designator beams, target reticles, and ACE laser codes on the map. */
+export const lasersVisible = _lasersVisible;
+export function setLasersVisible(v: boolean): void {
+  _setLasersVisible(v);
+  writePref("ocap-lasers-visible", String(v));
+}
+
 /**
  * How fired rounds are rendered on the map.
  *

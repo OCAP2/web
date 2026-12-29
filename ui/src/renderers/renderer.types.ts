@@ -117,6 +117,19 @@ export interface LineOpts {
   captureDelaySec?: number;
 }
 
+// --------------- Laser designators ---------------
+
+export interface LaserOverlay {
+  id: number;
+  sourcePos: [number, number, number];
+  targetPos: [number, number, number];
+  code?: number;
+  side?: Side;
+  emitterId?: number;
+  emitterName?: string;
+  label: string;
+}
+
 // --------------- Enums & config ---------------
 
 export type RenderLayer =

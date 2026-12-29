@@ -573,6 +573,45 @@ export interface MissionStructureRemovedEventDef {
   reason: "deleted" | "destroyed";
 }
 
+export interface LaserKeyframe {
+  frameNum: number;
+  sourcePos: [number, number, number];
+  targetPos: [number, number, number];
+  code?: number;
+  emitterId?: number;
+  side?: Side;
+}
+
+export interface LaserTrack {
+  id: number;
+  emitterId?: number;
+  side?: Side;
+  code?: number;
+  startFrame: number;
+  endFrame: number;
+  keyframes: LaserKeyframe[];
+}
+
+export interface ActiveLaser {
+  id: number;
+  emitterId?: number;
+  side?: Side;
+  code?: number;
+  sourcePos: [number, number, number];
+  targetPos: [number, number, number];
+}
+
+export interface LaserStateEventDef {
+  type: "laserState";
+  laserId: number;
+  keyframe: LaserKeyframe;
+}
+
+export interface LaserOffEventDef {
+  type: "laserOff";
+  laserId: number;
+}
+
 export interface ZeusModuleEventDef {
   type: "zeusModule";
   payload: ZeusModulePayload;
@@ -603,6 +642,8 @@ export type EventDef = { frameNum: number } & (
   | RadioTransmissionEventDef
   | MissionStructureEventDef
   | MissionStructureRemovedEventDef
+  | LaserStateEventDef
+  | LaserOffEventDef
 );
 
 // --------------- Markers ---------------
@@ -648,6 +689,8 @@ export interface Manifest {
   acrePropagation?: AcreRadioPropagation;
   /** Eden/Zeus-placed static structures captured for 3D replay, if recorded. */
   missionStructures?: MissionStructureDef[];
+  /** Laser designator tracks captured during the mission, if recorded. */
+  lasers?: LaserTrack[];
   /**
    * Units whose player snapshots live in their own file rather than in `events`.
    * Only chunked protobuf recordings converted since the sidecars existed set

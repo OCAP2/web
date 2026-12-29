@@ -206,7 +206,8 @@ func parseEventArray(evtArr []interface{}) *Event {
 		event.Type == "zeusRemoteControl" || event.Type == "zeusCamera" ||
 		event.Type == "zeusPing" || event.Type == "zeusModule" || isStructuredExplosion ||
 		event.Type == "serviceEvent" || event.Type == "staticWeapon" ||
-		event.Type == "radioTransmission" {
+		event.Type == "radioTransmission" ||
+		event.Type == "laserState" || event.Type == "laserOff" {
 		if len(evtArr) > 2 {
 			if encoded, err := json.Marshal(evtArr[2]); err == nil {
 				event.Message = string(encoded)

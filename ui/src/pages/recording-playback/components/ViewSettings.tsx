@@ -16,12 +16,14 @@ import {
   deathHeatmapVisible,
   explosionsVisible,
   firelines3DEnabled,
+  lasersVisible,
   setAltitude3DEnabled,
   setBuildingModels3DEnabled,
   setConstructionLabelsVisible,
   setDeathHeatmapVisible,
   setExplosionsVisible,
   setFirelines3DEnabled,
+  setLasersVisible,
   setSky3DEnabled,
   setTerrain3DEnabled,
   setTerrain3DExaggeration,
@@ -243,6 +245,34 @@ export function ViewSettings(props: ViewSettingsProps): JSX.Element {
               }}
             >
               {t("layer_construction_labels")}
+            </span>
+          </button>
+
+          {/* Laser designators - beams, target spots, and laser codes */}
+          <button
+            class={styles.checkItem}
+            data-testid="toggle-lasers"
+            onClick={() => setLasersVisible(!lasersVisible())}
+          >
+            <div
+              class={styles.checkbox}
+              classList={{
+                [styles.checkboxActive]: lasersVisible(),
+                [styles.checkboxInactive]: !lasersVisible(),
+              }}
+            >
+              <Show when={lasersVisible()}>
+                <div class={styles.checkboxDot} />
+              </Show>
+            </div>
+            <span
+              class={styles.itemText}
+              classList={{
+                [styles.itemTextActive]: lasersVisible(),
+                [styles.itemTextInactive]: !lasersVisible(),
+              }}
+            >
+              {t("layer_lasers")}
             </span>
           </button>
 
