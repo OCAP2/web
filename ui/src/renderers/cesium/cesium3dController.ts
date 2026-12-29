@@ -96,7 +96,7 @@ export class Cesium3DController implements Map3DControllerInterface {
     this.wrapper = document.createElement("div");
     this.wrapper.className = "ocap-3d-wrapper ocap-cesium-wrapper";
     this.wrapper.style.cssText =
-      "position:absolute;inset:0;z-index:640;background:#101b29;overflow:hidden;";
+      "position:absolute;inset:0;z-index:640;background:#101b29;overflow:hidden;touch-action:none;";
 
     this.widgetDiv = document.createElement("div");
     this.widgetDiv.style.cssText = "position:absolute;inset:0;";
@@ -158,7 +158,7 @@ export class Cesium3DController implements Map3DControllerInterface {
       if (widgetEl) {
         widgetEl.style.cssText = "position:absolute;inset:0;width:100%;height:100%;overflow:hidden;";
       }
-      widget.canvas.style.cssText = "display:block;width:100%;height:100%;";
+      widget.canvas.style.cssText = "display:block;width:100%;height:100%;touch-action:none;";
       widget.resize();
       widget.clock.shouldAnimate = false;
       this.widget = widget;

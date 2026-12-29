@@ -83,6 +83,12 @@ describe("LocalOrbitCamera", () => {
       setView,
     } as unknown as Cesium.Camera;
     const el = document.createElement("div");
+    const onChanged = vi.fn();
+    const onBearingChange = vi.fn();
+    const onDragStart = vi.fn();
+    const onZoom = vi.fn();
+    const onClick = vi.fn();
+    const onContextMenu = vi.fn();
     const cam = new LocalOrbitCamera(
       Cesium,
       fakeCesiumCamera,
@@ -93,15 +99,15 @@ describe("LocalOrbitCamera", () => {
       {
         sampleGroundZ: () => 12,
         getViewportSize: () => ({ width: 1280, height: 720 }),
-        onChanged: vi.fn(),
-        onBearingChange: vi.fn(),
-        onDragStart: vi.fn(),
-        onZoom: vi.fn(),
-        onClick: vi.fn(),
-        onContextMenu: vi.fn(),
+        onChanged,
+        onBearingChange,
+        onDragStart,
+        onZoom,
+        onClick,
+        onContextMenu,
       },
     );
-    return { cam, setView };
+    return { cam, setView, el, onChanged, onBearingChange, onDragStart, onZoom, onClick, onContextMenu };
   }
 
   it("round-trips GridCamera within 1 m horizontally and 0.2 deg", () => {
@@ -124,6 +130,96 @@ describe("LocalOrbitCamera", () => {
     expect(cam.getBearing()).toBeCloseTo(-0.5, 4);
     cam.adjustPitch(-200);
     expect(cam.getPitch()).toBeGreaterThanOrEqual(2);
+    cam.dispose();
+  });
+
+  it("pans and orbits via Pointer Events even when an earlier listener prevents default on pointerdown", () => {
+    const { cam, el, onChanged, onBearingChange, onDragStart, onClick, onContextMenu, onZoom } = makeCamera();
+    const makePointerEvent = (type: string, init: PointerEventInit) => {
+      if (typeof PointerEvent !== "undefined") {
+        return new PointerEvent(type, { bubbles: true, cancelable: true, ...init });
+      }
+      const ev = new MouseEvent(type, { bubbles: true, cancelable: true, ...init }) as PointerEvent;
+      Object.defineProperty(ev, "pointerId", { value: init.pointerId ?? 1 });
+      Object.defineProperty(ev, "pointerType", { value: init.pointerType ?? "mouse" });
+      return ev;
+    };
+
+    // Simulate Cesium's ScreenSpaceEventHandler calling preventDefault() on pointerdown.
+    const prevent = (ev: Event) => ev.preventDefault();
+    el.addEventListener("pointerdown", prevent, true);
+
+    const startCenter = cam.getCenter();
+    // Left-button drag pans the map.
+    el.dispatchEvent(makePointerEvent("pointerdown", { pointerId: 1, pointerType: "mouse", button: 0, clientX: 400, clientY: 300 }));
+    window.dispatchEvent(makePointerEvent("pointermove", { pointerId: 1, pointerType: "mouse", button: 0, clientX: 480, clientY: 360 }));
+    window.dispatchEvent(makePointerEvent("pointerup", { pointerId: 1, pointerType: "mouse", button: 0, clientX: 480, clientY: 360 }));
+    const pannedCenter = cam.getCenter();
+    expect(pannedCenter[0]).not.toBeCloseTo(startCenter[0], 1);
+    expect(pannedCenter[1]).not.toBeCloseTo(startCenter[1], 1);
+    expect(onDragStart).toHaveBeenCalledTimes(1);
+    expect(onClick).not.toHaveBeenCalled();
+
+    // Right-button drag orbits bearing and pitch and suppresses the next contextmenu.
+    const startPitch = cam.getPitch();
+    el.dispatchEvent(makePointerEvent("pointerdown", { pointerId: 2, pointerType: "mouse", button: 2, clientX: 400, clientY: 300 }));
+    window.dispatchEvent(makePointerEvent("pointermove", { pointerId: 2, pointerType: "mouse", button: 2, clientX: 460, clientY: 260 }));
+    window.dispatchEvent(makePointerEvent("pointerup", { pointerId: 2, pointerType: "mouse", button: 2, clientX: 460, clientY: 260 }));
+    expect(cam.getBearing()).not.toBeCloseTo(0, 1);
+    expect(cam.getPitch()).not.toBeCloseTo(startPitch, 1);
+    expect(onBearingChange).toHaveBeenCalled();
+
+    el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 460, clientY: 260 }));
+    expect(onContextMenu).not.toHaveBeenCalled();
+    el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 460, clientY: 260 }));
+    expect(onContextMenu).toHaveBeenCalledTimes(1);
+
+    // Quick left click and double-click report detail 1 then 2.
+    el.dispatchEvent(makePointerEvent("pointerdown", { pointerId: 3, pointerType: "mouse", button: 0, clientX: 200, clientY: 200 }));
+    window.dispatchEvent(makePointerEvent("pointerup", { pointerId: 3, pointerType: "mouse", button: 0, clientX: 201, clientY: 201 }));
+    el.dispatchEvent(makePointerEvent("pointerdown", { pointerId: 4, pointerType: "mouse", button: 0, clientX: 201, clientY: 201 }));
+    window.dispatchEvent(makePointerEvent("pointerup", { pointerId: 4, pointerType: "mouse", button: 0, clientX: 201, clientY: 201 }));
+    expect(onClick).toHaveBeenNthCalledWith(1, 201, 201, 1);
+    expect(onClick).toHaveBeenNthCalledWith(2, 201, 201, 2);
+
+    // Wheel zoom updates camera zoom.
+    const zBefore = cam.getZoom();
+    el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: -200 }));
+    expect(cam.getZoom()).toBeGreaterThan(zBefore);
+    expect(onZoom).toHaveBeenCalledTimes(1);
+
+    // Touch 1-finger pan and 2-finger pinch zoom.
+    const beforeTouch = cam.getCenter();
+    el.dispatchEvent(makePointerEvent("pointerdown", { pointerId: 10, pointerType: "touch", clientX: 300, clientY: 300 }));
+    window.dispatchEvent(makePointerEvent("pointermove", { pointerId: 10, pointerType: "touch", clientX: 360, clientY: 340 }));
+    window.dispatchEvent(makePointerEvent("pointerup", { pointerId: 10, pointerType: "touch", clientX: 360, clientY: 340 }));
+    expect(cam.getCenter()[0]).not.toBeCloseTo(beforeTouch[0], 1);
+
+    const zPinchBefore = cam.getZoom();
+    el.dispatchEvent(makePointerEvent("pointerdown", { pointerId: 11, pointerType: "touch", clientX: 300, clientY: 300 }));
+    el.dispatchEvent(makePointerEvent("pointerdown", { pointerId: 12, pointerType: "touch", clientX: 400, clientY: 300 }));
+    window.dispatchEvent(makePointerEvent("pointermove", { pointerId: 12, pointerType: "touch", clientX: 520, clientY: 300 }));
+    window.dispatchEvent(makePointerEvent("pointerup", { pointerId: 11, pointerType: "touch", clientX: 300, clientY: 300 }));
+    window.dispatchEvent(makePointerEvent("pointerup", { pointerId: 12, pointerType: "touch", clientX: 520, clientY: 300 }));
+    expect(cam.getZoom()).toBeGreaterThan(zPinchBefore);
+
+    // Touch tap without moving triggers click; pointercancel and blur abort drags cleanly.
+    el.dispatchEvent(makePointerEvent("pointerdown", { pointerId: 13, pointerType: "touch", clientX: 150, clientY: 150 }));
+    window.dispatchEvent(makePointerEvent("pointerup", { pointerId: 13, pointerType: "touch", clientX: 150, clientY: 150 }));
+    expect(onClick).toHaveBeenCalledTimes(3);
+
+    el.dispatchEvent(makePointerEvent("pointerdown", { pointerId: 14, pointerType: "mouse", button: 0, clientX: 100, clientY: 100 }));
+    window.dispatchEvent(makePointerEvent("pointercancel", { pointerId: 14, pointerType: "mouse" }));
+    const changedBefore = onChanged.mock.calls.length;
+    window.dispatchEvent(makePointerEvent("pointermove", { pointerId: 14, pointerType: "mouse", clientX: 250, clientY: 250 }));
+    expect(onChanged.mock.calls.length).toBe(changedBefore);
+
+    el.dispatchEvent(makePointerEvent("pointerdown", { pointerId: 15, pointerType: "mouse", button: 0, clientX: 100, clientY: 100 }));
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(makePointerEvent("pointermove", { pointerId: 15, pointerType: "mouse", clientX: 250, clientY: 250 }));
+    expect(onChanged.mock.calls.length).toBe(changedBefore);
+
+    el.removeEventListener("pointerdown", prevent, true);
     cam.dispose();
   });
 });
