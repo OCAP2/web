@@ -5,8 +5,15 @@ import { LocalOrbitCamera } from "../camera";
 import { resolveUnitModelType } from "../units";
 import { resolveImageryConfig } from "../imagery";
 import { loadTerrainDemForProfile } from "../terrain";
+import { buildingApiFetchInit } from "../structures";
 import { parseLocalComparisonUrl } from "../../../pages/recording-playback/components/Dev3DPanel";
 import { JsonDecoder } from "../../../data/decoders/jsonDecoder";
+import { setAuthToken } from "../../../data/apiClient";
+import {
+  parseMissionStructureItem,
+  parseMissionStructurePayload,
+  parseMissionStructureRemovedPayload,
+} from "../../../data/missionStructures";
 import { FRAME_FOREVER } from "../../../data/types";
 
 describe("LocalWorldFrame", () => {
@@ -322,5 +329,42 @@ describe("Mission/Zeus-placed structures (Milestone 6 + addon/extension contract
     // Structure metadata events are stripped from the combat event list.
     expect(manifest.events).toHaveLength(1);
     expect(manifest.events[0].type).toBe("generalEvent");
+  });
+
+  it("handles malformed mission structure payloads safely", () => {
+    expect(parseMissionStructureItem(null, 1)).toBeNull();
+    expect(parseMissionStructureItem({ id: -1, pos: [0, 0, 0], class: "A" }, 1)).toBeNull();
+    expect(parseMissionStructureItem({ id: 1, pos: [NaN, 0, 0], class: "A" }, 1)).toBeNull();
+    expect(parseMissionStructureItem({ id: 1, pos: [0, 0, 0] }, 1)).toBeNull();
+    expect(parseMissionStructureItem({ id: 1, pos: [0, 0, 0], class: "A", scale: 999 }, 1)?.scale).toBe(1);
+    expect(parseMissionStructurePayload(null, 1)).toBeNull();
+    expect(parseMissionStructurePayload({ structures: [{ id: -1 }] }, 1)).toBeNull();
+    expect(parseMissionStructureRemovedPayload(null)).toBeNull();
+    expect(parseMissionStructureRemovedPayload({ id: -2 })).toBeNull();
+    expect(parseMissionStructureRemovedPayload({ id: 4 })).toEqual({ id: 4, reason: "deleted" });
+  });
+});
+
+describe("buildingApiFetchInit", () => {
+  it("omits Authorization and keeps public cache policy when unauthenticated", () => {
+    setAuthToken(null);
+    expect(buildingApiFetchInit("force-cache")).toEqual({ cache: "force-cache" });
+    expect(buildingApiFetchInit("no-cache")).toEqual({ cache: "no-cache" });
+  });
+
+  it("attaches viewer Bearer token and uses no-store when authenticated", () => {
+    try {
+      setAuthToken("synthetic-viewer-jwt");
+      expect(buildingApiFetchInit("force-cache")).toEqual({
+        headers: { Authorization: "Bearer synthetic-viewer-jwt" },
+        cache: "no-store",
+      });
+      expect(buildingApiFetchInit("no-cache")).toEqual({
+        headers: { Authorization: "Bearer synthetic-viewer-jwt" },
+        cache: "no-store",
+      });
+    } finally {
+      setAuthToken(null);
+    }
   });
 });

@@ -748,3 +748,59 @@ it("expands sparse states and advances vehicles that update in the same chunk", 
   expect(chunk.entities.get(1)?.[2]).toMatchObject({ vehicleId: 2, isDraggedCarried: true });
   expect(chunk.entities.get(2)?.map((state) => state.alive)).toEqual([1, 1, 0]);
 });
+
+it("extracts missionStructure and missionStructureRemoved from v2 general events", () => {
+  const decoder = new ProtobufDecoderV2();
+  const manifest = decoder.decodeManifest(encodePb(PbManifest, {
+    version: 2,
+    world: { worldName: "Altis" },
+    mission: { missionName: "V2 Structure Op" },
+    frameCount: 200,
+    chunkSize: 100,
+    captureDelayMs: 1000,
+    chunkCount: 2,
+    events: [
+      {
+        frameNum: 1,
+        general: {
+          name: "missionStructure",
+          message: JSON.stringify({
+            id: 7,
+            class: "Land_Cargo_HQ_V1_F",
+            model: "\\A3/Structures_F/Mil/Cargo/Cargo_HQ_V1_F.p3d",
+            pos: [500, 600, 12],
+            dir: [1, 0, 0],
+            up: [0, 0, 1],
+          }),
+        },
+      },
+      {
+        frameNum: 80,
+        general: {
+          name: "missionStructureRemoved",
+          message: JSON.stringify({ id: 7, reason: "destroyed" }),
+        },
+      },
+      {
+        frameNum: 10,
+        general: {
+          name: "connected",
+          message: "Player1",
+        },
+      },
+    ],
+  }));
+
+  expect(manifest.missionStructures).toHaveLength(1);
+  expect(manifest.missionStructures![0]).toMatchObject({
+    id: 7,
+    className: "Land_Cargo_HQ_V1_F",
+    model: "a3/structures_f/mil/cargo/cargo_hq_v1_f.p3d",
+    positionASL: [500, 600, 12],
+    startFrame: 1,
+    endFrame: 80,
+    removedReason: "destroyed",
+  });
+  expect(manifest.events).toHaveLength(1);
+  expect(manifest.events[0].type).toBe("connected");
+});

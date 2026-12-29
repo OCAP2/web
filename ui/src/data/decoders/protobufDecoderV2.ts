@@ -15,6 +15,7 @@ import type {
 import type { DecoderStrategy } from "./decoder.interface";
 import { ProtobufDecoder, convertEvent as convertV1Event } from "./protobufDecoder";
 import { Event as V1Event } from "./generated/ocap.pb";
+import { extractMissionStructures } from "../missionStructures";
 import { extractRadioPropagation } from "../radioPropagation";
 import { extractV2OnLoadName, resolveMissionName } from "./missionName";
 import {
@@ -332,9 +333,13 @@ export class ProtobufDecoderV2 implements DecoderStrategy {
     };
 
     const extracted=extractRadioPropagation(manifest.events);
-    manifest.events=extracted.events;
+    const extractedStructures=extractMissionStructures(extracted.events);
+    manifest.events=extractedStructures.events;
     manifest.radioPropagation=extracted.radioPropagation;
     manifest.acrePropagation=extracted.acrePropagation;
+    if (extractedStructures.missionStructures.length > 0) {
+      manifest.missionStructures=extractedStructures.missionStructures;
+    }
     // When the addon records native serverFps/weather general events, they are
     // the single source; telemetry-derived samples would duplicate them.
     const nativeFps = pb.events.some((e) => e.general?.name === "serverFps");

@@ -70,6 +70,7 @@ export class Cesium3DController implements Map3DControllerInterface {
   private lastRenderMs = 0;
   private smoothedFrameMs = 16.7;
   private lastDiagEmitMs = 0;
+  private terrainLoadGen = 0;
   private initError: string | null = null;
   private readonly handlePageHide = () => {
     this.dispose();
@@ -669,6 +670,7 @@ export class Cesium3DController implements Map3DControllerInterface {
       prev.terrainQuality !== this.options.terrainQuality;
 
     if (terrainChanged && this.terrain) {
+      const loadGen = ++this.terrainLoadGen;
       const quality = this.resolvedRequestedQuality();
       const imageryCfg = resolveImageryConfig(
         this.world.tileBaseUrl,
@@ -681,7 +683,7 @@ export class Cesium3DController implements Map3DControllerInterface {
         this.imagery ? this.imagery.setConfig(imageryCfg) : Promise.resolve(false),
         loadTerrainDemForProfile(this.world, quality, this.options.terrain),
       ]).then(([, demResult]) => {
-        if (this.disposed || !this.terrain) return;
+        if (this.disposed || !this.terrain || loadGen !== this.terrainLoadGen) return;
         this.terrain.setTerrainData(
           demResult.grid,
           demResult.info,

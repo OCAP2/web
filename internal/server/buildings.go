@@ -40,7 +40,11 @@ func (h *Handler) GetBuildingsCatalog(c ContextNoBody) (*buildings.Catalog, erro
 	}
 	etag := cat.ETag()
 	c.Response().Header().Set("ETag", etag)
-	c.Response().Header().Set("Cache-Control", "public, max-age=300")
+	if h.setting.Auth.Mode == "public" {
+		c.Response().Header().Set("Cache-Control", "public, max-age=300")
+	} else {
+		c.Response().Header().Set("Cache-Control", "private, no-store")
+	}
 	return cat, nil
 }
 
@@ -57,6 +61,10 @@ func (h *Handler) ServeBuildingAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "model/gltf-binary")
-	w.Header().Set("Cache-Control", "public, max-age=604800, immutable")
+	if h.setting.Auth.Mode == "public" {
+		w.Header().Set("Cache-Control", "public, max-age=604800, immutable")
+	} else {
+		w.Header().Set("Cache-Control", "private, no-store")
+	}
 	http.ServeFile(w, r, assetPath)
 }

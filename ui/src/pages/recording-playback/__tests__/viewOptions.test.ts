@@ -88,4 +88,69 @@ describe("viewOptions 3D preferences", () => {
     expect(() => opts.setTerrain3DEnabled(false)).not.toThrow();
     expect(opts.terrain3DEnabled()).toBe(false);
   });
+
+  it("persists 3D model, texture, label, and occlusion toggles and applies presets", async () => {
+    let opts = await import("../viewOptions");
+    expect(opts.engine3D()).toBe("cesium");
+    expect(opts.unitModels3DEnabled()).toBe(true);
+    expect(opts.buildingModels3DEnabled()).toBe(true);
+    expect(opts.vegetationModels3DEnabled()).toBe(true);
+    expect(opts.textures3DEnabled()).toBe(true);
+    expect(opts.labels3DEnabled()).toBe(true);
+    expect(opts.terrainWireframe3DEnabled()).toBe(false);
+    expect(opts.terrainOnlyPicking3DEnabled()).toBe(false);
+    expect(opts.occludeIcons3DEnabled()).toBe(false);
+    expect(opts.modelYard3DEnabled()).toBe(false);
+    expect(opts.active3DPreset()).toBe("cesium-models");
+
+    opts.apply3DPreset("cesium-base");
+    expect(opts.active3DPreset()).toBe("cesium-base");
+    expect(opts.unitModels3DEnabled()).toBe(false);
+    expect(opts.buildingModels3DEnabled()).toBe(false);
+    expect(opts.vegetationModels3DEnabled()).toBe(false);
+
+    opts.setTextures3DEnabled(false);
+    opts.setLabels3DEnabled(false);
+    opts.setOccludeIcons3DEnabled(true);
+    opts.setTerrainWireframe3DEnabled(true);
+    opts.setTerrainOnlyPicking3DEnabled(true);
+    opts.setModelYard3DEnabled(true);
+    expect(opts.terrainWireframe3DEnabled()).toBe(true);
+    expect(opts.terrainOnlyPicking3DEnabled()).toBe(true);
+    expect(opts.modelYard3DEnabled()).toBe(true);
+
+    vi.resetModules();
+    opts = await import("../viewOptions");
+    expect(opts.unitModels3DEnabled()).toBe(false);
+    expect(opts.buildingModels3DEnabled()).toBe(false);
+    expect(opts.vegetationModels3DEnabled()).toBe(false);
+    expect(opts.textures3DEnabled()).toBe(false);
+    expect(opts.labels3DEnabled()).toBe(false);
+    expect(opts.occludeIcons3DEnabled()).toBe(true);
+
+    opts.apply3DPreset("cesium-models");
+    expect(opts.active3DPreset()).toBe("cesium-models");
+    expect(opts.unitModels3DEnabled()).toBe(true);
+    expect(opts.buildingModels3DEnabled()).toBe(true);
+    expect(opts.vegetationModels3DEnabled()).toBe(true);
+  });
+
+  it("reads preset3d overrides from URL search parameters", async () => {
+    const orig = window.location.href;
+    try {
+      window.history.replaceState({}, "", "/?preset3d=cesium-base");
+      vi.resetModules();
+      let opts = await import("../viewOptions");
+      expect(opts.unitModels3DEnabled()).toBe(false);
+      expect(opts.buildingModels3DEnabled()).toBe(false);
+
+      window.history.replaceState({}, "", "/?preset3d=cesium-models");
+      vi.resetModules();
+      opts = await import("../viewOptions");
+      expect(opts.unitModels3DEnabled()).toBe(true);
+      expect(opts.buildingModels3DEnabled()).toBe(true);
+    } finally {
+      window.history.replaceState({}, "", orig);
+    }
+  });
 });

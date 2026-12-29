@@ -1,5 +1,6 @@
 import type { CesiumModule } from "./cesiumLoader";
 import type { Model, Primitive, Scene } from "cesium";
+import { getAuthToken } from "../../data/apiClient";
 import { basePath } from "../../data/basePath";
 import type { MissionStructureDef, WorldConfig } from "../../data/types";
 import type { Briefing3DRecord } from "../map3d.types";
@@ -109,6 +110,22 @@ function resolveTrenchModelName(markerType: string): string | null {
   if (TRENCH_TYPES.has(t)) return t;
   if (t === "trench") return "trench_small";
   return null;
+}
+
+/**
+ * Build fetch options for viewer-gated `/api/v1/buildings/*` endpoints.
+ * Attaches the viewer Bearer token when authenticated and avoids browser
+ * `force-cache` so authenticated responses align with `private, no-store`.
+ */
+export function buildingApiFetchInit(publicCache: RequestCache): RequestInit {
+  const token = getAuthToken();
+  if (token) {
+    return {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: "no-store",
+    };
+  }
+  return { cache: publicCache };
 }
 
 function normalizeCatalogKey(key: string): string {
@@ -721,7 +738,7 @@ export class CesiumBuildingManager {
     const existing = this.glbBlobUrls.get(glbHash);
     if (existing) return existing;
     const url = this.resolveCatalogAssetUrl(glbHash);
-    const p = fetch(url, { cache: "force-cache" })
+    const p = fetch(url, buildingApiFetchInit("force-cache"))
       .then(async (res) => {
         if (!res.ok || this.disposed) return null;
         const blob = await res.blob();
@@ -776,7 +793,7 @@ export class CesiumBuildingManager {
     const url = this.resolveCatalogAssetUrl(glbHash);
     const p = this.enqueueGlbFetch(priority, async () => {
       try {
-        const res = await fetch(url, { cache: "force-cache" });
+        const res = await fetch(url, buildingApiFetchInit("force-cache"));
         if (!res.ok || this.disposed) return null;
         const buf = await res.arrayBuffer();
         if (this.disposed) return null;
@@ -826,7 +843,7 @@ export class CesiumBuildingManager {
 
     try {
       const [catRes, idxRes] = await Promise.all([
-        fetch(catalogUrl, { cache: "no-cache" }),
+        fetch(catalogUrl, buildingApiFetchInit("no-cache")),
         fetch(indexUrl, { cache: "force-cache" }),
       ]);
       if (this.disposed) return;
