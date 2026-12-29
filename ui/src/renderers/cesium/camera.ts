@@ -47,6 +47,8 @@ export class LocalOrbitCamera {
   private activeDrag:
     | {
         mode: "pan" | "orbit";
+        pointerId: number;
+        button: number;
         startX: number;
         startY: number;
         lastX: number;
@@ -57,7 +59,13 @@ export class LocalOrbitCamera {
     | null = null;
 
   private touchPoints = new Map<number, { x: number; y: number }>();
+  private touchTap: { pointerId: number; startX: number; startY: number; moved: boolean } | null =
+    null;
   private lastPinchDist = 0;
+  private lastClickTimeMs = 0;
+  private lastClickX = 0;
+  private lastClickY = 0;
+  private lastClickCount = 0;
   private suppressNextContextMenu = false;
   private disposed = false;
 
@@ -278,11 +286,40 @@ export class LocalOrbitCamera {
     }
   }
 
-  private readonly onMouseDown = (ev: MouseEvent): void => {
+  private readonly onPointerDown = (ev: PointerEvent): void => {
     if (this.disposed) return;
+    ev.stopPropagation();
+
+    if (ev.pointerType === "touch") {
+      this.touchPoints.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      try {
+        this.element.setPointerCapture?.(ev.pointerId);
+      } catch {
+        // Synthetic or detached pointers may not be capturable.
+      }
+      if (this.touchPoints.size === 1) {
+        this.touchTap = {
+          pointerId: ev.pointerId,
+          startX: ev.clientX,
+          startY: ev.clientY,
+          moved: false,
+        };
+      } else {
+        this.touchTap = null;
+      }
+      if (this.touchPoints.size === 2) {
+        const pts = Array.from(this.touchPoints.values());
+        this.lastPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      }
+      return;
+    }
+
+    if (this.activeDrag) return;
     if (ev.button === 0 && !ev.ctrlKey) {
       this.activeDrag = {
         mode: "pan",
+        pointerId: ev.pointerId,
+        button: ev.button,
         startX: ev.clientX,
         startY: ev.clientY,
         lastX: ev.clientX,
@@ -290,9 +327,16 @@ export class LocalOrbitCamera {
         moved: false,
         notifiedDrag: false,
       };
+      try {
+        this.element.setPointerCapture?.(ev.pointerId);
+      } catch {
+        // Ignore capture errors on synthetic events.
+      }
     } else if (ev.button === 2 || ev.button === 1 || (ev.button === 0 && ev.ctrlKey)) {
       this.activeDrag = {
         mode: "orbit",
+        pointerId: ev.pointerId,
+        button: ev.button,
         startX: ev.clientX,
         startY: ev.clientY,
         lastX: ev.clientX,
@@ -300,13 +344,60 @@ export class LocalOrbitCamera {
         moved: false,
         notifiedDrag: false,
       };
+      try {
+        this.element.setPointerCapture?.(ev.pointerId);
+      } catch {
+        // Ignore capture errors on synthetic events.
+      }
       ev.preventDefault();
     }
   };
 
-  private readonly onMouseMove = (ev: MouseEvent): void => {
-    if (this.disposed || !this.activeDrag) return;
+  private readonly onPointerMove = (ev: PointerEvent): void => {
+    if (this.disposed) return;
+
+    if (ev.pointerType === "touch") {
+      const prev = this.touchPoints.get(ev.pointerId);
+      if (!prev) return;
+      this.touchPoints.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+
+      if (this.touchPoints.size === 1) {
+        if (
+          this.touchTap &&
+          this.touchTap.pointerId === ev.pointerId &&
+          !this.touchTap.moved &&
+          Math.hypot(ev.clientX - this.touchTap.startX, ev.clientY - this.touchTap.startY) > 6
+        ) {
+          this.touchTap.moved = true;
+          this.callbacks.onDragStart();
+        }
+        const dx = ev.clientX - prev.x;
+        const dy = ev.clientY - prev.y;
+        const mpp = 1 / Math.max(1e-4, this.getPixelsPerMeter());
+        const bRad = (this.bearingDeg * Math.PI) / 180;
+        const moveX = (-dx * Math.cos(bRad) + dy * Math.sin(bRad)) * mpp;
+        const moveY = (dx * Math.sin(bRad) + dy * Math.cos(bRad)) * mpp;
+        const [cx, cy] = this.frame.clampArma([this.targetX + moveX, this.targetY + moveY]);
+        this.targetX = cx;
+        this.targetY = cy;
+        this.applyToCesium();
+        this.callbacks.onChanged();
+      } else if (this.touchPoints.size === 2) {
+        const pts = Array.from(this.touchPoints.values());
+        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        if (this.lastPinchDist > 10 && dist > 10) {
+          this.distance = this.clampDistance(this.distance * (this.lastPinchDist / dist));
+          this.applyToCesium();
+          this.callbacks.onZoom();
+          this.callbacks.onChanged();
+        }
+        this.lastPinchDist = dist;
+      }
+      return;
+    }
+
     const d = this.activeDrag;
+    if (!d || ev.pointerId !== d.pointerId) return;
     const dx = ev.clientX - d.lastX;
     const dy = ev.clientY - d.lastY;
     d.lastX = ev.clientX;
@@ -353,23 +444,68 @@ export class LocalOrbitCamera {
     }
   };
 
-  private readonly onMouseUp = (ev: MouseEvent): void => {
+  private readonly onPointerUp = (ev: PointerEvent): void => {
+    if (ev.pointerType === "touch") {
+      this.touchPoints.delete(ev.pointerId);
+      if (this.touchPoints.size < 2) this.lastPinchDist = 0;
+      try {
+        this.element.releasePointerCapture?.(ev.pointerId);
+      } catch {
+        // Ignore if not captured.
+      }
+      const tap = this.touchTap;
+      if (tap && tap.pointerId === ev.pointerId) {
+        this.touchTap = null;
+        if (!this.disposed && !tap.moved) {
+          this.callbacks.onClick(ev.clientX, ev.clientY, 1);
+        }
+      }
+      return;
+    }
+
     const d = this.activeDrag;
+    if (!d || ev.pointerId !== d.pointerId) return;
     this.activeDrag = null;
-    if (!d || this.disposed) return;
+    try {
+      this.element.releasePointerCapture?.(ev.pointerId);
+    } catch {
+      // Ignore if not captured.
+    }
+    if (this.disposed) return;
 
     if (d.mode === "orbit" && d.moved) {
       this.suppressNextContextMenu = true;
       return;
     }
 
-    if (d.mode === "pan" && !d.moved && ev.button === 0) {
-      this.callbacks.onClick(ev.clientX, ev.clientY, ev.detail);
+    if (d.mode === "pan" && !d.moved && d.button === 0) {
+      const now = performance.now();
+      const sameSpot =
+        now - this.lastClickTimeMs <= 350 &&
+        Math.hypot(ev.clientX - this.lastClickX, ev.clientY - this.lastClickY) <= 8;
+      this.lastClickCount = sameSpot ? this.lastClickCount + 1 : 1;
+      this.lastClickTimeMs = now;
+      this.lastClickX = ev.clientX;
+      this.lastClickY = ev.clientY;
+      this.callbacks.onClick(ev.clientX, ev.clientY, this.lastClickCount);
+    }
+  };
+
+  private readonly onPointerCancel = (ev: PointerEvent): void => {
+    if (ev.pointerType === "touch") {
+      this.touchPoints.delete(ev.pointerId);
+      if (this.touchPoints.size < 2) this.lastPinchDist = 0;
+      if (this.touchTap?.pointerId === ev.pointerId) this.touchTap = null;
+      return;
+    }
+    if (this.activeDrag?.pointerId === ev.pointerId) {
+      this.activeDrag = null;
     }
   };
 
   private readonly onContextMenu = (ev: MouseEvent): void => {
     ev.preventDefault();
+    ev.stopPropagation();
     if (this.suppressNextContextMenu) {
       this.suppressNextContextMenu = false;
       return;
@@ -380,6 +516,7 @@ export class LocalOrbitCamera {
   private readonly onWheel = (ev: WheelEvent): void => {
     if (this.disposed) return;
     ev.preventDefault();
+    ev.stopPropagation();
     const factor = Math.exp(ev.deltaY * 0.0012);
     this.distance = this.clampDistance(this.distance * factor);
     this.applyToCesium();
@@ -390,85 +527,35 @@ export class LocalOrbitCamera {
   private readonly onWindowBlur = (): void => {
     this.activeDrag = null;
     this.touchPoints.clear();
-  };
-
-  private readonly onTouchStart = (ev: TouchEvent): void => {
-    for (const t of Array.from(ev.changedTouches)) {
-      this.touchPoints.set(t.identifier, { x: t.clientX, y: t.clientY });
-    }
-    if (this.touchPoints.size === 2) {
-      const pts = Array.from(this.touchPoints.values());
-      this.lastPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-    }
-  };
-
-  private readonly onTouchMove = (ev: TouchEvent): void => {
-    if (this.disposed) return;
-    const prev = new Map(this.touchPoints);
-    for (const t of Array.from(ev.changedTouches)) {
-      this.touchPoints.set(t.identifier, { x: t.clientX, y: t.clientY });
-    }
-    if (this.touchPoints.size === 1) {
-      const t = ev.changedTouches[0];
-      const p = prev.get(t.identifier);
-      if (!p) return;
-      ev.preventDefault();
-      const dx = t.clientX - p.x;
-      const dy = t.clientY - p.y;
-      const mpp = 1 / Math.max(1e-4, this.getPixelsPerMeter());
-      const bRad = (this.bearingDeg * Math.PI) / 180;
-      const moveX = (-dx * Math.cos(bRad) + dy * Math.sin(bRad)) * mpp;
-      const moveY = (dx * Math.sin(bRad) + dy * Math.cos(bRad)) * mpp;
-      const [cx, cy] = this.frame.clampArma([this.targetX + moveX, this.targetY + moveY]);
-      this.targetX = cx;
-      this.targetY = cy;
-      this.applyToCesium();
-      this.callbacks.onChanged();
-    } else if (this.touchPoints.size === 2) {
-      ev.preventDefault();
-      const pts = Array.from(this.touchPoints.values());
-      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-      if (this.lastPinchDist > 10 && dist > 10) {
-        this.distance = this.clampDistance(this.distance * (this.lastPinchDist / dist));
-        this.applyToCesium();
-        this.callbacks.onZoom();
-        this.callbacks.onChanged();
-      }
-      this.lastPinchDist = dist;
-    }
-  };
-
-  private readonly onTouchEnd = (ev: TouchEvent): void => {
-    for (const t of Array.from(ev.changedTouches)) {
-      this.touchPoints.delete(t.identifier);
-    }
-    if (this.touchPoints.size < 2) this.lastPinchDist = 0;
+    this.touchTap = null;
+    this.lastPinchDist = 0;
   };
 
   private bindEvents(): void {
-    this.element.addEventListener("mousedown", this.onMouseDown);
-    window.addEventListener("mousemove", this.onMouseMove);
-    window.addEventListener("mouseup", this.onMouseUp);
+    // Use W3C Pointer Events rather than legacy mousedown/mousemove/mouseup:
+    // Cesium's internal ScreenSpaceEventHandler calls preventDefault() on
+    // pointerdown on widget.canvas, which suppresses compatibility mouse events
+    // in Chromium-based browsers.
+    this.element.style.touchAction = "none";
+    this.element.addEventListener("pointerdown", this.onPointerDown);
+    window.addEventListener("pointermove", this.onPointerMove);
+    window.addEventListener("pointerup", this.onPointerUp);
+    window.addEventListener("pointercancel", this.onPointerCancel);
+    this.element.addEventListener("lostpointercapture", this.onPointerCancel);
     this.element.addEventListener("contextmenu", this.onContextMenu);
     this.element.addEventListener("wheel", this.onWheel, { passive: false });
     window.addEventListener("blur", this.onWindowBlur);
-    this.element.addEventListener("touchstart", this.onTouchStart, { passive: true });
-    this.element.addEventListener("touchmove", this.onTouchMove, { passive: false });
-    this.element.addEventListener("touchend", this.onTouchEnd);
-    this.element.addEventListener("touchcancel", this.onTouchEnd);
   }
 
   dispose(): void {
     this.disposed = true;
-    this.element.removeEventListener("mousedown", this.onMouseDown);
-    window.removeEventListener("mousemove", this.onMouseMove);
-    window.removeEventListener("mouseup", this.onMouseUp);
+    this.element.removeEventListener("pointerdown", this.onPointerDown);
+    window.removeEventListener("pointermove", this.onPointerMove);
+    window.removeEventListener("pointerup", this.onPointerUp);
+    window.removeEventListener("pointercancel", this.onPointerCancel);
+    this.element.removeEventListener("lostpointercapture", this.onPointerCancel);
     this.element.removeEventListener("contextmenu", this.onContextMenu);
     this.element.removeEventListener("wheel", this.onWheel);
     window.removeEventListener("blur", this.onWindowBlur);
-    this.element.removeEventListener("touchstart", this.onTouchStart);
-    this.element.removeEventListener("touchmove", this.onTouchMove);
-    this.element.removeEventListener("touchend", this.onTouchEnd);
-    this.element.removeEventListener("touchcancel", this.onTouchEnd);
   }
 }
