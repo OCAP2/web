@@ -1,7 +1,12 @@
 import L from "leaflet";
 import type { ArmaCoord } from "../../utils/coordinates";
 import type { AliveState, Side } from "../../data/types";
-import type { EntityMarkerOpts, EntityMarkerState, CrewInfo } from "../renderer.types";
+import type {
+  EntityMarkerOpts,
+  EntityMarkerState,
+  CrewInfo,
+  LaserOverlay,
+} from "../renderer.types";
 import { closestEquivalentAngle, SKIP_ANIMATION_DISTANCE } from "../../utils/math";
 import { armaFovToDegrees } from "../../playback/zeus";
 import {
@@ -155,6 +160,20 @@ export interface FireLine {
   started?: boolean;
 }
 
+interface CanvasLaser {
+  id: number;
+  sourcePos: [number, number, number];
+  targetPos: [number, number, number];
+  code?: number;
+  side?: Side;
+  emitterName?: string;
+  label: string;
+  cachedSrcPx: number;
+  cachedSrcPy: number;
+  cachedTgtPx: number;
+  cachedTgtPy: number;
+}
+
 // --------------- Config passed from the renderer ---------------
 
 export interface EntityCanvasConfig {
@@ -192,6 +211,7 @@ export class EntityCanvasLayer {
   private drawnCenter: L.LatLng | null = null;
   private drawnZoom = 0;
   private fireLines: FireLine[] = [];
+  private lasers: CanvasLaser[] = [];
   private gridVisible = false;
   private hiddenIn3D = false;
 
@@ -412,6 +432,23 @@ export class EntityCanvasLayer {
     }
   }
 
+  setLasers(lasers: readonly LaserOverlay[]): void {
+    this.lasers = lasers.map((laser) => ({
+      id: laser.id,
+      sourcePos: laser.sourcePos,
+      targetPos: laser.targetPos,
+      code: laser.code,
+      side: laser.side,
+      emitterName: laser.emitterName,
+      label: laser.label,
+      cachedSrcPx: 0,
+      cachedSrcPy: 0,
+      cachedTgtPx: 0,
+      cachedTgtPy: 0,
+    }));
+    this.dirty = true;
+  }
+
   setGridVisible(visible: boolean): void {
     if (this.gridVisible !== visible) {
       this.gridVisible = visible;
@@ -565,6 +602,19 @@ export class EntityCanvasLayer {
     }));
   }
 
+  /** Current laser designator snapshots for 3D overlay rendering. */
+  get3DLasers(): import("../map3d.types").Laser3DSnapshot[] {
+    return this.lasers.map((laser) => ({
+      id: laser.id,
+      sourcePos: laser.sourcePos,
+      targetPos: laser.targetPos,
+      code: laser.code,
+      side: laser.side,
+      emitterName: laser.emitterName,
+      label: laser.label,
+    }));
+  }
+
   dispose(): void {
     if (this.animFrameId !== null) {
       cancelAnimationFrame(this.animFrameId);
@@ -579,6 +629,7 @@ export class EntityCanvasLayer {
     this.entities.clear();
     this.projectiles.clear();
     this.fireLines = [];
+    this.lasers = [];
   }
 
   // --------------- Zoom animation ---------------
@@ -727,8 +778,16 @@ export class EntityCanvasLayer {
       }
     }
 
-    if (!entityLayerVisible && !projectileLayerVisible && !this.gridVisible) return;
-    if (this.entities.size === 0 && this.fireLines.length === 0 && this.projectiles.size === 0 && !this.gridVisible) return;
+    if (!entityLayerVisible && !projectileLayerVisible && !this.gridVisible && this.lasers.length === 0) return;
+    if (
+      this.entities.size === 0 &&
+      this.fireLines.length === 0 &&
+      this.projectiles.size === 0 &&
+      this.lasers.length === 0 &&
+      !this.gridVisible
+    ) {
+      return;
+    }
 
     // During zoom the CSS transform scales the canvas — counter-scale so
     // lines and text stay at their true pixel size.
@@ -755,6 +814,7 @@ export class EntityCanvasLayer {
     this.renderFireLines(cs, w, h);
     if (projectileLayerVisible) this.renderProjectiles(dt, cs, w, h, projectileLabelsVisible);
     if (entityLayerVisible) this.renderEntities(dt, cs, w, h, nameDisplayMode);
+    if (this.lasers.length > 0) this.renderLasers(cs, w, h);
 
     // Snapshot the current map center/zoom so the next zoom transform
     // has the correct baseline (matching Leaflet's _center / _zoom pattern).
@@ -1336,6 +1396,137 @@ export class EntityCanvasLayer {
             const y = baseY - (lines.length - 1 - j) * labelLineHeight;
             ctx.fillText(lines[j], leftX, y);
           }
+        }
+      }
+    }
+
+    ctx.globalAlpha = 1;
+  }
+
+  private renderLasers(cs: number, w: number, h: number): void {
+    if (this.lasers.length === 0) return;
+    const ctx = this.ctx;
+    const dpr = this.dpr;
+    const ax = this.projAx;
+    const bx = this.projBx;
+    const cx = this.projCx;
+    const ay = this.projAy;
+    const by = this.projBy;
+    const cy = this.projCy;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const fontSize = Math.max(9, Math.round(11 * cs));
+    const font = `600 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+
+    for (const laser of this.lasers) {
+      let srcPx: number;
+      let srcPy: number;
+      let tgtPx: number;
+      let tgtPy: number;
+
+      if (this.zooming) {
+        srcPx = laser.cachedSrcPx;
+        srcPy = laser.cachedSrcPy;
+        tgtPx = laser.cachedTgtPx;
+        tgtPy = laser.cachedTgtPy;
+      } else {
+        srcPx = ax * laser.sourcePos[0] + bx * laser.sourcePos[1] + cx;
+        srcPy = ay * laser.sourcePos[0] + by * laser.sourcePos[1] + cy;
+        tgtPx = ax * laser.targetPos[0] + bx * laser.targetPos[1] + cx;
+        tgtPy = ay * laser.targetPos[0] + by * laser.targetPos[1] + cy;
+        laser.cachedSrcPx = srcPx;
+        laser.cachedSrcPy = srcPy;
+        laser.cachedTgtPx = tgtPx;
+        laser.cachedTgtPy = tgtPy;
+      }
+
+      if (
+        (srcPx < -80 && tgtPx < -80) ||
+        (srcPx > w + 80 && tgtPx > w + 80) ||
+        (srcPy < -80 && tgtPy < -80) ||
+        (srcPy > h + 80 && tgtPy > h + 80)
+      ) {
+        continue;
+      }
+
+      // Beam line from emitter to target spot when distinct.
+      const beamPxDist = Math.hypot(tgtPx - srcPx, tgtPy - srcPy);
+      if (beamPxDist > 4) {
+        ctx.globalAlpha = 0.28;
+        ctx.strokeStyle = "#ff2e2e";
+        ctx.lineWidth = 4.5 * cs;
+        ctx.beginPath();
+        ctx.moveTo(srcPx, srcPy);
+        ctx.lineTo(tgtPx, tgtPy);
+        ctx.stroke();
+
+        ctx.globalAlpha = 0.88;
+        ctx.strokeStyle = "#ff5252";
+        ctx.lineWidth = 1.6 * cs;
+        ctx.setLineDash([6 * cs, 4 * cs]);
+        ctx.beginPath();
+        ctx.moveTo(srcPx, srcPy);
+        ctx.lineTo(tgtPx, tgtPy);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      // Target reticle at the laser spot.
+      if (tgtPx >= -40 && tgtPx <= w + 40 && tgtPy >= -40 && tgtPy <= h + 40) {
+        const ringR = 7 * cs;
+        const innerTick = 4 * cs;
+        const outerTick = 11 * cs;
+
+        ctx.globalAlpha = 0.85;
+        ctx.strokeStyle = "rgba(0, 0, 0, 0.8)";
+        ctx.lineWidth = 3 * cs;
+        ctx.beginPath();
+        ctx.arc(tgtPx, tgtPy, ringR, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.globalAlpha = 1;
+        ctx.strokeStyle = "#ff3b3b";
+        ctx.lineWidth = 1.6 * cs;
+        ctx.beginPath();
+        ctx.arc(tgtPx, tgtPy, ringR, 0, Math.PI * 2);
+        ctx.moveTo(tgtPx - outerTick, tgtPy);
+        ctx.lineTo(tgtPx - innerTick, tgtPy);
+        ctx.moveTo(tgtPx + innerTick, tgtPy);
+        ctx.lineTo(tgtPx + outerTick, tgtPy);
+        ctx.moveTo(tgtPx, tgtPy - outerTick);
+        ctx.lineTo(tgtPx, tgtPy - innerTick);
+        ctx.moveTo(tgtPx, tgtPy + innerTick);
+        ctx.lineTo(tgtPx, tgtPy + outerTick);
+        ctx.stroke();
+
+        ctx.fillStyle = "#ffe6e6";
+        ctx.beginPath();
+        ctx.arc(tgtPx, tgtPy, 2.2 * cs, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Laser code pill label above target reticle.
+        if (laser.label) {
+          ctx.font = font;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          const textW = ctx.measureText(laser.label).width;
+          const padX = 5 * cs;
+          const padY = 2.5 * cs;
+          const pillW = textW + padX * 2;
+          const pillH = fontSize + padY * 2;
+          const pillX = tgtPx - pillW / 2;
+          const pillY = tgtPy - outerTick - pillH - 4 * cs;
+
+          ctx.fillStyle = "rgba(15, 18, 24, 0.86)";
+          ctx.strokeStyle = "rgba(255, 72, 72, 0.9)";
+          ctx.lineWidth = 1 * cs;
+          ctx.beginPath();
+          ctx.roundRect(pillX, pillY, pillW, pillH, 3 * cs);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = "#ffd0d0";
+          ctx.fillText(laser.label, tgtPx, pillY + pillH / 2 + 0.5 * cs);
         }
       }
     }

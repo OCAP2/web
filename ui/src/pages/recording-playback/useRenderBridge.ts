@@ -5,7 +5,9 @@ import type {
   LineHandle,
   CrewInfo,
   BriefingMarkerHandle,
+  LaserOverlay,
 } from "../../renderers/renderer.types";
+import { formatLaserLabel } from "../../data/lasers";
 import { SIDE_COLORS_BRIGHT, SIDE_COLORS_DARK } from "../../config/sideColors";
 import type { PlaybackEngine } from "../../playback/engine";
 import type { MarkerManager } from "../../playback/markerManager";
@@ -66,6 +68,7 @@ import {
   constructionLabelsVisible,
   deathHeatmapVisible,
   explosionsVisible,
+  lasersVisible,
   trailMode,
   trajectoryMode,
   transmissionsVisible,
@@ -1053,6 +1056,39 @@ export function useRenderBridge(
       (s) => s.startFrame <= frame && (s.endFrame === FRAME_FOREVER || frame < s.endFrame),
     );
     renderer.setMissionStructures3D?.(active);
+  });
+
+  // Frame → active laser designators (2D canvas + 3D CesiumJS).
+  createEffect(() => {
+    void engine.recordingVersion();
+    const frame = engine.currentFrame();
+    if (!lasersVisible()) {
+      renderer.setLasers?.([]);
+      return;
+    }
+    const active = engine.getActiveLasersAt(frame);
+    if (active.length === 0) {
+      renderer.setLasers?.([]);
+      return;
+    }
+    const snapshots = engine.entitySnapshots();
+    const overlays: LaserOverlay[] = active.map((laser) => {
+      const snap = laser.emitterId !== undefined ? snapshots.get(laser.emitterId) : undefined;
+      const entity =
+        laser.emitterId !== undefined ? engine.entityManager.getEntity(laser.emitterId) : undefined;
+      const emitterName = snap?.name || entity?.name || undefined;
+      return {
+        id: laser.id,
+        sourcePos: laser.sourcePos,
+        targetPos: laser.targetPos,
+        code: laser.code,
+        side: laser.side ?? snap?.side ?? undefined,
+        emitterId: laser.emitterId,
+        emitterName,
+        label: formatLaserLabel(laser.code, emitterName),
+      };
+    });
+    renderer.setLasers?.(overlays);
   });
 
   // Auto-unfollow on map drag

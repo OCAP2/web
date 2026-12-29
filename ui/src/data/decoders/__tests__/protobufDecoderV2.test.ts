@@ -804,3 +804,58 @@ it("extracts missionStructure and missionStructureRemoved from v2 general events
   expect(manifest.events).toHaveLength(1);
   expect(manifest.events[0].type).toBe("connected");
 });
+
+it("extracts laserState and laserOff from v2 general events", () => {
+  const decoder = new ProtobufDecoderV2();
+  const manifest = decoder.decodeManifest(encodePb(PbManifest, {
+    version: 2,
+    world: { worldName: "Altis" },
+    mission: { missionName: "V2 Laser Op" },
+    frameCount: 200,
+    chunkSize: 100,
+    captureDelayMs: 1000,
+    chunkCount: 2,
+    events: [
+      {
+        frameNum: 5,
+        general: {
+          name: "laserState",
+          message: JSON.stringify({
+            id: 2,
+            emitterId: 12,
+            side: "WEST",
+            code: 1688,
+            src: [300, 400, 20],
+            tgt: [900, 1000, 35],
+          }),
+        },
+      },
+      {
+        frameNum: 60,
+        general: {
+          name: "laserOff",
+          message: JSON.stringify({ id: 2 }),
+        },
+      },
+      {
+        frameNum: 10,
+        general: {
+          name: "connected",
+          message: "JTAC",
+        },
+      },
+    ],
+  }));
+
+  expect(manifest.lasers).toHaveLength(1);
+  expect(manifest.lasers![0]).toMatchObject({
+    id: 2,
+    emitterId: 12,
+    side: "WEST",
+    code: 1688,
+    startFrame: 5,
+    endFrame: 60,
+  });
+  expect(manifest.events).toHaveLength(1);
+  expect(manifest.events[0].type).toBe("connected");
+});

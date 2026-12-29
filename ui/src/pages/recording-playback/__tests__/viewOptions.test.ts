@@ -7,6 +7,7 @@ const KEYS = [
   "ocap-3d-sky",
   "ocap-3d-altitude",
   "ocap-3d-firelines",
+  "ocap-lasers-visible",
 ] as const;
 
 beforeEach(() => {
@@ -27,6 +28,7 @@ describe("viewOptions 3D preferences", () => {
     expect(opts.sky3DEnabled()).toBe(true);
     expect(opts.altitude3DEnabled()).toBe(true);
     expect(opts.firelines3DEnabled()).toBe(true);
+    expect(opts.lasersVisible()).toBe(true);
     expect(opts.terrainQualityFor({ worldName: "synthetic", worldSize: 1000, minZoom: 8, maxZoom: 18, terrainQualities: ["low", "high"] })).toBe("high");
     expect(opts.terrainQualityFor({ worldName: "synthetic", worldSize: 1000, minZoom: 8, maxZoom: 18, terrainQualities: ["low"] })).toBe("low");
     expect(opts.terrainQualityFor(undefined)).toBe("low");
@@ -37,6 +39,7 @@ describe("viewOptions 3D preferences", () => {
     opts.setSky3DEnabled(false);
     opts.setAltitude3DEnabled(false);
     opts.setFirelines3DEnabled(false);
+    opts.setLasersVisible(false);
 
     vi.resetModules();
     opts = await import("../viewOptions");
@@ -45,6 +48,7 @@ describe("viewOptions 3D preferences", () => {
     expect(opts.sky3DEnabled()).toBe(false);
     expect(opts.altitude3DEnabled()).toBe(false);
     expect(opts.firelines3DEnabled()).toBe(false);
+    expect(opts.lasersVisible()).toBe(false);
     expect(opts.terrainQualityFor({ worldName: "synthetic", worldSize: 1000, minZoom: 8, maxZoom: 18, terrainQualities: ["low", "high"] })).toBe("low");
 
     opts.setTerrainQuality("high");
@@ -53,6 +57,7 @@ describe("viewOptions 3D preferences", () => {
     opts.setSky3DEnabled(true);
     opts.setAltitude3DEnabled(true);
     opts.setFirelines3DEnabled(true);
+    opts.setLasersVisible(true);
 
     vi.resetModules();
     opts = await import("../viewOptions");
@@ -61,6 +66,7 @@ describe("viewOptions 3D preferences", () => {
     expect(opts.sky3DEnabled()).toBe(true);
     expect(opts.altitude3DEnabled()).toBe(true);
     expect(opts.firelines3DEnabled()).toBe(true);
+    expect(opts.lasersVisible()).toBe(true);
     expect(opts.terrainQualityFor({ worldName: "synthetic", worldSize: 1000, minZoom: 8, maxZoom: 18, terrainQualities: ["low", "high"] })).toBe("high");
   });
 

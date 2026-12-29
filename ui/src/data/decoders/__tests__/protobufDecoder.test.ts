@@ -1628,3 +1628,49 @@ it("extracts missionStructure and missionStructureRemoved events and ignores mal
   expect(manifest.events).toHaveLength(1);
   expect(manifest.events[0].type).toBe("connected");
 });
+
+it("extracts laserState and laserOff events and ignores malformed payloads", () => {
+  const decoder = new ProtobufDecoder();
+  const manifest = decoder.decodeManifest(encodePb(PbManifest, {
+    version: 1,
+    worldName: "Altis",
+    missionName: "Laser Op",
+    endFrame: 200,
+    chunkSize: 100,
+    captureDelayMs: 1000,
+    chunkCount: 2,
+    events: [
+      {
+        frameNum: 12,
+        type: "laserState",
+        message: JSON.stringify({
+          id: 3,
+          emitterId: 9,
+          side: "WEST",
+          code: 1688,
+          src: [1000, 2000, 30],
+          tgt: [1500, 2500, 40],
+        }),
+      },
+      {
+        frameNum: 45,
+        type: "laserOff",
+        message: JSON.stringify({ id: 3 }),
+      },
+      { frameNum: 13, type: "laserState", message: "{bad" },
+      { frameNum: 14, type: "laserOff", message: "{bad" },
+      { frameNum: 20, type: "connected", message: "JTAC" },
+    ],
+  }));
+
+  expect(manifest.lasers).toHaveLength(1);
+  expect(manifest.lasers![0]).toMatchObject({
+    id: 3,
+    emitterId: 9,
+    side: "WEST",
+    code: 1688,
+    startFrame: 12,
+    endFrame: 45,
+  });
+  expect(manifest.events).toEqual([{ frameNum: 20, type: "connected", unitName: "JTAC" }]);
+});

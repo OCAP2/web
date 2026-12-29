@@ -1,7 +1,9 @@
 import { batch, createSignal, type Accessor } from "solid-js";
 
 import type {
+  ActiveLaser,
   EntityState,
+  LaserTrack,
   Manifest,
   MissionStructureDef,
   EventDef,
@@ -9,6 +11,7 @@ import type {
   Side,
   WorldConfig,
 } from "../data/types";
+import { sampleActiveLasers } from "../data/lasers";
 import {
   MunitionsCatalogIndex,
   resolveExplosionPayload,
@@ -109,6 +112,8 @@ function createGameEvent(
     case "acreSettings":
     case "missionStructure":
     case "missionStructureRemoved":
+    case "laserState":
+    case "laserOff":
       return null;
     case "serverFps":
       return new ServerFpsEvent(def.frameNum, id, def.fps);
@@ -280,6 +285,12 @@ export class PlaybackEngine {
   }
   getMissionStructures(): readonly MissionStructureDef[] {
     return this.manifest?.missionStructures ?? [];
+  }
+  getLasers(): readonly LaserTrack[] {
+    return this.manifest?.lasers ?? [];
+  }
+  getActiveLasersAt(frameNum: number): ActiveLaser[] {
+    return sampleActiveLasers(this.getLasers(), frameNum);
   }
   get activeEvents(): Accessor<GameEvent[]> {
     return this._activeEvents;

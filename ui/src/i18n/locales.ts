@@ -1118,6 +1118,16 @@ export const translations: Record<string, Record<Locale, string>> = {
     fi: "Linnoitteiden nimet",
     uk: "Підписи фортифікацій",
   },
+  layer_lasers: {
+    ru: "Лазерные целеуказатели",
+    en: "Laser designators",
+    de: "Laserzielmarkierer",
+    cs: "Laserové značkovače",
+    it: "Designatori laser",
+    fr: "Désignateurs laser",
+    fi: "Laserosoittimet",
+    uk: "Лазерні цілевказівники",
+  },
   layer_map_icons: {
     ru: "Иконки карты",
     en: "Map icons",

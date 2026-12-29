@@ -1460,3 +1460,33 @@ it("defaults omitted fields in older JSON recordings and skips malformed setting
   ]);
   expect(manifest.markers[0]).toMatchObject({ shape: "ICON", side: "GLOBAL" });
 });
+
+it("extracts laserState and laserOff events into manifest.lasers and ignores malformed payloads", () => {
+  const decoder = new JsonDecoder();
+  const manifest = decoder.decodeManifest(toBuffer({
+    worldName: "Altis",
+    missionName: "Laser Op",
+    endFrame: 100,
+    captureDelay: 1,
+    events: [
+      [10, "laserState", { id: 1, emitterId: 4, side: "WEST", code: 1688, src: [100, 200, 15], tgt: [500, 600, 25] }],
+      [25, "laserState", { id: 1, emitterId: 4, side: "WEST", code: 1555, src: [102, 202, 15], tgt: [520, 620, 25] }],
+      [40, "laserOff", { id: 1 }],
+      [11, "laserState", { id: -1 }],
+      [12, "laserOff", { id: -2 }],
+      [15, "connected", "JTAC"],
+    ],
+  }));
+
+  expect(manifest.lasers).toHaveLength(1);
+  expect(manifest.lasers![0]).toMatchObject({
+    id: 1,
+    emitterId: 4,
+    side: "WEST",
+    code: 1688,
+    startFrame: 10,
+    endFrame: 40,
+  });
+  expect(manifest.lasers![0].keyframes).toHaveLength(2);
+  expect(manifest.events).toEqual([{ frameNum: 15, type: "connected", unitName: "JTAC" }]);
+});

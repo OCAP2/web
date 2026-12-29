@@ -455,8 +455,9 @@ export class Cesium3DController implements Map3DControllerInterface {
     const ents = this.activeEntities();
     const fls = this.callbacks.getFireLines();
     const projs = this.callbacks.getProjectiles();
+    const lasers = this.callbacks.getLasers();
     const brs = this.callbacks.getBriefingMarkers();
-    let acc = `${ents.length}|${fls.length}|${projs.length}|${brs.length}|${this.callbacks.getNameDisplayMode()}|${this.callbacks.getMarkerDisplayMode()}|${this.options.modelYard ? 1 : 0}`;
+    let acc = `${ents.length}|${fls.length}|${projs.length}|${lasers.length}|${brs.length}|${this.callbacks.getNameDisplayMode()}|${this.callbacks.getMarkerDisplayMode()}|${this.options.modelYard ? 1 : 0}`;
     // Sample positions + animated fireline progress cheaply to detect motion without full JSON serialize.
     const step = Math.max(1, Math.floor(ents.length / 24));
     for (let i = 0; i < ents.length; i += step) {
@@ -466,6 +467,10 @@ export class Cesium3DController implements Map3DControllerInterface {
     if (fls.length > 0) {
       const fl = fls[0];
       acc += `|fl:${Math.round((fl.elapsedSec ?? 0) * 20)}`;
+    }
+    for (let i = 0; i < lasers.length; i++) {
+      const l = lasers[i];
+      acc += `|ls:${l.id}:${l.code ?? 0}:${Math.round(l.sourcePos[0])},${Math.round(l.sourcePos[1])},${Math.round(l.targetPos[0])},${Math.round(l.targetPos[1])}:${l.label}`;
     }
     return acc;
   }
@@ -568,6 +573,7 @@ export class Cesium3DController implements Map3DControllerInterface {
       fireLines: this.callbacks.getFireLines(),
       dropLines,
       projectiles: this.callbacks.getProjectiles(),
+      lasers: this.callbacks.getLasers(),
       briefingMarkers,
       selectedGrid: this.selectedGrid,
       measurementPoints: this.measurementPoints,

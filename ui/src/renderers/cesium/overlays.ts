@@ -18,6 +18,7 @@ import type { GridCell } from "../leaflet/gridUtils";
 import type {
   Briefing3DRecord,
   FireLine3DSnapshot,
+  Laser3DSnapshot,
   Projectile3DSnapshot,
 } from "../map3d.types";
 import type { LocalWorldFrame } from "./coordinates";
@@ -47,6 +48,7 @@ export class CesiumOverlayManager {
   private lastStaticSignature = "";
   private lastFillSignature = "";
   private readonly iconDataUrls = new Map<string, string>();
+  private laserReticleDataUrl: string | null = null;
   private disposed = false;
 
   constructor(
@@ -145,10 +147,54 @@ export class CesiumOverlayManager {
     }
   }
 
+  private getLaserReticleDataUrl(): string | undefined {
+    if (this.laserReticleDataUrl) return this.laserReticleDataUrl;
+    try {
+      const size = 32;
+      const c = document.createElement("canvas");
+      c.width = size;
+      c.height = size;
+      const ctx = c.getContext("2d");
+      if (!ctx) return undefined;
+      const mid = size / 2;
+
+      ctx.strokeStyle = "rgba(0, 0, 0, 0.85)";
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(mid, mid, 8.5, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = "#ff3b3b";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(mid, mid, 8.5, 0, Math.PI * 2);
+      ctx.moveTo(2, mid);
+      ctx.lineTo(10, mid);
+      ctx.moveTo(22, mid);
+      ctx.lineTo(30, mid);
+      ctx.moveTo(mid, 2);
+      ctx.lineTo(mid, 10);
+      ctx.moveTo(mid, 22);
+      ctx.lineTo(mid, 30);
+      ctx.stroke();
+
+      ctx.fillStyle = "#ffe6e6";
+      ctx.beginPath();
+      ctx.arc(mid, mid, 2.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      this.laserReticleDataUrl = c.toDataURL();
+      return this.laserReticleDataUrl;
+    } catch {
+      return undefined;
+    }
+  }
+
   sync(params: {
     fireLines: FireLine3DSnapshot[];
     dropLines: DropLineSegment[];
     projectiles: Projectile3DSnapshot[];
+    lasers?: Laser3DSnapshot[];
     briefingMarkers: Briefing3DRecord[];
     selectedGrid: GridCell | null;
     measurementPoints: readonly ArmaCoord[];
@@ -278,6 +324,71 @@ export class CesiumOverlayManager {
             outlineWidth: 2,
             style: C.LabelStyle.FILL_AND_OUTLINE,
             pixelOffset: new C.Cartesian2(12, 0),
+            disableDepthTestDistance: depthDist,
+          });
+        }
+      }
+    }
+
+    // 3b. Active laser designators (3D beam + target reticle + laser code label)
+    const lasers = params.lasers ?? [];
+    if (lasers.length > 0) {
+      const reticleUrl = this.getLaserReticleDataUrl();
+      for (const laser of lasers) {
+        const [sx, sy, sz] = laser.sourcePos;
+        const [tx, ty, tz] = laser.targetPos;
+        const gSrc = Math.max(0, this.terrain.sampleRenderedHeight(sx, sy));
+        const gTgt = Math.max(0, this.terrain.sampleRenderedHeight(tx, ty));
+        const zSrc = Math.max(
+          params.altitudeEnabled && sz !== 0 ? sz * exag : gSrc,
+          gSrc + 1.4,
+        );
+        const zTgt = Math.max(
+          params.altitudeEnabled && tz !== 0 ? tz * exag : gTgt,
+          gTgt + 0.8,
+        );
+        const srcFixed = this.frame.armaToFixed(sx, sy, zSrc);
+        const tgtFixed = this.frame.armaToFixed(tx, ty, zTgt);
+
+        if (Math.hypot(tx - sx, ty - sy, zTgt - zSrc) > 1) {
+          this.dynamicLines.add({
+            positions: [srcFixed, tgtFixed],
+            width: 5,
+            material: C.Material.fromType(C.Material.ColorType, {
+              color: C.Color.fromCssColorString("#ff2e2e").withAlpha(0.28),
+            }),
+          });
+          this.dynamicLines.add({
+            positions: [srcFixed, tgtFixed],
+            width: 2,
+            material: C.Material.fromType(C.Material.ColorType, {
+              color: C.Color.fromCssColorString("#ff4d4d").withAlpha(0.95),
+            }),
+          });
+        }
+
+        if (reticleUrl) {
+          this.dynamicBillboards.add({
+            position: tgtFixed,
+            image: reticleUrl,
+            width: 24,
+            height: 24,
+            disableDepthTestDistance: depthDist,
+          });
+        }
+
+        if (params.labelsEnabled && laser.label) {
+          this.dynamicLabels.add({
+            position: tgtFixed,
+            text: laser.label,
+            font: "600 11px ui-monospace, SFMono-Regular, Menlo, monospace",
+            fillColor: C.Color.fromCssColorString("#ffd0d0"),
+            outlineColor: C.Color.fromCssColorString("rgba(10, 14, 20, 0.95)"),
+            outlineWidth: 3,
+            style: C.LabelStyle.FILL_AND_OUTLINE,
+            horizontalOrigin: C.HorizontalOrigin.CENTER,
+            verticalOrigin: C.VerticalOrigin.BOTTOM,
+            pixelOffset: new C.Cartesian2(0, -16),
             disableDepthTestDistance: depthDist,
           });
         }

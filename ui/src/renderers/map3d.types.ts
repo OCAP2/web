@@ -71,10 +71,21 @@ export interface Briefing3DRecord {
   state: BriefingMarkerState | null;
 }
 
+export interface Laser3DSnapshot {
+  id: number;
+  sourcePos: [number, number, number];
+  targetPos: [number, number, number];
+  code?: number;
+  side?: Side;
+  emitterName?: string;
+  label: string;
+}
+
 export interface Map3DControllerCallbacks {
   getEntities: () => Entity3DSnapshot[];
   getProjectiles: () => Projectile3DSnapshot[];
   getFireLines: () => FireLine3DSnapshot[];
+  getLasers: () => Laser3DSnapshot[];
   getBriefingMarkers: () => Briefing3DRecord[];
   getNameDisplayMode: () => "players" | "all" | "none";
   getMarkerDisplayMode: () => "all" | "noLabels" | "none";

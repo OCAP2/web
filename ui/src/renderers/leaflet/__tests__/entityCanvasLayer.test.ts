@@ -1750,5 +1750,81 @@ describe("EntityCanvasLayer — render paths", () => {
       // Only the non-animated static line is stroked; pre-launch and expired are skipped.
       expect(ctx.stroke).toHaveBeenCalledOnce();
     });
+
+    it("renders active laser designators, reticles, code pills, and exposes 3D snapshots", () => {
+      const projMap = makeMockMap();
+      (projMap as any).latLngToContainerPoint = (ll: L.LatLng) => ({
+        x: ll.lng,
+        y: ll.lat,
+      });
+      (projMap as any).getCenter = () => L.latLng(0, 0);
+      const laserLayer = new EntityCanvasLayer(projMap, makeConfig());
+      try {
+        const ctx = (laserLayer as any).ctx;
+        ctx.arc = vi.fn();
+        ctx.roundRect = vi.fn();
+        ctx.setLineDash = vi.fn();
+        ctx.measureText = vi.fn(() => ({ width: 64 }));
+        ctx.fillText = vi.fn();
+
+        laserLayer.setLasers([
+          {
+            id: 1,
+            sourcePos: [100, 120, 10],
+            targetPos: [260, 240, 15],
+            code: 1688,
+            side: "WEST",
+            emitterId: 4,
+            emitterName: "JTAC 1",
+            label: "LASER 1688 - JTAC 1",
+          },
+          {
+            id: 2,
+            sourcePos: [-500, -500, 0],
+            targetPos: [-450, -450, 0],
+            label: "LASER",
+          },
+        ]);
+
+        expect(laserLayer.get3DLasers()).toEqual([
+          {
+            id: 1,
+            sourcePos: [100, 120, 10],
+            targetPos: [260, 240, 15],
+            code: 1688,
+            side: "WEST",
+            emitterName: "JTAC 1",
+            label: "LASER 1688 - JTAC 1",
+          },
+          {
+            id: 2,
+            sourcePos: [-500, -500, 0],
+            targetPos: [-450, -450, 0],
+            code: undefined,
+            side: undefined,
+            emitterName: undefined,
+            label: "LASER",
+          },
+        ]);
+
+        (laserLayer as any).render(0.016);
+        expect(ctx.setLineDash).toHaveBeenCalledWith([6, 4]);
+        expect(ctx.setLineDash).toHaveBeenCalledWith([]);
+        expect(ctx.arc).toHaveBeenCalled();
+        expect(ctx.roundRect).toHaveBeenCalled();
+        expect(ctx.fillText).toHaveBeenCalledWith(
+          "LASER 1688 - JTAC 1",
+          expect.any(Number),
+          expect.any(Number),
+        );
+
+        // Zooming path reuses cached pixel coordinates without errors.
+        (laserLayer as any).zooming = true;
+        (laserLayer as any).zoomScale = 2;
+        (laserLayer as any).render(0.016);
+      } finally {
+        laserLayer.dispose();
+      }
+    });
   });
 });
