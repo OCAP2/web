@@ -67,7 +67,6 @@ describe("viewOptions 3D preferences", () => {
     expect(opts.altitude3DEnabled()).toBe(true);
     expect(opts.firelines3DEnabled()).toBe(true);
     expect(opts.lasersVisible()).toBe(true);
-    expect(opts.lasersVisible()).toBe(true);
     expect(opts.terrainQualityFor({ worldName: "synthetic", worldSize: 1000, minZoom: 8, maxZoom: 18, terrainQualities: ["low", "high"] })).toBe("high");
   });
 

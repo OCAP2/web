@@ -429,6 +429,7 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
   }
 
   setLasers(lasers: readonly LaserOverlay[]): void {
+    if (this.activeLasers.length === 0 && lasers.length === 0) return;
     this.activeLasers = lasers;
     this.canvasLayer?.setLasers(lasers);
     this.map3d?.invalidateBriefing();
