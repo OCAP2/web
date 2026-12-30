@@ -7,7 +7,10 @@ import { LocalOrbitCamera } from "../camera";
 import { resolveUnitModelType } from "../units";
 import { resolveImageryConfig } from "../imagery";
 import { loadTerrainDemForProfile } from "../terrain";
-import { buildingApiFetchInit } from "../structures";
+import { CesiumBuildingManager, buildingApiFetchInit } from "../structures";
+import { CesiumVegetationManager } from "../vegetation";
+import type { CesiumTerrainManager } from "../terrain";
+import type { WorldConfig } from "../../../data/types";
 import { parseLocalComparisonUrl } from "../../../pages/recording-playback/components/Dev3DPanel";
 import { JsonDecoder } from "../../../data/decoders/jsonDecoder";
 import { setAuthToken } from "../../../data/apiClient";
@@ -658,6 +661,84 @@ describe("createSurfaceAppearance fragment shader", () => {
       expect(app.fragmentShaderSource).not.toContain("#ifdef FACE_FORWARD");
     } finally {
       createSpy.mockRestore();
+    }
+  });
+});
+
+describe("3D overlay index fetch cache policy", () => {
+  it("fetches buildings/index.json and /api/v1/buildings/catalog with cache: no-cache", async () => {
+    setAuthToken(null);
+    const frame = new LocalWorldFrame(Cesium, 8192);
+    const mgr = new CesiumBuildingManager(
+      Cesium,
+      {} as Cesium.Scene,
+      frame,
+      {} as CesiumTerrainManager,
+      vi.fn(),
+    );
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/buildings/catalog")) {
+        return new Response(JSON.stringify({ schemaVersion: 1, models: {} }), { status: 200 });
+      }
+      if (url.endsWith("/buildings/index.json")) {
+        return new Response(
+          JSON.stringify({ schemaVersion: 1, cellSizeM: 512, totalInstances: 10, cells: ["0_0"] }),
+          { status: 200 },
+        );
+      }
+      return new Response("", { status: 404 });
+    });
+
+    try {
+      await mgr.loadForWorld({ tileBaseUrl: "/images/maps/altis/" } as WorldConfig);
+
+      const indexCall = fetchSpy.mock.calls.find(([u]) => String(u) === "/images/maps/altis/buildings/index.json");
+      expect(indexCall).toBeDefined();
+      expect(indexCall?.[1]).toEqual({ cache: "no-cache" });
+
+      const catalogCall = fetchSpy.mock.calls.find(([u]) => String(u).endsWith("/api/v1/buildings/catalog"));
+      expect(catalogCall).toBeDefined();
+      expect(catalogCall?.[1]).toEqual({ cache: "no-cache" });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("fetches vegetation/index.json with cache: no-cache", async () => {
+    const frame = new LocalWorldFrame(Cesium, 8192);
+    const mgr = new CesiumVegetationManager(
+      Cesium,
+      {} as Cesium.Scene,
+      frame,
+      {} as CesiumTerrainManager,
+      vi.fn(),
+    );
+    mgr.setEnabled(false);
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          schemaVersion: 1,
+          cellSizeM: 512,
+          totalTrees: 5,
+          totalBushes: 2,
+          cells: ["0_0"],
+        }),
+        { status: 200 },
+      ),
+    );
+
+    try {
+      await mgr.loadForWorld({ tileBaseUrl: "/images/maps/altis/" } as WorldConfig);
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(fetchSpy).toHaveBeenCalledWith("/images/maps/altis/vegetation/index.json", {
+        cache: "no-cache",
+      });
+      expect(mgr.hasData()).toBe(true);
+    } finally {
+      fetchSpy.mockRestore();
     }
   });
 });
