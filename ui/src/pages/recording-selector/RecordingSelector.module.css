@@ -736,6 +736,7 @@
 
 /* ── Main content ── */
 .mainContent {
+  position: relative;
   flex: 1;
   display: flex;
   overflow: hidden;
@@ -901,6 +902,9 @@
   font-family: var(--font-mono);
   margin-top: 1px;
   text-transform: uppercase;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .rowMapSystemName {
@@ -932,6 +936,7 @@
   font-size: var(--font-size-base);
   color: var(--text-muted);
   font-family: var(--font-mono);
+  white-space: nowrap;
 }
 
 .rowPlayers {
@@ -963,6 +968,10 @@
 .rowKillsValue {
   font-size: var(--font-size-base);
   font-family: var(--font-mono);
+}
+
+.rowTag {
+  min-width: 0;
 }
 
 .rowStatus {
@@ -1733,10 +1742,41 @@
 
   .tableHeader,
   .missionRow {
-    grid-template-columns: 1fr 100px 80px 70px 40px;
+    padding-inline: 12px;
+  }
+
+  .tableHeader > *,
+  .missionRow > * {
+    min-width: 0;
+  }
+
+  .colDate,
+  .colTag,
+  .colStatus,
+  .colPlay,
+  .rowDate,
+  .rowTag,
+  .rowStatus,
+  .rowPlay {
+    display: none;
   }
 
   .sidebar {
-    width: 280px;
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    z-index: 20;
+    background: var(--bg-dark);
+  }
+
+  .footer {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 12px;
+  }
+
+  .footerRight,
+  .footerVersions {
+    display: none;
   }
 }

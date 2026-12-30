@@ -51,6 +51,29 @@
 .edgeToggle[aria-expanded="false"] { left: 0; }
 .edgeToggle:hover { color: var(--text-primary); }
 
+@media (max-width: 40rem) {
+  .panel {
+    left: 8px;
+    right: 33px;
+    width: auto;
+  }
+
+  .edgeToggle {
+    left: auto;
+    right: 0;
+    border-radius: 8px 0 0 8px;
+  }
+
+  .edgeToggle[aria-expanded="false"] {
+    left: auto;
+    right: 0;
+  }
+
+  .edgeToggle[aria-expanded="true"] {
+    right: 8px;
+  }
+}
+
 /* ── Top tabs ── */
 
 .tabs {

@@ -89,7 +89,7 @@
 }
 
 /* Stack the panels when their minimum widths no longer fit side by side. */
-@media (max-width: 639px) {
+@media (max-width: 640px) {
   :global(:root):has(.measurementPanel) {
     --pb-panel-available-width: var(--pb-controls-space);
     --pb-measure-row: calc((100dvh - var(--pb-top-height) - var(--pb-bottom-height)) / 2);
@@ -289,4 +289,29 @@
   width: 192px;
   height: 192px;
   object-fit: cover;
+}
+
+@media (max-width: 40rem) {
+  .styleSwitcher {
+    left: 8px;
+    right: 8px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .styleBtn {
+    min-width: 0;
+    height: 32px;
+    padding: 0 6px;
+  }
+
+  .previewTooltip {
+    right: 8px;
+    bottom: calc(var(--pb-bottom-height, 128px) + 48px);
+  }
+
+  .previewImage {
+    width: 128px;
+    height: 128px;
+  }
 }

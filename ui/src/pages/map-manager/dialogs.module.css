@@ -17,7 +17,7 @@
   border: 1px solid rgba(74, 158, 255, 0.12);
   border-radius: var(--radius-lg);
   width: 460px;
-  max-width: 90vw;
+  max-width: min(90vw, calc(100vw - 16px));
   box-shadow: var(--shadow-dialog);
   animation: fadeScale 0.2s ease-out;
 }
@@ -361,7 +361,7 @@
   border: 1px solid rgba(255, 74, 74, 0.12);
   border-radius: var(--radius-lg);
   width: 370px;
-  max-width: 90vw;
+  max-width: min(90vw, calc(100vw - 16px));
   box-shadow: var(--shadow-dialog);
   animation: fadeScale 0.2s ease-out;
 }

@@ -147,7 +147,7 @@ export function ViewSettings(props: ViewSettingsProps): JSX.Element {
       ref={(el) => {
         panelRef = el;
       }}
-      style={{ position: "relative" }}
+      class={styles.host}
     >
       <button
         class={styles.settingsBtn}
@@ -159,7 +159,7 @@ export function ViewSettings(props: ViewSettingsProps): JSX.Element {
       </button>
 
       <Show when={open()}>
-        <div class={styles.panel}>
+        <div class={styles.panel} data-testid="view-settings-panel">
           {/* ── Map Layers ── */}
           <div class={styles.sectionLabel}>{t("section_map_layers")}</div>
           <For each={layerItems()}>

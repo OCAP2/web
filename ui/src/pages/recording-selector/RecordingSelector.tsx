@@ -8,6 +8,7 @@ import { useI18n } from "../../hooks/useLocale";
 import { useCustomize } from "../../hooks/useCustomize";
 import { useAuth } from "../../hooks/useAuth";
 import { useClickOutside } from "../../hooks/useClickOutside";
+import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { UsersIcon, ChevronDownIcon, SearchIcon, TagIcon, MapIcon, XIcon, GitHubIcon, ExternalLinkIcon, HeartIcon, AlertTriangleIcon, RefreshCwIcon } from "../../components/Icons";
 import { useDashboard } from "./DashboardLayout";
 import { getMapColor, isRecordingReady } from "./helpers";
@@ -242,7 +243,14 @@ export function RecordingSelector(): JSX.Element {
   const hasPlayerData = () => maxPlayers() > 0;
   const hasKillData = () => totalKills() > 0;
 
+  const narrowList = useMediaQuery("(max-width: 768px)");
   const gridColumns = createMemo(() => {
+    if (narrowList()) {
+      let cols = "minmax(0, 1fr) 96px";
+      if (hasPlayerData()) cols += " 52px";
+      if (hasKillData()) cols += " 52px";
+      return cols;
+    }
     let cols = "1fr 130px 100px";
     if (hasPlayerData()) cols += " 70px";
     if (hasKillData()) cols += " 70px";
@@ -435,7 +443,9 @@ export function RecordingSelector(): JSX.Element {
             {/* Column Headers */}
             <div class={styles.tableHeader} style={{ "grid-template-columns": gridColumns() }}>
               <SortHeader label={t("recording")} sortKey="name" currentSort={sortBy()} currentDir={sortDir()} onSort={handleSort} />
-              <SortHeader label={t("date")} sortKey="date" currentSort={sortBy()} currentDir={sortDir()} onSort={handleSort} />
+              <span class={styles.colDate}>
+                <SortHeader label={t("date")} sortKey="date" currentSort={sortBy()} currentDir={sortDir()} onSort={handleSort} />
+              </span>
               <SortHeader label={t("durability")} sortKey="duration" currentSort={sortBy()} currentDir={sortDir()} onSort={handleSort} />
               <Show when={hasPlayerData()}>
                 <span class={styles.colLabel}>{t("players")}</span>
@@ -443,9 +453,9 @@ export function RecordingSelector(): JSX.Element {
               <Show when={hasKillData()}>
                 <span class={styles.colLabel}>{t("total_kills")}</span>
               </Show>
-              <span class={styles.colLabel}>{t("tag")}</span>
-              <span class={styles.colLabelRight}>{t("status")}</span>
-              <span />
+              <span class={`${styles.colLabel} ${styles.colTag}`}>{t("tag")}</span>
+              <span class={`${styles.colLabelRight} ${styles.colStatus}`}>{t("status")}</span>
+              <span class={styles.colPlay} />
             </div>
 
             {/* Rows */}

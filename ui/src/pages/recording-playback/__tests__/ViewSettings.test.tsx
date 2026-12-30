@@ -78,6 +78,7 @@ describe("ViewSettings - panel", () => {
 
     openPanel();
 
+    expect(screen.getByTestId("view-settings-panel")).toBeTruthy();
     // All sections visible
     expect(screen.getByText("MAP LAYERS")).toBeTruthy();
     expect(screen.getByText("BULLET TRAJECTORIES")).toBeTruthy();

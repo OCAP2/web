@@ -61,6 +61,16 @@
   animation: fadeIn 0.12s ease-out;
 }
 
+@media (max-width: 40rem) {
+  .panel {
+    right: 0;
+    left: auto;
+    min-width: 0;
+    width: min(240px, calc(100vw - 32px));
+    max-height: min(70vh, calc(100dvh - var(--pb-top-height) - var(--pb-bottom-height) - 24px));
+  }
+}
+
 @keyframes fadeIn {
   from { opacity: 0; transform: translateY(-4px); }
   to { opacity: 1; transform: translateY(0); }

@@ -6,6 +6,7 @@
   left: 0;
   right: 0;
   height: var(--pb-bottom-height);
+  overflow: visible;
   transition: height 0.15s ease;
   background: linear-gradient(0deg, color-mix(in srgb, var(--bg-dark) 97%, transparent) 0%, color-mix(in srgb, var(--bg-dark) 85%, transparent) 100%);
   backdrop-filter: blur(16px);
@@ -354,8 +355,27 @@
     padding: 0 8px;
   }
 
+  .controlsRow {
+    flex-wrap: wrap;
+    height: auto;
+    row-gap: 4px;
+    padding-bottom: 6px;
+  }
+
+  .controlsLeft {
+    flex: 1 1 auto;
+    justify-content: flex-start;
+  }
+
+  .controlsCenter {
+    flex: 0 0 auto;
+  }
+
   .controlsRight {
+    flex: 1 1 100%;
+    justify-content: safe center;
     gap: 4px;
+    overflow-x: auto;
   }
 
   .speedBtn {

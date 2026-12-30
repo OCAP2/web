@@ -95,3 +95,11 @@
 @media (max-width: 64rem) {
   :root { --pb-top-height: 92px; }
 }
+
+@media (max-width: 40rem) {
+  :root {
+    --pb-bottom-height: 148px;
+    --pb-controls-space: calc(100vw - 16px);
+    --pb-panel-available-width: var(--pb-controls-space);
+  }
+}

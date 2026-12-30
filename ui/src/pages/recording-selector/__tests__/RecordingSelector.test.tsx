@@ -238,6 +238,57 @@ describe("RecordingSelector", () => {
     expect(row.getByText(/1h 0m 0s/)).toBeDefined();
   });
 
+  it("uses a compact column template on a narrow screen", async () => {
+    const originalMatchMedia = window.matchMedia;
+    const listeners = new Set<() => void>();
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      writable: true,
+      value: (query: string) => ({
+        matches: query.includes("768px"),
+        addEventListener: (_type: string, listener: () => void) => listeners.add(listener),
+        removeEventListener: (_type: string, listener: () => void) => listeners.delete(listener),
+      }),
+    });
+    mockFetchWith(mockRecordings.map((op) => ({ ...op, playerCount: 4, killCount: 2 })));
+    try {
+      const { findByTestId } = renderPage();
+      const op1 = await findByTestId("recording-1");
+      expect(op1.getAttribute("style")).toMatch(/minmax\(0(?:px)?, 1fr\) 96px 52px 52px/);
+    } finally {
+      Object.defineProperty(window, "matchMedia", {
+        configurable: true,
+        writable: true,
+        value: originalMatchMedia,
+      });
+    }
+  });
+
+  it("keeps the compact name and duration columns when player data is absent", async () => {
+    const originalMatchMedia = window.matchMedia;
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      writable: true,
+      value: (query: string) => ({
+        matches: query.includes("768px"),
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+      }),
+    });
+    try {
+      const { findByTestId } = renderPage();
+      const op1 = await findByTestId("recording-1");
+      expect(op1.getAttribute("style")).toMatch(/minmax\(0(?:px)?, 1fr\) 96px/);
+      expect(op1.getAttribute("style")).not.toContain("52px");
+    } finally {
+      Object.defineProperty(window, "matchMedia", {
+        configurable: true,
+        writable: true,
+        value: originalMatchMedia,
+      });
+    }
+  });
+
   it("shows tag badges on operations", async () => {
     const { findByTestId } = renderPage();
     const op1 = await findByTestId("recording-1");

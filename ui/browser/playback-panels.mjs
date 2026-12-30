@@ -44,6 +44,17 @@ export async function checkPlaybackPanels({ page, evaluate, until, base }) {
   await viewport(390);
   await until("stacked sidebar handle", () => point(sidebar));
   assert.ok(await point(measure), "measurement handle is covered on a narrow screen");
+  await evaluate(`document.querySelector('button[title="View Settings"]').click()`);
+  const settingsBox = await until("view settings panel", () => evaluate(`(() => {
+    const panel = document.querySelector('[data-testid="view-settings-panel"]');
+    if (!panel) return null;
+    const box = panel.getBoundingClientRect();
+    return { left: box.left, right: box.right, width: box.width };
+  })()`));
+  assert.ok(settingsBox.left >= 0, `settings panel clipped on the left (${settingsBox.left})`);
+  assert.ok(settingsBox.right <= 390, `settings panel clipped on the right (${settingsBox.right})`);
+  assert.ok(settingsBox.width < 390, `settings panel measured the page instead of the dropdown (${settingsBox.width})`);
+  await evaluate(`document.querySelector('button[title="View Settings"]').click()`);
   await viewport(1280);
   const before = await until(measure, () => point(measure));
   await mouse(measure, -700);
