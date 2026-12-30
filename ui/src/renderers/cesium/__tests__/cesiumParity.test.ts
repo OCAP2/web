@@ -292,8 +292,9 @@ describe("resolveUnitColorHex", () => {
       LabelCollection: vi.fn(function () {
         return {
           add: vi.fn((o: { text: string; fillColor: Cesium.Color }) => {
-            addedLabels.push(o);
-            return { ...o, show: true };
+            const rec = { ...o, show: true };
+            addedLabels.push(rec);
+            return rec;
           }),
           removeAll: vi.fn(),
         };
@@ -305,26 +306,51 @@ describe("resolveUnitColorHex", () => {
       sampleRenderedHeight: () => 10,
       sampleVisibleMeshHeight: () => 10,
     } as unknown as CesiumTerrainManager;
+    const fakeIconImg = { width: 16, height: 16 };
     const fakeIconCache = {
-      get: vi.fn(() => null),
-      getOrLoad: vi.fn(() => null),
+      get: vi.fn(() => fakeIconImg),
+      getOrLoad: vi.fn(() => fakeIconImg),
     } as unknown as CanvasIconCache;
 
-    const mgr = new CesiumUnitManager(fakeCesium, fakeScene, frame, fakeTerrain, fakeIconCache, vi.fn());
-    const dropLines = mgr.sync(
-      [
+    const origCreate = document.createElement.bind(document);
+    const createSpy = vi.spyOn(document, "createElement").mockImplementation(((tag: string) => {
+      if (tag === "canvas") {
+        const c = origCreate("canvas");
+        c.getContext = (() => ({ drawImage: vi.fn() })) as unknown as HTMLCanvasElement["getContext"];
+        c.toDataURL = () => "data:image/png;base64,UNIT";
+        return c;
+      }
+      return origCreate(tag);
+    }) as typeof document.createElement);
+
+    const syncOpts = {
+      visible: true,
+      unitModelsEnabled: false,
+      altitudeEnabled: true,
+      labelsEnabled: true,
+      occludeIcons: false,
+      nameDisplayMode: "all" as const,
+      cameraEyeArma: [500, 500, 400] as [number, number, number],
+      cameraBearingDeg: 0,
+      viewportHeight: 900,
+      fovy: Math.PI / 3,
+    };
+
+    try {
+      const mgr = new CesiumUnitManager(fakeCesium, fakeScene, frame, fakeTerrain, fakeIconCache, vi.fn());
+      const entities = [
         {
           id: 1,
           name: "AliveHeli",
-          side: "WEST",
+          side: "WEST" as const,
           iconType: "heli",
           iconVariant: "blufor",
-          iconSize: [28, 28],
+          iconSize: [28, 28] as [number, number],
           x: 500,
           y: 500,
           z: 120,
           direction: 0,
-          alive: 1,
+          alive: 1 as const,
           isPlayer: true,
           isInVehicle: false,
           hitActive: false,
@@ -333,15 +359,15 @@ describe("resolveUnitColorHex", () => {
         {
           id: 2,
           name: "UnconsciousMedic",
-          side: "WEST",
+          side: "WEST" as const,
           iconType: "man",
           iconVariant: "unconscious",
-          iconSize: [16, 16],
+          iconSize: [16, 16] as [number, number],
           x: 510,
           y: 500,
           z: 10,
           direction: 0,
-          alive: 2,
+          alive: 2 as const,
           isPlayer: true,
           isInVehicle: false,
           hitActive: false,
@@ -350,15 +376,15 @@ describe("resolveUnitColorHex", () => {
         {
           id: 3,
           name: "DeadRifleman",
-          side: "EAST",
+          side: "EAST" as const,
           iconType: "man",
           iconVariant: "dead",
-          iconSize: [16, 16],
+          iconSize: [16, 16] as [number, number],
           x: 520,
           y: 500,
           z: 10,
           direction: 0,
-          alive: 0,
+          alive: 0 as const,
           isPlayer: true,
           isInVehicle: false,
           hitActive: false,
@@ -370,39 +396,46 @@ describe("resolveUnitColorHex", () => {
           side: null,
           iconType: "parachute",
           iconVariant: "dead",
-          iconSize: [20, 20],
+          iconSize: [20, 20] as [number, number],
           x: 530,
           y: 500,
           z: 80,
           direction: 0,
-          alive: 1,
+          alive: 1 as const,
           isPlayer: true,
           isInVehicle: false,
           hitActive: false,
           opacity: 1,
         },
-      ],
-      {
-        visible: true,
-        unitModelsEnabled: false,
-        altitudeEnabled: true,
-        labelsEnabled: true,
-        occludeIcons: false,
-        nameDisplayMode: "all",
-        cameraEyeArma: [500, 500, 400],
-        cameraBearingDeg: 0,
-        viewportHeight: 900,
-        fovy: Math.PI / 3,
-      },
-    );
+      ];
 
-    const byName = (prefix: string) => addedLabels.find((l) => l.text.startsWith(prefix));
-    expect(byName("AliveHeli")?.fillColor.equals(Cesium.Color.fromCssColorString("#00a8ff"))).toBe(true);
-    expect(byName("UnconsciousMedic")?.fillColor.equals(Cesium.Color.fromCssColorString("#ffa81a"))).toBe(true);
-    expect(byName("DeadRifleman")?.fillColor.equals(Cesium.Color.fromCssColorString("#8b949e"))).toBe(true);
-    expect(dropLines.map((d) => d.color)).toEqual(["#00a8ff", "#c9d1d9"]);
+      const dropLines = mgr.sync(entities, syncOpts);
 
-    mgr.dispose();
+      const byName = (prefix: string) => addedLabels.find((l) => l.text.startsWith(prefix));
+      expect(byName("AliveHeli")?.fillColor.equals(Cesium.Color.fromCssColorString("#00a8ff"))).toBe(true);
+      expect(byName("UnconsciousMedic")?.fillColor.equals(Cesium.Color.fromCssColorString("#ffa81a"))).toBe(true);
+      expect(byName("DeadRifleman")?.fillColor.equals(Cesium.Color.fromCssColorString("#8b949e"))).toBe(true);
+      expect(byName("NeutralChute")?.fillColor.equals(Cesium.Color.fromCssColorString("#e6edf3"))).toBe(true);
+      expect(dropLines.map((d) => d.color)).toEqual(["#00a8ff", "#c9d1d9"]);
+
+      // Transition cached labels in-place: AliveHeli -> unconscious (#ffa81a), UnconsciousMedic -> dead (#8b949e).
+      mgr.sync(
+        [
+          { ...entities[0], alive: 2 as const },
+          { ...entities[1], alive: 0 as const },
+          entities[2],
+          entities[3],
+        ],
+        syncOpts,
+      );
+      expect(addedLabels).toHaveLength(4);
+      expect(byName("AliveHeli")?.fillColor.equals(Cesium.Color.fromCssColorString("#ffa81a"))).toBe(true);
+      expect(byName("UnconsciousMedic")?.fillColor.equals(Cesium.Color.fromCssColorString("#8b949e"))).toBe(true);
+
+      mgr.dispose();
+    } finally {
+      createSpy.mockRestore();
+    }
   });
 });
 
