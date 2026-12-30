@@ -209,9 +209,10 @@ function convertEntity(raw: RawJsonEntity): EntityDef {
     role: raw.role,
   };
   if (typeof raw.playerUid === "string" && raw.playerUid) def.playerUid = raw.playerUid;
-  if (isUnit) {
-    const unitClass = typeof raw.className === "string" ? raw.className : typeof raw.class === "string" ? raw.class : "";
-    if (unitClass) def.className = unitClass;
+  if (typeof raw.className === "string" && raw.className) {
+    def.className = raw.className;
+  } else if (isUnit && typeof raw.class === "string" && raw.class) {
+    def.className = raw.class;
   }
 
   // Parse positions into EntityState array

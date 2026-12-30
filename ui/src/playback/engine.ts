@@ -31,6 +31,7 @@ import type { EntitySnapshot } from "./types";
 import type { GameEvent } from "./events/gameEvent";
 import type { CounterState } from "./events/counterEvent";
 import { EntityManager } from "./entityManager";
+import { isExcludedHelperVehicle } from "./helperVehicles";
 import { EventManager } from "./eventManager";
 import { EventSideIndex } from "./eventSides";
 import { chunkStateAt } from "./chunkState";
@@ -489,8 +490,9 @@ export class PlaybackEngine {
 
     this._setCaptureDelayMs(manifest.captureDelayMs);
 
-    // Populate entities
+    // Populate entities (excluding ACE3 FRIES / fastroping dummy helper vehicles)
     for (const def of manifest.entities) {
+      if (isExcludedHelperVehicle(def)) continue;
       this.entityManager.addEntity(def);
     }
 
