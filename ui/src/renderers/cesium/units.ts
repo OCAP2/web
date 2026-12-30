@@ -542,10 +542,12 @@ export class CesiumUnitManager {
   private movingUnitPrimitive: Primitive | null = null;
   private lastStaticBatchKey = "";
   private lastMovingBatchKey = "";
+  private lastMovingIdSetKey = "";
   private lastMovingRebuildMs = 0;
   private pickableUnits: PickableUnitSphere[] = [];
   private texturesEnabled = true;
   private readonly useModelMode = new Map<number, boolean>();
+  private readonly lastRenderedModelIds = new Set<number>();
   private readonly iconDataUrls = new Map<string, string>();
   private counts: UnitRenderCounts = { models: 0, billboards: 0, fallbacks: 0 };
   private disposed = false;
@@ -688,6 +690,8 @@ export class CesiumUnitManager {
     }
     this.lastStaticBatchKey = "";
     this.lastMovingBatchKey = "";
+    this.lastMovingIdSetKey = "";
+    this.lastRenderedModelIds.clear();
     this.pickableUnits = [];
   }
 
@@ -749,7 +753,11 @@ export class CesiumUnitManager {
       if (e.isInVehicle || e.opacity <= 0) continue;
 
       const rawGround = this.terrain.sampleRawHeight(e.x, e.y);
-      const renderedGround = this.terrain.sampleRenderedHeight(e.x, e.y);
+      const fineGround = this.terrain.sampleRenderedHeight(e.x, e.y);
+      const visibleGround = typeof this.terrain.sampleVisibleMeshHeight === "function"
+        ? this.terrain.sampleVisibleMeshHeight(e.x, e.y)
+        : fineGround;
+      const renderedGround = Math.max(fineGround, visibleGround);
       const isShip = e.iconType === "ship";
       const isAirborneType = AIRBORNE_TYPES.has(e.iconType);
 
@@ -796,7 +804,9 @@ export class CesiumUnitManager {
         : 0;
       const behindMul = hasFwd && ahead < -15 ? 3.2 : 1.0;
       const deadMul = e.alive === 0 ? 1.45 : 1.0;
-      const priorityScore = dist * behindMul * deadMul;
+      // Modest retention bonus keeps active 3D models from flickering near MAX_ACTIVE_MODELS.
+      const retentionMul = this.lastRenderedModelIds.has(e.id) ? 0.85 : 1.0;
+      const priorityScore = dist * behindMul * deadMul * retentionMul;
 
       prepared.push({
         e,
@@ -811,7 +821,9 @@ export class CesiumUnitManager {
       });
     }
 
-    prepared.sort((a, b) => a.priorityScore - b.priorityScore);
+    prepared.sort((a, b) => a.priorityScore - b.priorityScore || a.e.id - b.e.id);
+
+    const nextRenderedModelIds = new Set<number>();
 
     const batchItems: BatchUnitItem[] = [];
     const nextPickable: PickableUnitSphere[] = [];
@@ -912,6 +924,7 @@ export class CesiumUnitManager {
             });
             modelCount++;
             renderedAsModel = true;
+            nextRenderedModelIds.add(e.id);
           } else {
             fallbackCount++;
           }
@@ -1007,7 +1020,8 @@ export class CesiumUnitManager {
             : "";
         const altSuffix = isElevated && agl > 5 ? ` [${Math.round(agl)}m]` : "";
         const text = `${e.name}${crewSuffix}${altSuffix}`;
-        const labelZ = z + (renderedAsModel ? 3.2 : 1.8);
+        // Consistent label elevation avoids vertical jumps when transitioning between 3D model and icon.
+        const labelZ = z + 2.4;
         const fillHex =
           e.alive === 0
             ? "#8b949e"
@@ -1065,6 +1079,8 @@ export class CesiumUnitManager {
     }
 
     this.pickableUnits = nextPickable;
+    this.lastRenderedModelIds.clear();
+    for (const id of nextRenderedModelIds) this.lastRenderedModelIds.add(id);
 
     if (batchItems.length === 0) {
       this.clearUnitBatch();
@@ -1110,15 +1126,24 @@ export class CesiumUnitManager {
           this.scene.primitives.remove(this.movingUnitPrimitive);
           this.movingUnitPrimitive = null;
           this.lastMovingBatchKey = "";
+          this.lastMovingIdSetKey = "";
         }
       } else {
         const now = performance.now();
         let movingKey = `${movingItems.length}|${this.texturesEnabled ? 1 : 0}`;
+        const movingIds: number[] = [];
         for (let i = 0; i < movingItems.length; i++) {
           movingKey += `|${movingItems[i].sigKey}`;
+          movingIds.push(movingItems[i].id);
         }
+        movingIds.sort((a, b) => a - b);
+        const movingIdSetKey = movingIds.join(",");
+        // Always rebuild immediately when model/billboard membership changes so entities never
+        // briefly disappear or double-render across the 45 ms movement throttle window.
+        const membershipChanged = movingIdSetKey !== this.lastMovingIdSetKey;
         const due =
           !this.movingUnitPrimitive ||
+          membershipChanged ||
           now - this.lastMovingRebuildMs >= MOVING_UNIT_REBUILD_MIN_MS;
         if (movingKey !== this.lastMovingBatchKey && due) {
           const nextPrim = this.buildFlatUnitPrimitive(movingItems);
@@ -1128,6 +1153,7 @@ export class CesiumUnitManager {
           this.movingUnitPrimitive = nextPrim;
           if (nextPrim) this.scene.primitives.add(nextPrim);
           this.lastMovingBatchKey = movingKey;
+          this.lastMovingIdSetKey = movingIdSetKey;
           this.lastMovingRebuildMs = now;
         }
       }

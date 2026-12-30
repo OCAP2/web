@@ -35,6 +35,9 @@ interface PatchNode {
   canvas: HTMLCanvasElement | null;
   loading: boolean;
   ready: boolean;
+  splitActive: boolean;
+  meshCells: number;
+  hasShoreline: boolean;
   children: PatchNode[] | null;
   lastUsedFrame: number;
 }
@@ -145,6 +148,8 @@ export class CesiumTerrainManager {
   private generation = 0;
   private frameCounter = 0;
   private activePatchCount = 0;
+  private visibleRevision = 0;
+  private lastVisibleKeys = "";
   private inflightBuilds = 0;
   private readonly maxConcurrentBuilds = 6;
   private disposed = false;
@@ -176,6 +181,30 @@ export class CesiumTerrainManager {
 
   getExaggeration(): number {
     return this.exaggeration;
+  }
+
+  /** Monotonic revision incremented whenever the set of visible terrain leaves changes. */
+  getVisibleRevision(): number {
+    return this.visibleRevision;
+  }
+
+  /**
+   * Currently visible terrain leaf metadata (for diagnostics and tests).
+   */
+  getVisibleLeaves(): Array<{ key: string; level: number; col: number; row: number }> {
+    const out: Array<{ key: string; level: number; col: number; row: number }> = [];
+    const walk = (node: PatchNode | null) => {
+      if (!node) return;
+      if (node.primitive?.show) {
+        out.push({ key: node.key, level: node.level, col: node.col, row: node.row });
+        return;
+      }
+      if (node.children) {
+        for (const ch of node.children) walk(ch);
+      }
+    };
+    walk(this.root);
+    return out;
   }
 
   setTerrainData(
@@ -242,6 +271,88 @@ export class CesiumTerrainManager {
       h = h00 + ty * (h01 - h00) + tx * (h11 - h01);
     }
     return h * this.exaggeration;
+  }
+
+  /**
+   * Interpolated elevation on the terrain mesh currently displayed by WebGL at Arma (x, y).
+   * Walks the visible quadtree leaf and interpolates the exact rendered triangle using that
+   * patch's grid spacing and (0,0)-(1,1) diagonal, so draped overlays clear coarse LOD meshes.
+   */
+  sampleVisibleMeshHeight(x: number, y: number): number {
+    const leaf = this.findVisibleLeaf(x, y);
+    if (!leaf || !leaf.ready || leaf.meshCells <= 0) {
+      return this.sampleRenderedHeight(x, y);
+    }
+    const cells = leaf.meshCells;
+    const patchW = leaf.maxX - leaf.minX;
+    const patchH = leaf.maxY - leaf.minY;
+    if (patchW <= 0 || patchH <= 0) {
+      return this.sampleRenderedHeight(x, y);
+    }
+    const stepX = patchW / cells;
+    const stepY = patchH / cells;
+    const gx = (x - leaf.minX) / stepX;
+    const gy = (y - leaf.minY) / stepY;
+    const c0 = Math.max(0, Math.min(cells - 1, Math.floor(gx)));
+    const r0 = Math.max(0, Math.min(cells - 1, Math.floor(gy)));
+    const tx = Math.max(0, Math.min(1, gx - c0));
+    const ty = Math.max(0, Math.min(1, gy - r0));
+
+    const x0 = leaf.minX + c0 * stepX;
+    const y0 = leaf.minY + r0 * stepY;
+    const h00 = this.sampleRenderedHeight(x0, y0);
+    const h10 = this.sampleRenderedHeight(x0 + stepX, y0);
+    const h01 = this.sampleRenderedHeight(x0, y0 + stepY);
+    const h11 = this.sampleRenderedHeight(x0 + stepX, y0 + stepY);
+
+    if (tx >= ty) {
+      return h00 + tx * (h10 - h00) + ty * (h11 - h10);
+    }
+    return h00 + ty * (h01 - h00) + tx * (h11 - h01);
+  }
+
+  private findVisibleLeaf(x: number, y: number): PatchNode | null {
+    let cur = this.root;
+    let deepestReady: PatchNode | null = null;
+    while (cur) {
+      if (cur.ready) deepestReady = cur;
+      if (cur.primitive?.show) return cur;
+      if (!cur.children) break;
+      const midX = cur.centerX;
+      const midY = cur.centerY;
+      const colIdx = x >= midX ? 1 : 0;
+      const rowIdx = y >= midY ? 1 : 0;
+      cur = cur.children[rowIdx * 2 + colIdx];
+    }
+    return deepestReady;
+  }
+
+  private computeHasShoreline(minX: number, minY: number, maxX: number, maxY: number): boolean {
+    const g = this.grid;
+    const minIx = Math.max(0, Math.floor((minX - g.originX) / g.cellSize));
+    const maxIx = Math.min(g.cols - 1, Math.ceil((maxX - g.originX) / g.cellSize));
+    const minIy = Math.max(0, Math.floor((minY - g.originY) / g.cellSize));
+    const maxIy = Math.min(g.rows - 1, Math.ceil((maxY - g.originY) / g.cellSize));
+    const strideX = Math.max(1, Math.floor((maxIx - minIx) / 24));
+    const strideY = Math.max(1, Math.floor((maxIy - minIy) / 24));
+    let hasBelow = false;
+    let hasAbove = false;
+    for (let iy = minIy; iy <= maxIy; iy += strideY) {
+      const rowOff = iy * g.cols;
+      for (let ix = minIx; ix <= maxIx; ix += strideX) {
+        const h = g.data[rowOff + ix];
+        if (h < -0.05) hasBelow = true;
+        else if (h > 0.05) hasAbove = true;
+        if (hasBelow && hasAbove) return true;
+      }
+    }
+    return false;
+  }
+
+  private patchMeshCells(patchW: number, hasShoreline: boolean): number {
+    const nativeCells = Math.ceil(patchW / Math.max(4, this.grid.cellSize));
+    if (hasShoreline && patchW <= 1400 && nativeCells > 36) return 64;
+    return patchW <= 700 && nativeCells > 36 ? 64 : 32;
   }
 
   /**
@@ -395,6 +506,8 @@ export class CesiumTerrainManager {
     const cx = (minX + maxX) * 0.5;
     const cy = (minY + maxY) * 0.5;
     const cz = this.sampleRenderedHeight(cx, cy);
+    const hasShoreline = this.computeHasShoreline(minX, minY, maxX, maxY);
+    const meshCells = this.patchMeshCells(size, hasShoreline);
     return {
       key: `${level}/${col}/${row}`,
       level,
@@ -413,6 +526,9 @@ export class CesiumTerrainManager {
       canvas: null,
       loading: false,
       ready: false,
+      splitActive: false,
+      meshCells,
+      hasShoreline,
       children: null,
       lastUsedFrame: 0,
     };
@@ -424,12 +540,15 @@ export class CesiumTerrainManager {
     this.root = this.createNode(0, 0, 0);
     this.activePatchCount = 0;
     this.inflightBuilds = 0;
+    this.lastVisibleKeys = "";
+    this.visibleRevision++;
     this.onDirty();
   }
 
   /**
    * Update visible quadtree patches for the current camera position (in Arma metres).
-   * Optionally accepts horizontal camera forward vector to skip high-LOD splits behind the viewer.
+   * Uses persistent split/merge hysteresis and neighbor-balanced refinement (max 1-level
+   * difference between adjacent visible leaves) to eliminate boundary flickering and seams.
    */
   updateLOD(
     camArmaX: number,
@@ -442,53 +561,10 @@ export class CesiumTerrainManager {
     this.frameCounter++;
     const maxLvl = this.maxLevel();
     const splitFactor = this.quality === "high" ? 1.6 : 1.25;
+    const mergeFactor = splitFactor * 1.2;
     const hasFwd = Math.hypot(camFwdX, camFwdY) > 0.1;
 
-    let visibleCount = 0;
-    const pendingBuilds: Array<{ node: PatchNode; dist: number }> = [];
-
-    const visit = (node: PatchNode, ancestorVisible: boolean): boolean => {
-      node.lastUsedFrame = this.frameCounter;
-      const size = node.maxX - node.minX;
-      const dx = Math.max(0, Math.max(node.minX - camArmaX, camArmaX - node.maxX));
-      const dy = Math.max(0, Math.max(node.minY - camArmaY, camArmaY - node.maxY));
-      const dz = Math.max(0, camArmaZ - Math.max(0, node.centerZ));
-      const dist = Math.hypot(dx, dy, dz);
-
-      // Skip splitting deep patches outside the camera's forward cone (leaves wide pan margin).
-      let offscreenSplit = false;
-      if (hasFwd && node.level >= 2 && dist > size * 0.75) {
-        const vx = node.centerX - camArmaX;
-        const vy = node.centerY - camArmaY;
-        const vLen = Math.hypot(vx, vy) || 1;
-        const dot = (vx * camFwdX + vy * camFwdY) / vLen;
-        if (dot < -0.15) {
-          offscreenSplit = true;
-        } else if (node.level >= 3 && dist > size * 1.1 && dot < 0.24) {
-          offscreenSplit = true;
-        } else if (node.level >= 4 && dist > size * 1.35 && dot < 0.42) {
-          offscreenSplit = true;
-        }
-      }
-
-      const wantSplit =
-        node.level < maxLvl &&
-        !offscreenSplit &&
-        dist < size * splitFactor;
-
-      if (!wantSplit) {
-        if (node.children) {
-          for (const ch of node.children) this.setNodeSubtreeVisible(ch, false);
-        }
-        if (!node.ready && !node.loading) {
-          pendingBuilds.push({ node, dist });
-        }
-        const showThis = !ancestorVisible && node.ready;
-        this.setNodePrimitiveVisible(node, showThis);
-        if (showThis) visibleCount++;
-        return node.ready;
-      }
-
+    const ensureChildren = (node: PatchNode): PatchNode[] => {
       if (!node.children) {
         const nl = node.level + 1;
         const c2 = node.col * 2;
@@ -500,11 +576,132 @@ export class CesiumTerrainManager {
           this.createNode(nl, c2 + 1, r2 + 1),
         ];
       }
+      return node.children;
+    };
 
-      const allChildrenReady = node.children.every((ch) => ch.ready);
+    const getOrCreateAt = (level: number, col: number, row: number): PatchNode | null => {
+      const limit = 2 ** level;
+      if (col < 0 || row < 0 || col >= limit || row >= limit) return null;
+      let cur = this.root;
+      for (let l = 1; l <= level && cur; l++) {
+        const shift = level - l;
+        const cBit = (col >> shift) & 1;
+        const rBit = (row >> shift) & 1;
+        const ch = ensureChildren(cur);
+        cur = ch[rBit * 2 + cBit];
+      }
+      return cur;
+    };
+
+    // Pass 1: Evaluate desired splits with persistent split/merge hysteresis.
+    const desiredSplit = new Set<PatchNode>();
+    const splitByLevel: PatchNode[][] = Array.from({ length: maxLvl + 1 }, () => []);
+
+    const evaluate = (node: PatchNode): void => {
+      node.lastUsedFrame = this.frameCounter;
+      const size = node.maxX - node.minX;
+      const dx = Math.max(0, Math.max(node.minX - camArmaX, camArmaX - node.maxX));
+      const dy = Math.max(0, Math.max(node.minY - camArmaY, camArmaY - node.maxY));
+      const dz = Math.max(0, camArmaZ - Math.max(0, node.centerZ));
+      const dist = Math.hypot(dx, dy, dz);
+
+      // Skip splitting deep patches outside the camera's forward cone, with hysteresis margin.
+      let offscreenSplit = false;
+      const coneDistMult = node.splitActive ? 1.3 : 1.05;
+      const dotBias = node.splitActive ? -0.12 : 0;
+      if (hasFwd && node.level >= 2 && dist > size * coneDistMult) {
+        const vx = node.centerX - camArmaX;
+        const vy = node.centerY - camArmaY;
+        const vLen = Math.hypot(vx, vy) || 1;
+        const dot = (vx * camFwdX + vy * camFwdY) / vLen;
+        if (dot < -0.18 + dotBias) {
+          offscreenSplit = true;
+        } else if (node.level >= 3 && dist > size * 1.25 && dot < 0.18 + dotBias) {
+          offscreenSplit = true;
+        } else if (node.level >= 4 && dist > size * 1.5 && dot < 0.34 + dotBias) {
+          offscreenSplit = true;
+        }
+      }
+
+      const activeFactor = node.splitActive ? mergeFactor : splitFactor;
+      const wantSplit =
+        node.level < maxLvl &&
+        !offscreenSplit &&
+        dist < size * activeFactor;
+
+      node.splitActive = wantSplit;
+      if (wantSplit) {
+        desiredSplit.add(node);
+        splitByLevel[node.level].push(node);
+        const children = ensureChildren(node);
+        for (const ch of children) evaluate(ch);
+      }
+    };
+
+    evaluate(this.root);
+
+    // Pass 2: Neighbor-balance quadtree bottom-up so adjacent visible leaves differ by at most 1 level.
+    // If a node at level L >= 2 is split (producing level L+1 children), its parent at level L-1's
+    // 4 orthogonal neighbors at level L-1 must also be split (so no neighbor remains at level L-1).
+    for (let lvl = maxLvl - 1; lvl >= 2; lvl--) {
+      for (const node of splitByLevel[lvl]) {
+        const pLvl = lvl - 1;
+        const pCol = node.col >> 1;
+        const pRow = node.row >> 1;
+        const dirs: Array<[number, number]> = [
+          [1, 0],
+          [-1, 0],
+          [0, 1],
+          [0, -1],
+        ];
+        for (const [dc, dr] of dirs) {
+          const nb = getOrCreateAt(pLvl, pCol + dc, pRow + dr);
+          if (nb && !desiredSplit.has(nb)) {
+            nb.splitActive = true;
+            nb.lastUsedFrame = this.frameCounter;
+            desiredSplit.add(nb);
+            splitByLevel[pLvl].push(nb);
+            ensureChildren(nb);
+          }
+        }
+      }
+    }
+
+    // Pass 3: Apply visibility while retaining parent coverage until all 4 children are ready.
+    let visibleCount = 0;
+    const visibleKeyList: string[] = [];
+    const pendingBuilds: Array<{ node: PatchNode; dist: number }> = [];
+
+    const visit = (node: PatchNode, ancestorVisible: boolean): boolean => {
+      node.lastUsedFrame = this.frameCounter;
+      const dx = Math.max(0, Math.max(node.minX - camArmaX, camArmaX - node.maxX));
+      const dy = Math.max(0, Math.max(node.minY - camArmaY, camArmaY - node.maxY));
+      const dz = Math.max(0, camArmaZ - Math.max(0, node.centerZ));
+      const dist = Math.hypot(dx, dy, dz);
+
+      const wantSplit = desiredSplit.has(node);
+
+      if (!wantSplit) {
+        if (node.children) {
+          for (const ch of node.children) this.setNodeSubtreeVisible(ch, false);
+        }
+        if (!node.ready && !node.loading) {
+          pendingBuilds.push({ node, dist });
+        }
+        const showThis = !ancestorVisible && node.ready;
+        this.setNodePrimitiveVisible(node, showThis);
+        if (showThis) {
+          visibleCount++;
+          visibleKeyList.push(node.key);
+        }
+        return node.ready;
+      }
+
+      const children = ensureChildren(node);
+      const allChildrenReady = children.every((ch) => ch.ready);
       if (allChildrenReady) {
         this.setNodePrimitiveVisible(node, false);
-        for (const ch of node.children) {
+        for (const ch of children) {
           visit(ch, false);
         }
         return true;
@@ -515,9 +712,12 @@ export class CesiumTerrainManager {
       }
       const showParent = !ancestorVisible && node.ready;
       this.setNodePrimitiveVisible(node, showParent);
-      if (showParent) visibleCount++;
+      if (showParent) {
+        visibleCount++;
+        visibleKeyList.push(node.key);
+      }
 
-      for (const ch of node.children) {
+      for (const ch of children) {
         if (!ch.ready && !ch.loading) {
           const cdx = Math.max(0, Math.max(ch.minX - camArmaX, camArmaX - ch.maxX));
           const cdy = Math.max(0, Math.max(ch.minY - camArmaY, camArmaY - ch.maxY));
@@ -530,6 +730,11 @@ export class CesiumTerrainManager {
 
     visit(this.root, false);
     this.activePatchCount = visibleCount;
+    const nextVisibleKeys = visibleKeyList.join(",");
+    if (nextVisibleKeys !== this.lastVisibleKeys) {
+      this.lastVisibleKeys = nextVisibleKeys;
+      this.visibleRevision++;
+    }
 
     // Build coarse levels first (closest first within each level) so parent allChildrenReady
     // unlocks immediately and terrain cascades smoothly from level 1 -> leaf in ~1-2s.
@@ -603,7 +808,7 @@ export class CesiumTerrainManager {
     const C = this.Cesium;
     const patchW = node.maxX - node.minX;
     const patchH = node.maxY - node.minY;
-    const cells = patchW <= 700 ? 64 : 32;
+    const cells = node.meshCells;
     const vertsPerSide = cells + 1;
     const stepX = patchW / cells;
     const stepY = patchH / cells;
@@ -706,9 +911,8 @@ export class CesiumTerrainManager {
     }
 
     const C = this.Cesium;
-    // Match mesh density to actual DEM sampling (avoids 4x redundant triangles on 10m DEMs).
-    const nativeCells = Math.ceil(patchW / Math.max(4, this.grid.cellSize));
-    const cells = patchW <= 700 && nativeCells > 36 ? 64 : 32;
+    // Match mesh density to DEM sampling (and keep higher density on shoreline patches).
+    const cells = node.meshCells;
     const vertsPerSide = cells + 1;
     const stepX = patchW / cells;
     const stepY = patchH / cells;

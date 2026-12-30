@@ -75,7 +75,9 @@ interface CatalogCellRecord {
   walls: CatalogTierItem[];
   hugeRocks: CatalogTierItem[];
   detailRocks: CatalogTierItem[];
+  coveredLandmarks: BuildingPlacement[];
   coveredBuildings: BuildingPlacement[];
+  coveredWalls: BuildingPlacement[];
   exagBuilt: number;
   lastUsed: number;
 }
@@ -85,15 +87,21 @@ const CATALOG_BUILDING_EDGE_M = 900;
 const CATALOG_WALL_EDGE_M = 340;
 const ROCK_HUGE_EDGE_M = 1350;
 const ROCK_DETAIL_EDGE_M = 420;
+const CELL_EDGE_EXIT_MUL = 1.15;
 const ROCK_MAX_PER_CELL = 400;
 const CATALOG_MAX_CACHED_CELLS = 28;
 const MAX_CONCURRENT_GLB_FETCHES = 8;
 const MAX_CONCURRENT_CELL_FETCHES = 6;
 const CAM_DIST_WALL_MAX_M = 750;
+const CAM_DIST_WALL_EXIT_M = 865;
 const CAM_DIST_CLOSE_M = 950;
+const CAM_DIST_CLOSE_EXIT_M = 1090;
 const CAM_DIST_MID_M = 1750;
+const CAM_DIST_MID_EXIT_M = 2010;
 const CAM_DIST_LANDMARK_MAX_M = 3000;
+const CAM_DIST_LANDMARK_EXIT_M = 3450;
 const CAM_DIST_ROCK_HUGE_MAX_M = 2800;
+const CAM_DIST_ROCK_HUGE_EXIT_M = 3220;
 const PROCEDURAL_CELL_M = 1024;
 
 const TRENCH_TYPES = new Set([
@@ -484,6 +492,11 @@ export class CesiumBuildingManager {
   private lastCameraEye: [number, number] = [-99999, -99999];
   private lastCameraFwd: [number, number] = [0, 0];
   private lastCameraDist = 400;
+  private tierLandmarksOn = false;
+  private tierBuildingsOn = false;
+  private tierWallsOn = false;
+  private tierHugeRocksOn = false;
+  private tierDetailRocksOn = false;
   private disposed = false;
 
   constructor(
@@ -1242,29 +1255,62 @@ export class CesiumBuildingManager {
     const hasFwd = Math.hypot(fwdX, fwdY) > 0.1;
     const prevHasFwd = Math.hypot(this.lastCameraFwd[0], this.lastCameraFwd[1]) > 0.1;
     const fwdDot = hasFwd && prevHasFwd ? fwdX * this.lastCameraFwd[0] + fwdY * this.lastCameraFwd[1] : 1;
-    if (!force && targetDelta < 18 && eyeDelta < 22 && distDelta < Math.max(40, this.lastCameraDist * 0.08) && fwdDot > 0.96) {
+
+    // Evaluate tier hysteresis before movement suppression so small zoom steps across a
+    // threshold are never skipped and oscillating near a cutoff never flickers.
+    const showLandmarks = this.tierLandmarksOn
+      ? camDist <= CAM_DIST_LANDMARK_EXIT_M
+      : camDist <= CAM_DIST_LANDMARK_MAX_M;
+    const showBuildings = this.tierBuildingsOn
+      ? camDist <= CAM_DIST_MID_EXIT_M
+      : camDist <= CAM_DIST_MID_M;
+    const showWalls = this.tierWallsOn
+      ? camDist <= CAM_DIST_WALL_EXIT_M
+      : camDist <= CAM_DIST_WALL_MAX_M;
+    const showHugeRocks = this.tierHugeRocksOn
+      ? camDist <= CAM_DIST_ROCK_HUGE_EXIT_M
+      : camDist <= CAM_DIST_ROCK_HUGE_MAX_M;
+    const showDetailRocks = this.tierDetailRocksOn
+      ? camDist <= CAM_DIST_CLOSE_EXIT_M
+      : camDist <= CAM_DIST_CLOSE_M;
+
+    const tierChanged =
+      showLandmarks !== this.tierLandmarksOn ||
+      showBuildings !== this.tierBuildingsOn ||
+      showWalls !== this.tierWallsOn ||
+      showHugeRocks !== this.tierHugeRocksOn ||
+      showDetailRocks !== this.tierDetailRocksOn;
+
+    if (
+      !force &&
+      !tierChanged &&
+      targetDelta < 18 &&
+      eyeDelta < 22 &&
+      distDelta < Math.max(40, this.lastCameraDist * 0.08) &&
+      fwdDot > 0.96
+    ) {
       return;
     }
     this.lastCameraTarget = [targetX, targetY];
     this.lastCameraEye = [eyeX, eyeY];
     this.lastCameraFwd = [fwdX, fwdY];
     this.lastCameraDist = camDist;
+    this.tierLandmarksOn = showLandmarks;
+    this.tierBuildingsOn = showBuildings;
+    this.tierWallsOn = showWalls;
+    this.tierHugeRocksOn = showHugeRocks;
+    this.tierDetailRocksOn = showDetailRocks;
     if (this.disposed || this.mode !== "roofed" || !this.hasCatalog() || !this.placementIndex) {
       this.hideAllCatalogCells();
       return;
     }
 
-    const showLandmarks = camDist <= CAM_DIST_LANDMARK_MAX_M;
-    const showBuildings = camDist <= CAM_DIST_MID_M;
-    const showWalls = camDist <= CAM_DIST_WALL_MAX_M;
-    const showHugeRocks = camDist <= CAM_DIST_ROCK_HUGE_MAX_M;
-    const showDetailRocks = camDist <= CAM_DIST_CLOSE_M;
-
     const idx = this.placementIndex;
     const cs = idx.cellSizeM;
-    const searchRadius = showLandmarks || showHugeRocks
-      ? Math.max(CATALOG_LANDMARK_EDGE_M, ROCK_HUGE_EDGE_M)
-      : CATALOG_BUILDING_EDGE_M;
+    const searchRadius =
+      (showLandmarks || showHugeRocks
+        ? Math.max(CATALOG_LANDMARK_EDGE_M, ROCK_HUGE_EDGE_M)
+        : CATALOG_BUILDING_EDGE_M) * CELL_EDGE_EXIT_MUL;
     const minCx = Math.floor((Math.min(targetX, eyeX) - searchRadius) / cs);
     const maxCx = Math.floor((Math.max(targetX, eyeX) + searchRadius) / cs);
     const minCy = Math.floor((Math.min(targetY, eyeY) - searchRadius) / cs);
@@ -1304,11 +1350,21 @@ export class CesiumBuildingManager {
         }
         if (behindCam) continue;
 
-        const wantLandmark = showLandmarks && edgeDist <= CATALOG_LANDMARK_EDGE_M;
-        const wantBuilding = showBuildings && edgeDist <= CATALOG_BUILDING_EDGE_M;
-        const wantWall = showWalls && edgeDist <= CATALOG_WALL_EDGE_M;
-        const wantHugeRock = showHugeRocks && edgeDist <= ROCK_HUGE_EDGE_M;
-        const wantDetailRock = showDetailRocks && edgeDist <= ROCK_DETAIL_EDGE_M;
+        const wantLandmark =
+          showLandmarks &&
+          edgeDist <= CATALOG_LANDMARK_EDGE_M * (this.activeLandmarkCells.has(cellKey) ? CELL_EDGE_EXIT_MUL : 1);
+        const wantBuilding =
+          showBuildings &&
+          edgeDist <= CATALOG_BUILDING_EDGE_M * (this.activeBuildingCells.has(cellKey) ? CELL_EDGE_EXIT_MUL : 1);
+        const wantWall =
+          showWalls &&
+          edgeDist <= CATALOG_WALL_EDGE_M * (this.activeWallCells.has(cellKey) ? CELL_EDGE_EXIT_MUL : 1);
+        const wantHugeRock =
+          showHugeRocks &&
+          edgeDist <= ROCK_HUGE_EDGE_M * (this.activeHugeRockCells.has(cellKey) ? CELL_EDGE_EXIT_MUL : 1);
+        const wantDetailRock =
+          showDetailRocks &&
+          edgeDist <= ROCK_DETAIL_EDGE_M * (this.activeDetailRockCells.has(cellKey) ? CELL_EDGE_EXIT_MUL : 1);
         if (!wantLandmark && !wantBuilding && !wantWall && !wantHugeRock && !wantDetailRock) {
           continue;
         }
@@ -1456,14 +1512,20 @@ export class CesiumBuildingManager {
       const showW = nextWalls.has(ck);
       const showHR = nextHugeRocks.has(ck);
       const showDR = nextDetailRocks.has(ck);
-      const prevBldVis = Boolean(rec.landmarkPrim?.show || rec.buildingPrim?.show);
+      const prevCovMask =
+        (rec.landmarkPrim?.show ? 1 : 0) |
+        (rec.buildingPrim?.show ? 2 : 0) |
+        (rec.wallPrim?.show ? 4 : 0);
       if (rec.landmarkPrim) rec.landmarkPrim.show = showL;
       if (rec.buildingPrim) rec.buildingPrim.show = showB;
       if (rec.wallPrim) rec.wallPrim.show = showW;
       if (rec.hugeRockPrim) rec.hugeRockPrim.show = showHR;
       if (rec.detailRockPrim) rec.detailRockPrim.show = showDR;
-      const nextBldVis = Boolean(rec.landmarkPrim?.show || rec.buildingPrim?.show);
-      if (prevBldVis !== nextBldVis) {
+      const nextCovMask =
+        (rec.landmarkPrim?.show ? 1 : 0) |
+        (rec.buildingPrim?.show ? 2 : 0) |
+        (rec.wallPrim?.show ? 4 : 0);
+      if (prevCovMask !== nextCovMask) {
         this.markProceduralCellDirtyForCatalogCell(ck, cs, false);
         coverageToggled = true;
       }
@@ -1494,7 +1556,9 @@ export class CesiumBuildingManager {
         const walls: CatalogTierItem[] = [];
         const hugeRocks: Array<CatalogTierItem & { sizeRank: number }> = [];
         const detailRocks: Array<CatalogTierItem & { sizeRank: number }> = [];
+        const coveredLandmarks: BuildingPlacement[] = [];
         const coveredBuildings: BuildingPlacement[] = [];
+        const coveredWalls: BuildingPlacement[] = [];
 
         for (const p of list) {
           const normKey = normalizeCatalogKey(p.key);
@@ -1520,14 +1584,14 @@ export class CesiumBuildingManager {
 
           if (footprintMax >= 16.0 || hy >= 12.0) {
             landmarks.push({ p, glbHash: model.glbHash });
-            coveredBuildings.push(p);
+            coveredLandmarks.push(p);
           } else if (footprintMax >= 4.0 && footprintMin >= 2.2 && hy >= 2.4) {
             buildings.push({ p, glbHash: model.glbHash });
             coveredBuildings.push(p);
           } else {
             walls.push({ p, glbHash: model.glbHash });
             if (footprintMax >= 3.5 && hy >= 1.2) {
-              coveredBuildings.push(p);
+              coveredWalls.push(p);
             }
           }
         }
@@ -1557,7 +1621,9 @@ export class CesiumBuildingManager {
           walls,
           hugeRocks,
           detailRocks,
+          coveredLandmarks,
           coveredBuildings,
+          coveredWalls,
           exagBuilt: exag,
           lastUsed: this.catalogUseClock,
         };
@@ -1948,9 +2014,8 @@ export class CesiumBuildingManager {
     this.coverageBuckets.clear();
     this.coverageBucketsDirty = false;
     const BUCKET_M = 64;
-    for (const rec of this.catalogCells.values()) {
-      if (!rec.landmarkPrim?.show && !rec.buildingPrim?.show && !rec.wallPrim?.show) continue;
-      for (const p of rec.coveredBuildings) {
+    const addCoveredList = (items: readonly BuildingPlacement[]) => {
+      for (const p of items) {
         const cat = this.catalogModels.get(normalizeCatalogKey(p.key));
         const span = cat?.sizeM ? Math.max(cat.sizeM[0], cat.sizeM[2]) : 6;
         const r = p.footprintCenter
@@ -1974,6 +2039,12 @@ export class CesiumBuildingManager {
           }
         }
       }
+    };
+    // Suppress procedural footprints ONLY for catalog tiers whose primitive is actually visible.
+    for (const rec of this.catalogCells.values()) {
+      if (rec.landmarkPrim?.show) addCoveredList(rec.coveredLandmarks);
+      if (rec.buildingPrim?.show) addCoveredList(rec.coveredBuildings);
+      if (rec.wallPrim?.show) addCoveredList(rec.coveredWalls);
     }
   }
 

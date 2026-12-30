@@ -29,14 +29,17 @@ interface VegCellRecord {
 }
 
 const TREE_CAM_DIST_MAX_M = 1150;
+const TREE_CAM_DIST_EXIT_M = 1320;
 const TREE_CELL_RADIUS_M = 720;
 const TREE_MAX_PER_CELL = 550;
 
 const BUSH_CAM_DIST_MAX_M = 520;
+const BUSH_CAM_DIST_EXIT_M = 600;
 const BUSH_CELL_RADIUS_M = 360;
 const BUSH_MAX_PER_CELL = 350;
 
-const VEG_MAX_CACHED_CELLS = 14;
+const VEG_CELL_EXIT_MUL = 1.15;
+const VEG_MAX_CACHED_CELLS = 24;
 const VEG_BUILD_BUDGET_MS = 4.5;
 const VEG_MAX_CONCURRENT_FETCHES = 3;
 
@@ -535,6 +538,8 @@ export class CesiumVegetationManager {
   private lastTarget: [number, number] = [-99999, -99999];
   private lastEye: [number, number] = [-99999, -99999];
   private lastCamDist = 400;
+  private treesTierOn = false;
+  private bushesTierOn = false;
   private disposed = false;
 
   constructor(
@@ -638,20 +643,35 @@ export class CesiumVegetationManager {
     const targetDelta = Math.hypot(targetX - this.lastTarget[0], targetY - this.lastTarget[1]);
     const eyeDelta = Math.hypot(eyeX - this.lastEye[0], eyeY - this.lastEye[1]);
     const distDelta = Math.abs(camDist - this.lastCamDist);
-    if (!force && targetDelta < 20 && eyeDelta < 24 && distDelta < Math.max(40, this.lastCamDist * 0.08)) {
+
+    const showTrees = this.treesTierOn
+      ? camDist <= TREE_CAM_DIST_EXIT_M
+      : camDist <= TREE_CAM_DIST_MAX_M;
+    const showBushes = this.bushesTierOn
+      ? camDist <= BUSH_CAM_DIST_EXIT_M
+      : camDist <= BUSH_CAM_DIST_MAX_M;
+    const tierChanged = showTrees !== this.treesTierOn || showBushes !== this.bushesTierOn;
+
+    if (
+      !force &&
+      !tierChanged &&
+      targetDelta < 20 &&
+      eyeDelta < 24 &&
+      distDelta < Math.max(40, this.lastCamDist * 0.08)
+    ) {
       return;
     }
     this.lastTarget = [targetX, targetY];
     this.lastEye = [eyeX, eyeY];
     this.lastCamDist = camDist;
+    this.treesTierOn = showTrees;
+    this.bushesTierOn = showBushes;
 
     if (this.disposed || !this.enabled || !this.index) {
       this.hideAllCells();
       return;
     }
 
-    const showTrees = camDist <= TREE_CAM_DIST_MAX_M;
-    const showBushes = camDist <= BUSH_CAM_DIST_MAX_M;
     if (!showTrees && !showBushes) {
       this.activeTreeCells.clear();
       this.activeBushCells.clear();
@@ -660,7 +680,8 @@ export class CesiumVegetationManager {
     }
 
     const cs = this.index.cellSizeM;
-    const searchRadius = showTrees ? TREE_CELL_RADIUS_M : BUSH_CELL_RADIUS_M;
+    const searchRadius =
+      ((showTrees ? TREE_CELL_RADIUS_M : BUSH_CELL_RADIUS_M) + cs * 0.72) * VEG_CELL_EXIT_MUL;
     const minCx = Math.floor((Math.min(targetX, eyeX) - searchRadius) / cs);
     const maxCx = Math.floor((Math.max(targetX, eyeX) + searchRadius) / cs);
     const minCy = Math.floor((Math.min(targetY, eyeY) - searchRadius) / cs);
@@ -679,8 +700,12 @@ export class CesiumVegetationManager {
           Math.hypot(midX - targetX, midY - targetY),
           Math.hypot(midX - eyeX, midY - eyeY),
         );
-        const wantTree = showTrees && dist <= TREE_CELL_RADIUS_M + cs * 0.72;
-        const wantBush = showBushes && dist <= BUSH_CELL_RADIUS_M + cs * 0.72;
+        const treeLimit =
+          (TREE_CELL_RADIUS_M + cs * 0.72) * (this.activeTreeCells.has(cellKey) ? VEG_CELL_EXIT_MUL : 1);
+        const bushLimit =
+          (BUSH_CELL_RADIUS_M + cs * 0.72) * (this.activeBushCells.has(cellKey) ? VEG_CELL_EXIT_MUL : 1);
+        const wantTree = showTrees && dist <= treeLimit;
+        const wantBush = showBushes && dist <= bushLimit;
         if (!wantTree && !wantBush) continue;
 
         if (!this.loadedCells.has(cellKey)) {

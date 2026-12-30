@@ -63,6 +63,7 @@ export class Cesium3DController implements Map3DControllerInterface {
   private syncTimerId: number | null = null;
   private syncRafId: number | null = null;
   private lastPlaybackChangeMs = 0;
+  private cameraLodRafId: number | null = null;
   private cameraSyncTimerId: number | null = null;
   private assetDirtyRafId: number | null = null;
   private unitSyncRafId: number | null = null;
@@ -477,32 +478,46 @@ export class Cesium3DController implements Map3DControllerInterface {
 
   private onCameraMoved(): void {
     if (this.disposed) return;
-    // Render camera motion immediately in WebGL without rebuilding billboards/labels per pixel.
+    // Render camera motion immediately and coalesce LOD/visibility decisions to one rAF per frame.
     this.requestRender();
-    if (this.cameraSyncTimerId === null) {
-      this.cameraSyncTimerId = window.setTimeout(() => {
-        this.cameraSyncTimerId = null;
+    if (this.cameraLodRafId === null) {
+      this.cameraLodRafId = requestAnimationFrame(() => {
+        this.cameraLodRafId = null;
         if (!this.disposed) {
           this.syncFrame(true);
-          this.emitDiagnosticsIfDue(true);
         }
-      }, 110);
+      });
     }
+    if (this.cameraSyncTimerId !== null) {
+      clearTimeout(this.cameraSyncTimerId);
+    }
+    this.cameraSyncTimerId = window.setTimeout(() => {
+      this.cameraSyncTimerId = null;
+      if (!this.disposed) {
+        this.syncFrame(true);
+        this.emitDiagnosticsIfDue(true);
+      }
+    }, 120);
   }
 
   /**
    * Coalesced LOD + redraw callback for asynchronous terrain patch and building GLB
-   * completions. Never tears down or re-syncs unit billboards/overlays.
+   * completions. Re-syncs overlays/units only when visible terrain leaves actually changed.
    */
   private onAssetLoaded(): void {
     if (this.disposed || this.assetDirtyRafId !== null) return;
     this.assetDirtyRafId = requestAnimationFrame(() => {
       this.assetDirtyRafId = null;
       if (this.disposed || !this.terrain || !this.orbitCamera) return;
+      const prevRev = this.terrain.getVisibleRevision();
       const eye = this.orbitCamera.getEyeArma();
       const bRad = (this.orbitCamera.getBearing() * Math.PI) / 180;
       this.terrain.updateLOD(eye[0], eye[1], eye[2], Math.sin(bRad), Math.cos(bRad));
-      this.requestRender();
+      if (this.terrain.getVisibleRevision() !== prevRev) {
+        this.syncFrame(false);
+      } else {
+        this.requestRender();
+      }
       this.emitDiagnosticsIfDue();
     });
   }
@@ -835,6 +850,10 @@ export class Cesium3DController implements Map3DControllerInterface {
     if (this.syncRafId !== null) {
       cancelAnimationFrame(this.syncRafId);
       this.syncRafId = null;
+    }
+    if (this.cameraLodRafId !== null) {
+      cancelAnimationFrame(this.cameraLodRafId);
+      this.cameraLodRafId = null;
     }
     if (this.cameraSyncTimerId !== null) {
       clearTimeout(this.cameraSyncTimerId);
