@@ -89,7 +89,7 @@
 }
 
 /* Stack the panels when their minimum widths no longer fit side by side. */
-@media (max-width: 639px) {
+@media (max-width: 640px) {
   :global(:root):has(.measurementPanel) {
     --pb-panel-available-width: var(--pb-controls-space);
     --pb-measure-row: calc((100dvh - var(--pb-top-height) - var(--pb-bottom-height)) / 2);

@@ -162,6 +162,17 @@ describe("CSS style files", () => {
       const css = readFileSync(resolve(componentsDir, "SidePanel.module.css"), "utf-8");
       expect(css).toMatch(/\.sideTabs\s*\{[^}]*flex-wrap:\s*wrap/);
     });
+
+    it("pins the collapsed mobile side-panel toggle to the right edge", () => {
+      const css = readFileSync(resolve(componentsDir, "SidePanel.module.css"), "utf-8");
+      expect(css).toMatch(/@media \(max-width: 40rem\)[\s\S]*\.edgeToggle\[aria-expanded="false"\]\s*\{[^}]*left:\s*auto/);
+      expect(css).toMatch(/@media \(max-width: 40rem\)[\s\S]*\.panel\s*\{[^}]*right:\s*33px/);
+    });
+
+    it("keeps overflowing mobile bottom-bar controls reachable", () => {
+      const css = readFileSync(resolve(componentsDir, "BottomBar.module.css"), "utf-8");
+      expect(css).toMatch(/@media \(max-width: 640px\)[\s\S]*justify-content:\s*safe center/);
+    });
   });
 
   describe("RecordingSelector.module.css", () => {

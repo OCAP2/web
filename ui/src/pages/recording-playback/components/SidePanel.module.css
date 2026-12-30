@@ -54,7 +54,7 @@
 @media (max-width: 40rem) {
   .panel {
     left: 8px;
-    right: 8px;
+    right: 33px;
     width: auto;
   }
 
@@ -62,6 +62,11 @@
     left: auto;
     right: 0;
     border-radius: 8px 0 0 8px;
+  }
+
+  .edgeToggle[aria-expanded="false"] {
+    left: auto;
+    right: 0;
   }
 
   .edgeToggle[aria-expanded="true"] {

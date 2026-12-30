@@ -373,7 +373,7 @@
 
   .controlsRight {
     flex: 1 1 100%;
-    justify-content: center;
+    justify-content: safe center;
     gap: 4px;
     overflow-x: auto;
   }
