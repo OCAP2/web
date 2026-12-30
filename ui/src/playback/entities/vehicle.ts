@@ -61,6 +61,9 @@ export class Vehicle extends Entity {
       iconType: this.iconType,
       isPlayer: false,
       isInVehicle: false,
+      engineOn: state.engineOn,
+      turretAzimuth: state.turretAzimuth,
+      turretElevation: state.turretElevation,
     };
   }
 }

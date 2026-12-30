@@ -96,6 +96,7 @@ interface MockState {
     pickAtRay: MockFn;
     sync: MockFn;
     getCounts: MockFn;
+    hasActiveAnimations: MockFn;
     dispose: MockFn;
   };
   buildings: {
@@ -229,6 +230,7 @@ function resetMockState(): void {
     pickAtRay: vi.fn(() => null),
     sync: vi.fn(() => []),
     getCounts: vi.fn(() => ({ models: 3, billboards: 4, fallbacks: 1 })),
+    hasActiveAnimations: vi.fn(() => false),
     dispose: vi.fn(),
   };
 
@@ -381,6 +383,7 @@ vi.mock("../units", () => ({
     pickAtRay = (...a: unknown[]) => state.units.pickAtRay(...a);
     sync = (...a: unknown[]) => state.units.sync(...a);
     getCounts = () => state.units.getCounts();
+    hasActiveAnimations = () => state.units.hasActiveAnimations();
     dispose = () => state.units.dispose();
   },
   buildModelYardEntities: (...a: unknown[]) => state.buildModelYardEntities(...a),
@@ -1168,5 +1171,76 @@ describe("Cesium3DController", () => {
     );
     await flushPromises();
     expect(() => ctrlNoExt.dispose()).not.toThrow();
+  });
+
+  it("syncs continuously on rAF when playing with active motion and hashes projectiles and turret state", async () => {
+    const parent = document.createElement("div");
+    document.body.appendChild(parent);
+    let playing = true;
+    let activeMotion = true;
+    const callbacks = makeCallbacks({
+      isPlaying: () => playing,
+      hasActiveMotion: () => activeMotion,
+      getEntities: () => [
+        {
+          id: 1,
+          x: 100.25,
+          y: 200.5,
+          z: 5,
+          direction: 45.5,
+          iconType: "tank",
+          iconVariant: "west",
+          iconSize: [24, 24],
+          opacity: 1,
+          name: "T1",
+          side: "WEST",
+          isPlayer: true,
+          isInVehicle: false,
+          alive: 1,
+          hitActive: false,
+          engineOn: true,
+          turretAzimuth: 90,
+          turretElevation: 12,
+        },
+      ],
+      getProjectiles: () => [
+        {
+          x: 120.1,
+          y: 220.2,
+          z: 10.3,
+          direction: 45,
+          iconUrl: "/p.png",
+          iconSize: [16, 16],
+          opacity: 1,
+          text: "",
+        },
+      ],
+    });
+
+    const ctrl = new Cesium3DController(
+      parent,
+      baseWorld,
+      {} as CanvasIconCache,
+      "/styles/satellite.json",
+      [500, 500],
+      12,
+      baseOptions,
+      callbacks,
+    );
+    await flushPromises();
+    state.units.sync.mockClear();
+
+    // Trigger sync watcher timer while playing with activeMotion=true -> syncs and schedules rAF
+    vi.advanceTimersByTime(110);
+    expect(state.units.sync).toHaveBeenCalledTimes(1);
+    expect(state.rafQueue.size).toBeGreaterThan(0);
+
+    // With activeMotion=false while paused -> falls back to fine hash (covers projectiles & turret fields)
+    activeMotion = false;
+    playing = false;
+    flushRafs();
+    expect(state.units.sync).toHaveBeenCalledTimes(2);
+
+    ctrl.dispose();
   });
 });

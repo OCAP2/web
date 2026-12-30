@@ -1889,6 +1889,40 @@ describe("PlaybackEngine", () => {
       expect([...engine.entitySnapshots().keys()]).toEqual([10, 11]);
     });
   });
+
+  describe("foreground hitch clamp vs background-tab discard", () => {
+    it("clamps foreground stalls (100-1000 ms) to 100 ms and discards >1000 ms tab resumes", () => {
+      let now = 1000;
+      const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => now);
+      const rafCbs: FrameRequestCallback[] = [];
+      const rafSpy = vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation((cb) => {
+        rafCbs.push(cb);
+        return rafCbs.length;
+      });
+      const cancelSpy = vi.spyOn(globalThis, "cancelAnimationFrame").mockImplementation(() => {});
+      try {
+        engine.loadRecording(makeManifest({ endFrame: 20, captureDelayMs: 100 }));
+        engine.setSpeed(1);
+        engine.play();
+        expect(engine.currentFrame()).toBe(0);
+
+        // Foreground hitch of 250ms clamps to 100ms -> advances exactly 1 frame (not 0, not 2)
+        now += 250;
+        rafCbs.pop()?.(now);
+        expect(engine.currentFrame()).toBe(1);
+
+        // Background-tab resume of 5000ms is discarded -> advances 0 frames
+        now += 5000;
+        rafCbs.pop()?.(now);
+        expect(engine.currentFrame()).toBe(1);
+      } finally {
+        engine.pause();
+        nowSpy.mockRestore();
+        rafSpy.mockRestore();
+        cancelSpy.mockRestore();
+      }
+    });
+  });
 });
 
 it("keeps the mock renderer usable for a bounds-fit request", () => {

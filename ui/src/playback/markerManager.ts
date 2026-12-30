@@ -1,5 +1,6 @@
 import type { ArmaCoord } from "../utils/coordinates";
 import { FRAME_FOREVER, type MarkerDef } from "../data/types";
+import { classifySoldierProjectileAction } from "./soldierActions";
 import type { MapRenderer } from "../renderers/renderer.interface";
 import type {
   BriefingMarkerHandle,
@@ -321,12 +322,18 @@ function lerpMarkerPosition(
   };
 }
 
+export interface SoldierFrameAction {
+  grenade?: boolean;
+  launcher?: boolean;
+}
+
 /**
  * Manages briefing marker lifecycle: creates, updates, and removes
  * markers on the renderer based on the current playback frame.
  */
 export class MarkerManager {
   private markers: TrackedMarker[] = [];
+  private projectileActionsByFrame = new Map<number, Map<number, SoldierFrameAction>>();
   private renderer: MapRenderer;
   private sideFilter: string | null = null;
   private blacklistedPlayers: Set<number> = new Set();
@@ -447,6 +454,20 @@ export class MarkerManager {
         handle: null, lastPosIndex: -1, lastInterpFrame: -1,
         styles, style: null,
       });
+
+      if (layer === "projectileMarkers" && def.player >= 0) {
+        const action = classifySoldierProjectileAction(def.type, def.text);
+        if (action) {
+          let frameMap = this.projectileActionsByFrame.get(def.startFrame);
+          if (!frameMap) {
+            frameMap = new Map();
+            this.projectileActionsByFrame.set(def.startFrame, frameMap);
+          }
+          const cur = frameMap.get(def.player) ?? {};
+          cur[action] = true;
+          frameMap.set(def.player, cur);
+        }
+      }
     }
 
     console.log(
@@ -556,6 +577,11 @@ export class MarkerManager {
     }
   }
 
+  /** O(1) lookup of soldier grenade throws and launcher firings initiated on `frame`. */
+  getSoldierActionsAtFrame(frame: number): ReadonlyMap<number, SoldierFrameAction> | undefined {
+    return this.projectileActionsByFrame.get(frame);
+  }
+
   /**
    * Remove all markers and reset state.
    */
@@ -566,5 +592,6 @@ export class MarkerManager {
       }
     }
     this.markers = [];
+    this.projectileActionsByFrame.clear();
   }
 }

@@ -57,12 +57,12 @@ import {
   transmissionsAtFrame,
 } from "../../playback/comms";
 import { loadWorldDem, type DemGrid } from "../../playback/radioRange/demGrid";
-import { FRAME_FOREVER, type InventorySnapshot, type RadioSnapshot } from "../../data/types";
+import { FRAME_FOREVER, type InventorySnapshot, type RadioSnapshot, type StaminaSnapshot } from "../../data/types";
 import type { ArmaCoord } from "../../utils/coordinates";
 import { formatTime, type TimeMode } from "../../playback/time";
 import type { Side } from "../../data/types";
 import type { MapRenderer } from "../../renderers/renderer.interface";
-import { resolveSoldierKit } from "../../renderers/cesium/soldierKit";
+import { isLauncherWeapon, resolveSoldierKit, resolveStaminaStance } from "../../renderers/cesium/soldierKit";
 import { leftPanelVisible, activeSide } from "./shortcuts";
 import {
   DEATH_HEATMAP_CELL_M,
@@ -210,8 +210,9 @@ export function useRenderBridge(
       mode === "advanced" &&
       hasTrajectoryMetadata(captureDelayMs, catalog);
     const captureDelaySec = captureDelayMs > 0 ? captureDelayMs / 1000 : 1;
-    if (useAdvanced) {
-      // Re-run when on-demand player inventory sidecars finish loading.
+    const in3D = Boolean(renderer.is3DMode?.());
+    if (useAdvanced || in3D) {
+      // Re-run when on-demand player inventory/radio/stamina sidecars finish loading.
       engine.playerSnapshotsVersion();
     }
 
@@ -289,24 +290,40 @@ export function useRenderBridge(
       }
     }
 
-    // Build occupied crew -> host vehicle iconType in a first pass so lookup
-    // works regardless of entity ordering (units precede vehicles in v1/v2).
+    // Build occupied crew -> host vehicle iconType AND host vehicle fired bearing in a first pass
+    // so lookup works regardless of entity ordering (units precede vehicles in v1/v2).
     let crewVehicleType: Map<number, string> | null = null;
-    if (useAdvanced) {
-      for (const [id, snap] of snapshots) {
-        const entity = engine.entityManager.getEntity(id);
-        if (entity instanceof Vehicle && entity.crew.length > 0) {
+    let vehicleFiredBearing: Map<number, number> | null = null;
+    for (const [id, snap] of snapshots) {
+      const entity = engine.entityManager.getEntity(id);
+      if (entity instanceof Vehicle && entity.crew.length > 0) {
+        if (useAdvanced) {
           if (!crewVehicleType) crewVehicleType = new Map();
           for (const memberId of entity.crew) {
             crewVehicleType.set(memberId, snap.iconType);
           }
         }
+        for (const memberId of entity.crew) {
+          const memberSnap = snapshots.get(memberId);
+          if (memberSnap?.firedTargets && memberSnap.firedTargets.length > 0) {
+            const target = memberSnap.firedTargets[0];
+            const dx = target[0] - snap.position[0];
+            const dy = target[1] - snap.position[1];
+            const bearing = (Math.atan2(dx, dy) * 180) / Math.PI;
+            if (!vehicleFiredBearing) vehicleFiredBearing = new Map();
+            vehicleFiredBearing.set(id, (bearing + 360) % 360);
+            break;
+          }
+        }
       }
     }
+
+    const soldierActions = markerManager.getSoldierActionsAtFrame?.(frame);
 
     for (const [id, snap] of snapshots) {
       let isPlayer = snap.isPlayer;
       let crew: CrewInfo | undefined;
+      let stance = snap.stance;
       let weaponKind: "pistol" | "rifle" | "marksman" | "mg" | undefined;
       let hasLauncher: boolean | undefined;
       let hasRtoBackpack: boolean | undefined;
@@ -317,7 +334,7 @@ export function useRenderBridge(
         isPlayer = crew.names.length > 0;
       } else if (entity instanceof Unit && !snap.isInVehicle && snap.iconType === "man") {
         if (
-          renderer.is3DMode?.() &&
+          in3D &&
           entity.isPlayer &&
           !engine.eventManager.hasPlayerSnapshots(id) &&
           engine.hasPlayerSnapshots(id) &&
@@ -332,6 +349,12 @@ export function useRenderBridge(
         const rad = engine.eventManager
           .getLatestPlayerSnapshot(id, "radioSnapshot", frame)
           ?.payload as RadioSnapshot | undefined;
+        if (!stance) {
+          const stam = engine.eventManager
+            .getLatestPlayerSnapshot(id, "staminaSnapshot", frame)
+            ?.payload as StaminaSnapshot | undefined;
+          stance = resolveStaminaStance(stam?.vanilla?.stance);
+        }
         let observedWeapons: readonly string[] | undefined;
         if (!inv) {
           const fired = entity.getObservedFiredWeapons();
@@ -371,6 +394,29 @@ export function useRenderBridge(
         });
         markerHandles.set(id, handle);
       }
+      let fired = false;
+      let firedBearing: number | undefined;
+      let grenadeThrown = false;
+      let launcherFired = false;
+      if (entity instanceof Unit && !snap.isInVehicle && snap.iconType === "man") {
+        const act = soldierActions?.get(id);
+        grenadeThrown = Boolean(act?.grenade);
+        launcherFired =
+          Boolean(act?.launcher) ||
+          Boolean(snap.firedMeta?.some((m) => m?.weapon && isLauncherWeapon(m.weapon)));
+      }
+      if (!launcherFired) {
+        if (snap.firedTargets && snap.firedTargets.length > 0) {
+          fired = true;
+          const target = snap.firedTargets[0];
+          const b = (Math.atan2(target[0] - snap.position[0], target[1] - snap.position[1]) * 180) / Math.PI;
+          firedBearing = (b + 360) % 360;
+        } else if (vehicleFiredBearing?.has(id)) {
+          fired = true;
+          firedBearing = vehicleFiredBearing.get(id);
+        }
+      }
+
       renderer.updateEntityMarker(handle, {
         position: snap.position,
         direction: snap.direction,
@@ -384,10 +430,17 @@ export function useRenderBridge(
         crew,
         fov: snap.fov,
         pitch: snap.pitch,
-        stance: snap.stance,
+        stance,
         weaponKind,
         hasLauncher,
         hasRtoBackpack,
+        fired,
+        grenadeThrown,
+        launcherFired,
+        firedBearing,
+        engineOn: snap.engineOn,
+        turretAzimuth: snap.turretAzimuth,
+        turretElevation: snap.turretElevation,
       });
 
       if (snap.firedTargets && snap.firedTargets.length > 0) {

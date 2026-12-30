@@ -34,4 +34,10 @@ export interface EntitySnapshot {
   role?: string;
   /** Recorded vehicle seat role (driver, gunner, commander, Turret, cargo) when present in v2 recordings. */
   vehicleRole?: string;
+  /** Vehicle engine running flag (native v2). */
+  engineOn?: boolean;
+  /** Vehicle turret azimuth in degrees (native v2). */
+  turretAzimuth?: number;
+  /** Vehicle turret elevation in degrees (native v2). */
+  turretElevation?: number;
 }

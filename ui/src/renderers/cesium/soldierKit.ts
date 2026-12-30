@@ -68,12 +68,27 @@ const ROLE_MARKSMAN_RE =
 const ROLE_PISTOL_RE =
   /(?:^|[\s\-_/([\]@])(?:pilot|helipilot|heli[-_ ]?pilot|fighter\s*pilot|jet\s*pilot|co[- ]?pilot|vip)(?:$|[\s\-_/)\]@])/i;
 
-export function normalizeStance(raw?: string | null): SoldierStance {
-  if (!raw) return "stand";
-  const u = raw.toUpperCase();
-  if (u === "PRONE") return "prone";
-  if (u === "CROUCH") return "crouch";
+export function normalizeStance(raw?: string | number | null): SoldierStance {
+  if (raw === 3) return "prone";
+  if (raw === 2) return "crouch";
+  if (typeof raw !== "string" || !raw) return "stand";
+  const u = raw.trim().toUpperCase();
+  if (u === "PRONE" || u === "DOWN" || u === "3") return "prone";
+  if (u === "CROUCH" || u === "CROUCHED" || u === "MIDDLE" || u === "2") return "crouch";
   return "stand";
+}
+
+/**
+ * Resolve canonical stance string ("STAND" | "CROUCH" | "PRONE") from a
+ * `staminaSnapshot.vanilla.stance` code (1 = Stand, 2 = Crouch, 3 = Prone,
+ * 0 = Unknown) or string value.
+ */
+export function resolveStaminaStance(raw?: string | number | null): string | undefined {
+  if (raw === undefined || raw === null || raw === 0 || raw === "0") return undefined;
+  const s = normalizeStance(raw);
+  if (s === "prone") return "PRONE";
+  if (s === "crouch") return "CROUCH";
+  return "STAND";
 }
 
 export function classifyWeapon(cls: string, displayName?: string): SoldierWeaponCategory {

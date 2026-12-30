@@ -287,4 +287,110 @@ describe("LocalOrbitCamera uncovered paths", () => {
     el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: -100 }));
     expect(callbacks.onChanged.mock.calls.length).toBe(onChangedCount);
   });
+
+  it("supports smooth WASD camera panning relative to bearing, Shift boost, input guards, blur, and dispose", () => {
+    const rafQueue = new Map<number, FrameRequestCallback>();
+    let nextRafId = 1;
+    vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation((cb: FrameRequestCallback) => {
+      const id = nextRafId++;
+      rafQueue.set(id, cb);
+      return id;
+    });
+    const cancelSpy = vi.spyOn(globalThis, "cancelAnimationFrame").mockImplementation((id: number) => {
+      rafQueue.delete(id);
+    });
+    const stepRaf = (ts: number) => {
+      const entries = Array.from(rafQueue.entries());
+      rafQueue.clear();
+      for (const [, cb] of entries) cb(ts);
+    };
+
+    const { cam, callbacks } = setup();
+    const startCenter = cam.getCenter();
+
+    // Non-WASD, modifier combos, and editable targets are ignored.
+    window.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyQ", key: "q" }));
+    window.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyW", key: "w", ctrlKey: true }));
+    window.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyA", key: "a", altKey: true }));
+    window.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyS", key: "s", metaKey: true }));
+    for (const tag of ["input", "textarea", "select"] as const) {
+      const field = document.createElement(tag);
+      document.body.appendChild(field);
+      field.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyW", key: "w", bubbles: true }));
+      field.remove();
+    }
+    const editable = document.createElement("div");
+    Object.defineProperty(editable, "isContentEditable", { value: true });
+    document.body.appendChild(editable);
+    editable.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyW", key: "w", bubbles: true }));
+    editable.remove();
+    expect(rafQueue.size).toBe(0);
+
+    // Pressing W at bearing 0 moves north (+Y) and notifies onDragStart once.
+    window.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyW", key: "w" }));
+    expect(rafQueue.size).toBe(1);
+    stepRaf(100);
+    const afterFirstW = cam.getCenter();
+    expect(afterFirstW[1]).toBeGreaterThan(startCenter[1]);
+    expect(afterFirstW[0]).toBeCloseTo(startCenter[0], 5);
+    expect(callbacks.onDragStart).toHaveBeenCalledTimes(1);
+
+    // Second frame with Shift held moves faster (2.5x).
+    window.dispatchEvent(new KeyboardEvent("keydown", { code: "ShiftLeft", key: "Shift", shiftKey: true }));
+    stepRaf(120);
+    const stepShiftDist = cam.getCenter()[1] - afterFirstW[1];
+    window.dispatchEvent(new KeyboardEvent("keyup", { code: "ShiftLeft", key: "Shift", shiftKey: false }));
+    const beforeNormal = cam.getCenter()[1];
+    stepRaf(140);
+    const stepNormalDist = cam.getCenter()[1] - beforeNormal;
+    expect(stepShiftDist).toBeGreaterThan(stepNormalDist * 2.0);
+
+    // Opposing W+S keys cancel movement without error.
+    window.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyS", key: "s" }));
+    const beforeCancel = cam.getCenter();
+    stepRaf(160);
+    expect(cam.getCenter()).toEqual(beforeCancel);
+
+    // Releasing W leaves S moving south; adding A moves diagonally (normalized) at bearing 90.
+    window.dispatchEvent(new KeyboardEvent("keyup", { code: "KeyW", key: "w" }));
+    window.dispatchEvent(new KeyboardEvent("keyup", { code: "KeyQ", key: "q" })); // unrelated keyup ignored
+    cam.restoreCamera({ x: 4000, y: 4000, zoom: 14, bearing: 90, pitch: 55, style: 0 });
+    window.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyA", key: "a" }));
+    stepRaf(180);
+    const afterDiag = cam.getCenter();
+    // At bearing 90: fwd = (+X), right = (-Y), so S (-fwd = -X) and A (-right = +Y)
+    expect(afterDiag[0]).toBeLessThan(4000);
+    expect(afterDiag[1]).toBeGreaterThan(4000);
+
+    // Releasing remaining keys stops the rAF loop.
+    window.dispatchEvent(new KeyboardEvent("keyup", { code: "KeyS", key: "s" }));
+    window.dispatchEvent(new KeyboardEvent("keyup", { code: "KeyA", key: "a" }));
+    expect(rafQueue.size).toBe(0);
+    expect(cancelSpy).toHaveBeenCalled();
+
+    // Clamping at world edge (0, 0) while holding S does not emit redundant onChanged.
+    cam.setView([0, 0]);
+    const changedAtEdge = callbacks.onChanged.mock.calls.length;
+    window.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyS", key: "s" }));
+    stepRaf(200);
+    expect(cam.getCenter()).toEqual([0, 0]);
+    expect(callbacks.onChanged.mock.calls.length).toBe(changedAtEdge);
+
+    // Window blur clears held keys and stops loop.
+    window.dispatchEvent(new Event("blur"));
+    expect(rafQueue.size).toBe(0);
+
+    // KeyD moves east at bearing 0, and dispose clears loop + ignores further keydown.
+    cam.restoreCamera({ x: 2000, y: 2000, zoom: 14, bearing: 0, pitch: 55, style: 0 });
+    window.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyD", key: "d" }));
+    stepRaf(220);
+    expect(cam.getCenter()[0]).toBeGreaterThan(2000);
+
+    // Stepping after dispose exits cleanly, and keydown after dispose is ignored.
+    const pendingCb = Array.from(rafQueue.values())[0];
+    cam.dispose();
+    pendingCb?.(240);
+    window.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyW", key: "w" }));
+    expect(rafQueue.size).toBe(0);
+  });
 });

@@ -31,6 +31,28 @@ export interface Entity3DSnapshot {
   weaponKind?: "pistol" | "rifle" | "marksman" | "mg";
   hasLauncher?: boolean;
   hasRtoBackpack?: boolean;
+  /** Monotonic shot counter incremented on each fired frame for 3D recoil/muzzle animations. */
+  firedSeq?: number;
+  /** Monotonic grenade/smoke throw counter incremented on each throw frame. */
+  grenadeSeq?: number;
+  /** Monotonic shoulder-launcher fire counter incremented on each rocket/missile launch frame. */
+  launcherSeq?: number;
+  /** Compass bearing (deg, 0 = North, CW) toward the last shot target. */
+  firedBearing?: number;
+  /** Vehicle engine running flag (native v2). */
+  engineOn?: boolean;
+  /** Interpolated turret azimuth in degrees (native v2). */
+  turretAzimuth?: number;
+  /** Interpolated vehicle turret elevation in degrees (native v2). */
+  turretElevation?: number;
+  /** Keyframe segment velocity in Arma m/s (+X east, +Y north, +Z up). */
+  vx?: number;
+  vy?: number;
+  vz?: number;
+  /** Keyframe segment heading rate in deg/s (CW positive). */
+  turnRateDegPerSec?: number;
+  /** True while the entity is actively interpolating along a non-zero motion segment. */
+  interpolating?: boolean;
 }
 
 export interface Projectile3DSnapshot {
@@ -91,6 +113,10 @@ export interface Map3DControllerCallbacks {
   getMarkerDisplayMode: () => "all" | "noLabels" | "none";
   getProjectileLabelsVisible: () => boolean;
   getLayerVisibility: () => Record<string, boolean>;
+  /** True while playback is actively advancing (used to drive continuous 3D animations and freeze when paused). */
+  isPlaying?: () => boolean;
+  /** True while any entity/projectile is actively interpolating or animated firelines are in flight. */
+  hasActiveMotion?: () => boolean;
   fetchStyle: (url: string) => Promise<Record<string, unknown>>;
   transformRequest: (url: string) => { url: string };
   onBearingChange: (bearing: number) => void;

@@ -5,6 +5,7 @@ import {
   isRtoBackpack,
   normalizeStance,
   resolveSoldierKit,
+  resolveStaminaStance,
 } from "../soldierKit";
 import type { InventorySnapshot, RadioSnapshot, RadioSnapshotEntry } from "../../../data/types";
 
@@ -50,17 +51,36 @@ function makeInventory(overrides: {
   } as InventorySnapshot;
 }
 
-describe("normalizeStance", () => {
-  it("normalizes missing, uppercase, lowercase, and unknown stances", () => {
+describe("normalizeStance & resolveStaminaStance", () => {
+  it("normalizes missing, numeric, uppercase, lowercase, and unknown stances", () => {
     expect(normalizeStance()).toBe("stand");
     expect(normalizeStance(null)).toBe("stand");
     expect(normalizeStance("")).toBe("stand");
+    expect(normalizeStance(0)).toBe("stand");
+    expect(normalizeStance(1)).toBe("stand");
+    expect(normalizeStance(2)).toBe("crouch");
+    expect(normalizeStance(3)).toBe("prone");
+    expect(normalizeStance("2")).toBe("crouch");
+    expect(normalizeStance("3")).toBe("prone");
     expect(normalizeStance("PRONE")).toBe("prone");
     expect(normalizeStance("prone")).toBe("prone");
+    expect(normalizeStance("DOWN")).toBe("prone");
     expect(normalizeStance("CROUCH")).toBe("crouch");
     expect(normalizeStance("crouch")).toBe("crouch");
+    expect(normalizeStance("crouched")).toBe("crouch");
+    expect(normalizeStance("MIDDLE")).toBe("crouch");
     expect(normalizeStance("STAND")).toBe("stand");
     expect(normalizeStance("unknown")).toBe("stand");
+
+    expect(resolveStaminaStance()).toBeUndefined();
+    expect(resolveStaminaStance(null)).toBeUndefined();
+    expect(resolveStaminaStance(0)).toBeUndefined();
+    expect(resolveStaminaStance("0")).toBeUndefined();
+    expect(resolveStaminaStance(1)).toBe("STAND");
+    expect(resolveStaminaStance(2)).toBe("CROUCH");
+    expect(resolveStaminaStance(3)).toBe("PRONE");
+    expect(resolveStaminaStance("CROUCH")).toBe("CROUCH");
+    expect(resolveStaminaStance("PRONE")).toBe("PRONE");
   });
 });
 
