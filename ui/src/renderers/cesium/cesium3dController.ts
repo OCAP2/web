@@ -761,7 +761,6 @@ export class Cesium3DController implements Map3DControllerInterface {
 
   invalidateBriefing(): void {
     this.lastSceneHash = "";
-    this.overlays?.invalidateStatic();
     this.syncFrame(false);
   }
 

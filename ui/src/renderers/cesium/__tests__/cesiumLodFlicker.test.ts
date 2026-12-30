@@ -82,29 +82,71 @@ function makeFakeTerrainCesium(): typeof Cesium {
 }
 
 describe("CesiumTerrainManager LOD hysteresis, balance, visible sampling, and shorelines", () => {
-  it("prevents split/merge oscillation around a LOD boundary and balances neighbors within 1 level", async () => {
+  it("holds split state across the split/merge hysteresis band and collapses cleanly past merge cutoff", async () => {
     const worldSize = 4096;
     const frame = new LocalWorldFrame(Cesium, worldSize);
     const scene = makeFakeScene();
     const imagery = makeFakeImagery();
     const terrain = new CesiumTerrainManager(makeFakeTerrainCesium(), scene, frame, imagery, vi.fn());
 
-    const dem = makeDem(worldSize, 16, (x, y) => 20 + Math.sin(x / 400) * 10 + Math.cos(y / 400) * 10);
+    // Flat z=0 DEM with cellSize=16 -> maxLevel=4 (L3 patch size=512m: split < 819.2m, merge > 983.04m).
+    const dem = makeDem(worldSize, 16, () => 0);
     terrain.setTerrainData(dem, { profile: "high", demResolutionM: 16 }, 1, "high");
 
-    // Drive LOD at a close camera near (500, 500, 260) and pump async patch builds until fully settled.
+    // Enter L4 at z=780m (< 819.2m split cutoff) over node (3,0,0) center (128, 128).
     for (let step = 0; step < 30; step++) {
-      terrain.updateLOD(500, 500, 260, 0, 1);
+      terrain.updateLOD(128, 128, 780, 0, 0);
       await flushMicrotasks();
     }
-    terrain.updateLOD(500, 500, 260, 0, 1);
+    terrain.updateLOD(128, 128, 780, 0, 0);
+    expect(terrain.getVisibleLeaves().some((l) => l.key === "4/0/0")).toBe(true);
+
+    // Move out to z=900m (strictly inside 819.2..983.04 hysteresis band where no-hysteresis collapses).
+    // Node (3,0,0) MUST stay split at L4, and oscillating 900 -> 800 -> 900 must keep 4/0/0 active.
+    const revAt780 = terrain.getVisibleRevision();
+    terrain.updateLOD(128, 128, 900, 0, 0);
+    expect(terrain.getVisibleLeaves().some((l) => l.key === "4/0/0")).toBe(true);
+    const revAt900 = terrain.getVisibleRevision();
+    terrain.updateLOD(128, 128, 800, 0, 0);
+    terrain.updateLOD(128, 128, 900, 0, 0);
+    expect(terrain.getVisibleLeaves().some((l) => l.key === "4/0/0")).toBe(true);
+    expect(terrain.getVisibleRevision()).toBe(revAt900);
+    expect(revAt780).toBeGreaterThan(0);
+
+    // Move past merge cutoff (z=1020m > 983.04m) -> L4 collapses cleanly back to L3 (3/0/0).
+    terrain.updateLOD(128, 128, 1020, 0, 0);
+    expect(terrain.getVisibleLeaves().some((l) => l.key === "4/0/0")).toBe(false);
+    expect(terrain.getVisibleLeaves().some((l) => l.key === "3/0/0")).toBe(true);
+
+    terrain.dispose();
+  });
+
+  it("enforces <= 1 level difference between orthogonally adjacent visible leaves across steep elevation steps", async () => {
+    const worldSize = 4096;
+    const frame = new LocalWorldFrame(Cesium, worldSize);
+    const scene = makeFakeScene();
+    const imagery = makeFakeImagery();
+    const terrain = new CesiumTerrainManager(makeFakeTerrainCesium(), scene, frame, imagery, vi.fn());
+
+    // Steep valley/plateau step at x=2048 (0m west valley, 900m east plateau) with cellSize=4 (maxLevel=5).
+    // With camera at (2100, 2048, 1200), the close east plateau splits to L5 while the deep west valley
+    // would stay at L3 (a 2-level jump) without Pass 2 bottom-up neighbor balancing.
+    const dem = makeDem(worldSize, 4, (x) => (x >= 2048 ? 900 : 0));
+    terrain.setTerrainData(dem, { profile: "high", demResolutionM: 4 }, 1, "high");
+
+    for (let step = 0; step < 60; step++) {
+      terrain.updateLOD(2100, 2048, 1200, 0, 1);
+      await flushMicrotasks();
+    }
+    terrain.updateLOD(2100, 2048, 1200, 0, 1);
 
     const leaves = terrain.getVisibleLeaves();
-    expect(leaves.length).toBeGreaterThan(1);
     const maxLvl = Math.max(...leaves.map((l) => l.level));
-    expect(maxLvl).toBeGreaterThanOrEqual(2);
+    const minLvl = Math.min(...leaves.map((l) => l.level));
+    expect(maxLvl).toBe(5);
+    expect(minLvl).toBeLessThanOrEqual(3);
 
-    // Check neighbor balance: every pair of orthogonally touching visible leaves differs by <= 1 level.
+    // Every pair of orthogonally touching visible leaves must differ by at most 1 level.
     for (let i = 0; i < leaves.length; i++) {
       const a = leaves[i];
       const sizeA = worldSize / 2 ** a.level;
@@ -128,13 +170,6 @@ describe("CesiumTerrainManager LOD hysteresis, balance, visible sampling, and sh
         }
       }
     }
-
-    // Hysteresis check: move camera slightly back within the 20% merge margin (no collapse / rev bump).
-    const revBefore = terrain.getVisibleRevision();
-    terrain.updateLOD(500, 500, 310, 0, 1);
-    terrain.updateLOD(500, 500, 260, 0, 1);
-    terrain.updateLOD(500, 500, 305, 0, 1);
-    expect(terrain.getVisibleRevision()).toBe(revBefore);
 
     terrain.dispose();
   });
@@ -269,9 +304,16 @@ describe("CesiumOverlayManager visible-mesh draping, terrain-revision rebuild, a
     } as unknown as CesiumTerrainManager;
 
     let iconReady = false;
+    let iconCacheVersion = 0;
     const fakeIconImg = { width: 16, height: 16 };
     const fakeIconCache = {
-      getOrLoad: vi.fn(() => (iconReady ? fakeIconImg : null)),
+      get version() {
+        return iconCacheVersion;
+      },
+      getOrLoad: vi.fn((url: string) => {
+        if (url.includes("missing_404")) return null;
+        return iconReady ? fakeIconImg : null;
+      }),
     } as unknown as CanvasIconCache;
 
     const origCreate = document.createElement.bind(document);
@@ -366,6 +408,27 @@ describe("CesiumOverlayManager visible-mesh draping, terrain-revision rebuild, a
               ],
             },
           },
+          {
+            id: 4,
+            def: {
+              type: "missing_404_icon",
+              color: "ffffff",
+              shape: "ICON" as const,
+              text: "",
+              size: [1, 1] as [number, number],
+              brush: "Solid",
+              startFrame: 0,
+              endFrame: 100,
+              side: "GLOBAL",
+              layer: "briefingMarkers" as const,
+              positions: [],
+            },
+            state: {
+              position: [250, 250] as [number, number],
+              direction: 0,
+              alpha: 1,
+            },
+          },
         ],
         selectedGrid: null,
         measurementPoints: [],
@@ -388,12 +451,18 @@ describe("CesiumOverlayManager visible-mesh draping, terrain-revision rebuild, a
       const [, , zFirst] = frame.fixedToArma(addedLines[0].positions[0]);
       expect(zFirst).toBeGreaterThan(96);
 
-      // Second sync with SAME marker data after icon image finishes loading -> billboard appears!
+      // Subsequent sync with NO iconCache.version bump (e.g. permanent 404 icon) MUST stay cached!
+      const removeBefore404 = mockLineCol.removeAll.mock.calls.length;
+      mgr.sync(baseParams);
+      expect(mockLineCol.removeAll.mock.calls.length).toBe(removeBefore404);
+
+      // Sync after late icon loads and bumps iconCache.version -> retries once and renders billboard!
       iconReady = true;
+      iconCacheVersion = 1;
       mgr.sync(baseParams);
       expect(addedBillboards).toHaveLength(1);
 
-      // Third sync with SAME marker data and SAME terrain revision -> cached (no rebuild).
+      // Next sync even though marker #4 (missing_404_icon) is still permanently null -> stays cached!
       const prevRemoveCalls = mockLineCol.removeAll.mock.calls.length;
       mgr.sync(baseParams);
       expect(mockLineCol.removeAll.mock.calls.length).toBe(prevRemoveCalls);
@@ -406,10 +475,9 @@ describe("CesiumOverlayManager visible-mesh draping, terrain-revision rebuild, a
       const [, , zUpdated] = frame.fixedToArma(addedLines[0].positions[0]);
       expect(zUpdated).toBeCloseTo(43.8, 1);
 
-      // Changing a non-first polygon vertex invalidates and rebuilds polygon fills.
+      // Changing an interior polygon vertex WITHOUT calling invalidateStatic() must auto-invalidate and rebuild!
       const prevPrimCount = (fakeScene.primitives.add as ReturnType<typeof vi.fn>).mock.calls.length;
       baseParams.briefingMarkers[2].state!.points![2] = [560, 560];
-      mgr.invalidateStatic();
       mgr.sync(baseParams);
       expect((fakeScene.primitives.add as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThan(prevPrimCount);
 
@@ -674,6 +742,10 @@ describe("CesiumUnitManager atomic transitions and visible-mesh anchoring", () =
 
     // Frame 2 immediately (< 45ms later): entity 2 enters moving model batch -> MUST rebuild immediately!
     mgr.sync([entity, entity2], baseOpts);
+    expect(buildSpy).toHaveBeenCalledTimes(2);
+
+    // Frame 2b immediately (< 45ms later): same membership {1, 2} with swapped priority order -> throttled!
+    mgr.sync([entity, { ...entity2, x: 499 }], baseOpts);
     expect(buildSpy).toHaveBeenCalledTimes(2);
 
     // Frame 3: zoom far out so entity 1 switches to billboard -> label elevation stays 37.4m (no jump!).

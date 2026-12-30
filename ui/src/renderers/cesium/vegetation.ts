@@ -680,7 +680,8 @@ export class CesiumVegetationManager {
     }
 
     const cs = this.index.cellSizeM;
-    const searchRadius = (showTrees ? TREE_CELL_RADIUS_M : BUSH_CELL_RADIUS_M) * VEG_CELL_EXIT_MUL;
+    const searchRadius =
+      ((showTrees ? TREE_CELL_RADIUS_M : BUSH_CELL_RADIUS_M) + cs * 0.72) * VEG_CELL_EXIT_MUL;
     const minCx = Math.floor((Math.min(targetX, eyeX) - searchRadius) / cs);
     const maxCx = Math.floor((Math.max(targetX, eyeX) + searchRadius) / cs);
     const minCy = Math.floor((Math.min(targetY, eyeY) - searchRadius) / cs);

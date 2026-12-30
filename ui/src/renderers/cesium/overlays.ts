@@ -249,8 +249,8 @@ export class CesiumOverlayManager {
     // 2. Firelines / ballistic tracers
     if (params.firelinesEnabled && params.layerVisibility.entities !== false) {
       for (const fl of params.fireLines) {
-        const gFrom = Math.max(0, this.terrain.sampleRenderedHeight(fl.fromX, fl.fromY));
-        const gTo = Math.max(0, this.terrain.sampleRenderedHeight(fl.toX, fl.toY));
+        const gFrom = this.sampleSurfaceHeight(fl.fromX, fl.fromY);
+        const gTo = this.sampleSurfaceHeight(fl.toX, fl.toY);
         const zFrom = Math.max(
           params.altitudeEnabled && fl.fromZ !== 0 ? fl.fromZ * exag : gFrom,
           gFrom + 1.5,
@@ -311,7 +311,7 @@ export class CesiumOverlayManager {
     if (params.layerVisibility.projectileMarkers !== false) {
       for (const proj of params.projectiles) {
         if (proj.opacity <= 0) continue;
-        const gZ = Math.max(0, this.terrain.sampleRenderedHeight(proj.x, proj.y));
+        const gZ = this.sampleSurfaceHeight(proj.x, proj.y);
         const z =
           params.altitudeEnabled && proj.z !== 0
             ? Math.max(proj.z * exag, gZ + 1.2)
@@ -352,8 +352,8 @@ export class CesiumOverlayManager {
       for (const laser of lasers) {
         const [sx, sy, sz] = laser.sourcePos;
         const [tx, ty, tz] = laser.targetPos;
-        const gSrc = Math.max(0, this.terrain.sampleRenderedHeight(sx, sy));
-        const gTgt = Math.max(0, this.terrain.sampleRenderedHeight(tx, ty));
+        const gSrc = this.sampleSurfaceHeight(sx, sy);
+        const gTgt = this.sampleSurfaceHeight(tx, ty);
         const zSrc = Math.max(
           params.altitudeEnabled && sz !== 0 ? sz * exag : gSrc,
           gSrc + 1.4,
@@ -411,20 +411,22 @@ export class CesiumOverlayManager {
     }
 
     // Static overlays (briefing markers, selected grid, draped ruler): skip rebuild when unchanged!
-    // Include visible terrain LOD revision so overlays re-drape whenever coarse/fine terrain patches swap.
+    // Include visible terrain LOD revision and iconCache.version so overlays re-drape on terrain
+    // LOD swaps and retry once when late icons load (without looping on permanent 404 icons).
     const terrainRev = typeof this.terrain.getVisibleRevision === "function"
       ? this.terrain.getVisibleRevision()
       : 0;
-    let briefHash = `${terrainRev}|${params.briefingMarkers.length}|${params.markerDisplayMode}|${params.layerVisibility.systemMarkers !== false ? 1 : 0}|${params.labelsEnabled ? 1 : 0}|${params.occludeIcons ? 1 : 0}|${exag.toFixed(2)}`;
+    const iconVersion = typeof this.iconCache.version === "number" ? this.iconCache.version : 0;
+    let briefHash = `${terrainRev}|${iconVersion}|${params.briefingMarkers.length}|${params.markerDisplayMode}|${params.layerVisibility.systemMarkers !== false ? 1 : 0}|${params.labelsEnabled ? 1 : 0}|${params.occludeIcons ? 1 : 0}|${exag.toFixed(2)}`;
     for (let i = 0; i < params.briefingMarkers.length; i++) {
       const rec = params.briefingMarkers[i];
       const st = rec.state;
       if (st && st.alpha > 0) {
-        const ptsLen = st.points?.length ?? 0;
-        const ptsEnd = ptsLen > 0
-          ? `${Math.round(st.points![ptsLen - 1][0])},${Math.round(st.points![ptsLen - 1][1])}`
+        const ptsStr = st.points && st.points.length > 0
+          ? st.points.map((pt) => `${Math.round(pt[0])},${Math.round(pt[1])}`).join(",")
           : "";
-        briefHash += `;${i}:${Math.round(st.position[0])},${Math.round(st.position[1])},${st.alpha.toFixed(1)},${ptsLen}:${ptsEnd}`;
+        const sz = rec.def.size ? `${rec.def.size[0]}x${rec.def.size[1]}` : "";
+        briefHash += `;${rec.id}:${rec.def.shape}:${rec.def.color}:${rec.def.brush ?? ""}:${rec.def.text}:${sz}:${Math.round(st.position[0])},${Math.round(st.position[1])},${Math.round(st.direction)},${st.alpha.toFixed(2)}:[${ptsStr}]`;
       }
     }
     const gridHash = params.selectedGrid
@@ -441,7 +443,7 @@ export class CesiumOverlayManager {
       }
       return;
     }
-    let missingStaticIcon = false;
+    this.lastStaticSignature = staticSig;
 
     this.staticLines.removeAll();
     this.staticBillboards.removeAll();
@@ -506,8 +508,6 @@ export class CesiumOverlayManager {
               disableDepthTestDistance: depthDist,
             });
             this.staticBillboardRotations.push({ bb, dirDeg: st.direction });
-          } else {
-            missingStaticIcon = true;
           }
         }
         if (params.labelsEnabled && rec.def.text && params.markerDisplayMode !== "noLabels") {
@@ -548,10 +548,6 @@ export class CesiumOverlayManager {
     }
 
     this.syncPolygonFills(fillPolys, terrainRev);
-
-    // Commit cache signature only when all static icons have loaded, so late-arriving
-    // briefing icons retry cleanly on the next sync without requiring marker data changes.
-    this.lastStaticSignature = missingStaticIcon ? "" : staticSig;
 
     // 6. Terrain-draped measurement ruler (preserves exact horizontal metres)
     if (params.measurementPoints.length >= 2) {

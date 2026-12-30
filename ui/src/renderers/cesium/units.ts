@@ -1131,11 +1131,13 @@ export class CesiumUnitManager {
       } else {
         const now = performance.now();
         let movingKey = `${movingItems.length}|${this.texturesEnabled ? 1 : 0}`;
-        let movingIdSetKey = "";
+        const movingIds: number[] = [];
         for (let i = 0; i < movingItems.length; i++) {
           movingKey += `|${movingItems[i].sigKey}`;
-          movingIdSetKey += `${i > 0 ? "," : ""}${movingItems[i].id}`;
+          movingIds.push(movingItems[i].id);
         }
+        movingIds.sort((a, b) => a - b);
+        const movingIdSetKey = movingIds.join(",");
         // Always rebuild immediately when model/billboard membership changes so entities never
         // briefly disappear or double-render across the 45 ms movement throttle window.
         const membershipChanged = movingIdSetKey !== this.lastMovingIdSetKey;
