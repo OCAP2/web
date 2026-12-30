@@ -109,7 +109,7 @@ export function buildOrbat(
       isPlayer,
       alive: !!state.alive,
       mounted,
-      vehicleRole: mounted ? resolveVehicleCrewRole(state.vehicleRole, memberRole) : undefined,
+      vehicleRole: mounted ? resolveVehicleCrewRole(state.vehicleRole, state.role, entity.role) : undefined,
       regrouped: !!entity.groupName && !!groupName && groupName !== entity.groupName,
     };
 

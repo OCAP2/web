@@ -1804,25 +1804,27 @@ describe("PlaybackEngine", () => {
   });
 
   describe("vehicleRole propagation", () => {
-    it("propagates vehicleRole onto EntitySnapshot in both in-memory and chunked modes", () => {
+    it("propagates vehicleRole and per-frame role onto EntitySnapshot in both in-memory and chunked modes", () => {
       engine.loadRecording(
         makeManifest({
           entities: [
             makeEntityDef({
               id: 1,
-              positions: [{ position: [10, 20], direction: 0, alive: 1, isInVehicle: true, vehicleRole: "driver" }],
+              positions: [{ position: [10, 20], direction: 0, alive: 1, isInVehicle: true, role: "Man", vehicleRole: "driver" }],
             }),
           ],
         }),
       );
       expect(engine.entitySnapshots().get(1)?.vehicleRole).toBe("driver");
+      expect(engine.entitySnapshots().get(1)?.role).toBe("Man");
 
       const chunkState: EntityState = {
         position: [10, 20],
         direction: 0,
         alive: 1,
         isInVehicle: true,
-        vehicleRole: "gunner",
+        role: "Tank Loader",
+        vehicleRole: "Turret",
       };
       const chunks = makeMockChunkManager({ entities: new Map([[1, [chunkState]]]) } as ChunkData);
       engine.loadRecording(
@@ -1832,7 +1834,8 @@ describe("PlaybackEngine", () => {
         }),
         chunks,
       );
-      expect(engine.entitySnapshots().get(1)?.vehicleRole).toBe("gunner");
+      expect(engine.entitySnapshots().get(1)?.vehicleRole).toBe("Turret");
+      expect(engine.entitySnapshots().get(1)?.role).toBe("Tank Loader");
     });
   });
 });

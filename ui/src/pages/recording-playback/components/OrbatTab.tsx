@@ -159,8 +159,8 @@ export function OrbatTab(): JSX.Element {
       const entity = engine.entityManager.getEntity(id);
       const name = entity?.name ?? `#${id}`;
       const state = engine.getStateAt(id, frame);
-      const unitRole = entity instanceof Unit ? entity.roleAtFrame(frame) : undefined;
-      const role = resolveVehicleCrewRole(state?.vehicleRole, unitRole);
+      const entityRole = entity instanceof Unit ? entity.role : undefined;
+      const role = resolveVehicleCrewRole(state?.vehicleRole, state?.role, entityRole);
       if (role) hasRoles = true;
       return role ? { id, name, role } : { id, name };
     });
@@ -348,7 +348,7 @@ export function OrbatTab(): JSX.Element {
 
                   <Show when={crew().length > 0}>
                     {(() => {
-                      const info = () => currentCrewMembers(crew());
+                      const info = createMemo(() => currentCrewMembers(crew()));
                       return (
                         <Show
                           when={info().hasRoles}

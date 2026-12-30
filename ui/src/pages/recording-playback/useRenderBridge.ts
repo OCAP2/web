@@ -85,7 +85,6 @@ function getCrewInfo(
   vehicle: Vehicle,
   entityManager: PlaybackEngine["entityManager"],
   snapshots: Map<number, EntitySnapshot>,
-  frame: number,
 ): CrewInfo {
   const members: CrewMemberInfo[] = [];
   let hasAnyRole = false;
@@ -93,9 +92,11 @@ function getCrewInfo(
     const member = entityManager.getEntity(id);
     if (member instanceof Unit && member.isPlayer) {
       const name = member.name || `Unit ${id}`;
+      const snap = snapshots.get(id);
       const role = resolveVehicleCrewRole(
-        snapshots.get(id)?.vehicleRole,
-        member.roleAtFrame(frame),
+        snap?.vehicleRole,
+        snap?.role,
+        member.role,
       );
       if (role) hasAnyRole = true;
       members.push(role ? { name, role } : { name });
@@ -311,7 +312,7 @@ export function useRenderBridge(
       let hasRtoBackpack: boolean | undefined;
       const entity = engine.entityManager.getEntity(id);
       if (entity instanceof Vehicle) {
-        crew = getCrewInfo(entity, engine.entityManager, snapshots, frame);
+        crew = getCrewInfo(entity, engine.entityManager, snapshots);
         // In "players" mode, show vehicle popup if any crew member is a player
         isPlayer = crew.names.length > 0;
       } else if (entity instanceof Unit && !snap.isInVehicle && snap.iconType === "man") {

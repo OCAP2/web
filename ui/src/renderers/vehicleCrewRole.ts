@@ -39,12 +39,13 @@ const PILOT_ROLE_RE = /\b(co-?pilot|pilot)\b/i;
  * or unrecognized so callers do not fabricate seat assignments.
  *
  * Arma 3 reports secondary turrets (tank loaders, door gunners, co-pilots) as
- * `"Turret"`, so `unitRole` (recorded unit role description) is consulted to
- * disambiguate loaders, commanders, and co-pilots from turret gunners.
+ * `"Turret"`, so all available unit role strings (e.g. per-frame `state.role`
+ * and manifest `entity.role`) are checked in order for a seat keyword before
+ * defaulting to `"gunner"`.
  */
 export function resolveVehicleCrewRole(
   vehicleRole?: string,
-  unitRole?: string,
+  ...unitRoles: Array<string | undefined>
 ): VehicleCrewRole | undefined {
   const raw = vehicleRole?.trim().toLowerCase();
   if (!raw) return undefined;
@@ -56,10 +57,13 @@ export function resolveVehicleCrewRole(
   if (raw === "cargo" || raw === "passenger") return "passenger";
 
   if (raw === "turret") {
-    const role = unitRole?.trim() ?? "";
-    if (LOADER_ROLE_RE.test(role)) return "loader";
-    if (COMMANDER_ROLE_RE.test(role)) return "commander";
-    if (PILOT_ROLE_RE.test(role)) return "driver";
+    for (const candidate of unitRoles) {
+      const role = candidate?.trim() ?? "";
+      if (!role) continue;
+      if (LOADER_ROLE_RE.test(role)) return "loader";
+      if (COMMANDER_ROLE_RE.test(role)) return "commander";
+      if (PILOT_ROLE_RE.test(role)) return "driver";
+    }
     return "gunner";
   }
 
@@ -91,9 +95,13 @@ export function drawCrewRoleIcon(
   const px = (v: number) => x + v * s;
   const py = (v: number) => y + v * s;
 
+  const prevCap = ctx.lineCap;
+  const prevJoin = ctx.lineJoin;
   ctx.strokeStyle = color;
   ctx.fillStyle = color;
   ctx.lineWidth = Math.max(1, 1.45 * s);
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
 
   switch (role) {
     case "driver": {
@@ -197,6 +205,8 @@ export function drawCrewRoleIcon(
       break;
     }
   }
+  ctx.lineCap = prevCap;
+  ctx.lineJoin = prevJoin;
 }
 
 const SVG_ICON_BODY: Record<VehicleCrewRole, string> = {

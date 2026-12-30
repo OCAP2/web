@@ -1,4 +1,5 @@
 import type { JSX } from "solid-js";
+import type { VehicleCrewRole } from "../renderers/vehicleCrewRole";
 
 export type IconProps = { size?: number };
 
@@ -643,7 +644,7 @@ export const SitemapIcon = (p: IconProps): JSX.Element => (
 
 /** Vehicle crew seat icons matching the 2D canvas and popup icons. */
 export const VehicleCrewRoleIcon = (p: {
-  role: "driver" | "gunner" | "commander" | "loader" | "passenger";
+  role: VehicleCrewRole;
   size?: number;
 }): JSX.Element => {
   const sz = p.size ?? 12;

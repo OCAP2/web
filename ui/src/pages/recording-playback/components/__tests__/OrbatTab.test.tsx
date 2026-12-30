@@ -2,6 +2,8 @@ import { describe, it, expect, afterEach, vi } from "vitest";
 import { render, screen, fireEvent, cleanup } from "@solidjs/testing-library";
 import { OrbatTab } from "../OrbatTab";
 import { createTestEngine, TestProviders, unitDef, vehicleDef } from "../../__tests__/testHelpers";
+import type { ChunkData } from "../../../../data/types";
+import type { ChunkManager } from "../../../../data/chunkManager";
 
 afterEach(() => {
   cleanup();
@@ -463,5 +465,66 @@ describe("OrbatTab search and vehicles", () => {
     // Vehicle crew list preserves unknown #999 alongside roled members and renders SVG icons
     expect(container.textContent).toContain("#999");
     expect(container.querySelectorAll("svg").length).toBeGreaterThanOrEqual(6);
+  });
+
+  it("resolves Turret seats identically across ORBAT groups and vehicles in chunked v2 playback", async () => {
+    const { engine, renderer } = createTestEngine();
+    const chunk: ChunkData = {
+      entities: new Map([
+        // Manifest role has "Tank Loader", chunk state role is generic "Man"
+        [1, [{ position: [0, 0], direction: 0, alive: 1, isInVehicle: true, role: "Man", vehicleRole: "Turret" }]],
+        // Manifest role is generic "Crewman", chunk state role has "Tank Loader"
+        [2, [{ position: [0, 0], direction: 0, alive: 1, isInVehicle: true, role: "Tank Loader", vehicleRole: "Turret" }]],
+        // Both generic -> gunner
+        [3, [{ position: [0, 0], direction: 0, alive: 1, isInVehicle: true, role: "Man", vehicleRole: "Turret" }]],
+        [50, [{ position: [10, 10], direction: 0, alive: 1, crewIds: [1, 2, 3] }]],
+      ]),
+    };
+    const chunkManager = {
+      loadManifest: vi.fn(),
+      loadChunk: vi.fn().mockResolvedValue(chunk),
+      ensureLoaded: vi.fn().mockResolvedValue(undefined),
+      getChunkForFrame: vi.fn().mockReturnValue(chunk),
+      cachedChunks: () => [[0, chunk]],
+      clear: vi.fn(),
+      getManifest: vi.fn().mockReturnValue(null),
+      setCallbacks: vi.fn(),
+      loadPlayerSnapshots: vi.fn().mockResolvedValue([]),
+    } as unknown as ChunkManager;
+
+    engine.loadRecording(
+      {
+        version: 2,
+        worldName: "test_world",
+        missionName: "test_mission",
+        endFrame: 10,
+        chunkSize: 300,
+        chunkCount: 1,
+        captureDelayMs: 1000,
+        entities: [
+          unitDef({ id: 1, side: "WEST", name: "ManifestLoader", groupName: "Armor", role: "Tank Loader", positions: undefined }),
+          unitDef({ id: 2, side: "WEST", name: "ChunkLoader", groupName: "Armor", role: "Crewman", positions: undefined }),
+          unitDef({ id: 3, side: "WEST", name: "TurretGunner", groupName: "Armor", role: "Rifleman", positions: undefined }),
+          vehicleDef({ id: 50, name: "Abrams", side: "WEST", startFrame: 0, endFrame: 10, positions: undefined }),
+        ],
+        events: [],
+        markers: [],
+        times: [],
+      },
+      chunkManager,
+    );
+
+    render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <OrbatTab />
+      </TestProviders>
+    ));
+
+    await vi.waitFor(() => expect(screen.getByText("Abrams")).toBeTruthy());
+
+    // Both ManifestLoader and ChunkLoader must display "Loader" in BOTH the group row AND vehicle crew list (4 total)
+    expect(screen.getAllByText("Loader")).toHaveLength(4);
+    // TurretGunner displays "Gunner" in BOTH the group row AND vehicle crew list (2 total)
+    expect(screen.getAllByText("Gunner")).toHaveLength(2);
   });
 });

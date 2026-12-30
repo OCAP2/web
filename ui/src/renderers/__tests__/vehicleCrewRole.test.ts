@@ -32,7 +32,7 @@ describe("resolveVehicleCrewRole", () => {
     expect(resolveVehicleCrewRole("passenger")).toBe("passenger");
   });
 
-  it("disambiguates Arma 3 secondary Turret seats using unitRole", () => {
+  it("disambiguates Arma 3 secondary Turret seats using unitRole candidates", () => {
     expect(resolveVehicleCrewRole("Turret", "Tank Loader")).toBe("loader");
     expect(resolveVehicleCrewRole("Turret", "Vehicle Commander")).toBe("commander");
     expect(resolveVehicleCrewRole("Turret", "Co-Pilot")).toBe("driver");
@@ -40,6 +40,11 @@ describe("resolveVehicleCrewRole", () => {
     expect(resolveVehicleCrewRole("Turret", "Door Gunner")).toBe("gunner");
     expect(resolveVehicleCrewRole("Turret", "")).toBe("gunner");
     expect(resolveVehicleCrewRole("Turret")).toBe("gunner");
+    // Checks all candidates when per-frame role is generic and manifest role has the keyword (and vice versa)
+    expect(resolveVehicleCrewRole("Turret", "Man", "Tank Loader")).toBe("loader");
+    expect(resolveVehicleCrewRole("Turret", "Tank Loader", "Crewman")).toBe("loader");
+    expect(resolveVehicleCrewRole("Turret", "", "Vehicle Commander")).toBe("commander");
+    expect(resolveVehicleCrewRole("Turret", undefined, "Co-Pilot")).toBe("driver");
   });
 });
 
@@ -93,12 +98,16 @@ describe("crew role metadata and icons", () => {
         strokeStyle: "",
         fillStyle: "",
         lineWidth: 0,
+        lineCap: "butt",
+        lineJoin: "miter",
       } as unknown as CanvasRenderingContext2D;
 
       drawCrewRoleIcon(ctx, role, 10, 20, 12, "#ffffff");
 
       expect(ctx.strokeStyle).toBe("#ffffff");
       expect(ctx.fillStyle).toBe("#ffffff");
+      expect(ctx.lineCap).toBe("butt");
+      expect(ctx.lineJoin).toBe("miter");
       expect(ctx.beginPath).toHaveBeenCalled();
       if (role === "loader") {
         expect(ctx.fill).toHaveBeenCalledTimes(3);
