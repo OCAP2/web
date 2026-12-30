@@ -427,8 +427,8 @@ export class Cesium3DController implements Map3DControllerInterface {
 
   /**
    * Sync OCAP playback snapshots at full display refresh (rAF) while playback is
-   * actively changing, and automatically drop to a low-cost 100 ms idle check
-   * when paused so GPU usage stays at zero redraws!
+   * actively running or changing, and automatically drop to a low-cost 100 ms
+   * idle check when paused so GPU usage stays at zero redraws!
    */
   private startSyncWatcher(): void {
     const check = () => {
@@ -436,14 +436,23 @@ export class Cesium3DController implements Map3DControllerInterface {
       this.syncTimerId = null;
       this.syncRafId = null;
       const now = performance.now();
-      const hash = this.computeSnapshotHash();
-      if (hash !== this.lastSceneHash) {
-        this.lastSceneHash = hash;
+      const playing = this.callbacks.isPlaying?.() ?? false;
+      const activeMotion = playing && (this.callbacks.hasActiveMotion?.() ?? false);
+      const animating = playing && Boolean(this.options.unitModels && this.units?.hasActiveAnimations());
+      if (activeMotion || animating) {
+        this.lastSceneHash = "";
         this.lastPlaybackChangeMs = now;
         this.syncFrame(false);
+      } else {
+        const hash = this.computeSnapshotHash();
+        if (hash !== this.lastSceneHash) {
+          this.lastSceneHash = hash;
+          this.lastPlaybackChangeMs = now;
+          this.syncFrame(false);
+        }
       }
       this.emitDiagnosticsIfDue();
-      if (now - this.lastPlaybackChangeMs < 450) {
+      if (playing || now - this.lastPlaybackChangeMs < 450) {
         this.syncRafId = requestAnimationFrame(check);
       } else {
         this.syncTimerId = window.setTimeout(check, 100);
@@ -459,11 +468,15 @@ export class Cesium3DController implements Map3DControllerInterface {
     const lasers = this.callbacks.getLasers();
     const brs = this.callbacks.getBriefingMarkers();
     let acc = `${ents.length}|${fls.length}|${projs.length}|${lasers.length}|${brs.length}|${this.callbacks.getNameDisplayMode()}|${this.callbacks.getMarkerDisplayMode()}|${this.options.modelYard ? 1 : 0}`;
-    // Sample positions + animated fireline progress cheaply to detect motion without full JSON serialize.
-    const step = Math.max(1, Math.floor(ents.length / 24));
-    for (let i = 0; i < ents.length; i += step) {
+    // Check every entity with centimetre precision so seeks, slow movement, and
+    // unsampled entities are never missed when falling back to hash detection.
+    for (let i = 0; i < ents.length; i++) {
       const e = ents[i];
-      acc += `;${e.id}:${Math.round(e.x)}:${Math.round(e.y)}:${Math.round(e.z)}:${Math.round(e.direction)}:${e.alive}:${e.hitActive ? 1 : 0}:${e.stance ?? ""}:${e.weaponKind ?? ""}`;
+      acc += `;${e.id}:${Math.round(e.x * 100)}:${Math.round(e.y * 100)}:${Math.round(e.z * 100)}:${Math.round(e.direction * 10)}:${e.alive}:${e.hitActive ? 1 : 0}:${e.stance ?? ""}:${e.weaponKind ?? ""}:${e.firedSeq ?? 0}:${e.grenadeSeq ?? 0}:${e.launcherSeq ?? 0}:${e.engineOn ? 1 : 0}:${Math.round((e.turretAzimuth ?? 0) * 10)}:${Math.round((e.turretElevation ?? 0) * 10)}`;
+    }
+    for (let i = 0; i < projs.length; i++) {
+      const p = projs[i];
+      acc += `|pr:${Math.round(p.x * 100)}:${Math.round(p.y * 100)}:${Math.round(p.z * 100)}:${Math.round(p.opacity * 100)}`;
     }
     if (fls.length > 0) {
       const fl = fls[0];
@@ -579,6 +592,7 @@ export class Cesium3DController implements Map3DControllerInterface {
       cameraFwd: [fwdX, fwdY],
       viewportHeight: Math.max(1, this.wrapper.clientHeight),
       fovy,
+      isPlaying: Boolean(this.callbacks.isPlaying?.()),
     });
 
     const briefingMarkers = this.callbacks.getBriefingMarkers();

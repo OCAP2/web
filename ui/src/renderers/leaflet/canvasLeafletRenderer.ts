@@ -257,6 +257,8 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
       getMarkerDisplayMode: () => this.markerDisplayMode(),
       getProjectileLabelsVisible: () => this.projectileLabelsVisible(),
       getLayerVisibility: () => this.layerVisibility(),
+      isPlaying: () => this.canvasLayer?.isSmoothing() ?? false,
+      hasActiveMotion: () => this.canvasLayer?.hasActiveMotion() ?? false,
       fetchStyle,
       transformRequest,
       onInitFailure: () => {

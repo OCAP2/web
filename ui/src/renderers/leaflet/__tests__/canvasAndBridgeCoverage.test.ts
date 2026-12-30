@@ -583,6 +583,8 @@ describe("CanvasLeafletRenderer remaining 3D branches", () => {
     // Restore camera on same style skips setMapStyle
     renderer.restoreGridCamera(cam);
     expect(m3dRestored.restoreCamera).toHaveBeenCalledTimes(2);
+    expect(m3dRestored.callbacks.isPlaying?.()).toBe(false);
+    expect(m3dRestored.callbacks.hasActiveMotion?.()).toBe(false);
 
     // Dispose triggers cleanup with active map3d and resets renderer state
     const superDisposeSpy = vi.mocked(LeafletRenderer.prototype.dispose);
@@ -592,6 +594,8 @@ describe("CanvasLeafletRenderer remaining 3D branches", () => {
     expect(renderer.get3DDiagnostics()).toBeNull();
     expect(m3dRestored.callbacks.getBriefingMarkers?.()).toEqual([]);
     expect(m3dRestored.callbacks.getLasers?.()).toEqual([]);
+    expect(m3dRestored.callbacks.isPlaying?.()).toBe(false);
+    expect(m3dRestored.callbacks.hasActiveMotion?.()).toBe(false);
     expect(superDisposeSpy).toHaveBeenCalled();
   });
 });

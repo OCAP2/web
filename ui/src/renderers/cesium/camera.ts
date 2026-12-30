@@ -10,6 +10,16 @@ const MIN_PITCH_DEG = 2;
 const MAX_PITCH_DEG = 82;
 const MIN_DISTANCE_M = 20;
 const WORLD_TILE_METERS = 360 * METERS_PER_DEGREE; // ~40,075 km at equator
+const WASD_KEYS = new Set(["KeyW", "KeyA", "KeyS", "KeyD"]);
+const WASD_MIN_SPEED_MPS = 22;
+const WASD_DISTANCE_SPEED_FACTOR = 0.85;
+const WASD_SHIFT_MULTIPLIER = 2.5;
+
+function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(target.isContentEditable);
+}
 
 export interface LocalCameraCallbacks {
   sampleGroundZ: (x: number, y: number) => number;
@@ -67,6 +77,11 @@ export class LocalOrbitCamera {
   private lastClickY = 0;
   private lastClickCount = 0;
   private suppressNextContextMenu = false;
+  private pressedKeys = new Set<string>();
+  private shiftHeld = false;
+  private keyRafId: number | null = null;
+  private lastKeyFrameMs = 0;
+  private notifiedKeyDrag = false;
   private disposed = false;
 
   constructor(
@@ -524,11 +539,108 @@ export class LocalOrbitCamera {
     this.callbacks.onChanged();
   };
 
+  private readonly onKeyDown = (ev: KeyboardEvent): void => {
+    if (ev.key === "Shift") {
+      this.shiftHeld = true;
+      return;
+    }
+    if (ev.ctrlKey || ev.altKey || ev.metaKey) return;
+    if (isEditableEventTarget(ev.target)) return;
+    if (!WASD_KEYS.has(ev.code)) return;
+
+    ev.preventDefault();
+    this.shiftHeld = ev.shiftKey;
+    const wasEmpty = this.pressedKeys.size === 0;
+    this.pressedKeys.add(ev.code);
+    if (wasEmpty) {
+      this.notifiedKeyDrag = false;
+      this.lastKeyFrameMs = 0;
+      this.startKeyLoop();
+    }
+  };
+
+  private readonly onKeyUp = (ev: KeyboardEvent): void => {
+    if (ev.key === "Shift") {
+      this.shiftHeld = false;
+      return;
+    }
+    if (!this.pressedKeys.delete(ev.code)) return;
+    this.shiftHeld = ev.shiftKey;
+    if (this.pressedKeys.size === 0) {
+      this.stopKeyLoop();
+    }
+  };
+
+  private startKeyLoop(): void {
+    const step = (now: number) => {
+      this.keyRafId = null;
+      if (this.disposed || this.pressedKeys.size === 0) return;
+      const dt =
+        this.lastKeyFrameMs > 0
+          ? Math.min(0.05, Math.max(0, (now - this.lastKeyFrameMs) / 1000))
+          : 1 / 60;
+      this.lastKeyFrameMs = now;
+
+      const fwdInput =
+        (this.pressedKeys.has("KeyW") ? 1 : 0) -
+        (this.pressedKeys.has("KeyS") ? 1 : 0);
+      const rightInput =
+        (this.pressedKeys.has("KeyD") ? 1 : 0) -
+        (this.pressedKeys.has("KeyA") ? 1 : 0);
+
+      const mag = Math.hypot(fwdInput, rightInput);
+      if (mag > 0 && dt > 0) {
+        if (!this.notifiedKeyDrag) {
+          this.notifiedKeyDrag = true;
+          this.callbacks.onDragStart();
+        }
+        const nf = fwdInput / mag;
+        const nr = rightInput / mag;
+        const bRad = (this.bearingDeg * Math.PI) / 180;
+        const fwdX = Math.sin(bRad);
+        const fwdY = Math.cos(bRad);
+        const rightX = Math.cos(bRad);
+        const rightY = -Math.sin(bRad);
+        const speedMps =
+          Math.max(WASD_MIN_SPEED_MPS, this.distance * WASD_DISTANCE_SPEED_FACTOR) *
+          (this.shiftHeld ? WASD_SHIFT_MULTIPLIER : 1);
+        const distStep = speedMps * dt;
+        const [cx, cy] = this.frame.clampArma([
+          this.targetX + (nf * fwdX + nr * rightX) * distStep,
+          this.targetY + (nf * fwdY + nr * rightY) * distStep,
+        ]);
+        if (cx !== this.targetX || cy !== this.targetY) {
+          this.targetX = cx;
+          this.targetY = cy;
+          this.applyToCesium();
+          this.callbacks.onChanged();
+        }
+      }
+
+      if (this.pressedKeys.size > 0) {
+        this.keyRafId = requestAnimationFrame(step);
+      }
+    };
+    this.keyRafId = requestAnimationFrame(step);
+  }
+
+  private stopKeyLoop(): void {
+    if (this.keyRafId !== null) {
+      cancelAnimationFrame(this.keyRafId);
+      this.keyRafId = null;
+    }
+    this.lastKeyFrameMs = 0;
+    this.notifiedKeyDrag = false;
+  }
+
   private readonly onWindowBlur = (): void => {
     this.activeDrag = null;
     this.touchPoints.clear();
     this.touchTap = null;
     this.lastPinchDist = 0;
+    this.pressedKeys.clear();
+    this.shiftHeld = false;
+    this.stopKeyLoop();
   };
 
   private bindEvents(): void {
@@ -544,11 +656,16 @@ export class LocalOrbitCamera {
     this.element.addEventListener("lostpointercapture", this.onPointerCancel);
     this.element.addEventListener("contextmenu", this.onContextMenu);
     this.element.addEventListener("wheel", this.onWheel, { passive: false });
+    window.addEventListener("keydown", this.onKeyDown);
+    window.addEventListener("keyup", this.onKeyUp);
     window.addEventListener("blur", this.onWindowBlur);
   }
 
   dispose(): void {
     this.disposed = true;
+    this.pressedKeys.clear();
+    this.shiftHeld = false;
+    this.stopKeyLoop();
     this.element.removeEventListener("pointerdown", this.onPointerDown);
     window.removeEventListener("pointermove", this.onPointerMove);
     window.removeEventListener("pointerup", this.onPointerUp);
@@ -556,6 +673,8 @@ export class LocalOrbitCamera {
     this.element.removeEventListener("lostpointercapture", this.onPointerCancel);
     this.element.removeEventListener("contextmenu", this.onContextMenu);
     this.element.removeEventListener("wheel", this.onWheel);
+    window.removeEventListener("keydown", this.onKeyDown);
+    window.removeEventListener("keyup", this.onKeyUp);
     window.removeEventListener("blur", this.onWindowBlur);
   }
 }

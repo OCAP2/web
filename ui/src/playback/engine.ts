@@ -208,8 +208,10 @@ export class PlaybackEngine {
   private playerSnapshotLoads = new Map<number, Promise<void>>();
 
   // ─── Playback loop state ───
-  /** Max delta (ms) before treating a gap as a background-tab resume. */
+  /** Max foreground rAF delta (ms) before clamping so stalls stay synced with interpolation. */
   private static readonly MAX_FRAME_DELTA_MS = 100;
+  /** Gap (ms) above which rAF is treated as a background-tab suspend and discarded. */
+  private static readonly BACKGROUND_TAB_DELTA_MS = 1000;
   private animFrameId: number | null = null;
   private lastTickTime = 0;
   private accumulatedMs = 0;
@@ -771,9 +773,12 @@ export class PlaybackEngine {
     let delta = now - this.lastTickTime;
     this.lastTickTime = now;
 
-    // Background tab: rAF pauses, delta is huge on resume. Discard it.
-    if (delta > PlaybackEngine.MAX_FRAME_DELTA_MS) {
+    // Background tab: rAF pauses for >1s, discard huge gap. Foreground hitch
+    // (100-1000 ms): clamp to MAX_FRAME_DELTA_MS to stay synced with interpolation.
+    if (delta > PlaybackEngine.BACKGROUND_TAB_DELTA_MS) {
       delta = 0;
+    } else if (delta > PlaybackEngine.MAX_FRAME_DELTA_MS) {
+      delta = PlaybackEngine.MAX_FRAME_DELTA_MS;
     }
 
     this.accumulatedMs += delta;
@@ -885,6 +890,9 @@ export class PlaybackEngine {
           stance: state.stance,
           role: state.role,
           vehicleRole: state.vehicleRole,
+          engineOn: state.engineOn,
+          turretAzimuth: state.turretAzimuth,
+          turretElevation: state.turretElevation,
         };
         if (entity instanceof Unit) {
           const targets = entity.firedOnFrame(frame);

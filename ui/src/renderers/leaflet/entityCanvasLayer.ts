@@ -67,6 +67,12 @@ interface CanvasEntity {
   targetZ: number;
   targetDir: number;
   interpProgress: number; // 0 → 1
+  interpStartMs: number;
+  interpDurSec: number;
+  segVx: number;
+  segVy: number;
+  segVz: number;
+  segTurnRate: number;
 
   // Visual state
   iconType: string;
@@ -101,6 +107,18 @@ interface CanvasEntity {
   weaponKind?: "pistol" | "rifle" | "marksman" | "mg";
   hasLauncher?: boolean;
   hasRtoBackpack?: boolean;
+  firedSeq: number;
+  grenadeSeq: number;
+  launcherSeq: number;
+  firedBearing?: number;
+  engineOn?: boolean;
+  prevTurretAzimuth?: number;
+  targetTurretAzimuth?: number;
+  prevTurretElevation?: number;
+  targetTurretElevation?: number;
+  turretInterpProgress: number;
+  turretInterpStartMs: number;
+  turretInterpDurSec: number;
 }
 
 interface CanvasProjectile {
@@ -114,6 +132,8 @@ interface CanvasProjectile {
   targetZ: number;
   targetDir: number;
   interpProgress: number;
+  interpStartMs: number;
+  interpDurSec: number;
   iconUrl: string;
   iconSize: [number, number];
   opacity: number;
@@ -212,6 +232,8 @@ export class EntityCanvasLayer {
 
   private smoothing = false;
   private interpDurationSec = 1;
+  private playbackClockMs = 0;
+  private lastClockWallMs = 0;
   private zooming = false;
   private zoomScale = 1;
   // Snapshot of the map center/zoom when the canvas was last drawn (pre-zoom).
@@ -306,6 +328,37 @@ export class EntityCanvasLayer {
     this.dirty = true;
   }
 
+  /**
+   * Advance the shared monotonic playback clock using the same foreground hitch
+   * clamp (100 ms) and background-tab discard (> 1000 ms) as PlaybackEngine,
+   * keeping 3D interpolation and animation lockstepped without dual-rAF phase drift.
+   */
+  private advanceClock(now: number): void {
+    if (!this.smoothing) {
+      this.lastClockWallMs = now;
+      return;
+    }
+    if (this.lastClockWallMs <= 0) {
+      this.lastClockWallMs = now;
+      return;
+    }
+    let delta = now - this.lastClockWallMs;
+    this.lastClockWallMs = now;
+    if (delta > 1000 || delta < 0) {
+      delta = 0;
+    } else if (delta > 100) {
+      delta = 100;
+    }
+    this.playbackClockMs += delta;
+  }
+
+  private getProgress(interpProgress: number, interpStartMs: number, interpDurSec: number): number {
+    if (!this.smoothing || interpProgress >= 1) return interpProgress;
+    const elapsedSec = Math.max(0, (this.playbackClockMs - interpStartMs) / 1000);
+    const wallT = Math.min(1, elapsedSec / interpDurSec);
+    return Math.max(interpProgress, wallT);
+  }
+
   // --------------- Public API ---------------
 
   addEntity(id: number, opts: EntityMarkerOpts): void {
@@ -322,6 +375,12 @@ export class EntityCanvasLayer {
       targetZ: opts.position[2] ?? 0,
       targetDir: opts.direction,
       interpProgress: 1, // start at target
+      interpStartMs: this.playbackClockMs,
+      interpDurSec: this.interpDurationSec,
+      segVx: 0,
+      segVy: 0,
+      segVz: 0,
+      segTurnRate: 0,
       iconType,
       iconVariant: variant,
       iconSize: this.config.iconCache.getSize(iconType),
@@ -340,6 +399,12 @@ export class EntityCanvasLayer {
       cachedLabelFontSize: 0,
       fov: opts.fov,
       pitch: opts.pitch,
+      firedSeq: 0,
+      grenadeSeq: 0,
+      launcherSeq: 0,
+      turretInterpProgress: 1,
+      turretInterpStartMs: this.playbackClockMs,
+      turretInterpDurSec: this.interpDurationSec,
     });
     this.dirty = true;
   }
@@ -348,41 +413,86 @@ export class EntityCanvasLayer {
     const e = this.entities.get(id);
     if (!e) return;
 
-    // Snapshot current interpolated position as new "previous"
-    const t = e.interpProgress;
-    e.prevX = e.prevX + (e.targetX - e.prevX) * t;
-    e.prevY = e.prevY + (e.targetY - e.prevY) * t;
-    e.prevZ = e.prevZ + (e.targetZ - e.prevZ) * t;
-    e.prevDir = e.prevDir + (e.targetDir - e.prevDir) * t;
+    const now = performance.now();
+    this.advanceClock(now);
+    const t = this.getProgress(e.interpProgress, e.interpStartMs, e.interpDurSec);
 
-    // Set new target
-    e.targetX = state.position[0];
-    e.targetY = state.position[1];
-    e.targetZ = state.position[2] ?? 0;
-    e.targetDir = closestEquivalentAngle(e.prevDir, state.direction);
+    const nextX = state.position[0];
+    const nextY = state.position[1];
+    const nextZ = state.position[2] ?? 0;
+    const targetDirEquiv = closestEquivalentAngle(e.targetDir, state.direction);
+    const sameSpatialTarget =
+      e.targetX === nextX &&
+      e.targetY === nextY &&
+      e.targetZ === nextZ &&
+      Math.abs(targetDirEquiv - e.targetDir) < 1e-4 &&
+      e.isInVehicle === state.isInVehicle;
 
-    // Snap immediately for teleports, smoothing off, or vehicle exit
-    // (units re-appearing after being hidden in a vehicle must not interpolate
-    // from their stale pre-vehicle position).
     const exitingVehicle = e.isInVehicle && !state.isInVehicle;
-    const dx = e.targetX - e.prevX;
-    const dy = e.targetY - e.prevY;
-    const dist = Math.sqrt(dx * dx + dy * dy);
-    if (dist > SKIP_ANIMATION_DISTANCE || !this.smoothing || exitingVehicle) {
-      e.prevX = e.targetX;
-      e.prevY = e.targetY;
-      e.prevZ = e.targetZ;
-      e.prevDir = e.targetDir;
-      e.interpProgress = 1;
+    let snapped = false;
+
+    if (sameSpatialTarget && this.smoothing) {
+      // Same recording-frame metadata refresh (e.g. async player inventory/radio sidecar
+      // load): keep the active tween running uninterrupted so movement never decelerates.
+      e.interpProgress = t;
+      if (t >= 1) {
+        e.segVx = 0;
+        e.segVy = 0;
+        e.segVz = 0;
+        e.segTurnRate = 0;
+      }
     } else {
-      e.interpProgress = 0;
+      // Snapshot current interpolated position as new "previous"
+      e.prevX = e.prevX + (e.targetX - e.prevX) * t;
+      e.prevY = e.prevY + (e.targetY - e.prevY) * t;
+      e.prevZ = e.prevZ + (e.targetZ - e.prevZ) * t;
+      e.prevDir = e.prevDir + (e.targetDir - e.prevDir) * t;
+
+      // Set new target
+      e.targetX = nextX;
+      e.targetY = nextY;
+      e.targetZ = nextZ;
+      e.targetDir = closestEquivalentAngle(e.prevDir, state.direction);
+
+      // Snap immediately for teleports, smoothing off, or vehicle exit
+      // (units re-appearing after being hidden in a vehicle must not interpolate
+      // from their stale pre-vehicle position).
+      const dx = e.targetX - e.prevX;
+      const dy = e.targetY - e.prevY;
+      const dz = e.targetZ - e.prevZ;
+      const dDir = e.targetDir - e.prevDir;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      const moved = dist > 1e-3 || Math.abs(dz) > 1e-3 || Math.abs(dDir) > 0.05;
+      if (dist > SKIP_ANIMATION_DISTANCE || !this.smoothing || exitingVehicle || !moved) {
+        e.prevX = e.targetX;
+        e.prevY = e.targetY;
+        e.prevZ = e.targetZ;
+        e.prevDir = e.targetDir;
+        e.interpProgress = 1;
+        e.interpStartMs = this.playbackClockMs;
+        e.interpDurSec = this.interpDurationSec;
+        e.segVx = 0;
+        e.segVy = 0;
+        e.segVz = 0;
+        e.segTurnRate = 0;
+        snapped = dist > SKIP_ANIMATION_DISTANCE || !this.smoothing || exitingVehicle;
+      } else {
+        const dur = this.interpDurationSec;
+        e.interpProgress = 0;
+        e.interpStartMs = this.playbackClockMs;
+        e.interpDurSec = dur;
+        e.segVx = dx / dur;
+        e.segVy = dy / dur;
+        e.segVz = dz / dur;
+        e.segTurnRate = dDir / dur;
+      }
     }
 
     // Update visual state
     const iconType = this.config.iconCache.resolveType(state.iconType);
     // Trigger hit flash on new hit events (wall-clock timer)
     if (state.hit && state.alive !== 0) {
-      e.hitStartTime = performance.now();
+      e.hitStartTime = now;
       this.hasActiveHitFlash = true;
     }
     const labelChanged = e.name !== state.name || !sameCrew(e.crew, state.crew);
@@ -405,6 +515,69 @@ export class EntityCanvasLayer {
     e.weaponKind = state.weaponKind;
     e.hasLauncher = state.hasLauncher;
     e.hasRtoBackpack = state.hasRtoBackpack;
+    if (state.fired) {
+      e.firedSeq++;
+      e.firedBearing = state.firedBearing;
+    }
+    if (state.grenadeThrown) {
+      e.grenadeSeq++;
+    }
+    if (state.launcherFired) {
+      e.launcherSeq++;
+    }
+    e.engineOn = state.engineOn;
+    const turretT = this.getProgress(
+      e.turretInterpProgress,
+      e.turretInterpStartMs,
+      e.turretInterpDurSec,
+    );
+    let turretChanged = false;
+    if (state.turretAzimuth !== undefined) {
+      if (e.targetTurretAzimuth === undefined || snapped || !this.smoothing) {
+        e.prevTurretAzimuth = state.turretAzimuth;
+        e.targetTurretAzimuth = state.turretAzimuth;
+      } else {
+        const curTurret = e.prevTurretAzimuth! + (e.targetTurretAzimuth - e.prevTurretAzimuth!) * turretT;
+        const nextTurret = closestEquivalentAngle(curTurret, state.turretAzimuth);
+        if (Math.abs(closestEquivalentAngle(e.targetTurretAzimuth, state.turretAzimuth) - e.targetTurretAzimuth) > 1e-4) {
+          e.prevTurretAzimuth = curTurret;
+          e.targetTurretAzimuth = nextTurret;
+          if (Math.abs(nextTurret - curTurret) > 0.05) turretChanged = true;
+        }
+      }
+    } else {
+      e.prevTurretAzimuth = undefined;
+      e.targetTurretAzimuth = undefined;
+    }
+    if (state.turretElevation !== undefined) {
+      if (e.targetTurretElevation === undefined || snapped || !this.smoothing) {
+        e.prevTurretElevation = state.turretElevation;
+        e.targetTurretElevation = state.turretElevation;
+      } else if (Math.abs(state.turretElevation - e.targetTurretElevation) > 1e-4) {
+        const curElev = e.prevTurretElevation! + (e.targetTurretElevation - e.prevTurretElevation!) * turretT;
+        e.prevTurretElevation = curElev;
+        e.targetTurretElevation = state.turretElevation;
+        if (Math.abs(state.turretElevation - curElev) > 0.05) turretChanged = true;
+      }
+    } else {
+      e.prevTurretElevation = undefined;
+      e.targetTurretElevation = undefined;
+    }
+    if (turretChanged) {
+      e.turretInterpProgress = 0;
+      e.turretInterpStartMs = this.playbackClockMs;
+      e.turretInterpDurSec = this.interpDurationSec;
+    } else if (
+      snapped ||
+      !this.smoothing ||
+      (e.targetTurretAzimuth === undefined && e.targetTurretElevation === undefined)
+    ) {
+      e.turretInterpProgress = 1;
+      e.turretInterpStartMs = this.playbackClockMs;
+      e.turretInterpDurSec = this.interpDurationSec;
+    } else {
+      e.turretInterpProgress = turretT;
+    }
     this.dirty = true;
   }
 
@@ -415,14 +588,48 @@ export class EntityCanvasLayer {
   }
 
   setSmoothingEnabled(enabled: boolean, frameIntervalSec?: number): void {
-    this.smoothing = enabled;
-    if (frameIntervalSec !== undefined) {
-      // Canvas interpolation must complete within one frame interval so
-      // entities reach their target before the next update resets the tween.
-      // Otherwise visible lag accumulates and fast markers (e.g. projectiles)
-      // appear to step from keyframe to keyframe.
-      this.interpDurationSec = frameIntervalSec > 0 ? frameIntervalSec : 1;
+    const now = performance.now();
+    this.advanceClock(now);
+    const nextDur =
+      frameIntervalSec !== undefined
+        ? frameIntervalSec > 0
+          ? frameIntervalSec
+          : 1
+        : this.interpDurationSec;
+
+    // Freeze/rebase active tweens at their exact visual progress so pausing or
+    // changing playback speed never snaps or jumps entity positions.
+    for (const e of this.entities.values()) {
+      const t = this.getProgress(e.interpProgress, e.interpStartMs, e.interpDurSec);
+      e.interpProgress = t;
+      if (enabled && t < 1) {
+        const scale = e.interpDurSec / nextDur;
+        e.interpDurSec = nextDur;
+        e.interpStartMs = this.playbackClockMs - t * nextDur * 1000;
+        e.segVx *= scale;
+        e.segVy *= scale;
+        e.segVz *= scale;
+        e.segTurnRate *= scale;
+      }
+      const tt = this.getProgress(e.turretInterpProgress, e.turretInterpStartMs, e.turretInterpDurSec);
+      e.turretInterpProgress = tt;
+      if (enabled && tt < 1) {
+        e.turretInterpDurSec = nextDur;
+        e.turretInterpStartMs = this.playbackClockMs - tt * nextDur * 1000;
+      }
     }
+    for (const p of this.projectiles.values()) {
+      const t = this.getProgress(p.interpProgress, p.interpStartMs, p.interpDurSec);
+      p.interpProgress = t;
+      if (enabled && t < 1) {
+        p.interpDurSec = nextDur;
+        p.interpStartMs = this.playbackClockMs - t * nextDur * 1000;
+      }
+    }
+
+    this.smoothing = enabled;
+    this.interpDurationSec = nextDur;
+    this.lastClockWallMs = now;
     this.dirty = true;
     // Don't snap on disable — entities freeze at their current interpolated
     // position. Seeking while paused snaps via updateEntity() instead.
@@ -482,6 +689,8 @@ export class EntityCanvasLayer {
       prevX: 0, prevY: 0, prevZ: 0, prevDir: 0,
       targetX: 0, targetY: 0, targetZ: 0, targetDir: 0,
       interpProgress: 1,
+      interpStartMs: this.playbackClockMs,
+      interpDurSec: this.interpDurationSec,
       iconUrl: opts.iconUrl,
       iconSize: opts.iconSize,
       // Start invisible — renderProjectiles skips opacity===0.
@@ -498,8 +707,9 @@ export class EntityCanvasLayer {
     const p = this.projectiles.get(id);
     if (!p) return;
 
+    this.advanceClock(performance.now());
     // Snapshot current interpolated position as new "previous"
-    const t = p.interpProgress;
+    const t = this.getProgress(p.interpProgress, p.interpStartMs, p.interpDurSec);
     p.prevX = p.prevX + (p.targetX - p.prevX) * t;
     p.prevY = p.prevY + (p.targetY - p.prevY) * t;
     p.prevZ = p.prevZ + (p.targetZ - p.prevZ) * t;
@@ -523,8 +733,12 @@ export class EntityCanvasLayer {
       p.prevZ = p.targetZ;
       p.prevDir = p.targetDir;
       p.interpProgress = 1;
+      p.interpStartMs = this.playbackClockMs;
+      p.interpDurSec = this.interpDurationSec;
     } else {
       p.interpProgress = 0;
+      p.interpStartMs = this.playbackClockMs;
+      p.interpDurSec = this.interpDurationSec;
     }
     this.dirty = true;
   }
@@ -535,12 +749,52 @@ export class EntityCanvasLayer {
     }
   }
 
+  isSmoothing(): boolean {
+    return this.smoothing;
+  }
+
+  /** True when any entity/projectile is actively interpolating or animated firelines are in flight. */
+  hasActiveMotion(): boolean {
+    if (!this.smoothing) return false;
+    this.advanceClock(performance.now());
+    for (const e of this.entities.values()) {
+      if (
+        !e.isInVehicle &&
+        e.opacity > 0 &&
+        (this.getProgress(e.interpProgress, e.interpStartMs, e.interpDurSec) < 1 ||
+          this.getProgress(e.turretInterpProgress, e.turretInterpStartMs, e.turretInterpDurSec) < 1)
+      ) {
+        return true;
+      }
+    }
+    for (const p of this.projectiles.values()) {
+      if (p.opacity > 0 && this.getProgress(p.interpProgress, p.interpStartMs, p.interpDurSec) < 1) {
+        return true;
+      }
+    }
+    for (const fl of this.fireLines) {
+      if (fl.animated) return true;
+    }
+    return false;
+  }
+
   /** Current interpolated entity snapshots for 3D overlay rendering. */
   get3DEntities(): import("../map3d.types").Entity3DSnapshot[] {
     const now = performance.now();
+    this.advanceClock(now);
     const out: import("../map3d.types").Entity3DSnapshot[] = [];
     for (const e of this.entities.values()) {
-      const t = e.interpProgress;
+      const t = this.getProgress(e.interpProgress, e.interpStartMs, e.interpDurSec);
+      const turretT = this.getProgress(e.turretInterpProgress, e.turretInterpStartMs, e.turretInterpDurSec);
+      const interpolating = this.smoothing && (t < 1 || turretT < 1);
+      const turretAzimuth =
+        e.prevTurretAzimuth !== undefined && e.targetTurretAzimuth !== undefined
+          ? e.prevTurretAzimuth + (e.targetTurretAzimuth - e.prevTurretAzimuth) * turretT
+          : undefined;
+      const turretElevation =
+        e.prevTurretElevation !== undefined && e.targetTurretElevation !== undefined
+          ? e.prevTurretElevation + (e.targetTurretElevation - e.prevTurretElevation) * turretT
+          : undefined;
       out.push({
         id: e.id,
         x: e.prevX + (e.targetX - e.prevX) * t,
@@ -562,6 +816,18 @@ export class EntityCanvasLayer {
         weaponKind: e.weaponKind,
         hasLauncher: e.hasLauncher,
         hasRtoBackpack: e.hasRtoBackpack,
+        firedSeq: e.firedSeq,
+        grenadeSeq: e.grenadeSeq,
+        launcherSeq: e.launcherSeq,
+        firedBearing: e.firedBearing,
+        engineOn: e.engineOn,
+        turretAzimuth,
+        turretElevation,
+        vx: interpolating ? e.segVx : 0,
+        vy: interpolating ? e.segVy : 0,
+        vz: interpolating ? e.segVz : 0,
+        turnRateDegPerSec: interpolating ? e.segTurnRate : 0,
+        interpolating,
       });
     }
     return out;
@@ -569,9 +835,10 @@ export class EntityCanvasLayer {
 
   /** Current interpolated projectile snapshots for 3D overlay rendering. */
   get3DProjectiles(): import("../map3d.types").Projectile3DSnapshot[] {
+    this.advanceClock(performance.now());
     const out: import("../map3d.types").Projectile3DSnapshot[] = [];
     for (const p of this.projectiles.values()) {
-      const t = p.interpProgress;
+      const t = this.getProgress(p.interpProgress, p.interpStartMs, p.interpDurSec);
       out.push({
         x: p.prevX + (p.targetX - p.prevX) * t,
         y: p.prevY + (p.targetY - p.prevY) * t,
@@ -719,11 +986,13 @@ export class EntityCanvasLayer {
     let lastTime = 0;
     const loop = (time: number) => {
       // Always advance lastTime (even when idle-skipping) so resuming from a
-      // pause gets one normal rAF delta instead of clamping the idle gap to 0.1s.
-      const dt = lastTime === 0 ? 0 : (time - lastTime) / 1000;
+      // pause gets one normal rAF delta. Discard >1s background-tab gaps (matching
+      // PlaybackEngine and advanceClock) and clamp foreground hitches to 100ms.
+      const rawDt = lastTime === 0 ? 0 : (time - lastTime) / 1000;
       lastTime = time;
       if (this.needsRender()) {
-        this.render(Math.min(dt, 0.1)); // Clamp to 100ms to prevent huge jumps
+        const dt = rawDt > 1 || rawDt < 0 ? 0 : Math.min(rawDt, 0.1);
+        this.render(dt);
       }
       this.animFrameId = requestAnimationFrame(loop);
     };
@@ -751,6 +1020,7 @@ export class EntityCanvasLayer {
     if (this.hiddenIn3D) {
       this.dirty = false;
       if (this.smoothing) {
+        this.advanceClock(performance.now());
         const interpDur = this.interpDurationSec > 0 ? this.interpDurationSec : 1;
         const step = dt / interpDur;
         for (const fl of this.fireLines) {
@@ -761,12 +1031,24 @@ export class EntityCanvasLayer {
         }
         for (const e of this.entities.values()) {
           if (e.interpProgress < 1) {
-            e.interpProgress = Math.min(1, e.interpProgress + step);
+            e.interpProgress = Math.max(
+              this.getProgress(e.interpProgress, e.interpStartMs, e.interpDurSec),
+              Math.min(1, e.interpProgress + step),
+            );
+          }
+          if (e.turretInterpProgress < 1) {
+            e.turretInterpProgress = Math.max(
+              this.getProgress(e.turretInterpProgress, e.turretInterpStartMs, e.turretInterpDurSec),
+              Math.min(1, e.turretInterpProgress + step),
+            );
           }
         }
         for (const p of this.projectiles.values()) {
           if (p.interpProgress < 1) {
-            p.interpProgress = Math.min(1, p.interpProgress + step);
+            p.interpProgress = Math.max(
+              this.getProgress(p.interpProgress, p.interpStartMs, p.interpDurSec),
+              Math.min(1, p.interpProgress + step),
+            );
           }
         }
       }

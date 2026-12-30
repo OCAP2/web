@@ -75,6 +75,20 @@ export interface EntityMarkerState {
   hasLauncher?: boolean;
   /** Whether soldier carries an RTO long-range radio backpack. */
   hasRtoBackpack?: boolean;
+  /** True on frames where this entity (or its vehicle crew) fired a weapon. */
+  fired?: boolean;
+  /** True on frames where this soldier threw a frag, flash, or smoke grenade. */
+  grenadeThrown?: boolean;
+  /** True on frames where this soldier fired a shoulder-launched rocket/missile. */
+  launcherFired?: boolean;
+  /** Compass bearing (deg, 0 = North, CW) toward the shot target when `fired` is true. */
+  firedBearing?: number;
+  /** Vehicle engine running flag (native v2). */
+  engineOn?: boolean;
+  /** Vehicle turret azimuth in degrees (native v2). */
+  turretAzimuth?: number;
+  /** Vehicle turret elevation in degrees (native v2). */
+  turretElevation?: number;
 }
 
 // --------------- Briefing markers ---------------

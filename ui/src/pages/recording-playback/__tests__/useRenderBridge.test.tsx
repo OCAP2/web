@@ -5,7 +5,7 @@ import { MarkerManager } from "../../../playback/markerManager";
 import { PlaybackEngine } from "../../../playback/engine";
 import { useRenderBridge } from "../useRenderBridge";
 import { setLeftPanelVisible } from "../shortcuts";
-import { setTransmissionsVisible } from "../viewOptions";
+import { setTrajectoryMode, setTransmissionsVisible } from "../viewOptions";
 import { unitDef, vehicleDef, makeManifest, hitEvent } from "./testHelpers";
 import type { RendererEvent } from "../../../renderers/renderer.types";
 import type { ChunkData, EventDef, WorldConfig } from "../../../data/types";
@@ -1021,6 +1021,194 @@ describe("useRenderBridge", () => {
         { name: "LoaderFromChunk", role: "loader" },
       ],
     });
+
+    dispose();
+  });
+
+  it("propagates crew firedBearing and vehicle turret/engine metadata onto vehicle markers", async () => {
+    const { engine, renderer, markerManager } = createTestSetup();
+    const updateSpy = vi.spyOn(renderer, "updateEntityMarker");
+
+    let dispose!: () => void;
+    createRoot((d) => {
+      dispose = d;
+      useRenderBridge(engine, renderer, markerManager);
+      engine.loadRecording(
+        makeManifest([
+          unitDef({
+            id: 1,
+            name: "Gunner",
+            positions: [{ position: [100, 100], direction: 0, alive: 1, isInVehicle: true }],
+            framesFired: [[0, [200, 100]]], // due East -> 90 deg bearing
+          }),
+          vehicleDef({
+            id: 50,
+            name: "Tank",
+            type: "tank",
+            positions: [
+              {
+                position: [100, 100],
+                direction: 0,
+                alive: 1,
+                crewIds: [1],
+                engineOn: true,
+                turretAzimuth: 88,
+                turretElevation: 5,
+              },
+            ],
+          }),
+        ]),
+      );
+    });
+
+    await flush();
+
+    const vehicleCalls = updateSpy.mock.calls.filter(
+      (call) => (call[1] as any).name === "Tank",
+    );
+    const lastState = vehicleCalls[vehicleCalls.length - 1]![1] as any;
+    expect(lastState.fired).toBe(true);
+    expect(lastState.firedBearing).toBeCloseTo(90, 3);
+    expect(lastState.engineOn).toBe(true);
+    expect(lastState.turretAzimuth).toBe(88);
+    expect(lastState.turretElevation).toBe(5);
+
+    dispose();
+  });
+
+  it("derives soldier stance from staminaSnapshot when per-frame stance is absent and subscribes to playerSnapshotsVersion in 3D mode", async () => {
+    const { engine, renderer, markerManager } = createTestSetup();
+    (renderer as unknown as { is3DMode: () => boolean }).is3DMode = () => true;
+    const updateSpy = vi.spyOn(renderer, "updateEntityMarker");
+
+    let dispose!: () => void;
+    createRoot((d) => {
+      dispose = d;
+      useRenderBridge(engine, renderer, markerManager);
+      engine.loadRecording(
+        makeManifest(
+          [
+            unitDef({
+              id: 1,
+              name: "Croucher",
+              positions: [{ position: [100, 100], direction: 0, alive: 1 }],
+            }),
+            unitDef({
+              id: 2,
+              name: "Proner",
+              positions: [{ position: [110, 100], direction: 0, alive: 1 }],
+            }),
+          ],
+          [
+            {
+              frameNum: 0,
+              type: "staminaSnapshot",
+              payload: { unitId: 1, vanilla: { stance: 2 } },
+            },
+            {
+              frameNum: 0,
+              type: "staminaSnapshot",
+              payload: { unitId: 2, vanilla: { stance: 3 } },
+            },
+          ],
+        ),
+      );
+    });
+
+    await flush();
+
+    const crouchCalls = updateSpy.mock.calls.filter((c) => (c[1] as any).name === "Croucher");
+    const proneCalls = updateSpy.mock.calls.filter((c) => (c[1] as any).name === "Proner");
+    expect((crouchCalls[crouchCalls.length - 1]![1] as any).stance).toBe("CROUCH");
+    expect((proneCalls[proneCalls.length - 1]![1] as any).stance).toBe("PRONE");
+
+    dispose();
+  });
+
+  it("propagates grenade throws (frag + smoke) and rocket launcher launches from projectile markers and v2 firedMeta", async () => {
+    const { engine, renderer, markerManager } = createTestSetup();
+    const updateSpy = vi.spyOn(renderer, "updateEntityMarker");
+
+    let dispose!: () => void;
+    createRoot((d) => {
+      dispose = d;
+      useRenderBridge(engine, renderer, markerManager);
+      markerManager.loadMarkers([
+        {
+          shape: "ICON",
+          type: "magIcons/gear_smokegrenade_white_ca.paa",
+          text: "M18 Smoke",
+          side: "GLOBAL",
+          color: "FFFFFF",
+          positions: [[0, [100, 100], 0, 1]],
+          player: 1,
+          alpha: 1,
+          startFrame: 0,
+          endFrame: 5,
+        },
+        {
+          shape: "ICON",
+          type: "magIcons/rhs_rpg7_PG7VL_mag_ca.paa",
+          text: "RPG-7 PG-7VL",
+          side: "GLOBAL",
+          color: "FFFFFF",
+          positions: [[0, [110, 100], 0, 1]],
+          player: 2,
+          alpha: 1,
+          startFrame: 0,
+          endFrame: 3,
+        },
+      ]);
+      engine.loadRecording(
+        makeManifest([
+          unitDef({
+            id: 1,
+            name: "Grens",
+            positions: [{ position: [100, 100], direction: 0, alive: 1 }],
+          }),
+          unitDef({
+            id: 2,
+            name: "AT",
+            positions: [{ position: [110, 100], direction: 0, alive: 1 }],
+            framesFired: [[0, [250, 100]]],
+          }),
+          unitDef({
+            id: 3,
+            name: "V2AT",
+            positions: [{ position: [120, 100], direction: 0, alive: 1 }],
+            framesFired: [[0, [250, 100], "launch_MRAWS_green_F", "MRAWS_HEAT_F"]],
+          }),
+        ]),
+      );
+    });
+
+    await flush();
+
+    const gCalls = updateSpy.mock.calls.filter((c) => (c[1] as any).name === "Grens");
+    const atCalls = updateSpy.mock.calls.filter((c) => (c[1] as any).name === "AT");
+    const v2AtCalls = updateSpy.mock.calls.filter((c) => (c[1] as any).name === "V2AT");
+    const gState = gCalls[gCalls.length - 1]![1] as any;
+    const atState = atCalls[atCalls.length - 1]![1] as any;
+    const v2AtState = v2AtCalls[v2AtCalls.length - 1]![1] as any;
+    expect(gState.grenadeThrown).toBe(true);
+    expect(gState.launcherFired).toBe(false);
+    expect(atState.launcherFired).toBe(true);
+    expect(atState.fired).toBe(false);
+    expect(v2AtState.launcherFired).toBe(true);
+
+    // Same-frame rerun (e.g. player sidecar load or trajectoryMode toggle) MUST NOT re-emit
+    // fired/grenadeThrown/launcherFired so animations never replay on the same recording frame.
+    const callsBeforeRerun = updateSpy.mock.calls.length;
+    setTrajectoryMode("simple");
+    await flush();
+    const rerunCalls = updateSpy.mock.calls.slice(callsBeforeRerun);
+    expect(rerunCalls.length).toBeGreaterThan(0);
+    for (const [, st] of rerunCalls) {
+      expect((st as any).fired).toBe(false);
+      expect((st as any).grenadeThrown).toBe(false);
+      expect((st as any).launcherFired).toBe(false);
+    }
+    setTrajectoryMode("advanced");
 
     dispose();
   });

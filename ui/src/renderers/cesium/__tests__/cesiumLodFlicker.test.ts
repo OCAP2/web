@@ -733,20 +733,24 @@ describe("CesiumUnitManager atomic transitions and visible-mesh anchoring", () =
       fovy: Math.PI / 3,
     };
 
-    // Frame 1: entity 1 rendered as 3D model (builds moving batch).
+    // Frame 1: entity 1 rendered as 3D model (builds static batch while stationary).
     mgr.sync([entity], baseOpts);
     expect(buildSpy).toHaveBeenCalledTimes(1);
     // Label anchored to visible mesh height (35m) + consistent 2.4m offset = 37.4m.
     const [, , lblZModel] = frame.fixedToArma(addedLabels[0].position);
     expect(lblZModel).toBeCloseTo(37.4, 1);
 
-    // Frame 2 immediately (< 45ms later): entity 2 enters moving model batch -> MUST rebuild immediately!
+    // Frame 2 immediately: entity 2 enters model batch -> MUST rebuild immediately!
     mgr.sync([entity, entity2], baseOpts);
     expect(buildSpy).toHaveBeenCalledTimes(2);
 
-    // Frame 2b immediately (< 45ms later): same membership {1, 2} with swapped priority order -> throttled!
-    mgr.sync([entity, { ...entity2, x: 499 }], baseOpts);
+    // Frame 2b immediately: identical unchanged scene skips rebuild cleanly!
+    mgr.sync([entity, entity2], baseOpts);
     expect(buildSpy).toHaveBeenCalledTimes(2);
+
+    // Frame 2c immediately: moving entity updates at display refresh (no 30 FPS throttle)!
+    mgr.sync([entity, { ...entity2, x: 499, interpolating: true }], baseOpts);
+    expect(buildSpy).toHaveBeenCalledTimes(4); // static batch drops id 2 + moving batch builds id 2
 
     // Frame 3: zoom far out so entity 1 switches to billboard -> label elevation stays 37.4m (no jump!).
     mgr.sync([entity], { ...baseOpts, cameraEyeArma: [500, 500, 5000] });

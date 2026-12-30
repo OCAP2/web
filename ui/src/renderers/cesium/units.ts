@@ -19,6 +19,15 @@ import type { CesiumTerrainManager } from "./terrain";
 import { createSurfaceAppearance } from "./surfaceAppearance";
 import { normalizeStance, type SoldierWeaponCategory } from "./soldierKit";
 import { VEHICLE_CREW_ROLE_LABELS } from "../vehicleCrewRole";
+import {
+  buildBackblastConeGeometry,
+  buildGrenadeOrbGeometry,
+  buildMuzzleFlashGeometry,
+  UnitAnimationTracker,
+  type BodyTransform,
+  type ParentJointTransform,
+  type PartTransform,
+} from "./unitAnimations";
 
 /** Entity types & pose variants backed by shared low-poly GLB silhouettes. */
 export const UNIT_MODEL_TYPES = [
@@ -92,6 +101,29 @@ const WEAPON_ASSET_BY_CATEGORY: Record<SoldierWeaponCategory, ModularKitAsset> =
   marksman: "weaponMarksman",
   mg: "weaponMg",
 };
+
+/** Verified barrel muzzle tips from scripts/generate-unit-models.mjs (weapon-local glTF metres). */
+const WEAPON_MUZZLE_TIPS: Record<SoldierWeaponCategory, [number, number, number]> = {
+  pistol: [0, 0.082, 0.345],
+  rifle: [0, 0.06, 0.85],
+  marksman: [0, 0.06, 1.18],
+  mg: [0, 0.062, 1.08],
+};
+
+const SOLDIER_MUZZLE_FLASH = buildMuzzleFlashGeometry(0.24, 0.075);
+const VEHICLE_MUZZLE_FLASH = buildMuzzleFlashGeometry(0.68, 0.22);
+const LAUNCHER_BACKBLAST_FLAME = buildBackblastConeGeometry(1.45, 0.08, 0.34);
+const LAUNCHER_BACKBLAST_SMOKE = buildBackblastConeGeometry(2.45, 0.14, 0.62);
+const SOLDIER_GRENADE_ORB = buildGrenadeOrbGeometry(0.065);
+
+/** Right-shoulder aiming sockets for kitLauncher.glb when firing (+Z forward, -X right). */
+const LAUNCHER_SHOULDER_SOCKETS: Record<ModularSoldierPose, { x: number; y: number; z: number }> = {
+  manStand: { x: -0.22, y: 1.48, z: 0.08 },
+  manCrouch: { x: -0.22, y: 0.94, z: 0.14 },
+  manProne: { x: -0.24, y: 0.34, z: 0.25 },
+};
+const LAUNCHER_AIM_RX = Math.PI * 0.5;
+const LAUNCHER_AIM_RY = (32 * Math.PI) / 180;
 
 const UNIT_MODEL_SET = new Set<string>(UNIT_MODEL_TYPES);
 const AIRBORNE_TYPES = new Set(["heli", "plane", "parachute"]);
@@ -256,12 +288,31 @@ export interface DropLineSegment {
   color: string;
 }
 
-interface DecodedGltfMesh {
-  /** Raw glTF Y-up, Z-forward positions (Float32 triplets). */
+interface DecodedGltfNode {
+  name: string;
+  /** Node joint pivot in assembled glTF model space (+X left, +Y up, +Z forward). */
+  pivot: [number, number, number];
+  /** Raw glTF Y-up, Z-forward positions relative to `pivot` (Float32 triplets). */
   positions: Float32Array;
   /** Raw glTF Y-up, Z-forward unit normals (Float32 triplets). */
   normals: Float32Array;
   indices: Uint16Array | Uint32Array;
+  /** Furthest +Y vertex coordinate in node-local space (used for angled mortar tube lips). */
+  maxY?: number;
+  /** Furthest +Z vertex coordinate in node-local space (used to locate cannon muzzle tips). */
+  maxZ?: number;
+}
+
+interface DecodedGltfMesh {
+  /** Single-mesh legacy positions (also populated for single-node GLBs and test fixtures). */
+  positions: Float32Array;
+  /** Single-mesh legacy normals. */
+  normals: Float32Array;
+  indices: Uint16Array | Uint32Array;
+  /** Articulated multi-node parts when decoded from a multi-node glTF 2.0 GLB. */
+  parts?: DecodedGltfNode[];
+  /** Optional turret ring pivot cached for hierarchical barrel parenting. */
+  turretPivot?: [number, number, number];
 }
 
 interface GlbJson {
@@ -277,7 +328,13 @@ interface GlbJson {
     byteLength: number;
     byteStride?: number;
   }>;
+  nodes?: Array<{
+    name?: string;
+    mesh?: number;
+    translation?: number[];
+  }>;
   meshes?: Array<{
+    name?: string;
     primitives?: Array<{
       attributes?: Record<string, number>;
       indices?: number;
@@ -285,26 +342,13 @@ interface GlbJson {
   }>;
 }
 
-/** Decode a single-mesh unit or modular kit GLB in its native glTF (+Y up, +Z forward, +X left) space. */
-function decodeUnitGlbMesh(arrayBuffer: ArrayBuffer): DecodedGltfMesh | null {
-  if (arrayBuffer.byteLength < 20) return null;
-  const view = new DataView(arrayBuffer);
-  if (view.getUint32(0, true) !== 0x46546c67) return null;
-  const jsonLen = view.getUint32(12, true);
-  if (view.getUint32(16, true) !== 0x4e4f534a || 20 + jsonLen > arrayBuffer.byteLength) {
-    return null;
-  }
-  const jsonText = new TextDecoder().decode(new Uint8Array(arrayBuffer, 20, jsonLen));
-  const gltf = JSON.parse(jsonText) as GlbJson;
-
-  const binChunkOffset = 20 + jsonLen;
-  if (binChunkOffset + 8 > arrayBuffer.byteLength) return null;
-  const binLen = view.getUint32(binChunkOffset, true);
-  if (view.getUint32(binChunkOffset + 4, true) !== 0x004e4942) return null;
-  const binStart = binChunkOffset + 8;
-  if (binStart + binLen > arrayBuffer.byteLength) return null;
-
-  const prim = gltf.meshes?.[0]?.primitives?.[0];
+function decodeGltfPrimitive(
+  view: DataView,
+  binStart: number,
+  gltf: GlbJson,
+  meshIndex: number,
+): { positions: Float32Array; normals: Float32Array; indices: Uint16Array | Uint32Array; maxY: number; maxZ: number } | null {
+  const prim = gltf.meshes?.[meshIndex]?.primitives?.[0];
   const accessors = gltf.accessors;
   const bufferViews = gltf.bufferViews;
   if (!prim?.attributes || !accessors || !bufferViews) return null;
@@ -323,11 +367,17 @@ function decodeUnitGlbMesh(arrayBuffer: ArrayBuffer): DecodedGltfMesh | null {
   const posStride = posBv.byteStride && posBv.byteStride >= 12 ? posBv.byteStride : 12;
 
   const positions = new Float32Array(vCount * 3);
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
   for (let i = 0; i < vCount; i++) {
     const off = posBase + i * posStride;
     positions[i * 3] = view.getFloat32(off, true);
-    positions[i * 3 + 1] = view.getFloat32(off + 4, true);
-    positions[i * 3 + 2] = view.getFloat32(off + 8, true);
+    const yVal = view.getFloat32(off + 4, true);
+    const zVal = view.getFloat32(off + 8, true);
+    positions[i * 3 + 1] = yVal;
+    positions[i * 3 + 2] = zVal;
+    if (yVal > maxY) maxY = yVal;
+    if (zVal > maxZ) maxZ = zVal;
   }
 
   const normals = new Float32Array(vCount * 3);
@@ -368,7 +418,74 @@ function decodeUnitGlbMesh(arrayBuffer: ArrayBuffer): DecodedGltfMesh | null {
     return null;
   }
 
-  return { positions, normals, indices };
+  return {
+    positions,
+    normals,
+    indices,
+    maxY: Number.isFinite(maxY) ? maxY : 0,
+    maxZ: Number.isFinite(maxZ) ? maxZ : 0,
+  };
+}
+
+/** Decode a single-mesh or multi-node articulated unit/kit GLB in native glTF (+Y up, +Z forward, +X left) space. */
+function decodeUnitGlbMesh(arrayBuffer: ArrayBuffer): DecodedGltfMesh | null {
+  if (arrayBuffer.byteLength < 20) return null;
+  const view = new DataView(arrayBuffer);
+  if (view.getUint32(0, true) !== 0x46546c67) return null;
+  const jsonLen = view.getUint32(12, true);
+  if (view.getUint32(16, true) !== 0x4e4f534a || 20 + jsonLen > arrayBuffer.byteLength) {
+    return null;
+  }
+  const jsonText = new TextDecoder().decode(new Uint8Array(arrayBuffer, 20, jsonLen));
+  const gltf = JSON.parse(jsonText) as GlbJson;
+
+  const binChunkOffset = 20 + jsonLen;
+  if (binChunkOffset + 8 > arrayBuffer.byteLength) return null;
+  const binLen = view.getUint32(binChunkOffset, true);
+  if (view.getUint32(binChunkOffset + 4, true) !== 0x004e4942) return null;
+  const binStart = binChunkOffset + 8;
+  if (binStart + binLen > arrayBuffer.byteLength) return null;
+
+  if (gltf.nodes && gltf.nodes.length > 0) {
+    const parts: DecodedGltfNode[] = [];
+    let turretPivot: [number, number, number] | undefined;
+    for (const node of gltf.nodes) {
+      if (node.mesh === undefined) continue;
+      const decoded = decodeGltfPrimitive(view, binStart, gltf, node.mesh);
+      if (!decoded) return null;
+      const name = node.name ?? gltf.meshes?.[node.mesh]?.name ?? "body";
+      const tr = node.translation;
+      const pivot: [number, number, number] =
+        tr && tr.length >= 3 ? [tr[0], tr[1], tr[2]] : [0, 0, 0];
+      if (name === "turret") turretPivot = pivot;
+      parts.push({
+        name,
+        pivot,
+        positions: decoded.positions,
+        normals: decoded.normals,
+        indices: decoded.indices,
+        maxY: decoded.maxY,
+        maxZ: decoded.maxZ,
+      });
+    }
+    if (parts.length > 0) {
+      return {
+        positions: parts[0].positions,
+        normals: parts[0].normals,
+        indices: parts[0].indices,
+        parts,
+        turretPivot,
+      };
+    }
+  }
+
+  const single = decodeGltfPrimitive(view, binStart, gltf, 0);
+  if (!single) return null;
+  return {
+    positions: single.positions,
+    normals: single.normals,
+    indices: single.indices,
+  };
 }
 
 export function resolveUnitModelUrl(type: UnitAssetName): string {
@@ -538,7 +655,12 @@ interface PickableUnitSphere {
 }
 
 interface BatchPart {
-  mesh: DecodedGltfMesh;
+  positions: Float32Array;
+  normals: Float32Array;
+  indices: Uint16Array | Uint32Array;
+  pivot: [number, number, number];
+  partAnim?: PartTransform;
+  parentJoint?: ParentJointTransform;
   socket: SocketSpec | null;
   r: number;
   g: number;
@@ -548,23 +670,23 @@ interface BatchPart {
 interface BatchUnitItem {
   id: number;
   alive: number;
+  isDynamic: boolean;
   x: number;
   y: number;
   z: number;
   direction: number;
   scale: number;
+  bodyAnim: BodyTransform;
   sigKey: string;
   parts: BatchPart[];
 }
 
-const MOVING_UNIT_REBUILD_MIN_MS = 45;
-
 /**
  * Renders OCAP units and modular soldiers in CesiumJS by merging active 3D unit
  * bodies and kit attachments into two flat-array GPU `Cesium.Primitive`s:
- *   - `staticUnitPrimitive`: dead + stationary units (0 ms/frame during playback)
- *   - `movingUnitPrimitive`: actively moving units (throttled to <=30 Hz with
- *     `compressVertices: false`, avoiding full-scene rebuilds & GC spikes).
+ *   - `staticUnitPrimitive`: dead + stationary non-animating units (0 ms/frame)
+ *   - `movingUnitPrimitive`: ONLY actively moving/animating units, rebuilt at full
+ *     display refresh with `compressVertices: false` for fluid 60-144 Hz motion.
  */
 export class CesiumUnitManager {
   private readonly Cesium: CesiumModule;
@@ -584,13 +706,12 @@ export class CesiumUnitManager {
   private movingUnitPrimitive: Primitive | null = null;
   private lastStaticBatchKey = "";
   private lastMovingBatchKey = "";
-  private lastMovingIdSetKey = "";
-  private lastMovingRebuildMs = 0;
   private pickableUnits: PickableUnitSphere[] = [];
   private texturesEnabled = true;
   private readonly useModelMode = new Map<number, boolean>();
   private readonly lastRenderedModelIds = new Set<number>();
   private readonly iconDataUrls = new Map<string, string>();
+  private readonly animator = new UnitAnimationTracker();
   private counts: UnitRenderCounts = { models: 0, billboards: 0, fallbacks: 0 };
   private disposed = false;
 
@@ -611,6 +732,10 @@ export class CesiumUnitManager {
 
     this.billboards = scene.primitives.add(new Cesium.BillboardCollection({ scene }));
     this.labels = scene.primitives.add(new Cesium.LabelCollection({ scene }));
+  }
+
+  hasActiveAnimations(): boolean {
+    return this.animator.hasActiveAnimations();
   }
 
   getCounts(): UnitRenderCounts {
@@ -722,7 +847,6 @@ export class CesiumUnitManager {
     }
     this.lastStaticBatchKey = "";
     this.lastMovingBatchKey = "";
-    this.lastMovingIdSetKey = "";
     this.lastRenderedModelIds.clear();
     this.pickableUnits = [];
   }
@@ -745,17 +869,21 @@ export class CesiumUnitManager {
       cameraFwd?: [number, number];
       viewportHeight: number;
       fovy: number;
+      isPlaying?: boolean;
     },
   ): DropLineSegment[] {
     const dropLines: DropLineSegment[] = [];
     if (!opts.visible || entities.length === 0) {
       this.clearUnitBatch();
+      this.animator.clear();
       for (const rec of this.billboardById.values()) rec.bb.show = false;
       for (const rec of this.labelById.values()) rec.lbl.show = false;
       this.counts = { models: 0, billboards: 0, fallbacks: 0 };
       return dropLines;
     }
 
+    const animDt = this.animator.beginFrame(performance.now(), Boolean(opts.isPlaying));
+    const seenEntityIds = new Set<number>();
     const seenBillboards = new Set<number>();
     const seenLabels = new Set<number>();
 
@@ -878,6 +1006,7 @@ export class CesiumUnitManager {
       let renderedAsModel = false;
       if (item.wantModel && modelType !== null) {
         if (modelCount < MAX_ACTIVE_MODELS) {
+          seenEntityIds.add(e.id);
           const modularPose = isModularPose(modelType);
           const bodyAsset: UnitAssetName = modularPose ?? modelType;
           const bodyMesh = this.ensureAssetMesh(bodyAsset);
@@ -887,31 +1016,146 @@ export class CesiumUnitManager {
             const r = Math.round(tint.red * 255);
             const g = Math.round(tint.green * 255);
             const b = Math.round(tint.blue * 255);
-            const parts: BatchPart[] = [{ mesh: bodyMesh, socket: null, r, g, b }];
+
+            const pose = this.animator.update(e, bodyAsset, agl, animDt, bodyMesh.turretPivot);
+            let activeBodyAsset: UnitAssetName = bodyAsset;
+            let activeBodyMesh = bodyMesh;
+            let activeModularPose = modularPose;
+            if (pose.displayModelType && pose.displayModelType !== bodyAsset) {
+              const overrideAsset = pose.displayModelType as UnitAssetName;
+              const overrideMesh = this.ensureAssetMesh(overrideAsset);
+              if (overrideMesh) {
+                activeBodyAsset = overrideAsset;
+                activeBodyMesh = overrideMesh;
+                activeModularPose = isModularPose(overrideAsset as UnitModelType);
+              }
+            }
+            const parts: BatchPart[] = [];
+            const meshNodes: DecodedGltfNode[] = activeBodyMesh.parts ?? [
+              {
+                name: "body",
+                pivot: [0, 0, 0],
+                positions: activeBodyMesh.positions,
+                normals: activeBodyMesh.normals,
+                indices: activeBodyMesh.indices,
+              },
+            ];
+
+            let barrelNode: DecodedGltfNode | undefined;
+            for (let n = 0; n < meshNodes.length; n++) {
+              const node = meshNodes[n];
+              const pAnim = pose.parts[node.name];
+              if (pAnim && pAnim.scale <= 0) continue;
+              if (node.name === "gunBarrel") barrelNode = node;
+              const col = pAnim?.colorOverride;
+              parts.push({
+                positions: node.positions,
+                normals: node.normals,
+                indices: node.indices,
+                pivot: node.pivot,
+                partAnim: pAnim,
+                parentJoint: node.name === "gunBarrel" ? pose.barrelParent : undefined,
+                socket: null,
+                r: col ? col[0] : r,
+                g: col ? col[1] : g,
+                b: col ? col[2] : b,
+              });
+            }
 
             let kitTag = "";
-            if (modularPose) {
-              const sockets = SOLDIER_SOCKETS[modularPose];
+            if (activeModularPose) {
+              const sockets = SOLDIER_SOCKETS[activeModularPose];
               const weapCat: SoldierWeaponCategory = e.weaponKind ?? "rifle";
               const weapAsset = WEAPON_ASSET_BY_CATEGORY[weapCat];
-              const weapMesh = this.ensureAssetMesh(weapAsset);
-              if (weapMesh) {
-                // Slightly darker gunmetal tint keeps weapons distinct from uniform color.
-                parts.push({
-                  mesh: weapMesh,
-                  socket: sockets.weapon,
-                  r: Math.min(255, Math.round(r * 0.42 + 44)),
-                  g: Math.min(255, Math.round(g * 0.42 + 46)),
-                  b: Math.min(255, Math.round(b * 0.42 + 48)),
-                });
-                kitTag += weapCat[0];
+              if (!pose.hidePrimaryWeapon) {
+                const weapMesh = this.ensureAssetMesh(weapAsset);
+                if (weapMesh) {
+                  const wOff = pose.weaponOffset;
+                  const wSock: SocketSpec = wOff
+                    ? {
+                        x: sockets.weapon.x + wOff.tx,
+                        y: sockets.weapon.y + wOff.ty,
+                        z: sockets.weapon.z + wOff.tz,
+                        pitchDeg: sockets.weapon.pitchDeg + (wOff.rx * 180) / Math.PI,
+                      }
+                    : sockets.weapon;
+                  // Slightly darker gunmetal tint keeps weapons distinct from uniform color.
+                  parts.push({
+                    positions: weapMesh.positions,
+                    normals: weapMesh.normals,
+                    indices: weapMesh.indices,
+                    pivot: [0, 0, 0],
+                    socket: wSock,
+                    r: Math.min(255, Math.round(r * 0.42 + 44)),
+                    g: Math.min(255, Math.round(g * 0.42 + 46)),
+                    b: Math.min(255, Math.round(b * 0.42 + 48)),
+                  });
+                  kitTag += weapCat[0];
+
+                  if (pose.muzzleFlash > 0) {
+                    const [mx, my, mz] = WEAPON_MUZZLE_TIPS[weapCat];
+                    const pRad = (wSock.pitchDeg * Math.PI) / 180;
+                    const cosP = Math.cos(pRad);
+                    const sinP = Math.sin(pRad);
+                    parts.push({
+                      positions: SOLDIER_MUZZLE_FLASH.positions,
+                      normals: SOLDIER_MUZZLE_FLASH.normals,
+                      indices: SOLDIER_MUZZLE_FLASH.indices,
+                      pivot: [
+                        wSock.x + mx,
+                        wSock.y + my * cosP - mz * sinP,
+                        wSock.z + my * sinP + mz * cosP,
+                      ],
+                      partAnim: {
+                        tx: 0,
+                        ty: 0,
+                        tz: 0,
+                        rx: pRad,
+                        ry: 0,
+                        rz: 0,
+                        scale: 0.65 + 0.55 * pose.muzzleFlash,
+                      },
+                      socket: null,
+                      r: 255,
+                      g: 224,
+                      b: 96,
+                    });
+                  }
+                }
               }
+              if (pose.grenadeInHand) {
+                const gHand = pose.grenadeInHand;
+                parts.push({
+                  positions: SOLDIER_GRENADE_ORB.positions,
+                  normals: SOLDIER_GRENADE_ORB.normals,
+                  indices: SOLDIER_GRENADE_ORB.indices,
+                  pivot: [gHand.tx, gHand.ty, gHand.tz],
+                  partAnim: { tx: 0, ty: 0, tz: 0, rx: 0, ry: 0, rz: 0, scale: gHand.scale },
+                  socket: null,
+                  r: 86,
+                  g: 110,
+                  b: 72,
+                });
+                kitTag += "G";
+              }
+              const tOff = pose.torsoOffset;
               if (e.hasRtoBackpack) {
                 const rtoMesh = this.ensureAssetMesh("kitRtoBackpack");
                 if (rtoMesh) {
+                  const rSock: SocketSpec = tOff
+                    ? {
+                        x: sockets.rto.x,
+                        y: sockets.rto.y + tOff.ty,
+                        z: sockets.rto.z,
+                        pitchDeg: sockets.rto.pitchDeg + (tOff.rx * 180) / Math.PI,
+                      }
+                    : sockets.rto;
                   parts.push({
-                    mesh: rtoMesh,
-                    socket: sockets.rto,
+                    positions: rtoMesh.positions,
+                    normals: rtoMesh.normals,
+                    indices: rtoMesh.indices,
+                    pivot: [0, 0, 0],
+                    socket: rSock,
                     r: Math.min(255, Math.round(r * 0.65 + 24)),
                     g: Math.min(255, Math.round(g * 0.65 + 26)),
                     b: Math.min(255, Math.round(b * 0.65 + 22)),
@@ -919,30 +1163,152 @@ export class CesiumUnitManager {
                   kitTag += "R";
                 }
               }
-              if (e.hasLauncher) {
+              const launcherEquip = pose.launcherEquip ?? 0;
+              if (e.hasLauncher || launcherEquip > 0.005) {
                 const lnchMesh = this.ensureAssetMesh("kitLauncher");
                 if (lnchMesh) {
-                  parts.push({
-                    mesh: lnchMesh,
-                    socket: sockets.launcher,
-                    r: Math.min(255, Math.round(r * 0.52 + 38)),
-                    g: Math.min(255, Math.round(g * 0.54 + 42)),
-                    b: Math.min(255, Math.round(b * 0.48 + 30)),
-                  });
+                  const backX = sockets.launcher.x;
+                  const backY = sockets.launcher.y + (tOff?.ty ?? 0);
+                  const backZ = sockets.launcher.z;
+                  const backRx = (sockets.launcher.pitchDeg * Math.PI) / 180 + (tOff?.rx ?? 0);
+                  const sh = LAUNCHER_SHOULDER_SOCKETS[activeModularPose];
+                  const recoilZ = pose.launcherRecoilZ ?? 0;
+                  if (launcherEquip > 0.005) {
+                    const lx = backX + (sh.x - backX) * launcherEquip;
+                    const ly = backY + (sh.y - backY) * launcherEquip;
+                    const lz = backZ + (sh.z - backZ) * launcherEquip + recoilZ;
+                    const lRx = backRx + (LAUNCHER_AIM_RX - backRx) * launcherEquip;
+                    const lRy = LAUNCHER_AIM_RY * launcherEquip;
+                    parts.push({
+                      positions: lnchMesh.positions,
+                      normals: lnchMesh.normals,
+                      indices: lnchMesh.indices,
+                      pivot: [0, 0, 0],
+                      partAnim: { tx: lx, ty: ly, tz: lz, rx: lRx, ry: lRy, rz: 0, scale: 1 },
+                      socket: null,
+                      r: Math.min(255, Math.round(r * 0.52 + 38)),
+                      g: Math.min(255, Math.round(g * 0.54 + 42)),
+                      b: Math.min(255, Math.round(b * 0.48 + 30)),
+                    });
+                    if ((pose.launcherMuzzleFlash ?? 0) > 0) {
+                      const mf = pose.launcherMuzzleFlash!;
+                      parts.push({
+                        positions: VEHICLE_MUZZLE_FLASH.positions,
+                        normals: VEHICLE_MUZZLE_FLASH.normals,
+                        indices: VEHICLE_MUZZLE_FLASH.indices,
+                        pivot: [sh.x, sh.y, sh.z + 0.68 + recoilZ],
+                        partAnim: { tx: 0, ty: 0, tz: 0, rx: 0, ry: 0, rz: 0, scale: 0.5 + 0.55 * mf },
+                        socket: null,
+                        r: 255,
+                        g: 232,
+                        b: 112,
+                      });
+                    }
+                    if ((pose.backblastFlame ?? 0) > 0) {
+                      const bf = pose.backblastFlame!;
+                      parts.push({
+                        positions: LAUNCHER_BACKBLAST_FLAME.positions,
+                        normals: LAUNCHER_BACKBLAST_FLAME.normals,
+                        indices: LAUNCHER_BACKBLAST_FLAME.indices,
+                        pivot: [sh.x, sh.y, sh.z - 0.66 + recoilZ],
+                        partAnim: { tx: 0, ty: 0, tz: 0, rx: 0, ry: 0, rz: 0, scale: 0.55 + 0.6 * bf },
+                        socket: null,
+                        r: 255,
+                        g: Math.round(145 + 75 * bf),
+                        b: Math.round(35 + 45 * bf),
+                      });
+                    }
+                    if ((pose.backblastSmoke ?? 0) > 0) {
+                      const bs = pose.backblastSmoke!;
+                      parts.push({
+                        positions: LAUNCHER_BACKBLAST_SMOKE.positions,
+                        normals: LAUNCHER_BACKBLAST_SMOKE.normals,
+                        indices: LAUNCHER_BACKBLAST_SMOKE.indices,
+                        pivot: [sh.x, sh.y, sh.z - 0.72 + recoilZ],
+                        partAnim: { tx: 0, ty: 0, tz: 0, rx: 0, ry: 0, rz: 0, scale: 0.55 + 0.85 * (1 - bs) },
+                        socket: null,
+                        r: 215,
+                        g: 212,
+                        b: 205,
+                      });
+                    }
+                  } else {
+                    const lSock: SocketSpec = tOff
+                      ? {
+                          x: sockets.launcher.x,
+                          y: sockets.launcher.y + tOff.ty,
+                          z: sockets.launcher.z,
+                          pitchDeg: sockets.launcher.pitchDeg + (tOff.rx * 180) / Math.PI,
+                        }
+                      : sockets.launcher;
+                    parts.push({
+                      positions: lnchMesh.positions,
+                      normals: lnchMesh.normals,
+                      indices: lnchMesh.indices,
+                      pivot: [0, 0, 0],
+                      socket: lSock,
+                      r: Math.min(255, Math.round(r * 0.52 + 38)),
+                      g: Math.min(255, Math.round(g * 0.54 + 42)),
+                      b: Math.min(255, Math.round(b * 0.48 + 30)),
+                    });
+                  }
                   kitTag += "L";
                 }
               }
+            } else if (pose.muzzleFlash > 0 && barrelNode) {
+              const bAnim = pose.parts.gunBarrel;
+              const bRx = bAnim?.rx ?? 0;
+              const bRy = bAnim?.ry ?? 0;
+              const isMortar = activeBodyAsset === "staticMortar";
+              const localTipY = isMortar ? (barrelNode.maxY ?? 1.0) : 0;
+              const localTipZ = barrelNode.maxZ ?? 1.2;
+              const cosBx = Math.cos(bRx);
+              const sinBx = Math.sin(bRx);
+              const cosBy = Math.cos(bRy);
+              const sinBy = Math.sin(bRy);
+              // Match buildFlatUnitPrimitive transform order: rotate (X then Y) around pivot,
+              // then add pivot + recoil translation (tx/ty/tz).
+              const yAfterX = localTipY * cosBx - localTipZ * sinBx;
+              const zAfterX = localTipY * sinBx + localTipZ * cosBx;
+              const tipX = barrelNode.pivot[0] + zAfterX * sinBy + (bAnim?.tx ?? 0);
+              const tipY = barrelNode.pivot[1] + yAfterX + (bAnim?.ty ?? 0);
+              const tipZ = barrelNode.pivot[2] + zAfterX * cosBy + (bAnim?.tz ?? 0);
+              const flashPitch = isMortar
+                ? bRx - Math.atan2(localTipY, Math.max(0.05, localTipZ))
+                : bRx;
+              parts.push({
+                positions: VEHICLE_MUZZLE_FLASH.positions,
+                normals: VEHICLE_MUZZLE_FLASH.normals,
+                indices: VEHICLE_MUZZLE_FLASH.indices,
+                pivot: [tipX, tipY, tipZ],
+                partAnim: {
+                  tx: 0,
+                  ty: 0,
+                  tz: 0,
+                  rx: flashPitch,
+                  ry: bRy,
+                  rz: 0,
+                  scale: 0.7 + 0.55 * pose.muzzleFlash,
+                },
+                parentJoint: pose.barrelParent,
+                socket: null,
+                r: 255,
+                g: 215,
+                b: 88,
+              });
             }
 
-            const sigKey = `${e.id},${bodyAsset},${kitTag},${Math.round(e.x * 20)},${Math.round(e.y * 20)},${Math.round(z * 20)},${Math.round(e.direction * 2)},${scale},${r},${g},${b}`;
+            const sigKey = `${e.id},${activeBodyAsset},${kitTag},${pose.animKey},${Math.round(e.x * 200)},${Math.round(e.y * 200)},${Math.round(z * 200)},${Math.round(e.direction * 20)},${scale},${r},${g},${b}`;
             batchItems.push({
               id: e.id,
               alive: e.alive,
+              isDynamic: pose.active || Boolean(e.interpolating),
               x: e.x,
               y: e.y,
               z,
               direction: e.direction,
               scale,
+              bodyAnim: pose.body,
               sigKey,
               parts,
             });
@@ -1126,20 +1492,21 @@ export class CesiumUnitManager {
     }
 
     this.pickableUnits = nextPickable;
+    this.animator.prune(seenEntityIds);
     this.lastRenderedModelIds.clear();
     for (const id of nextRenderedModelIds) this.lastRenderedModelIds.add(id);
 
     if (batchItems.length === 0) {
       this.clearUnitBatch();
     } else {
-      // Permanently dead units stay in staticUnitPrimitive (almost never rebuilt),
-      // while living units stay in movingUnitPrimitive so start/stop motion never
-      // forces a rebuild of all dead bodies.
+      // Dead and stationary non-animating units stay in staticUnitPrimitive (almost
+      // never rebuilt), while only actively moving/animating units belong to
+      // movingUnitPrimitive so display-refresh updates remain tiny and completely fluid.
       const staticItems: BatchUnitItem[] = [];
       const movingItems: BatchUnitItem[] = [];
       for (let i = 0; i < batchItems.length; i++) {
         const item = batchItems[i];
-        if (item.alive === 0) {
+        if (!item.isDynamic) {
           staticItems.push(item);
         } else {
           movingItems.push(item);
@@ -1173,26 +1540,13 @@ export class CesiumUnitManager {
           this.scene.primitives.remove(this.movingUnitPrimitive);
           this.movingUnitPrimitive = null;
           this.lastMovingBatchKey = "";
-          this.lastMovingIdSetKey = "";
         }
       } else {
-        const now = performance.now();
         let movingKey = `${movingItems.length}|${this.texturesEnabled ? 1 : 0}`;
-        const movingIds: number[] = [];
         for (let i = 0; i < movingItems.length; i++) {
           movingKey += `|${movingItems[i].sigKey}`;
-          movingIds.push(movingItems[i].id);
         }
-        movingIds.sort((a, b) => a - b);
-        const movingIdSetKey = movingIds.join(",");
-        // Always rebuild immediately when model/billboard membership changes so entities never
-        // briefly disappear or double-render across the 45 ms movement throttle window.
-        const membershipChanged = movingIdSetKey !== this.lastMovingIdSetKey;
-        const due =
-          !this.movingUnitPrimitive ||
-          membershipChanged ||
-          now - this.lastMovingRebuildMs >= MOVING_UNIT_REBUILD_MIN_MS;
-        if (movingKey !== this.lastMovingBatchKey && due) {
+        if (movingKey !== this.lastMovingBatchKey) {
           const nextPrim = this.buildFlatUnitPrimitive(movingItems);
           if (this.movingUnitPrimitive) {
             this.scene.primitives.remove(this.movingUnitPrimitive);
@@ -1200,8 +1554,6 @@ export class CesiumUnitManager {
           this.movingUnitPrimitive = nextPrim;
           if (nextPrim) this.scene.primitives.add(nextPrim);
           this.lastMovingBatchKey = movingKey;
-          this.lastMovingIdSetKey = movingIdSetKey;
-          this.lastMovingRebuildMs = now;
         }
       }
     }
@@ -1232,8 +1584,8 @@ export class CesiumUnitManager {
     for (let i = 0; i < items.length; i++) {
       const parts = items[i].parts;
       for (let p = 0; p < parts.length; p++) {
-        totalVerts += parts[p].mesh.positions.length / 3;
-        totalIndices += parts[p].mesh.indices.length;
+        totalVerts += parts[p].positions.length / 3;
+        totalIndices += parts[p].indices.length;
       }
     }
     if (totalVerts === 0 || totalIndices === 0) {
@@ -1266,101 +1618,164 @@ export class CesiumUnitManager {
       const ux = u.x - half;
       const uy = u.y - half;
       const uz = u.z;
+      const bTy = u.bodyAnim.ty;
+      const bRx = u.bodyAnim.rx;
+      const bRz = u.bodyAnim.rz;
+      const hasBodyRot = bRx !== 0 || bRz !== 0;
+      const cosBRx = hasBodyRot ? Math.cos(bRx) : 1;
+      const sinBRx = hasBodyRot ? Math.sin(bRx) : 0;
+      const cosBRz = hasBodyRot ? Math.cos(bRz) : 1;
+      const sinBRz = hasBodyRot ? Math.sin(bRz) : 0;
 
       for (let p = 0; p < u.parts.length; p++) {
         const part = u.parts[p];
-        const srcPos = part.mesh.positions;
-        const srcNorm = part.mesh.normals;
-        const srcIdx = part.mesh.indices;
+        const srcPos = part.positions;
+        const srcNorm = part.normals;
+        const srcIdx = part.indices;
         const vCount = srcPos.length / 3;
         const baseVertex = vCursor;
         const sock = part.socket;
+        const pAnim = part.partAnim;
+        const parent = part.parentJoint;
+        const [pivX, pivY, pivZ] = part.pivot;
         const pr = part.r;
         const pg = part.g;
         const pb = part.b;
 
-        if (sock) {
-          const pRad = (sock.pitchDeg * Math.PI) / 180;
-          const cosP = Math.cos(pRad);
-          const sinP = Math.sin(pRad);
-          const sx = sock.x;
-          const sy = sock.y;
-          const sz = sock.z;
+        const pScale = pAnim ? pAnim.scale : 1;
+        const lTx = sock ? sock.x : pivX + (pAnim ? pAnim.tx : 0);
+        const lTy = sock ? sock.y : pivY + (pAnim ? pAnim.ty : 0);
+        const lTz = sock ? sock.z : pivZ + (pAnim ? pAnim.tz : 0);
+        const lRx = sock ? (sock.pitchDeg * Math.PI) / 180 : pAnim ? pAnim.rx : 0;
+        const lRy = pAnim ? pAnim.ry : 0;
+        const lRz = pAnim ? pAnim.rz : 0;
+        const hasLocalRot = lRx !== 0 || lRy !== 0 || lRz !== 0;
+        const cosLRx = hasLocalRot ? Math.cos(lRx) : 1;
+        const sinLRx = hasLocalRot ? Math.sin(lRx) : 0;
+        const cosLRy = hasLocalRot ? Math.cos(lRy) : 1;
+        const sinLRy = hasLocalRot ? Math.sin(lRy) : 0;
+        const cosLRz = hasLocalRot ? Math.cos(lRz) : 1;
+        const sinLRz = hasLocalRot ? Math.sin(lRz) : 0;
 
-          for (let v = 0; v < vCount; v++) {
-            const gx = srcPos[v * 3];
-            const gy = srcPos[v * 3 + 1];
-            const gz = srcPos[v * 3 + 2];
-            // Pitch around glTF +X (+Y tips toward +Z), translate to socket, then map (gx,gy,gz)->(gz,gx,gy)
-            const mgx = gx + sx;
-            const mgy = gy * cosP - gz * sinP + sy;
-            const mgz = gy * sinP + gz * cosP + sz;
-            const lx = mgz;
-            const ly = mgx;
-            const lz = mgy;
+        const hasParent = parent !== undefined && parent.ry !== 0;
+        const cosPRy = hasParent ? Math.cos(parent!.ry) : 1;
+        const sinPRy = hasParent ? Math.sin(parent!.ry) : 0;
+        const parX = hasParent ? parent!.pivot[0] : 0;
+        const parZ = hasParent ? parent!.pivot[2] : 0;
 
-            const wx = ux + (cosH * lx - sinH * ly) * sc;
-            const wy = uy + (sinH * lx + cosH * ly) * sc;
-            const wz = uz + lz * sc;
-            positions[vCursor * 3] = wx;
-            positions[vCursor * 3 + 1] = wy;
-            positions[vCursor * 3 + 2] = wz;
-            if (wx < minX) minX = wx;
-            if (wy < minY) minY = wy;
-            if (wz < minZ) minZ = wz;
-            if (wx > maxX) maxX = wx;
-            if (wy > maxY) maxY = wy;
-            if (wz > maxZ) maxZ = wz;
+        for (let v = 0; v < vCount; v++) {
+          let gx = srcPos[v * 3] * pScale;
+          let gy = srcPos[v * 3 + 1] * pScale;
+          let gz = srcPos[v * 3 + 2] * pScale;
+          let ngx = srcNorm[v * 3];
+          let ngy = srcNorm[v * 3 + 1];
+          let ngz = srcNorm[v * 3 + 2];
 
-            const ngx = srcNorm[v * 3];
-            const ngy = srcNorm[v * 3 + 1];
-            const ngz = srcNorm[v * 3 + 2];
-            const mngy = ngy * cosP - ngz * sinP;
-            const mngz = ngy * sinP + ngz * cosP;
-            const nlx = mngz;
-            const nly = ngx;
-            const nlz = mngy;
-            normals[vCursor * 3] = cosH * nlx - sinH * nly;
-            normals[vCursor * 3 + 1] = sinH * nlx + cosH * nly;
-            normals[vCursor * 3 + 2] = nlz;
-
-            colors[vCursor * 4] = pr;
-            colors[vCursor * 4 + 1] = pg;
-            colors[vCursor * 4 + 2] = pb;
-            colors[vCursor * 4 + 3] = 255;
-            vCursor++;
+          // 1. Local node rotation (X pitch -> Y yaw -> Z roll) around part pivot.
+          if (hasLocalRot) {
+            if (lRx !== 0) {
+              const y1 = gy * cosLRx - gz * sinLRx;
+              const z1 = gy * sinLRx + gz * cosLRx;
+              gy = y1;
+              gz = z1;
+              const ny1 = ngy * cosLRx - ngz * sinLRx;
+              const nz1 = ngy * sinLRx + ngz * cosLRx;
+              ngy = ny1;
+              ngz = nz1;
+            }
+            if (lRy !== 0) {
+              const x1 = gx * cosLRy + gz * sinLRy;
+              const z1 = -gx * sinLRy + gz * cosLRy;
+              gx = x1;
+              gz = z1;
+              const nx1 = ngx * cosLRy + ngz * sinLRy;
+              const nz1 = -ngx * sinLRy + ngz * cosLRy;
+              ngx = nx1;
+              ngz = nz1;
+            }
+            if (lRz !== 0) {
+              const x1 = gx * cosLRz - gy * sinLRz;
+              const y1 = gx * sinLRz + gy * cosLRz;
+              gx = x1;
+              gy = y1;
+              const nx1 = ngx * cosLRz - ngy * sinLRz;
+              const ny1 = ngx * sinLRz + ngy * cosLRz;
+              ngx = nx1;
+              ngy = ny1;
+            }
           }
-        } else {
-          for (let v = 0; v < vCount; v++) {
-            const lx = srcPos[v * 3 + 2];
-            const ly = srcPos[v * 3];
-            const lz = srcPos[v * 3 + 1];
-            const wx = ux + (cosH * lx - sinH * ly) * sc;
-            const wy = uy + (sinH * lx + cosH * ly) * sc;
-            const wz = uz + lz * sc;
-            positions[vCursor * 3] = wx;
-            positions[vCursor * 3 + 1] = wy;
-            positions[vCursor * 3 + 2] = wz;
-            if (wx < minX) minX = wx;
-            if (wy < minY) minY = wy;
-            if (wz < minZ) minZ = wz;
-            if (wx > maxX) maxX = wx;
-            if (wy > maxY) maxY = wy;
-            if (wz > maxZ) maxZ = wz;
 
-            const nlx = srcNorm[v * 3 + 2];
-            const nly = srcNorm[v * 3];
-            const nlz = srcNorm[v * 3 + 1];
-            normals[vCursor * 3] = cosH * nlx - sinH * nly;
-            normals[vCursor * 3 + 1] = sinH * nlx + cosH * nly;
-            normals[vCursor * 3 + 2] = nlz;
+          // Translate into assembled model space.
+          gx += lTx;
+          gy += lTy;
+          gz += lTz;
 
-            colors[vCursor * 4] = pr;
-            colors[vCursor * 4 + 1] = pg;
-            colors[vCursor * 4 + 2] = pb;
-            colors[vCursor * 4 + 3] = 255;
-            vCursor++;
+          // 2. Hierarchical parent yaw (e.g. gunBarrel mounted inside rotating turret).
+          if (hasParent) {
+            const dx = gx - parX;
+            const dz = gz - parZ;
+            gx = parX + dx * cosPRy + dz * sinPRy;
+            gz = parZ - dx * sinPRy + dz * cosPRy;
+            const nx1 = ngx * cosPRy + ngz * sinPRy;
+            const nz1 = -ngx * sinPRy + ngz * cosPRy;
+            ngx = nx1;
+            ngz = nz1;
           }
+
+          // 3. Whole-body attitude (flight pitch/bank, suspension pitch/roll, wave bob, stance glide).
+          if (hasBodyRot) {
+            if (bRx !== 0) {
+              const y1 = gy * cosBRx - gz * sinBRx;
+              const z1 = gy * sinBRx + gz * cosBRx;
+              gy = y1;
+              gz = z1;
+              const ny1 = ngy * cosBRx - ngz * sinBRx;
+              const nz1 = ngy * sinBRx + ngz * cosBRx;
+              ngy = ny1;
+              ngz = nz1;
+            }
+            if (bRz !== 0) {
+              const x1 = gx * cosBRz - gy * sinBRz;
+              const y1 = gx * sinBRz + gy * cosBRz;
+              gx = x1;
+              gy = y1;
+              const nx1 = ngx * cosBRz - ngy * sinBRz;
+              const ny1 = ngx * sinBRz + ngy * cosBRz;
+              ngx = nx1;
+              ngy = ny1;
+            }
+          }
+          gy += bTy;
+
+          // 4. Map glTF (+X left, +Y up, +Z forward) -> ENU local (+X fwd, +Y left, +Z up) + world heading.
+          const lx = gz;
+          const ly = gx;
+          const lz = gy;
+          const wx = ux + (cosH * lx - sinH * ly) * sc;
+          const wy = uy + (sinH * lx + cosH * ly) * sc;
+          const wz = uz + lz * sc;
+          positions[vCursor * 3] = wx;
+          positions[vCursor * 3 + 1] = wy;
+          positions[vCursor * 3 + 2] = wz;
+          if (wx < minX) minX = wx;
+          if (wy < minY) minY = wy;
+          if (wz < minZ) minZ = wz;
+          if (wx > maxX) maxX = wx;
+          if (wy > maxY) maxY = wy;
+          if (wz > maxZ) maxZ = wz;
+
+          const nlx = ngz;
+          const nly = ngx;
+          const nlz = ngy;
+          normals[vCursor * 3] = cosH * nlx - sinH * nly;
+          normals[vCursor * 3 + 1] = sinH * nlx + cosH * nly;
+          normals[vCursor * 3 + 2] = nlz;
+
+          colors[vCursor * 4] = pr;
+          colors[vCursor * 4 + 1] = pg;
+          colors[vCursor * 4 + 2] = pb;
+          colors[vCursor * 4 + 3] = 255;
+          vCursor++;
         }
 
         for (let k = 0; k < srcIdx.length; k++) {
@@ -1413,6 +1828,7 @@ export class CesiumUnitManager {
   dispose(): void {
     this.disposed = true;
     this.clearUnitBatch();
+    this.animator.clear();
     this.meshCache.clear();
     this.meshLoading.clear();
     this.billboardById.clear();

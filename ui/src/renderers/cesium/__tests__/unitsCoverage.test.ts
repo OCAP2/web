@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import * as Cesium from "cesium";
 import { LocalWorldFrame } from "../coordinates";
 import {
@@ -441,13 +443,14 @@ describe("CesiumUnitManager GLB loading, modular kits, picking, and batching", (
 
     // Wait deterministically for body GLBs, sync to trigger modular weapon/RTO/launcher fetches, wait again, then sync final batch.
     await waitForAssetLoads(mgr, pendingFetches);
-    mgr.sync(entities, { ...baseSyncOpts, cameraFwd: [0, 1] });
+    const movingEntities = entities.map((e) => (e.alive === 1 ? { ...e, interpolating: true } : e));
+    mgr.sync(movingEntities, { ...baseSyncOpts, cameraFwd: [0, 1] });
     await waitForAssetLoads(mgr, pendingFetches);
     expect(requestedUrls.some((u) => u.endsWith("/weaponMg.glb"))).toBe(true);
     expect(requestedUrls.some((u) => u.endsWith("/kitRtoBackpack.glb"))).toBe(true);
     expect(requestedUrls.some((u) => u.endsWith("/kitLauncher.glb"))).toBe(true);
     fakeNow += 100;
-    mgr.sync(entities, { ...baseSyncOpts, cameraFwd: [0, 1] });
+    mgr.sync(movingEntities, { ...baseSyncOpts, cameraFwd: [0, 1] });
     expect(onDirty).toHaveBeenCalled();
     expect(mgr.getCounts().models).toBeGreaterThanOrEqual(5);
     expect(scene.primitives.add).toHaveBeenCalled();
@@ -490,11 +493,11 @@ describe("CesiumUnitManager GLB loading, modular kits, picking, and batching", (
     expect(onDirty.mock.calls.length).toBe(dirtyBefore + 1);
 
     // Remove dead unit 4 -> clears static batch while moving batch stays.
-    mgr.sync(entities.filter((e) => e.id !== 4), { ...baseSyncOpts, cameraFwd: [0, 0] });
+    mgr.sync(movingEntities.filter((e) => e.id !== 4), { ...baseSyncOpts, cameraFwd: [0, 0] });
     // Only dead unit -> clears moving batch while static batch is rebuilt.
-    mgr.sync([entities[3]], baseSyncOpts);
+    mgr.sync([movingEntities[3]], baseSyncOpts);
     // Hiding all units clears both batches and hides billboards/labels.
-    mgr.sync(entities, { ...baseSyncOpts, visible: false });
+    mgr.sync(movingEntities, { ...baseSyncOpts, visible: false });
     expect(mgr.getCounts()).toEqual({ models: 0, billboards: 0, fallbacks: 0 });
 
     // Empty-mesh ship-only returns null primitive cleanly.
@@ -802,7 +805,7 @@ describe("CesiumUnitManager GLB loading, modular kits, picking, and batching", (
       normals: new Float32Array(65538 * 3),
       indices: new Uint32Array([0, 1, 2]),
     });
-    mgr.sync([makeEntity({ id: 91, iconType: "car", x: 500, y: 500 })], baseSyncOpts);
+    mgr.sync([makeEntity({ id: 91, iconType: "car", x: 500, y: 500, interpolating: true })], baseSyncOpts);
     expect(priv.movingUnitPrimitive?.geometryInstances.geometry.indices).toBeInstanceOf(Uint32Array);
 
     // Exercise MAX_ACTIVE_MODELS = 260 cap with 262 close entities (including behind camera).
@@ -869,6 +872,101 @@ describe("CesiumUnitManager GLB loading, modular kits, picking, and batching", (
       { ...baseSyncOpts, unitModelsEnabled: false },
     );
     expect(labels[0].text).toBe("M1151 (Alice - Driver, Bob - Gunner, Carol)");
+    mgr.dispose();
+  });
+
+  it("decodes real multi-node articulated GLBs and renders animated soldiers, vehicles, aircraft, and muzzle flashes", async () => {
+    const modelsDir = join(process.cwd(), "public", "models", "units");
+    const pending = new Set<Promise<unknown>>();
+    let failMortarOnce = true;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      const file = url.split("/").pop() ?? "";
+      const p = (async () => {
+        if (file === "staticMortar.glb" && failMortarOnce) {
+          failMortarOnce = false;
+          // Malformed multi-node GLB: node without mesh + broken mesh index
+          const jb = new TextEncoder().encode(JSON.stringify({
+            asset: { version: "2.0" },
+            nodes: [{ name: "empty" }, { name: "bad", mesh: 9 }],
+            meshes: [],
+            accessors: [],
+            bufferViews: [],
+          }));
+          const pad = (4 - (jb.byteLength % 4)) % 4;
+          const jLen = jb.byteLength + pad;
+          const buf = new ArrayBuffer(12 + 8 + jLen + 8);
+          const v = new DataView(buf);
+          const u = new Uint8Array(buf);
+          v.setUint32(0, 0x46546c67, true);
+          v.setUint32(12, jLen, true);
+          v.setUint32(16, 0x4e4f534a, true);
+          u.set(jb, 20);
+          for (let i = 0; i < pad; i++) u[20 + jb.byteLength + i] = 0x20;
+          v.setUint32(20 + jLen, 0, true);
+          v.setUint32(24 + jLen, 0x004e4942, true);
+          return mockGlbResponse(buf);
+        }
+        const bytes = readFileSync(join(modelsDir, file));
+        const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        return mockGlbResponse(ab);
+      })();
+      pending.add(p);
+      p.finally(() => pending.delete(p)).catch(() => {});
+      return p;
+    });
+
+    let fakeNow = 2000;
+    vi.spyOn(performance, "now").mockImplementation(() => fakeNow);
+
+    const { mgr } = makeFakeHarness({ groundHeight: 0, visibleMeshHeight: 0 });
+    const animated: Entity3DSnapshot[] = [
+      makeEntity({ id: 1, iconType: "man", x: 500, y: 500, stance: "STAND", weaponKind: "rifle", hasRtoBackpack: true, hasLauncher: true, firedSeq: 1 }),
+      makeEntity({ id: 2, iconType: "tank", x: 510, y: 500, direction: 0, turretAzimuth: 90, turretElevation: 12, firedSeq: 1 }),
+      makeEntity({ id: 3, iconType: "heli", x: 520, y: 500, z: 30, direction: 20 }),
+      makeEntity({ id: 4, iconType: "plane", x: 530, y: 500, z: 60, direction: 45 }),
+      makeEntity({ id: 5, iconType: "plane", x: 540, y: 500, z: 0, direction: 0, engineOn: false }),
+      makeEntity({ id: 6, iconType: "car", x: 550, y: 500, direction: 10 }),
+      makeEntity({ id: 7, iconType: "ship", x: 560, y: 500, direction: 0, engineOn: true }),
+      makeEntity({ id: 8, iconType: "parachute", x: 570, y: 500, z: 40, direction: 0 }),
+      makeEntity({ id: 9, iconType: "staticMortar", x: 580, y: 500, direction: 0 }),
+    ];
+
+    mgr.sync(animated, { ...baseSyncOpts, isPlaying: true });
+    await waitForAssetLoads(mgr, pending);
+    fakeNow += 50;
+    mgr.sync(animated, { ...baseSyncOpts, isPlaying: true });
+    await waitForAssetLoads(mgr, pending);
+    fakeNow += 50;
+    // Advance positions & headings to drive walk stride, wheel spin, rotor spin, and aircraft bank
+    const moved = animated.map((e) => ({
+      ...e,
+      x: e.x + 0.5,
+      y: e.y + 1.5,
+      z: e.iconType === "plane" && e.id === 4 ? e.z + 1.2 : e.z,
+      direction: (e.direction + 8) % 360,
+    }));
+    mgr.sync(moved, { ...baseSyncOpts, isPlaying: true });
+
+    // Exercise smooth stance transition mesh override (STAND -> CROUCH), grenade throw orb, launcher fire + backblast,
+    // and angled staticMortar muzzle flash!
+    const actionUnits: Entity3DSnapshot[] = [
+      makeEntity({ id: 1, iconType: "man", x: 500, y: 500, stance: "CROUCH", weaponKind: "rifle", hasLauncher: true, grenadeSeq: 1 }),
+      makeEntity({ id: 10, iconType: "man", x: 505, y: 500, stance: "STAND", weaponKind: "rifle", hasLauncher: false, launcherSeq: 1 }),
+      makeEntity({ id: 11, iconType: "staticMortar", x: 510, y: 500, direction: 0, turretAzimuth: 45, turretElevation: 10, firedSeq: 1 }),
+    ];
+    // Delete the cached failed staticMortar entry so the real staticMortar.glb loads and exercises mortar muzzle flash.
+    (mgr as unknown as { meshCache: Map<string, unknown> }).meshCache.delete("staticMortar");
+    mgr.sync(actionUnits, { ...baseSyncOpts, isPlaying: true });
+    await waitForAssetLoads(mgr, pending);
+    for (let step = 0; step < 6; step++) {
+      fakeNow += 90;
+      mgr.sync(actionUnits, { ...baseSyncOpts, isPlaying: true });
+      await waitForAssetLoads(mgr, pending);
+    }
+
+    expect(mgr.hasActiveAnimations()).toBe(true);
+    expect(mgr.getCounts().models).toBe(3);
     mgr.dispose();
   });
 });
