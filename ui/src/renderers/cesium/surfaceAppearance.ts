@@ -300,15 +300,46 @@ void main()
 }
 `;
 
-function createBuildingMaterial(Cesium: CesiumModule, tex: TextureSet) {
-  return new Cesium.Material({
+function createTriplanarMaterial(
+  Cesium: CesiumModule,
+  type: string,
+  textures: Record<string, HTMLCanvasElement>,
+  source: string,
+) {
+  // Cesium caches each custom fabric template globally by type and deep-clones
+  // cachedMaterial.fabric via `new value.constructor()` on subsequent scenes.
+  // Passing HTMLCanvasElement directly in fabric.uniforms throws
+  // `TypeError: Illegal constructor` when re-entering 3D or switching
+  // recordings. Use DefaultImageId placeholders in the template and bind the
+  // live canvas elements on `material.uniforms` afterward.
+  const defaultImage = Cesium.Material.DefaultImageId ?? "czm_defaultImage";
+  const fabricUniforms: Record<string, string> = {};
+  for (const key of Object.keys(textures)) {
+    fabricUniforms[key] = defaultImage;
+  }
+  const material = new Cesium.Material({
     translucent: false,
     fabric: {
-      type: "OcapBuildingTriplanar",
-      uniforms: {
-        buildingTex: tex.building,
-      },
-      source: `
+      type,
+      uniforms: fabricUniforms,
+      source,
+    },
+  });
+  const uniforms = (material as { uniforms?: Record<string, unknown> }).uniforms;
+  if (uniforms) {
+    for (const [key, canvas] of Object.entries(textures)) {
+      uniforms[key] = canvas;
+    }
+  }
+  return material;
+}
+
+function createBuildingMaterial(Cesium: CesiumModule, tex: TextureSet) {
+  return createTriplanarMaterial(
+    Cesium,
+    "OcapBuildingTriplanar",
+    { buildingTex: tex.building },
+    `
 in vec4 v_color;
 in vec3 v_enuPos;
 in vec3 v_enuNormal;
@@ -335,19 +366,15 @@ czm_material czm_getMaterial(czm_materialInput materialInput)
     return material;
 }
 `,
-    },
-  });
+  );
 }
 
 function createRockMaterial(Cesium: CesiumModule, tex: TextureSet) {
-  return new Cesium.Material({
-    translucent: false,
-    fabric: {
-      type: "OcapRockTriplanar",
-      uniforms: {
-        rockTex: tex.rock,
-      },
-      source: `
+  return createTriplanarMaterial(
+    Cesium,
+    "OcapRockTriplanar",
+    { rockTex: tex.rock },
+    `
 in vec4 v_color;
 in vec3 v_enuPos;
 in vec3 v_enuNormal;
@@ -372,20 +399,15 @@ czm_material czm_getMaterial(czm_materialInput materialInput)
     return material;
 }
 `,
-    },
-  });
+  );
 }
 
 function createFoliageMaterial(Cesium: CesiumModule, tex: TextureSet) {
-  return new Cesium.Material({
-    translucent: false,
-    fabric: {
-      type: "OcapFoliageTriplanar",
-      uniforms: {
-        leafTex: tex.leaf,
-        barkTex: tex.bark,
-      },
-      source: `
+  return createTriplanarMaterial(
+    Cesium,
+    "OcapFoliageTriplanar",
+    { leafTex: tex.leaf, barkTex: tex.bark },
+    `
 in vec4 v_color;
 in vec3 v_enuPos;
 in vec3 v_enuNormal;
@@ -414,19 +436,15 @@ czm_material czm_getMaterial(czm_materialInput materialInput)
     return material;
 }
 `,
-    },
-  });
+  );
 }
 
 function createUnitMaterial(Cesium: CesiumModule, tex: TextureSet) {
-  return new Cesium.Material({
-    translucent: false,
-    fabric: {
-      type: "OcapUnitTriplanar",
-      uniforms: {
-        unitTex: tex.unit,
-      },
-      source: `
+  return createTriplanarMaterial(
+    Cesium,
+    "OcapUnitTriplanar",
+    { unitTex: tex.unit },
+    `
 in vec4 v_color;
 in vec3 v_enuPos;
 in vec3 v_enuNormal;
@@ -451,8 +469,7 @@ czm_material czm_getMaterial(czm_materialInput materialInput)
     return material;
 }
 `,
-    },
-  });
+  );
 }
 
 const materialCache = new WeakMap<Scene, Record<SurfaceTextureKind, unknown>>();

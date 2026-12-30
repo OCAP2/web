@@ -198,4 +198,41 @@ describe("surfaceAppearance", () => {
 
     expect(() => mod.destroySurfaceMaterials(scene)).not.toThrow();
   });
+
+  it("re-initializes real Cesium.Material across multiple scenes without hitting clone Illegal constructor", async () => {
+    mockCanvasElement();
+    const mod = await import("../surfaceAppearance");
+    const scene1 = { id: "real-1" } as unknown as Cesium.Scene;
+    const scene2 = { id: "real-2" } as unknown as Cesium.Scene;
+
+    const kinds: SurfaceTextureKind[] = ["building", "rock", "foliage", "unit"];
+    const first = kinds.map(
+      (k) => mod.createSurfaceAppearance(Cesium, scene1, k, true) as Cesium.MaterialAppearance,
+    );
+    // Second scene hits Cesium's global Material._materialCache and deep-clones each fabric template.
+    const second = kinds.map(
+      (k) => mod.createSurfaceAppearance(Cesium, scene2, k, true) as Cesium.MaterialAppearance,
+    );
+
+    const expectedUniforms: Array<[number, string]> = [
+      [0, "buildingTex"],
+      [1, "rockTex"],
+      [2, "leafTex"],
+      [2, "barkTex"],
+      [3, "unitTex"],
+    ];
+    for (const [idx, key] of expectedUniforms) {
+      const m1 = first[idx].material as Cesium.Material & { fabric: { uniforms: Record<string, unknown> } };
+      const m2 = second[idx].material as Cesium.Material & { fabric: { uniforms: Record<string, unknown> } };
+      expect(m1).not.toBe(m2);
+      expect(m1.fabric.uniforms[key]).toBe(Cesium.Material.DefaultImageId);
+      expect(m2.fabric.uniforms[key]).toBe(Cesium.Material.DefaultImageId);
+      expect(m1.uniforms[key]).toBeInstanceOf(HTMLCanvasElement);
+      expect(m2.uniforms[key]).toBeInstanceOf(HTMLCanvasElement);
+      expect(m2.uniforms[key]).toBe(m1.uniforms[key]);
+    }
+
+    mod.destroySurfaceMaterials(scene1);
+    mod.destroySurfaceMaterials(scene2);
+  });
 });
