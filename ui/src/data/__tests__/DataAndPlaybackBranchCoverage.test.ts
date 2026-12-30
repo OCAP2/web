@@ -32,6 +32,7 @@ import { FRAME_FOREVER, type ChunkData, type EventDef, type InventorySnapshot } 
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("eventManager branch coverage", () => {
@@ -391,12 +392,12 @@ describe("data module branch coverage", () => {
   });
 
   it("apiClient getPlayersSummary defaults missing fields to zero", async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue({
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
       statusText: "OK",
       json: () => Promise.resolve({}),
-    } as unknown as Response);
+    } as unknown as Response));
     const client = new ApiClient();
     expect(await client.getPlayersSummary()).toEqual({
       players: 0,

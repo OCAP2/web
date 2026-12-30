@@ -3,7 +3,6 @@ import { cleanup, fireEvent, render, screen, within } from "@solidjs/testing-lib
 import { Route, Router, useLocation } from "@solidjs/router";
 import { I18nProvider } from "../../../hooks/useLocale";
 import { CustomizeProvider } from "../../../hooks/useCustomize";
-import { ApiError } from "../../../data/apiClient";
 import { buildActivityMonths, PlayersPage, PLAYER_SEARCH_DEBOUNCE_MS } from "../PlayersPage";
 import type { PlayerLeaderboardEntry, PlayerMission, PlayerProfile, PlayerSummary } from "../../../data/types";
 
@@ -108,7 +107,7 @@ function deferred<T>() {
 }
 
 function mockServer(route?: (url: URL) => Promise<Response> | undefined) {
-  globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+  const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
     const url = new URL(String(input), "http://localhost");
     const custom = route?.(url);
     if (custom) return custom;
@@ -136,6 +135,8 @@ function mockServer(route?: (url: URL) => Promise<Response> | undefined) {
         return Promise.resolve(json({}));
     }
   });
+  vi.stubGlobal("fetch", fetchMock);
+  return fetchMock;
 }
 
 function RouteStub() {
@@ -164,6 +165,7 @@ describe("PlayersPage coverage", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     vi.useRealTimers();
     window.history.replaceState(null, "", "/");
   });
@@ -326,9 +328,15 @@ describe("PlayersPage coverage", () => {
     expect(stub.textContent).toBe("/recording/20/op_maker_zero|Op Maker Zero|0");
   });
 
-  it("handles profile with missing authoredRecordings, zero combat missions, and ApiError 404 vs 500", async () => {
-    mockServer((url) => {
+  it("handles profile with missing authoredRecordings, zero combat missions, debounced search, and 404 vs 500 profile errors", async () => {
+    const fetchMock = mockServer((url) => {
       if (url.pathname === "/api/v1/players/profile") {
+        if (url.searchParams.get("uid") === "missing-404") {
+          return Promise.resolve(json({ error: "not found" }, 404));
+        }
+        if (url.searchParams.get("uid") === "broken-500") {
+          return Promise.resolve(json({ error: "server error" }, 500));
+        }
         return Promise.resolve(json(makeProfile({
           authoredRecordings: undefined,
           recordings: [],
@@ -349,30 +357,76 @@ describe("PlayersPage coverage", () => {
       expect(otherPanel.textContent).toContain("—");
     });
 
-    // Verify debounce search triggers clean query reset.
+    // Verify debounced search triggers a leaderboard query with q=Bravo after PLAYER_SEARCH_DEBOUNCE_MS.
     vi.useFakeTimers();
     const input = screen.getByTestId("players-search");
     fireEvent.input(input, { target: { value: "Bravo" } });
+    const beforeDebounce = fetchMock.mock.calls
+      .map(([u]) => new URL(String(u), "http://localhost"))
+      .filter((u) => u.pathname === "/api/v1/players/leaderboard" && u.searchParams.get("q") === "Bravo");
+    expect(beforeDebounce).toHaveLength(0);
     vi.advanceTimersByTime(PLAYER_SEARCH_DEBOUNCE_MS);
     vi.useRealTimers();
+    await vi.waitFor(() => {
+      const afterDebounce = fetchMock.mock.calls
+        .map(([u]) => new URL(String(u), "http://localhost"))
+        .filter((u) => u.pathname === "/api/v1/players/leaderboard" && u.searchParams.get("q") === "Bravo");
+      expect(afterDebounce.length).toBeGreaterThanOrEqual(1);
+    });
 
-    // Ensure ApiError 404 path isn't confused with non-404 error.
-    expect(new ApiError("missing", 404, "Not Found").status).toBe(404);
+    // Exercise PlayersPage 404 (missing) vs 500 (failed) profile error rendering.
+    cleanup();
+    renderPage("/players?uid=missing-404");
+    expect(await screen.findByTestId("player-missing")).toBeTruthy();
+    expect(screen.queryByTestId("player-failed")).toBeNull();
+
+    cleanup();
+    renderPage("/players?uid=broken-500");
+    expect(await screen.findByTestId("player-failed")).toBeTruthy();
+    expect(screen.queryByTestId("player-missing")).toBeNull();
   });
 
   it("handles profile row click navigation, recording link stopPropagation, and missing/empty sides", async () => {
+    const baseProfile = makeProfile();
+    const profileWithEmptySide = makeProfile({
+      sides: {},
+      recordings: [
+        {
+          ...baseProfile.recordings[0],
+          side: "",
+        },
+      ],
+    });
     mockServer((url) => {
       if (url.pathname === "/api/v1/players/profile") {
-        return Promise.resolve(json(makeProfile()));
+        return Promise.resolve(json(profileWithEmptySide));
       }
       return undefined;
     });
 
     renderPage("/players?uid=76561190000000101");
     await screen.findByTestId("player-profile");
+    expect(screen.queryByLabelText("Sides")).toBeNull();
+
     const row = screen.getByTestId("player-recording-1");
-    fireEvent.click(row);
-    const stub = await screen.findByTestId("route-stub");
-    expect(stub.textContent).toBe("/recording/1/op_december|Op December|0");
+    const cells = row.querySelectorAll("td");
+    expect(cells[3].textContent).toBe("");
+
+    // Clicking the recording link calls stopPropagation so Solid's delegated row onClick does not double-navigate.
+    const pushStateSpy = vi.spyOn(window.history, "pushState");
+    const link = within(row).getByRole("link", { name: "Op December" });
+    const clickEvent = new MouseEvent("click", { bubbles: true, cancelable: true });
+    const stopSpy = vi.spyOn(clickEvent, "stopPropagation");
+    link.dispatchEvent(clickEvent);
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+    expect((await screen.findByTestId("route-stub")).textContent).toBe("/recording/1/op_december|Op December|0");
+    expect(pushStateSpy).toHaveBeenCalledTimes(1);
+
+    // Clicking the row directly also navigates to the recording.
+    cleanup();
+    renderPage("/players?uid=76561190000000101");
+    await screen.findByTestId("player-profile");
+    fireEvent.click(screen.getByTestId("player-recording-1"));
+    expect((await screen.findByTestId("route-stub")).textContent).toBe("/recording/1/op_december|Op December|0");
   });
 });

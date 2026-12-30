@@ -245,10 +245,18 @@ async function flushAsync(rounds = 20): Promise<void> {
   }
 }
 
-async function waitFor(cond: () => boolean, maxTicks = 200): Promise<void> {
-  for (let i = 0; i < maxTicks; i++) {
+const realSetTimeout = globalThis.setTimeout;
+
+async function waitFor(cond: () => boolean, timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let tick = 0;
+  while (Date.now() < deadline) {
     if (cond()) return;
-    await new Promise<void>((r) => setImmediate(r));
+    if (tick++ < 5) {
+      await new Promise<void>((r) => setImmediate(r));
+    } else {
+      await new Promise<void>((r) => realSetTimeout(r, 2));
+    }
   }
 }
 

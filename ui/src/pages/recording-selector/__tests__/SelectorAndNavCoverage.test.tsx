@@ -46,7 +46,7 @@ describe("Selector and navigation coverage", () => {
   beforeEach(() => {
     mockBase.value = "/";
     setAuthToken("admin-token");
-    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((input: RequestInfo | URL) => {
       const url = new URL(String(input), "http://localhost");
       if (url.pathname === "/api/v1/customize") return Promise.resolve(json({ enabled: false }));
       if (url.pathname === "/api/v1/auth/me") return Promise.resolve(json({ authenticated: true, role: "admin" }));
@@ -56,12 +56,13 @@ describe("Selector and navigation coverage", () => {
       if (url.pathname === "/api/v1/maptool/tools") return Promise.resolve(json({ tools: [] }));
       if (url.pathname === "/api/v1/version") return Promise.resolve(json({ version: "2.0.0" }));
       return Promise.resolve(json({}));
-    });
+    }));
   });
 
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     setAuthToken(null);
     mockBase.value = "/";
     window.history.replaceState(null, "", "/");

@@ -107,19 +107,20 @@ function renderPage(path = "/statistics") {
 
 describe("StatisticsPage coverage", () => {
   beforeEach(() => {
-    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((input: RequestInfo | URL) => {
       const url = new URL(String(input), "http://localhost");
       if (url.pathname === "/api/v1/customize") return Promise.resolve(json({ enabled: false, disableKillCount: false }));
       if (url.pathname === "/api/v1/statistics") return Promise.resolve(json(makeArchive()));
       if (url.pathname === "/api/v1/operations/7/statistics") return Promise.resolve(json(makeMission()));
       if (url.pathname === "/api/v1/worlds") return Promise.resolve(json([]));
       return Promise.resolve(json({}, 404));
-    });
+    }));
   });
 
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     window.history.replaceState(null, "", "/");
   });
 
@@ -132,13 +133,13 @@ describe("StatisticsPage coverage", () => {
   it("drops archive and mission responses/errors that settle after unmount", async () => {
     const archiveDef = deferred<Response>();
     const worldsDef = deferred<Response>();
-    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((input: RequestInfo | URL) => {
       const url = new URL(String(input), "http://localhost");
       if (url.pathname === "/api/v1/customize") return Promise.resolve(json({ enabled: false }));
       if (url.pathname === "/api/v1/statistics") return archiveDef.promise;
       if (url.pathname === "/api/v1/worlds") return worldsDef.promise;
       return Promise.resolve(json({}, 404));
-    });
+    }));
     const view1 = renderPage();
     view1.unmount();
     archiveDef.resolve(json(makeArchive()));
@@ -146,26 +147,26 @@ describe("StatisticsPage coverage", () => {
     await Promise.resolve();
 
     const missionDef = deferred<Response>();
-    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((input: RequestInfo | URL) => {
       const url = new URL(String(input), "http://localhost");
       if (url.pathname === "/api/v1/customize") return Promise.resolve(json({ enabled: false }));
       if (url.pathname === "/api/v1/operations/7/statistics") return missionDef.promise;
       if (url.pathname === "/api/v1/worlds") return Promise.resolve(json([]));
       return Promise.resolve(json({}, 404));
-    });
+    }));
     const view2 = renderPage("/statistics?mission=7");
     view2.unmount();
     missionDef.reject(new Error("aborted"));
     await Promise.resolve();
 
     const missionResDef = deferred<Response>();
-    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((input: RequestInfo | URL) => {
       const url = new URL(String(input), "http://localhost");
       if (url.pathname === "/api/v1/customize") return Promise.resolve(json({ enabled: false }));
       if (url.pathname === "/api/v1/operations/7/statistics") return missionResDef.promise;
       if (url.pathname === "/api/v1/worlds") return Promise.resolve(json([]));
       return Promise.resolve(json({}, 404));
-    });
+    }));
     const view3 = renderPage("/statistics?mission=7");
     view3.unmount();
     missionResDef.resolve(json(makeMission()));
@@ -174,7 +175,7 @@ describe("StatisticsPage coverage", () => {
   });
 
   it("renders archive zero/unavailable fallbacks, single-year month labels, and ranked pagination", async () => {
-    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((input: RequestInfo | URL) => {
       const url = new URL(String(input), "http://localhost");
       if (url.pathname === "/api/v1/customize") return Promise.resolve(json({ enabled: false }));
       if (url.pathname === "/api/v1/statistics") {
@@ -194,7 +195,7 @@ describe("StatisticsPage coverage", () => {
       }
       if (url.pathname === "/api/v1/worlds") return Promise.reject(new Error("worlds down"));
       return Promise.resolve(json({}, 404));
-    });
+    }));
 
     renderPage();
     const report = await screen.findByTestId("archive-statistics");
@@ -227,24 +228,24 @@ describe("StatisticsPage coverage", () => {
   });
 
   it("renders archive failure state and mission failure/missing states", async () => {
-    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((input: RequestInfo | URL) => {
       const url = new URL(String(input), "http://localhost");
       if (url.pathname === "/api/v1/customize") return Promise.resolve(json({ enabled: false }));
       if (url.pathname === "/api/v1/statistics") return Promise.resolve(json({ error: "boom" }, 500));
       if (url.pathname === "/api/v1/worlds") return Promise.resolve(json([]));
       return Promise.resolve(json({}, 404));
-    });
+    }));
     renderPage();
-    expect(await screen.findByRole("status")).toBeTruthy();
+    expect(await screen.findByText(/could not load statistics/i)).toBeTruthy();
     cleanup();
 
-    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((input: RequestInfo | URL) => {
       const url = new URL(String(input), "http://localhost");
       if (url.pathname === "/api/v1/customize") return Promise.resolve(json({ enabled: false }));
       if (url.pathname === "/api/v1/operations/7/statistics") return Promise.resolve(json({ error: "boom" }, 500));
       if (url.pathname === "/api/v1/worlds") return Promise.resolve(json([]));
       return Promise.resolve(json({}, 404));
-    });
+    }));
     renderPage("/statistics?mission=7");
     expect(await screen.findByText(/could not load|failed/i)).toBeTruthy();
   });
