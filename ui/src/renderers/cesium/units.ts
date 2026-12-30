@@ -9,6 +9,7 @@ import type {
   Scene,
 } from "cesium";
 import { basePath } from "../../data/basePath";
+import { SIDE_COLORS_BRIGHT, SIDE_COLORS_DARK } from "../../config/sideColors";
 import type { Side } from "../../data/types";
 import type { CanvasIconCache } from "../leaflet/canvasIcons";
 import { resolveVariant } from "../leaflet/canvasIcons";
@@ -159,13 +160,53 @@ const UNIT_PICK_SPHERE: Record<UnitModelType, [number, number]> = {
   parachute: [2.5, 2.8],
 };
 
-const SIDE_HEX: Record<Side, string> = {
+/**
+ * Arma 3 / 2D OCAP faction colors for alive 3D unit models (matches `SIDE_COLORS_DARK`
+ * for combat/civilian sides and `internal/server/marker.go` SVG markers so 2D icons and
+ * 3D models never disagree; `VIRTUAL` intentionally uses `SIDE_COLORS_BRIGHT.VIRTUAL`
+ * `#c9a227` to match `marker.go`'s `virtual`/`zeus`/`logic` color rather than `#8a7018`).
+ */
+const ARMA_MODEL_SIDE_HEX: Record<Side, string> = {
+  WEST: SIDE_COLORS_DARK.WEST,
+  EAST: SIDE_COLORS_DARK.EAST,
+  GUER: SIDE_COLORS_DARK.GUER,
+  CIV: SIDE_COLORS_DARK.CIV,
+  VIRTUAL: SIDE_COLORS_BRIGHT.VIRTUAL,
+};
+
+/** Bright side colors kept for legible 3D text labels and airborne drop-lines over dark terrain. */
+const SIDE_LABEL_HEX: Record<Side, string> = {
   WEST: "#00a8ff",
   EAST: "#ff3333",
   GUER: "#00cc44",
   CIV: "#c940ff",
-  VIRTUAL: "#c9a227",
+  VIRTUAL: SIDE_COLORS_BRIGHT.VIRTUAL,
 };
+
+const DEAD_UNIT_HEX = "#3a4046";
+const EMPTY_VEHICLE_HEX = "#6e7681";
+const UNCONSCIOUS_HEX = "#ffa81a";
+const HIT_FLASH_HEX = "#ffe066";
+
+/**
+ * Resolve the 3D model tint color for a unit or vehicle:
+ * - Dead (`alive === 0`) is always neutral dark charcoal grey (matches 2D black/grey dead icons,
+ *   never tinted by faction side so dead OPFOR bodies do not look alive/wounded).
+ * - Hit flash (`hitActive && alive !== 0`) highlights active hits.
+ * - Unconscious (`alive === 2`) uses OCAP/Arma amber (`#ffa81a`).
+ * - Alive (`alive === 1`) uses `ARMA_MODEL_SIDE_HEX` (`SIDE_COLORS_DARK` for WEST/EAST/GUER/CIV
+ *   and `SIDE_COLORS_BRIGHT.VIRTUAL` `#c9a227` matching `marker.go`), or neutral grey for uncrewed vehicles.
+ */
+export function resolveUnitColorHex(
+  side: Side | null,
+  alive: number,
+  hitActive: boolean,
+): string {
+  if (alive === 0) return DEAD_UNIT_HEX;
+  if (hitActive) return HIT_FLASH_HEX;
+  if (alive === 2) return UNCONSCIOUS_HEX;
+  return side ? ARMA_MODEL_SIDE_HEX[side] : EMPTY_VEHICLE_HEX;
+}
 
 const MAX_ACTIVE_MODELS = 260;
 const ICON_SWITCH_DOWN_PX = 4.5;
@@ -617,17 +658,7 @@ export class CesiumUnitManager {
   }
 
   private getSideColor(side: Side | null, alive: number, hitActive: boolean): Color {
-    const C = this.Cesium;
-    if (hitActive) return C.Color.fromCssColorString("#ffe066");
-    const hex = side ? SIDE_HEX[side] : "#a8b3bd";
-    const base = C.Color.fromCssColorString(hex);
-    if (alive === 0) {
-      return C.Color.lerp(base, C.Color.fromCssColorString("#58616b"), 0.55, new C.Color());
-    }
-    if (alive === 2) {
-      return C.Color.lerp(base, C.Color.fromCssColorString("#f59e0b"), 0.42, new C.Color());
-    }
-    return base;
+    return this.Cesium.Color.fromCssColorString(resolveUnitColorHex(side, alive, hitActive));
   }
 
   private getIconImage(iconType: string, variant: string): string | HTMLCanvasElement | undefined {
@@ -839,7 +870,7 @@ export class CesiumUnitManager {
         dropLines.push({
           from: [e.x, e.y, z],
           to: [e.x, e.y, groundZ],
-          color: e.side ? SIDE_HEX[e.side] : "#c9d1d9",
+          color: e.side ? SIDE_LABEL_HEX[e.side] : "#c9d1d9",
         });
       }
 
@@ -1025,9 +1056,11 @@ export class CesiumUnitManager {
         const fillHex =
           e.alive === 0
             ? "#8b949e"
-            : e.side
-              ? SIDE_HEX[e.side]
-              : "#e6edf3";
+            : e.alive === 2
+              ? UNCONSCIOUS_HEX
+              : e.side
+                ? SIDE_LABEL_HEX[e.side]
+                : "#e6edf3";
         const labelDepth = opts.occludeIcons ? 0 : Number.POSITIVE_INFINITY;
 
         const existingLbl = this.labelById.get(e.id);

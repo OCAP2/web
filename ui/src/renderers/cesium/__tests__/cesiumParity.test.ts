@@ -4,7 +4,9 @@ import { LocalWorldFrame, orthonormalBasisFromDirUp } from "../coordinates";
 import { CesiumOverlayManager } from "../overlays";
 import { createSurfaceAppearance } from "../surfaceAppearance";
 import { LocalOrbitCamera } from "../camera";
-import { resolveUnitModelType } from "../units";
+import { CesiumUnitManager, resolveUnitColorHex, resolveUnitModelType } from "../units";
+import { SIDE_COLORS_BRIGHT, SIDE_COLORS_DARK } from "../../../config/sideColors";
+import type { CanvasIconCache } from "../../leaflet/canvasIcons";
 import { resolveImageryConfig } from "../imagery";
 import { loadTerrainDemForProfile } from "../terrain";
 import { CesiumBuildingManager, buildingApiFetchInit } from "../structures";
@@ -241,6 +243,198 @@ describe("resolveUnitModelType", () => {
     expect(resolveUnitModelType("unknown", 1)).toBeNull();
     for (const t of ["car", "truck", "apc", "tank", "staticWeapon", "staticMortar", "heli", "plane", "ship", "parachute"]) {
       expect(resolveUnitModelType(t, 1)).toBe(t);
+    }
+  });
+});
+
+describe("resolveUnitColorHex", () => {
+  it("maps alive units to Arma side colors, unconscious to amber, and dead to neutral dark grey", () => {
+    // Alive units match Arma / 2D OCAP side colors (SIDE_COLORS_DARK + VIRTUAL #c9a227 matching marker.go).
+    expect(resolveUnitColorHex("WEST", 1, false)).toBe(SIDE_COLORS_DARK.WEST);
+    expect(resolveUnitColorHex("EAST", 1, false)).toBe(SIDE_COLORS_DARK.EAST);
+    expect(resolveUnitColorHex("GUER", 1, false)).toBe(SIDE_COLORS_DARK.GUER);
+    expect(resolveUnitColorHex("CIV", 1, false)).toBe(SIDE_COLORS_DARK.CIV);
+    expect(resolveUnitColorHex("VIRTUAL", 1, false)).toBe(SIDE_COLORS_BRIGHT.VIRTUAL);
+
+    // Dead units always render in the same neutral dark charcoal grey regardless of side or hitActive.
+    const deadEast = resolveUnitColorHex("EAST", 0, false);
+    const deadWest = resolveUnitColorHex("WEST", 0, false);
+    const deadNull = resolveUnitColorHex(null, 0, false);
+    const deadHit = resolveUnitColorHex("EAST", 0, true);
+    expect(deadEast).toBe("#3a4046");
+    expect(deadWest).toBe(deadEast);
+    expect(deadNull).toBe(deadEast);
+    expect(deadHit).toBe(deadEast);
+
+    // Unconscious units match Arma/OCAP amber regardless of side; active hits flash yellow.
+    expect(resolveUnitColorHex("WEST", 2, false)).toBe("#ffa81a");
+    expect(resolveUnitColorHex("EAST", 2, false)).toBe("#ffa81a");
+    expect(resolveUnitColorHex("EAST", 1, true)).toBe("#ffe066");
+    expect(resolveUnitColorHex("EAST", 2, true)).toBe("#ffe066");
+
+    // Uncrewed alive vehicles use neutral medium grey, distinct from dead wrecks.
+    const emptyVeh = resolveUnitColorHex(null, 1, false);
+    expect(emptyVeh).toBe("#6e7681");
+    expect(emptyVeh).not.toBe(deadEast);
+  });
+
+  it("applies amber label color for unconscious units and bright side colors for labels and drop-lines", () => {
+    const frame = new LocalWorldFrame(Cesium, 8192);
+    const addedLabels: Array<{ text: string; fillColor: Cesium.Color }> = [];
+    const fakeScene = {
+      primitives: { add: vi.fn((p: unknown) => p), remove: vi.fn() },
+    } as unknown as Cesium.Scene;
+    const fakeCesium = {
+      ...Cesium,
+      BillboardCollection: vi.fn(function () {
+        return { add: vi.fn((o: Record<string, unknown>) => ({ ...o, show: true })), removeAll: vi.fn() };
+      }),
+      LabelCollection: vi.fn(function () {
+        return {
+          add: vi.fn((o: { text: string; fillColor: Cesium.Color }) => {
+            const rec = { ...o, show: true };
+            addedLabels.push(rec);
+            return rec;
+          }),
+          removeAll: vi.fn(),
+        };
+      }),
+    } as unknown as typeof Cesium;
+    const fakeTerrain = {
+      getExaggeration: () => 1,
+      sampleRawHeight: () => 10,
+      sampleRenderedHeight: () => 10,
+      sampleVisibleMeshHeight: () => 10,
+    } as unknown as CesiumTerrainManager;
+    const fakeIconImg = { width: 16, height: 16 };
+    const fakeIconCache = {
+      get: vi.fn(() => fakeIconImg),
+      getOrLoad: vi.fn(() => fakeIconImg),
+    } as unknown as CanvasIconCache;
+
+    const origCreate = document.createElement.bind(document);
+    const createSpy = vi.spyOn(document, "createElement").mockImplementation(((tag: string) => {
+      if (tag === "canvas") {
+        const c = origCreate("canvas");
+        c.getContext = (() => ({ drawImage: vi.fn() })) as unknown as HTMLCanvasElement["getContext"];
+        c.toDataURL = () => "data:image/png;base64,UNIT";
+        return c;
+      }
+      return origCreate(tag);
+    }) as typeof document.createElement);
+
+    const syncOpts = {
+      visible: true,
+      unitModelsEnabled: false,
+      altitudeEnabled: true,
+      labelsEnabled: true,
+      occludeIcons: false,
+      nameDisplayMode: "all" as const,
+      cameraEyeArma: [500, 500, 400] as [number, number, number],
+      cameraBearingDeg: 0,
+      viewportHeight: 900,
+      fovy: Math.PI / 3,
+    };
+
+    try {
+      const mgr = new CesiumUnitManager(fakeCesium, fakeScene, frame, fakeTerrain, fakeIconCache, vi.fn());
+      const entities = [
+        {
+          id: 1,
+          name: "AliveHeli",
+          side: "WEST" as const,
+          iconType: "heli",
+          iconVariant: "blufor",
+          iconSize: [28, 28] as [number, number],
+          x: 500,
+          y: 500,
+          z: 120,
+          direction: 0,
+          alive: 1 as const,
+          isPlayer: true,
+          isInVehicle: false,
+          hitActive: false,
+          opacity: 1,
+        },
+        {
+          id: 2,
+          name: "UnconsciousMedic",
+          side: "WEST" as const,
+          iconType: "man",
+          iconVariant: "unconscious",
+          iconSize: [16, 16] as [number, number],
+          x: 510,
+          y: 500,
+          z: 10,
+          direction: 0,
+          alive: 2 as const,
+          isPlayer: true,
+          isInVehicle: false,
+          hitActive: false,
+          opacity: 1,
+        },
+        {
+          id: 3,
+          name: "DeadRifleman",
+          side: "EAST" as const,
+          iconType: "man",
+          iconVariant: "dead",
+          iconSize: [16, 16] as [number, number],
+          x: 520,
+          y: 500,
+          z: 10,
+          direction: 0,
+          alive: 0 as const,
+          isPlayer: true,
+          isInVehicle: false,
+          hitActive: false,
+          opacity: 0.4,
+        },
+        {
+          id: 4,
+          name: "NeutralChute",
+          side: null,
+          iconType: "parachute",
+          iconVariant: "dead",
+          iconSize: [20, 20] as [number, number],
+          x: 530,
+          y: 500,
+          z: 80,
+          direction: 0,
+          alive: 1 as const,
+          isPlayer: true,
+          isInVehicle: false,
+          hitActive: false,
+          opacity: 1,
+        },
+      ];
+
+      const dropLines = mgr.sync(entities, syncOpts);
+
+      const byName = (prefix: string) => addedLabels.find((l) => l.text.startsWith(prefix));
+      expect(byName("AliveHeli")?.fillColor.equals(Cesium.Color.fromCssColorString("#00a8ff"))).toBe(true);
+      expect(byName("UnconsciousMedic")?.fillColor.equals(Cesium.Color.fromCssColorString("#ffa81a"))).toBe(true);
+      expect(byName("DeadRifleman")?.fillColor.equals(Cesium.Color.fromCssColorString("#8b949e"))).toBe(true);
+      expect(byName("NeutralChute")?.fillColor.equals(Cesium.Color.fromCssColorString("#e6edf3"))).toBe(true);
+      expect(dropLines.map((d) => d.color)).toEqual(["#00a8ff", "#c9d1d9"]);
+
+      // Transition cached labels in-place: AliveHeli -> unconscious (#ffa81a), UnconsciousMedic -> dead (#8b949e).
+      mgr.sync(
+        [
+          { ...entities[0], alive: 2 as const },
+          { ...entities[1], alive: 0 as const },
+          entities[2],
+          entities[3],
+        ],
+        syncOpts,
+      );
+      expect(addedLabels).toHaveLength(4);
+      expect(byName("AliveHeli")?.fillColor.equals(Cesium.Color.fromCssColorString("#ffa81a"))).toBe(true);
+      expect(byName("UnconsciousMedic")?.fillColor.equals(Cesium.Color.fromCssColorString("#8b949e"))).toBe(true);
+
+      mgr.dispose();
+    } finally {
+      createSpy.mockRestore();
     }
   });
 });
