@@ -589,7 +589,7 @@ export class CesiumVegetationManager {
     if (!base) return;
     this.tileBaseUrl = base;
     try {
-      const res = await fetch(`${base}/vegetation/index.json`, { cache: "force-cache" });
+      const res = await fetch(`${base}/vegetation/index.json`, { cache: "no-cache" });
       if (!res.ok || this.disposed) return;
       const idx = (await res.json()) as VegetationIndex;
       if (idx?.schemaVersion === 1 && Array.isArray(idx.cells) && idx.cellSizeM > 0) {
