@@ -575,9 +575,10 @@ export class LeafletRenderer implements MapRenderer {
       this.addOverlayControl();
     }
 
-    // Fit map to world bounds
+    // Fit map to world bounds synchronously so initial zoom is settled immediately
     this.map.fitBounds(
       L.latLngBounds(L.latLng(0, 0), L.latLng(worldSizeDeg, worldSizeDeg)),
+      { animate: false },
     );
   }
 
@@ -754,8 +755,8 @@ export class LeafletRenderer implements MapRenderer {
       this._setActiveStyleIndexSig(index);
     };
 
-    // Fit to tile bounds
-    this.map.fitBounds(mapBounds);
+    // Fit to tile bounds synchronously so initial zoom does not defer to a rAF animation
+    this.map.fitBounds(mapBounds, { animate: false });
   }
 
   dispose(): void {

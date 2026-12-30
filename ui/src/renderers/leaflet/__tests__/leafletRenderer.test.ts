@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import L from "leaflet";
 import { METERS_PER_DEGREE } from "../../../utils/coordinates";
 import { closestEquivalentAngle } from "../../../utils/math";
@@ -336,5 +336,49 @@ describe("measurement overlay", () => {
       container.remove();
     }
     expect(container.classList.contains("ocap-measuring")).toBe(false);
+  });
+});
+
+describe("initial world fitBounds", () => {
+  it("fits legacy and MapLibre maps without animation so initial zoom settles immediately", () => {
+    const fitBoundsSpy = vi.spyOn(L.Map.prototype, "fitBounds");
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+
+    const legacyRenderer = new LeafletRenderer();
+    const mapLibreRenderer = new LeafletRenderer();
+    try {
+      legacyRenderer.init(container, {
+        worldName: "synthetic",
+        worldSize: 1024,
+        imageSize: 1024,
+        multiplier: 1,
+        minZoom: 0,
+        maxZoom: 2,
+        tileBaseUrl: "",
+      });
+      expect(fitBoundsSpy).toHaveBeenCalledTimes(1);
+      expect(fitBoundsSpy.mock.calls[0][1]).toMatchObject({ animate: false });
+      expect(container.querySelector(".leaflet-zoom-anim")).toBeNull();
+      legacyRenderer.dispose();
+
+      fitBoundsSpy.mockClear();
+
+      mapLibreRenderer.init(container, {
+        worldName: "synthetic",
+        worldSize: 1024,
+        minZoom: 0,
+        maxZoom: 2,
+        maplibre: true,
+        tileBaseUrl: "",
+      });
+      expect(fitBoundsSpy).toHaveBeenCalledTimes(1);
+      expect(fitBoundsSpy.mock.calls[0][1]).toMatchObject({ animate: false });
+      expect(container.querySelector(".leaflet-zoom-anim")).toBeNull();
+      mapLibreRenderer.dispose();
+    } finally {
+      fitBoundsSpy.mockRestore();
+      container.remove();
+    }
   });
 });
