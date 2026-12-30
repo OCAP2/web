@@ -92,19 +92,33 @@ describe("ProtobufDecoderV2.decodeManifest", () => {
       chunkSize: 100,
       captureDelayMs: 1000,
       chunkCount: 1,
-      vehicles: [{
-        id: 5,
-        name: "Hunter",
-        vehicleClass: "car",
-        startFrame: 0,
-        endFrame: 100,
-      }],
+      vehicles: [
+        {
+          id: 5,
+          name: "Hunter",
+          vehicleClass: "car",
+          startFrame: 0,
+          endFrame: 100,
+        },
+        {
+          id: 6,
+          name: "Helicopter",
+          vehicleClass: "heli",
+          className: "ace_fastroping_helper",
+          startFrame: 10,
+          endFrame: 50,
+        },
+      ],
     });
 
     const manifest = decoder.decodeManifest(buffer);
-    expect(manifest.entities).toHaveLength(1);
+    expect(manifest.entities).toHaveLength(2);
     expect(manifest.entities[0].type).toBe("car");
     expect(manifest.entities[0].name).toBe("Hunter");
+    expect(manifest.entities[0].className).toBeUndefined();
+    expect(manifest.entities[1].type).toBe("heli");
+    expect(manifest.entities[1].name).toBe("Helicopter");
+    expect(manifest.entities[1].className).toBe("ace_fastroping_helper");
   });
 
   it("decodes v2 world metadata", () => {

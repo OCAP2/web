@@ -110,7 +110,7 @@ function convertSoldierDef(pb: PbSoldierDef): AppEntityDef {
 }
 
 function convertVehicleDef(pb: PbVehicleDef): AppEntityDef {
-  return {
+  const def: AppEntityDef = {
     id: pb.id,
     type: mapVehicleClass(pb.vehicleClass),
     name: pb.name,
@@ -120,6 +120,8 @@ function convertVehicleDef(pb: PbVehicleDef): AppEntityDef {
     startFrame: pb.startFrame,
     endFrame: pb.endFrame,
   };
+  if (pb.className) def.className = pb.className;
+  return def;
 }
 
 function convertSoldierState(pb: PbSoldierState): AppEntityState {

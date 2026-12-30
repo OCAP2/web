@@ -1490,3 +1490,20 @@ it("extracts laserState and laserOff events into manifest.lasers and ignores mal
   expect(manifest.lasers![0].keyframes).toHaveLength(2);
   expect(manifest.events).toEqual([{ frameNum: 15, type: "connected", unitName: "JTAC" }]);
 });
+
+it("preserves className on vehicles without treating vehicle class category as className", () => {
+  const decoder = new JsonDecoder();
+  const manifest = decoder.decodeManifest(toBuffer({
+    worldName: "Altis",
+    missionName: "Heli Op",
+    endFrame: 10,
+    captureDelay: 1,
+    entities: [
+      { id: 1, type: "vehicle", class: "heli", className: "ACE_friesGantry", name: "Helicopter", side: "CIV", startFrameNum: 0, positions: [] },
+      { id: 2, type: "vehicle", class: "heli", name: "UH-60M", side: "CIV", startFrameNum: 0, positions: [] },
+    ],
+  }));
+
+  expect(manifest.entities[0].className).toBe("ACE_friesGantry");
+  expect(manifest.entities[1].className).toBeUndefined();
+});

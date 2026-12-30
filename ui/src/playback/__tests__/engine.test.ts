@@ -1838,6 +1838,57 @@ describe("PlaybackEngine", () => {
       expect(engine.entitySnapshots().get(1)?.role).toBe("Tank Loader");
     });
   });
+
+  describe("ACE3 FRIES / fastroping helper vehicle exclusion", () => {
+    it("excludes dummy helper helicopters while preserving real helicopters", () => {
+      engine.loadRecording(
+        makeManifest({
+          entities: [
+            makeEntityDef({
+              id: 10,
+              type: "heli",
+              name: "UH-60M",
+              className: "B_Heli_Transport_01_F",
+              positions: [{ position: [100, 200, 30], direction: 90, alive: 1, crewIds: [] }],
+            }),
+            makeEntityDef({
+              id: 11,
+              type: "heli",
+              name: "MH-9 Hummingbird",
+              positions: [{ position: [120, 200, 30], direction: 90, alive: 1, crewIds: [] }],
+            }),
+            makeEntityDef({
+              id: 12,
+              type: "heli",
+              name: "Helicopter",
+              positions: [{ position: [100, 200, 30], direction: 90, alive: 1, crewIds: [] }],
+            }),
+            makeEntityDef({
+              id: 13,
+              type: "heli",
+              name: "Helicopter",
+              className: "ace_fastroping_helper",
+              positions: [{ position: [100, 200, 20], direction: 90, alive: 1, crewIds: [] }],
+            }),
+            makeEntityDef({
+              id: 14,
+              type: "heli",
+              name: "Helicopter",
+              className: "ACE_friesAnchorBar",
+              positions: [{ position: [100, 200, 31], direction: 90, alive: 1, crewIds: [] }],
+            }),
+          ],
+        }),
+      );
+
+      expect(engine.entityManager.getEntity(10)?.name).toBe("UH-60M");
+      expect(engine.entityManager.getEntity(11)?.name).toBe("MH-9 Hummingbird");
+      expect(engine.entityManager.getEntity(12)).toBeNull();
+      expect(engine.entityManager.getEntity(13)).toBeNull();
+      expect(engine.entityManager.getEntity(14)).toBeNull();
+      expect([...engine.entitySnapshots().keys()]).toEqual([10, 11]);
+    });
+  });
 });
 
 it("keeps the mock renderer usable for a bounds-fit request", () => {
