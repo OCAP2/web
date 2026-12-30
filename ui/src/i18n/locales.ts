@@ -3941,4 +3941,9 @@ export const translations: Record<string, Record<Locale, string>> = {
   option_3d_building_models: { en: "3D Building Models", ru: "3D-модели зданий", de: "3D-Gebäudemodelle", cs: "3D modely budov", it: "Modelli 3D edifici", fr: "Modèles 3D des bâtiments", fi: "3D-rakennusmallit", uk: "3D-моделі будівель" },
   option_3d_vegetation_models: { en: "3D Trees & Bushes", ru: "3D-деревья и кусты", de: "3D-Bäume & Büsche", cs: "3D stromy a keře", it: "Alberi e cespugli 3D", fr: "Arbres et buissons 3D", fi: "3D-puut ja pensaat", uk: "3D-дерева та кущі" },
   option_3d_textures: { en: "3D Surface Textures", ru: "3D-текстуры поверхностей", de: "3D-Oberflächentexturen", cs: "3D textury objektů", it: "Texture superfici 3D", fr: "Textures de surface 3D", fi: "3D-pintatekstuurit", uk: "3D-текстури поверхонь" },
+  vehicle_role_driver: { en: "Driver", ru: "Водитель", de: "Fahrer", cs: "Řidič", it: "Autista", fr: "Conducteur", fi: "Kuljettaja", uk: "Водій" },
+  vehicle_role_gunner: { en: "Gunner", ru: "Стрелок", de: "Schütze", cs: "Střelec", it: "Artigliere", fr: "Tireur", fi: "Ampuja", uk: "Стрілець" },
+  vehicle_role_commander: { en: "Commander", ru: "Командир", de: "Kommandant", cs: "Velitel", it: "Comandante", fr: "Chef de bord", fi: "Johtaja", uk: "Командир" },
+  vehicle_role_loader: { en: "Loader", ru: "Заряжающий", de: "Ladeschütze", cs: "Nabíječ", it: "Servente", fr: "Chargeur", fi: "Lataaja", uk: "Заряджаючий" },
+  vehicle_role_passenger: { en: "Passenger", ru: "Пассажир", de: "Passagier", cs: "Pasažér", it: "Passeggero", fr: "Passager", fi: "Matkustaja", uk: "Пасажир" },
 };

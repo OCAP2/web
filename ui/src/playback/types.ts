@@ -30,4 +30,6 @@ export interface EntitySnapshot {
   controllingUnitId?: number;
   /** Recorded soldier stance (STAND, CROUCH, PRONE) when present in v2 recordings. */
   stance?: string;
+  /** Recorded vehicle seat role (driver, gunner, commander, Turret, cargo) when present in v2 recordings. */
+  vehicleRole?: string;
 }

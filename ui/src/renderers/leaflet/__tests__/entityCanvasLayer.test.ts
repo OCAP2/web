@@ -590,6 +590,38 @@ describe("EntityCanvasLayer", () => {
       e.cachedLabelFontSize = 11;
       layer.updateEntity(1, makeState({ name: "Renamed", crew: undefined }));
       expect(e.cachedLabelFontSize).toBe(0);
+
+      // Structural members comparison: same members preserves cache, role/name/length/presence changes invalidate
+      layer.updateEntity(1, makeState({
+        name: "Tank",
+        crew: { count: 2, names: ["Alice", "Bob"], members: [{ name: "Alice", role: "driver" }, { name: "Bob", role: "gunner" }] },
+      }));
+      e.cachedLabelFontSize = 11;
+      layer.updateEntity(1, makeState({
+        name: "Tank",
+        crew: { count: 2, names: ["Alice", "Bob"], members: [{ name: "Alice", role: "driver" }, { name: "Bob", role: "gunner" }] },
+      }));
+      expect(e.cachedLabelFontSize).toBe(11);
+
+      layer.updateEntity(1, makeState({
+        name: "Tank",
+        crew: { count: 2, names: ["Alice", "Bob"], members: [{ name: "Alice", role: "commander" }, { name: "Bob", role: "gunner" }] },
+      }));
+      expect(e.cachedLabelFontSize).toBe(0);
+
+      e.cachedLabelFontSize = 11;
+      layer.updateEntity(1, makeState({
+        name: "Tank",
+        crew: { count: 2, names: ["Alice", "Bob"], members: [{ name: "Alice", role: "commander" }] },
+      }));
+      expect(e.cachedLabelFontSize).toBe(0);
+
+      e.cachedLabelFontSize = 11;
+      layer.updateEntity(1, makeState({
+        name: "Tank",
+        crew: { count: 2, names: ["Alice", "Bob"] },
+      }));
+      expect(e.cachedLabelFontSize).toBe(0);
     });
   });
 
@@ -635,6 +667,7 @@ describe("EntityCanvasLayer — render paths", () => {
       setTransform: vi.fn(),
       clearRect: vi.fn(),
       beginPath: vi.fn(),
+      arc: vi.fn(),
       moveTo: vi.fn(),
       lineTo: vi.fn(),
       stroke: vi.fn(),
@@ -1105,6 +1138,54 @@ describe("EntityCanvasLayer — render paths", () => {
     });
     render();
     expect(mockCtx.measureText.mock.calls.length).toBeGreaterThan(0);
+    mockCtx.measureText.mockClear();
+    render();
+    expect(mockCtx.measureText).not.toHaveBeenCalled();
+  });
+
+  it("renders vehicle crew icons and position types inside the crew pill", () => {
+    mockCtx.measureText.mockImplementation((text: string) => ({ width: text.length * 6 }));
+    layer.addEntity(1, {
+      ...DEFAULT_OPTS,
+      name: "M1A2",
+      crew: {
+        count: 6,
+        names: ["Alice", "Bob", "Carol", "Dave", "Eve", "Frank"],
+        members: [
+          { name: "Alice", role: "driver" },
+          { name: "Bob", role: "commander" },
+          { name: "Carol", role: "gunner" },
+          { name: "Dave", role: "loader" },
+          { name: "Eve", role: "passenger" },
+          { name: "Frank" },
+        ],
+      },
+    });
+    // Also render a plain crew pill whose crew name is wider than the short vehicle title.
+    layer.addEntity(2, {
+      ...DEFAULT_OPTS,
+      position: [1050, 2000],
+      name: "Car",
+      crew: {
+        count: 1,
+        names: ["VeryLongCrewMemberName"],
+      },
+    });
+    render();
+    expect(mockCtx.roundRect).toHaveBeenCalled();
+    expect(mockCtx.arc).toHaveBeenCalled();
+    const texts = mockCtx.fillText.mock.calls.map((c: any[]) => c[0]);
+    expect(texts).toContain("M1A2 (6)");
+    expect(texts).toContain("Alice");
+    expect(texts).toContain("Driver");
+    expect(texts).toContain("Commander");
+    expect(texts).toContain("Gunner");
+    expect(texts).toContain("Loader");
+    expect(texts).toContain("Passenger");
+    expect(texts).toContain("Frank");
+    expect(texts).toContain("VeryLongCrewMemberName");
+
+    // Second render reuses cached label width
     mockCtx.measureText.mockClear();
     render();
     expect(mockCtx.measureText).not.toHaveBeenCalled();

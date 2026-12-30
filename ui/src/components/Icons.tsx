@@ -640,3 +640,51 @@ export const SitemapIcon = (p: IconProps): JSX.Element => (
     <path d="M5 16v-4h14v4" />
   </svg>
 );
+
+/** Vehicle crew seat icons matching the 2D canvas and popup icons. */
+export const VehicleCrewRoleIcon = (p: {
+  role: "driver" | "gunner" | "commander" | "loader" | "passenger";
+  size?: number;
+}): JSX.Element => {
+  const sz = p.size ?? 12;
+  switch (p.role) {
+    case "driver":
+      return (
+        <svg viewBox="0 0 16 16" fill="none" width={sz} height={sz} aria-hidden="true">
+          <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.5" />
+          <path d="M2.4 7.5 6.5 8.1M13.6 7.5 9.5 8.1M8 9.5V13.9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          <circle cx="8" cy="8" r="1.6" fill="currentColor" />
+        </svg>
+      );
+    case "gunner":
+      return (
+        <svg viewBox="0 0 16 16" fill="none" width={sz} height={sz} aria-hidden="true">
+          <circle cx="8" cy="8" r="4.6" stroke="currentColor" stroke-width="1.5" />
+          <path d="M8 1.2v3.2M8 11.6v3.2M1.2 8h3.2M11.6 8h3.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          <circle cx="8" cy="8" r="1.15" fill="currentColor" />
+        </svg>
+      );
+    case "commander":
+      return (
+        <svg viewBox="0 0 16 16" fill="none" width={sz} height={sz} aria-hidden="true">
+          <circle cx="4.6" cy="10.4" r="2.9" stroke="currentColor" stroke-width="1.5" />
+          <circle cx="11.4" cy="10.4" r="2.9" stroke="currentColor" stroke-width="1.5" />
+          <path d="M2.6 8.2 3.8 3.2h2.4l.4 4.6M9.4 7.8l.4-4.6h2.4l1.2 5M6.4 6.2h3.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      );
+    case "loader":
+      return (
+        <svg viewBox="0 0 16 16" fill="none" width={sz} height={sz} aria-hidden="true">
+          <path d="M8 1.3 10.5 5.1h-5z" fill="currentColor" />
+          <rect x="5.4" y="6" width="5.2" height="6.6" fill="currentColor" />
+          <rect x="4.5" y="13.4" width="7" height="1.4" fill="currentColor" />
+        </svg>
+      );
+    case "passenger":
+      return (
+        <svg viewBox="0 0 16 16" fill="none" width={sz} height={sz} aria-hidden="true">
+          <path d="M4.2 2.4 5.8 10.2h6.4l.6 3.6M6.4 10.2v3.6M4.4 13.8h5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      );
+  }
+};

@@ -18,6 +18,7 @@ import type { LocalWorldFrame } from "./coordinates";
 import type { CesiumTerrainManager } from "./terrain";
 import { createSurfaceAppearance } from "./surfaceAppearance";
 import { normalizeStance, type SoldierWeaponCategory } from "./soldierKit";
+import { VEHICLE_CREW_ROLE_LABELS } from "../vehicleCrewRole";
 
 /** Entity types & pose variants backed by shared low-poly GLB silhouettes. */
 export const UNIT_MODEL_TYPES = [
@@ -1045,9 +1046,22 @@ export class CesiumUnitManager {
             (e.isPlayer || (e.crew !== undefined && e.crew.names.length > 0))));
 
       if (showLabel && e.name) {
+        const crewHasRoles = Boolean(
+          e.crew?.members && e.crew.members.some((m) => m.role !== undefined),
+        );
         const crewSuffix =
           e.crew && e.crew.count > 0
-            ? ` (${e.crew.names.length > 0 ? e.crew.names.join(", ") : e.crew.count})`
+            ? ` (${
+                crewHasRoles
+                  ? e.crew
+                      .members!.map((m) =>
+                        m.role ? `${m.name} - ${VEHICLE_CREW_ROLE_LABELS[m.role]}` : m.name,
+                      )
+                      .join(", ")
+                  : e.crew.names.length > 0
+                    ? e.crew.names.join(", ")
+                    : e.crew.count
+              })`
             : "";
         const altSuffix = isElevated && agl > 5 ? ` [${Math.round(agl)}m]` : "";
         const text = `${e.name}${crewSuffix}${altSuffix}`;

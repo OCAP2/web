@@ -410,4 +410,58 @@ describe("OrbatTab search and vehicles", () => {
     ));
     expect(screen.getByText("No units on this side at this moment")).toBeTruthy();
   });
+
+  it("renders crew position icons and localized seat labels in ORBAT groups and vehicles", async () => {
+    const { engine, renderer } = createTestEngine();
+    engine.loadRecording(orbatManifest([
+      unitDef({
+        id: 1,
+        side: "WEST",
+        name: "Alice",
+        groupName: "Alpha",
+        role: "Rifleman",
+        positions: [{ position: [0, 0], direction: 0, alive: 1, isInVehicle: true, vehicleRole: "cargo" }],
+      }),
+      unitDef({
+        id: 2,
+        side: "WEST",
+        name: "Bob",
+        groupName: "Alpha",
+        role: "Tank Loader",
+        positions: [{ position: [0, 0], direction: 0, alive: 1, isInVehicle: true, vehicleRole: "Turret" }],
+      }),
+      unitDef({
+        id: 3,
+        side: "WEST",
+        name: "Carol",
+        groupName: "Alpha",
+        role: "Crewman",
+        positions: [{ position: [0, 0], direction: 0, alive: 1, isInVehicle: true, vehicleRole: "driver" }],
+      }),
+      vehicleDef({
+        id: 50,
+        name: "Bradley",
+        side: "WEST",
+        startFrame: 0,
+        endFrame: 10,
+        positions: [{ position: [10, 10], direction: 0, alive: 1, crewIds: [1, 2, 3, 999] }],
+      }),
+    ], 10));
+
+    const { container } = render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <OrbatTab />
+      </TestProviders>
+    ));
+
+    await vi.waitFor(() => expect(screen.getByText("Bradley")).toBeTruthy());
+
+    // Group rows replace generic "Mounted" with the resolved seat label and icon
+    expect(screen.getAllByText("Driver").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText("Loader").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText("Passenger").length).toBeGreaterThanOrEqual(2);
+    // Vehicle crew list preserves unknown #999 alongside roled members and renders SVG icons
+    expect(container.textContent).toContain("#999");
+    expect(container.querySelectorAll("svg").length).toBeGreaterThanOrEqual(6);
+  });
 });

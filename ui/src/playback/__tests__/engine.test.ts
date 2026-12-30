@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { PlaybackEngine } from "../engine";
 import { MockRenderer } from "../../renderers/mockRenderer";
-import type { Manifest, EntityDef, ChunkData, EventDef } from "../../data/types";
+import type { Manifest, EntityDef, EntityState, ChunkData, EventDef } from "../../data/types";
 import type { ChunkManager } from "../../data/chunkManager";
 
 // ---------------------------------------------------------------------------
@@ -1800,6 +1800,39 @@ describe("PlaybackEngine", () => {
       engine.panToPosition([5000, 6000]);
 
       expect(spy).toHaveBeenCalledWith([5000, 6000]);
+    });
+  });
+
+  describe("vehicleRole propagation", () => {
+    it("propagates vehicleRole onto EntitySnapshot in both in-memory and chunked modes", () => {
+      engine.loadRecording(
+        makeManifest({
+          entities: [
+            makeEntityDef({
+              id: 1,
+              positions: [{ position: [10, 20], direction: 0, alive: 1, isInVehicle: true, vehicleRole: "driver" }],
+            }),
+          ],
+        }),
+      );
+      expect(engine.entitySnapshots().get(1)?.vehicleRole).toBe("driver");
+
+      const chunkState: EntityState = {
+        position: [10, 20],
+        direction: 0,
+        alive: 1,
+        isInVehicle: true,
+        vehicleRole: "gunner",
+      };
+      const chunks = makeMockChunkManager({ entities: new Map([[1, [chunkState]]]) } as ChunkData);
+      engine.loadRecording(
+        makeManifest({
+          version: 2,
+          entities: [makeEntityDef({ id: 1, endFrame: 5, positions: undefined })],
+        }),
+        chunks,
+      );
+      expect(engine.entitySnapshots().get(1)?.vehicleRole).toBe("gunner");
     });
   });
 });

@@ -104,6 +104,9 @@
 }
 
 .mounted {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   color: var(--accent-primary);
 }
 
@@ -184,4 +187,21 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.crewMembers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 10px;
+  white-space: normal;
+}
+
+.crewMember {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.crewRole {
+  opacity: 0.72;
 }

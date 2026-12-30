@@ -881,6 +881,7 @@ export class PlaybackEngine {
           isPlayer,
           isInVehicle: state.isInVehicle ?? false,
           stance: state.stance,
+          vehicleRole: state.vehicleRole,
         };
         if (entity instanceof Unit) {
           const targets = entity.firedOnFrame(frame);

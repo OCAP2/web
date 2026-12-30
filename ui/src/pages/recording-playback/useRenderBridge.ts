@@ -4,9 +4,12 @@ import type {
   MarkerHandle,
   LineHandle,
   CrewInfo,
+  CrewMemberInfo,
   BriefingMarkerHandle,
   LaserOverlay,
 } from "../../renderers/renderer.types";
+import { resolveVehicleCrewRole, sortCrewMembers } from "../../renderers/vehicleCrewRole";
+import type { EntitySnapshot } from "../../playback/types";
 import { formatLaserLabel } from "../../data/lasers";
 import { SIDE_COLORS_BRIGHT, SIDE_COLORS_DARK } from "../../config/sideColors";
 import type { PlaybackEngine } from "../../playback/engine";
@@ -81,15 +84,35 @@ import {
 function getCrewInfo(
   vehicle: Vehicle,
   entityManager: PlaybackEngine["entityManager"],
+  snapshots: Map<number, EntitySnapshot>,
+  frame: number,
 ): CrewInfo {
-  const names: string[] = [];
+  const members: CrewMemberInfo[] = [];
+  let hasAnyRole = false;
   for (const id of vehicle.crew) {
     const member = entityManager.getEntity(id);
     if (member instanceof Unit && member.isPlayer) {
-      names.push(member.name || `Unit ${id}`);
+      const name = member.name || `Unit ${id}`;
+      const role = resolveVehicleCrewRole(
+        snapshots.get(id)?.vehicleRole,
+        member.roleAtFrame(frame),
+      );
+      if (role) hasAnyRole = true;
+      members.push(role ? { name, role } : { name });
     }
   }
-  return { count: vehicle.crew.length, names };
+  if (hasAnyRole) {
+    const sorted = sortCrewMembers(members);
+    return {
+      count: vehicle.crew.length,
+      names: sorted.map((m) => m.name),
+      members: sorted,
+    };
+  }
+  return {
+    count: vehicle.crew.length,
+    names: members.map((m) => m.name),
+  };
 }
 
 /** Marker colour for a ping, as the bare hex the marker image route expects. */
@@ -288,7 +311,7 @@ export function useRenderBridge(
       let hasRtoBackpack: boolean | undefined;
       const entity = engine.entityManager.getEntity(id);
       if (entity instanceof Vehicle) {
-        crew = getCrewInfo(entity, engine.entityManager);
+        crew = getCrewInfo(entity, engine.entityManager, snapshots, frame);
         // In "players" mode, show vehicle popup if any crew member is a player
         isPlayer = crew.names.length > 0;
       } else if (entity instanceof Unit && !snap.isInVehicle && snap.iconType === "man") {

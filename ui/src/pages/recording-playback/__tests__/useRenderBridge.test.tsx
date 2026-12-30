@@ -885,4 +885,78 @@ describe("useRenderBridge", () => {
 
     dispose();
   });
+
+  it("populates sorted crew members with resolved vehicle roles for v2 recordings", async () => {
+    const { engine, renderer, markerManager } = createTestSetup();
+    const updateSpy = vi.spyOn(renderer, "updateEntityMarker");
+
+    let dispose!: () => void;
+    createRoot((d) => {
+      dispose = d;
+      useRenderBridge(engine, renderer, markerManager);
+      engine.loadRecording(
+        makeManifest([
+          unitDef({
+            id: 1,
+            name: "Pax",
+            positions: [{ position: [300, 400], direction: 0, alive: 1, isInVehicle: true, vehicleRole: "cargo" }],
+          }),
+          unitDef({
+            id: 2,
+            name: "Loader",
+            role: "Tank Loader",
+            positions: [{ position: [300, 400], direction: 0, alive: 1, isInVehicle: true, vehicleRole: "Turret" }],
+          }),
+          unitDef({
+            id: 3,
+            name: "Gunner",
+            positions: [{ position: [300, 400], direction: 0, alive: 1, isInVehicle: true, vehicleRole: "gunner" }],
+          }),
+          unitDef({
+            id: 4,
+            name: "Cmd",
+            positions: [{ position: [300, 400], direction: 0, alive: 1, isInVehicle: true, vehicleRole: "commander" }],
+          }),
+          unitDef({
+            id: 5,
+            name: "Driver",
+            positions: [{ position: [300, 400], direction: 0, alive: 1, isInVehicle: true, vehicleRole: "driver" }],
+          }),
+          unitDef({
+            id: 6,
+            name: "NoRole",
+            positions: [{ position: [300, 400], direction: 0, alive: 1, isInVehicle: true }],
+          }),
+          vehicleDef({
+            id: 50,
+            name: "M1A2",
+            positions: [
+              { position: [300, 400], direction: 90, alive: 1, crewIds: [1, 2, 3, 4, 5, 6] },
+            ],
+          }),
+        ]),
+      );
+    });
+
+    await flush();
+
+    const vehicleCalls = updateSpy.mock.calls.filter(
+      (call) => (call[1] as any).name === "M1A2",
+    );
+    const lastState = vehicleCalls[vehicleCalls.length - 1]![1] as any;
+    expect(lastState.crew).toEqual({
+      count: 6,
+      names: ["Driver", "Cmd", "Gunner", "Loader", "Pax", "NoRole"],
+      members: [
+        { name: "Driver", role: "driver" },
+        { name: "Cmd", role: "commander" },
+        { name: "Gunner", role: "gunner" },
+        { name: "Loader", role: "loader" },
+        { name: "Pax", role: "passenger" },
+        { name: "NoRole" },
+      ],
+    });
+
+    dispose();
+  });
 });
