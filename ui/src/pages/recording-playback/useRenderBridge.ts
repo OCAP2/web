@@ -261,6 +261,8 @@ export function useRenderBridge(
         return elapsed < shot.launchOffsetSec + shot.flightTimeSec + settleSec;
       });
     }
+    const isNewActionFrame =
+      frame !== lastShotFrame || recVersion !== lastShotRecordingVersion;
     lastShotFrame = frame;
     lastShotRecordingVersion = recVersion;
 
@@ -398,22 +400,24 @@ export function useRenderBridge(
       let firedBearing: number | undefined;
       let grenadeThrown = false;
       let launcherFired = false;
-      if (entity instanceof Unit && !snap.isInVehicle && snap.iconType === "man") {
-        const act = soldierActions?.get(id);
-        grenadeThrown = Boolean(act?.grenade);
-        launcherFired =
-          Boolean(act?.launcher) ||
-          Boolean(snap.firedMeta?.some((m) => m?.weapon && isLauncherWeapon(m.weapon)));
-      }
-      if (!launcherFired) {
-        if (snap.firedTargets && snap.firedTargets.length > 0) {
-          fired = true;
-          const target = snap.firedTargets[0];
-          const b = (Math.atan2(target[0] - snap.position[0], target[1] - snap.position[1]) * 180) / Math.PI;
-          firedBearing = (b + 360) % 360;
-        } else if (vehicleFiredBearing?.has(id)) {
-          fired = true;
-          firedBearing = vehicleFiredBearing.get(id);
+      if (isNewActionFrame) {
+        if (entity instanceof Unit && !snap.isInVehicle && snap.iconType === "man") {
+          const act = soldierActions?.get(id);
+          grenadeThrown = Boolean(act?.grenade);
+          launcherFired =
+            Boolean(act?.launcher) ||
+            Boolean(snap.firedMeta?.some((m) => m?.weapon && isLauncherWeapon(m.weapon)));
+        }
+        if (!launcherFired) {
+          if (snap.firedTargets && snap.firedTargets.length > 0) {
+            fired = true;
+            const target = snap.firedTargets[0];
+            const b = (Math.atan2(target[0] - snap.position[0], target[1] - snap.position[1]) * 180) / Math.PI;
+            firedBearing = (b + 360) % 360;
+          } else if (vehicleFiredBearing?.has(id)) {
+            fired = true;
+            firedBearing = vehicleFiredBearing.get(id);
+          }
         }
       }
 

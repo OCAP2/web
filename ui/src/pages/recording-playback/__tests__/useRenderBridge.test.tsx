@@ -5,7 +5,7 @@ import { MarkerManager } from "../../../playback/markerManager";
 import { PlaybackEngine } from "../../../playback/engine";
 import { useRenderBridge } from "../useRenderBridge";
 import { setLeftPanelVisible } from "../shortcuts";
-import { setTransmissionsVisible } from "../viewOptions";
+import { setTrajectoryMode, setTransmissionsVisible } from "../viewOptions";
 import { unitDef, vehicleDef, makeManifest, hitEvent } from "./testHelpers";
 import type { RendererEvent } from "../../../renderers/renderer.types";
 import type { ChunkData, EventDef, WorldConfig } from "../../../data/types";
@@ -1195,6 +1195,20 @@ describe("useRenderBridge", () => {
     expect(atState.launcherFired).toBe(true);
     expect(atState.fired).toBe(false);
     expect(v2AtState.launcherFired).toBe(true);
+
+    // Same-frame rerun (e.g. player sidecar load or trajectoryMode toggle) MUST NOT re-emit
+    // fired/grenadeThrown/launcherFired so animations never replay on the same recording frame.
+    const callsBeforeRerun = updateSpy.mock.calls.length;
+    setTrajectoryMode("simple");
+    await flush();
+    const rerunCalls = updateSpy.mock.calls.slice(callsBeforeRerun);
+    expect(rerunCalls.length).toBeGreaterThan(0);
+    for (const [, st] of rerunCalls) {
+      expect((st as any).fired).toBe(false);
+      expect((st as any).grenadeThrown).toBe(false);
+      expect((st as any).launcherFired).toBe(false);
+    }
+    setTrajectoryMode("advanced");
 
     dispose();
   });

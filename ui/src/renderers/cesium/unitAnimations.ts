@@ -1062,8 +1062,8 @@ export class UnitAnimationTracker {
       }),
     };
 
-    const active = fast || dt > 0 && st.speedMps > 0.5;
-    if (fast) this.anyActive = true;
+    const active = fast || (dt > 0 && st.speedMps > 0.5);
+    if (active) this.anyActive = true;
 
     return {
       body: { ty: 0, rx: climbPitch, rz: bankRoll },
@@ -1199,13 +1199,16 @@ export class UnitAnimationTracker {
 
     const turretYawRad = -(st.turretRelYawDeg * Math.PI) / 180;
     const barrelPitchRad = -(clamp(st.turretPitchDeg, -15, 65) * Math.PI) / 180;
-    const recoilDist = modelType === "staticMortar" ? 0.16 : 0.12;
+    const isMortar = modelType === "staticMortar";
+    const recoilDist = isMortar ? 0.16 : 0.12;
     const parts: Record<string, PartTransform> = {
       turret: makePart({ ry: turretYawRad }),
       gunBarrel: makePart({
         rx: barrelPitchRad - recoil * 0.06,
-        tz: modelType === "staticMortar" ? 0 : -recoilDist * recoil,
-        ty: modelType === "staticMortar" ? -recoilDist * recoil : 0,
+        // staticMortar has [base, gunBarrel] with no turret node, so apply yaw directly.
+        ry: isMortar ? turretYawRad : 0,
+        tz: isMortar ? 0 : -recoilDist * recoil,
+        ty: isMortar ? -recoilDist * recoil : 0,
       }),
     };
 

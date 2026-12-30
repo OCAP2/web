@@ -1933,7 +1933,7 @@ describe("EntityCanvasLayer — render paths", () => {
         expect(snap.turretAzimuth).toBe(10);
         expect(snap.turretElevation).toBe(8);
 
-        // Smooth turret rotation across 0/360 boundary
+        // Smooth turret rotation across 0/360 boundary uses independent turretInterpProgress
         animLayer.setSmoothingEnabled(true, 1);
         expect(animLayer.isSmoothing()).toBe(true);
         animLayer.updateEntity(1, makeState({
@@ -1941,7 +1941,7 @@ describe("EntityCanvasLayer — render paths", () => {
           name: "Abrams",
           turretAzimuth: 350,
         }));
-        (animLayer as any).entities.get(1).interpProgress = 0.5;
+        (animLayer as any).entities.get(1).turretInterpProgress = 0.5;
         snap = animLayer.get3DEntities()[0];
         expect(snap.turretAzimuth).toBeCloseTo(0, 3);
 
@@ -2025,20 +2025,33 @@ describe("EntityCanvasLayer — render paths", () => {
         }));
         expect(motionLayer.hasActiveMotion()).toBe(false);
 
-        // Turret-only elevation change starts interpolation and interpolates smoothly
+        // Turret-only elevation change starts independent turret interpolation even when hull
+        // interpProgress is mid-flight (e.g. 0.92), so the turret starts at 0% instead of jumping!
+        (motionLayer as any).entities.get(1).interpProgress = 0.92;
         motionLayer.updateEntity(1, makeState({
           position: [110, 100],
           direction: 0,
           iconType: "tank",
-          turretAzimuth: 0,
+          turretAzimuth: 40,
           turretElevation: 20,
         }));
         expect(motionLayer.hasActiveMotion()).toBe(true);
+        expect(motionLayer.get3DEntities()[0].turretAzimuth).toBeCloseTo(0, 1);
+        expect(motionLayer.get3DEntities()[0].turretElevation).toBeCloseTo(0, 1);
+        // Speed change mid-turret-tween rebases turret smoothly too
+        motionLayer.setSmoothingEnabled(true, 0.5);
         for (let i = 0; i < 5; i++) {
           fakeNow += 50;
           motionLayer.get3DEntities();
         }
+        expect(motionLayer.get3DEntities()[0].turretAzimuth).toBeCloseTo(20, 1);
         expect(motionLayer.get3DEntities()[0].turretElevation).toBeCloseTo(10, 1);
+
+        // hiddenIn3D advances turretInterpProgress as well, and startRenderLoop discards >1s gaps
+        motionLayer.setHiddenIn3D(true);
+        (motionLayer as any).render(0.5);
+        expect((motionLayer as any).entities.get(1).turretInterpProgress).toBe(1);
+        motionLayer.setHiddenIn3D(false);
 
         // Pause freezes progress and reports hasActiveMotion = false
         motionLayer.setSmoothingEnabled(false);
@@ -2073,6 +2086,30 @@ describe("EntityCanvasLayer — render paths", () => {
       } finally {
         motionLayer.dispose();
         nowSpy.mockRestore();
+      }
+    });
+
+    it("startRenderLoop discards >1s background-tab gaps and clamps foreground hitches to 0.1s", () => {
+      const rafCbs: FrameRequestCallback[] = [];
+      rafSpy.mockImplementation((cb: FrameRequestCallback) => {
+        rafCbs.push(cb);
+        return rafCbs.length;
+      });
+      const loopLayer = new EntityCanvasLayer(makeMockMap(), makeConfig());
+      const renderSpy = vi.spyOn(loopLayer as any, "render").mockImplementation(() => {});
+      try {
+        loopLayer.setSmoothingEnabled(true, 1.0);
+        // Frame 1 (initial): dt = 0
+        rafCbs.pop()?.(1000);
+        expect(renderSpy).toHaveBeenLastCalledWith(0);
+        // Frame 2 (foreground hitch 250ms): clamped to 0.1s
+        rafCbs.pop()?.(1250);
+        expect(renderSpy).toHaveBeenLastCalledWith(0.1);
+        // Frame 3 (background tab gap 5000ms): discarded -> dt = 0
+        rafCbs.pop()?.(6250);
+        expect(renderSpy).toHaveBeenLastCalledWith(0);
+      } finally {
+        loopLayer.dispose();
       }
     });
   });

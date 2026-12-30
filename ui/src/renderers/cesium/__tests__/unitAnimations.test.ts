@@ -358,11 +358,12 @@ describe("UnitAnimationTracker", () => {
     );
     expect(firingPlane.muzzleFlash).toBeGreaterThan(0);
 
-    // Taxiing plane slowly on runway (not fast, speedMps > 0.5)
+    // Taxiing plane slowly on runway (not fast, speedMps > 0.5) marks tracker active consistently
     tracker.update(snap({ id: 22, iconType: "plane", x: 0, y: 0, z: 0 }), "plane", 0, 0);
     const dtTaxi = tracker.beginFrame(1650, true);
     const taxiPlane = tracker.update(snap({ id: 22, iconType: "plane", x: 0, y: 0.2, z: 0 }), "plane", 0, dtTaxi);
     expect(taxiPlane.active).toBe(true);
+    expect(tracker.hasActiveAnimations()).toBe(true);
   });
 
   it("animates ground vehicles (wheels, steering, turret slew, barrel recoil), static weapons, ships, and parachutes", () => {
@@ -433,12 +434,14 @@ describe("UnitAnimationTracker", () => {
     expect(swIdle.active).toBe(false);
 
     const mortarPose = tracker.update(
-      snap({ id: 34, iconType: "staticMortar", direction: 0, firedSeq: 1, firedBearing: 180 }),
+      snap({ id: 34, iconType: "staticMortar", direction: 0, firedSeq: 1, firedBearing: 90 }),
       "staticMortar",
       0,
       0.05,
     );
     expect(mortarPose.parts.gunBarrel.ty).toBeLessThanOrEqual(0);
+    // staticMortar applies yaw directly to gunBarrel since it has no turret node
+    expect(mortarPose.parts.gunBarrel.ry).toBeLessThan(0);
 
     // Ship bobbing & spinning propeller (moving, idling with engineOn, and stationary engineOff)
     const dtShip = tracker.beginFrame(1200, true);

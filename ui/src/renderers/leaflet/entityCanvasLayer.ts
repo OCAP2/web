@@ -116,6 +116,9 @@ interface CanvasEntity {
   targetTurretAzimuth?: number;
   prevTurretElevation?: number;
   targetTurretElevation?: number;
+  turretInterpProgress: number;
+  turretInterpStartMs: number;
+  turretInterpDurSec: number;
 }
 
 interface CanvasProjectile {
@@ -399,6 +402,9 @@ export class EntityCanvasLayer {
       firedSeq: 0,
       grenadeSeq: 0,
       launcherSeq: 0,
+      turretInterpProgress: 1,
+      turretInterpStartMs: this.playbackClockMs,
+      turretInterpDurSec: this.interpDurationSec,
     });
     this.dirty = true;
   }
@@ -520,18 +526,23 @@ export class EntityCanvasLayer {
       e.launcherSeq++;
     }
     e.engineOn = state.engineOn;
+    const turretT = this.getProgress(
+      e.turretInterpProgress,
+      e.turretInterpStartMs,
+      e.turretInterpDurSec,
+    );
+    let turretChanged = false;
     if (state.turretAzimuth !== undefined) {
       if (e.targetTurretAzimuth === undefined || snapped || !this.smoothing) {
         e.prevTurretAzimuth = state.turretAzimuth;
         e.targetTurretAzimuth = state.turretAzimuth;
-      } else if (!sameSpatialTarget || Math.abs(closestEquivalentAngle(e.targetTurretAzimuth, state.turretAzimuth) - e.targetTurretAzimuth) > 1e-4) {
-        const curTurret = e.prevTurretAzimuth! + (e.targetTurretAzimuth - e.prevTurretAzimuth!) * t;
-        e.prevTurretAzimuth = curTurret;
-        e.targetTurretAzimuth = closestEquivalentAngle(curTurret, state.turretAzimuth);
-        if (e.interpProgress >= 1 && Math.abs(e.targetTurretAzimuth - curTurret) > 0.05) {
-          e.interpProgress = 0;
-          e.interpStartMs = this.playbackClockMs;
-          e.interpDurSec = this.interpDurationSec;
+      } else {
+        const curTurret = e.prevTurretAzimuth! + (e.targetTurretAzimuth - e.prevTurretAzimuth!) * turretT;
+        const nextTurret = closestEquivalentAngle(curTurret, state.turretAzimuth);
+        if (Math.abs(closestEquivalentAngle(e.targetTurretAzimuth, state.turretAzimuth) - e.targetTurretAzimuth) > 1e-4) {
+          e.prevTurretAzimuth = curTurret;
+          e.targetTurretAzimuth = nextTurret;
+          if (Math.abs(nextTurret - curTurret) > 0.05) turretChanged = true;
         }
       }
     } else {
@@ -542,19 +553,30 @@ export class EntityCanvasLayer {
       if (e.targetTurretElevation === undefined || snapped || !this.smoothing) {
         e.prevTurretElevation = state.turretElevation;
         e.targetTurretElevation = state.turretElevation;
-      } else if (!sameSpatialTarget || Math.abs(state.turretElevation - e.targetTurretElevation) > 1e-4) {
-        const curElev = e.prevTurretElevation! + (e.targetTurretElevation - e.prevTurretElevation!) * t;
+      } else if (Math.abs(state.turretElevation - e.targetTurretElevation) > 1e-4) {
+        const curElev = e.prevTurretElevation! + (e.targetTurretElevation - e.prevTurretElevation!) * turretT;
         e.prevTurretElevation = curElev;
         e.targetTurretElevation = state.turretElevation;
-        if (e.interpProgress >= 1 && Math.abs(e.targetTurretElevation - curElev) > 0.05) {
-          e.interpProgress = 0;
-          e.interpStartMs = this.playbackClockMs;
-          e.interpDurSec = this.interpDurationSec;
-        }
+        if (Math.abs(state.turretElevation - curElev) > 0.05) turretChanged = true;
       }
     } else {
       e.prevTurretElevation = undefined;
       e.targetTurretElevation = undefined;
+    }
+    if (turretChanged) {
+      e.turretInterpProgress = 0;
+      e.turretInterpStartMs = this.playbackClockMs;
+      e.turretInterpDurSec = this.interpDurationSec;
+    } else if (
+      snapped ||
+      !this.smoothing ||
+      (e.targetTurretAzimuth === undefined && e.targetTurretElevation === undefined)
+    ) {
+      e.turretInterpProgress = 1;
+      e.turretInterpStartMs = this.playbackClockMs;
+      e.turretInterpDurSec = this.interpDurationSec;
+    } else {
+      e.turretInterpProgress = turretT;
     }
     this.dirty = true;
   }
@@ -588,6 +610,12 @@ export class EntityCanvasLayer {
         e.segVy *= scale;
         e.segVz *= scale;
         e.segTurnRate *= scale;
+      }
+      const tt = this.getProgress(e.turretInterpProgress, e.turretInterpStartMs, e.turretInterpDurSec);
+      e.turretInterpProgress = tt;
+      if (enabled && tt < 1) {
+        e.turretInterpDurSec = nextDur;
+        e.turretInterpStartMs = this.playbackClockMs - tt * nextDur * 1000;
       }
     }
     for (const p of this.projectiles.values()) {
@@ -730,7 +758,12 @@ export class EntityCanvasLayer {
     if (!this.smoothing) return false;
     this.advanceClock(performance.now());
     for (const e of this.entities.values()) {
-      if (!e.isInVehicle && e.opacity > 0 && this.getProgress(e.interpProgress, e.interpStartMs, e.interpDurSec) < 1) {
+      if (
+        !e.isInVehicle &&
+        e.opacity > 0 &&
+        (this.getProgress(e.interpProgress, e.interpStartMs, e.interpDurSec) < 1 ||
+          this.getProgress(e.turretInterpProgress, e.turretInterpStartMs, e.turretInterpDurSec) < 1)
+      ) {
         return true;
       }
     }
@@ -752,14 +785,15 @@ export class EntityCanvasLayer {
     const out: import("../map3d.types").Entity3DSnapshot[] = [];
     for (const e of this.entities.values()) {
       const t = this.getProgress(e.interpProgress, e.interpStartMs, e.interpDurSec);
-      const interpolating = this.smoothing && t < 1;
+      const turretT = this.getProgress(e.turretInterpProgress, e.turretInterpStartMs, e.turretInterpDurSec);
+      const interpolating = this.smoothing && (t < 1 || turretT < 1);
       const turretAzimuth =
         e.prevTurretAzimuth !== undefined && e.targetTurretAzimuth !== undefined
-          ? e.prevTurretAzimuth + (e.targetTurretAzimuth - e.prevTurretAzimuth) * t
+          ? e.prevTurretAzimuth + (e.targetTurretAzimuth - e.prevTurretAzimuth) * turretT
           : undefined;
       const turretElevation =
         e.prevTurretElevation !== undefined && e.targetTurretElevation !== undefined
-          ? e.prevTurretElevation + (e.targetTurretElevation - e.prevTurretElevation) * t
+          ? e.prevTurretElevation + (e.targetTurretElevation - e.prevTurretElevation) * turretT
           : undefined;
       out.push({
         id: e.id,
@@ -952,11 +986,13 @@ export class EntityCanvasLayer {
     let lastTime = 0;
     const loop = (time: number) => {
       // Always advance lastTime (even when idle-skipping) so resuming from a
-      // pause gets one normal rAF delta instead of clamping the idle gap to 0.1s.
-      const dt = lastTime === 0 ? 0 : (time - lastTime) / 1000;
+      // pause gets one normal rAF delta. Discard >1s background-tab gaps (matching
+      // PlaybackEngine and advanceClock) and clamp foreground hitches to 100ms.
+      const rawDt = lastTime === 0 ? 0 : (time - lastTime) / 1000;
       lastTime = time;
       if (this.needsRender()) {
-        this.render(Math.min(dt, 0.1)); // Clamp to 100ms to prevent huge jumps
+        const dt = rawDt > 1 || rawDt < 0 ? 0 : Math.min(rawDt, 0.1);
+        this.render(dt);
       }
       this.animFrameId = requestAnimationFrame(loop);
     };
@@ -998,6 +1034,12 @@ export class EntityCanvasLayer {
             e.interpProgress = Math.max(
               this.getProgress(e.interpProgress, e.interpStartMs, e.interpDurSec),
               Math.min(1, e.interpProgress + step),
+            );
+          }
+          if (e.turretInterpProgress < 1) {
+            e.turretInterpProgress = Math.max(
+              this.getProgress(e.turretInterpProgress, e.turretInterpStartMs, e.turretInterpDurSec),
+              Math.min(1, e.turretInterpProgress + step),
             );
           }
         }

@@ -297,6 +297,8 @@ interface DecodedGltfNode {
   /** Raw glTF Y-up, Z-forward unit normals (Float32 triplets). */
   normals: Float32Array;
   indices: Uint16Array | Uint32Array;
+  /** Furthest +Y vertex coordinate in node-local space (used for angled mortar tube lips). */
+  maxY?: number;
   /** Furthest +Z vertex coordinate in node-local space (used to locate cannon muzzle tips). */
   maxZ?: number;
 }
@@ -345,7 +347,7 @@ function decodeGltfPrimitive(
   binStart: number,
   gltf: GlbJson,
   meshIndex: number,
-): { positions: Float32Array; normals: Float32Array; indices: Uint16Array | Uint32Array; maxZ: number } | null {
+): { positions: Float32Array; normals: Float32Array; indices: Uint16Array | Uint32Array; maxY: number; maxZ: number } | null {
   const prim = gltf.meshes?.[meshIndex]?.primitives?.[0];
   const accessors = gltf.accessors;
   const bufferViews = gltf.bufferViews;
@@ -365,13 +367,16 @@ function decodeGltfPrimitive(
   const posStride = posBv.byteStride && posBv.byteStride >= 12 ? posBv.byteStride : 12;
 
   const positions = new Float32Array(vCount * 3);
+  let maxY = -Infinity;
   let maxZ = -Infinity;
   for (let i = 0; i < vCount; i++) {
     const off = posBase + i * posStride;
     positions[i * 3] = view.getFloat32(off, true);
-    positions[i * 3 + 1] = view.getFloat32(off + 4, true);
+    const yVal = view.getFloat32(off + 4, true);
     const zVal = view.getFloat32(off + 8, true);
+    positions[i * 3 + 1] = yVal;
     positions[i * 3 + 2] = zVal;
+    if (yVal > maxY) maxY = yVal;
     if (zVal > maxZ) maxZ = zVal;
   }
 
@@ -413,7 +418,13 @@ function decodeGltfPrimitive(
     return null;
   }
 
-  return { positions, normals, indices, maxZ: Number.isFinite(maxZ) ? maxZ : 0 };
+  return {
+    positions,
+    normals,
+    indices,
+    maxY: Number.isFinite(maxY) ? maxY : 0,
+    maxZ: Number.isFinite(maxZ) ? maxZ : 0,
+  };
 }
 
 /** Decode a single-mesh or multi-node articulated unit/kit GLB in native glTF (+Y up, +Z forward, +X left) space. */
@@ -453,6 +464,7 @@ function decodeUnitGlbMesh(arrayBuffer: ArrayBuffer): DecodedGltfMesh | null {
         positions: decoded.positions,
         normals: decoded.normals,
         indices: decoded.indices,
+        maxY: decoded.maxY,
         maxZ: decoded.maxZ,
       });
     }
@@ -1246,24 +1258,35 @@ export class CesiumUnitManager {
             } else if (pose.muzzleFlash > 0 && barrelNode) {
               const bAnim = pose.parts.gunBarrel;
               const bRx = bAnim?.rx ?? 0;
-              const bTz = (barrelNode.maxZ ?? 1.2) + (bAnim?.tz ?? 0);
-              const cosB = Math.cos(bRx);
-              const sinB = Math.sin(bRx);
+              const bRy = bAnim?.ry ?? 0;
+              const isMortar = activeBodyAsset === "staticMortar";
+              const localTipY = isMortar ? (barrelNode.maxY ?? 1.0) : 0;
+              const localTipZ = barrelNode.maxZ ?? 1.2;
+              const cosBx = Math.cos(bRx);
+              const sinBx = Math.sin(bRx);
+              const cosBy = Math.cos(bRy);
+              const sinBy = Math.sin(bRy);
+              // Match buildFlatUnitPrimitive transform order: rotate (X then Y) around pivot,
+              // then add pivot + recoil translation (tx/ty/tz).
+              const yAfterX = localTipY * cosBx - localTipZ * sinBx;
+              const zAfterX = localTipY * sinBx + localTipZ * cosBx;
+              const tipX = barrelNode.pivot[0] + zAfterX * sinBy + (bAnim?.tx ?? 0);
+              const tipY = barrelNode.pivot[1] + yAfterX + (bAnim?.ty ?? 0);
+              const tipZ = barrelNode.pivot[2] + zAfterX * cosBy + (bAnim?.tz ?? 0);
+              const flashPitch = isMortar
+                ? bRx - Math.atan2(localTipY, Math.max(0.05, localTipZ))
+                : bRx;
               parts.push({
                 positions: VEHICLE_MUZZLE_FLASH.positions,
                 normals: VEHICLE_MUZZLE_FLASH.normals,
                 indices: VEHICLE_MUZZLE_FLASH.indices,
-                pivot: [
-                  barrelNode.pivot[0],
-                  barrelNode.pivot[1] - bTz * sinB + (bAnim?.ty ?? 0),
-                  barrelNode.pivot[2] + bTz * cosB,
-                ],
+                pivot: [tipX, tipY, tipZ],
                 partAnim: {
                   tx: 0,
                   ty: 0,
                   tz: 0,
-                  rx: bRx,
-                  ry: 0,
+                  rx: flashPitch,
+                  ry: bRy,
                   rz: 0,
                   scale: 0.7 + 0.55 * pose.muzzleFlash,
                 },

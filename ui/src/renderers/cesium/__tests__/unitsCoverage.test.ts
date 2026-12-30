@@ -878,11 +878,13 @@ describe("CesiumUnitManager GLB loading, modular kits, picking, and batching", (
   it("decodes real multi-node articulated GLBs and renders animated soldiers, vehicles, aircraft, and muzzle flashes", async () => {
     const modelsDir = join(process.cwd(), "public", "models", "units");
     const pending = new Set<Promise<unknown>>();
+    let failMortarOnce = true;
     vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
       const url = String(input);
       const file = url.split("/").pop() ?? "";
       const p = (async () => {
-        if (file === "staticMortar.glb") {
+        if (file === "staticMortar.glb" && failMortarOnce) {
+          failMortarOnce = false;
           // Malformed multi-node GLB: node without mesh + broken mesh index
           const jb = new TextEncoder().encode(JSON.stringify({
             asset: { version: "2.0" },
@@ -946,11 +948,15 @@ describe("CesiumUnitManager GLB loading, modular kits, picking, and batching", (
     }));
     mgr.sync(moved, { ...baseSyncOpts, isPlaying: true });
 
-    // Exercise smooth stance transition mesh override (STAND -> CROUCH), grenade throw orb, and launcher fire + backblast!
+    // Exercise smooth stance transition mesh override (STAND -> CROUCH), grenade throw orb, launcher fire + backblast,
+    // and angled staticMortar muzzle flash!
     const actionUnits: Entity3DSnapshot[] = [
       makeEntity({ id: 1, iconType: "man", x: 500, y: 500, stance: "CROUCH", weaponKind: "rifle", hasLauncher: true, grenadeSeq: 1 }),
       makeEntity({ id: 10, iconType: "man", x: 505, y: 500, stance: "STAND", weaponKind: "rifle", hasLauncher: false, launcherSeq: 1 }),
+      makeEntity({ id: 11, iconType: "staticMortar", x: 510, y: 500, direction: 0, turretAzimuth: 45, turretElevation: 10, firedSeq: 1 }),
     ];
+    // Delete the cached failed staticMortar entry so the real staticMortar.glb loads and exercises mortar muzzle flash.
+    (mgr as unknown as { meshCache: Map<string, unknown> }).meshCache.delete("staticMortar");
     mgr.sync(actionUnits, { ...baseSyncOpts, isPlaying: true });
     await waitForAssetLoads(mgr, pending);
     for (let step = 0; step < 6; step++) {
@@ -960,7 +966,7 @@ describe("CesiumUnitManager GLB loading, modular kits, picking, and batching", (
     }
 
     expect(mgr.hasActiveAnimations()).toBe(true);
-    expect(mgr.getCounts().models).toBe(2);
+    expect(mgr.getCounts().models).toBe(3);
     mgr.dispose();
   });
 });
