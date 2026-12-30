@@ -4,7 +4,8 @@ import { LocalWorldFrame, orthonormalBasisFromDirUp } from "../coordinates";
 import { CesiumOverlayManager } from "../overlays";
 import { createSurfaceAppearance } from "../surfaceAppearance";
 import { LocalOrbitCamera } from "../camera";
-import { resolveUnitModelType } from "../units";
+import { resolveUnitColorHex, resolveUnitModelType } from "../units";
+import { SIDE_COLORS_DARK } from "../../../config/sideColors";
 import { resolveImageryConfig } from "../imagery";
 import { loadTerrainDemForProfile } from "../terrain";
 import { CesiumBuildingManager, buildingApiFetchInit } from "../structures";
@@ -234,6 +235,36 @@ describe("resolveUnitModelType", () => {
     expect(resolveUnitModelType("man", 1)).toBe("man");
     expect(resolveUnitModelType("man", 2)).toBe("manUnconscious");
     expect(resolveUnitModelType("man", 0)).toBe("manDead");
+  });
+
+  it("maps alive units to Arma side colors, unconscious to amber, and dead to neutral dark grey", () => {
+    // Alive units match Arma / 2D OCAP side colors (SIDE_COLORS_DARK).
+    expect(resolveUnitColorHex("WEST", 1, false)).toBe(SIDE_COLORS_DARK.WEST);
+    expect(resolveUnitColorHex("EAST", 1, false)).toBe(SIDE_COLORS_DARK.EAST);
+    expect(resolveUnitColorHex("GUER", 1, false)).toBe(SIDE_COLORS_DARK.GUER);
+    expect(resolveUnitColorHex("CIV", 1, false)).toBe(SIDE_COLORS_DARK.CIV);
+    expect(resolveUnitColorHex("VIRTUAL", 1, false)).toBe("#c9a227");
+
+    // Dead units always render in the same neutral dark charcoal grey regardless of side or hitActive.
+    const deadEast = resolveUnitColorHex("EAST", 0, false);
+    const deadWest = resolveUnitColorHex("WEST", 0, false);
+    const deadNull = resolveUnitColorHex(null, 0, false);
+    const deadHit = resolveUnitColorHex("EAST", 0, true);
+    expect(deadEast).toBe("#3a4046");
+    expect(deadWest).toBe(deadEast);
+    expect(deadNull).toBe(deadEast);
+    expect(deadHit).toBe(deadEast);
+
+    // Unconscious units match Arma/OCAP amber regardless of side; active hits flash yellow.
+    expect(resolveUnitColorHex("WEST", 2, false)).toBe("#ffa81a");
+    expect(resolveUnitColorHex("EAST", 2, false)).toBe("#ffa81a");
+    expect(resolveUnitColorHex("EAST", 1, true)).toBe("#ffe066");
+    expect(resolveUnitColorHex("EAST", 2, true)).toBe("#ffe066");
+
+    // Uncrewed alive vehicles use neutral medium grey, distinct from dead wrecks.
+    const emptyVeh = resolveUnitColorHex(null, 1, false);
+    expect(emptyVeh).toBe("#6e7681");
+    expect(emptyVeh).not.toBe(deadEast);
   });
 
   it("keeps zeus and unknown icon-only while resolving all vehicles", () => {
