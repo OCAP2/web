@@ -38,6 +38,7 @@
   right: 0;
   z-index: 1200;
   width: 280px;
+  max-width: calc(100vw - 16px);
   padding: 8px;
   border-radius: 6px;
   border: 1px solid rgba(255, 255, 255, 0.12);
@@ -168,4 +169,15 @@
 
 .itemDelete:hover {
   color: var(--accent-danger);
+}
+
+@media (max-width: 40rem) {
+  .wrapper {
+    position: static;
+  }
+
+  .panel {
+    right: 8px;
+    width: min(280px, calc(100% - 16px));
+  }
 }

@@ -4,6 +4,7 @@ import { useParams, useNavigate, useLocation } from "@solidjs/router";
 import type { WorldConfig } from "../../data/types";
 import { ApiClient } from "../../data/apiClient";
 import { useAuth } from "../../hooks/useAuth";
+import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { PlaybackEngine } from "../../playback/engine";
 import { MarkerManager } from "../../playback/markerManager";
 import { formatElapsedTime } from "../../playback/time";
@@ -109,6 +110,7 @@ export function RecordingPlayback(): JSX.Element {
   const [sharedGrid, setSharedGrid] = createSignal<GridShare | null>(null);
   const playbackRange = () => sharedGrid()?.range ?? focusRange();
   const [editingFocus, setEditingFocus] = createSignal(false);
+  const narrowPlayback = useMediaQuery("(max-width: 640px)");
   const [focusDraft, setFocusDraft] = createSignal<FocusRange | null>(null);
   const [showFullTimeline, setShowFullTimeline] = createSignal(false);
 
@@ -359,9 +361,10 @@ export function RecordingPlayback(): JSX.Element {
   createEffect(() => {
     const editing = editingFocus();
     setEditingFocusForShortcuts(editing);
+    const compact = narrowPlayback();
     document.documentElement.style.setProperty(
       "--pb-bottom-height",
-      editing ? "130px" : "94px",
+      editing ? (compact ? "184px" : "130px") : (compact ? "148px" : "94px"),
     );
   });
 

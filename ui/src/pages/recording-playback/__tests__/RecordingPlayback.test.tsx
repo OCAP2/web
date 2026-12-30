@@ -312,6 +312,84 @@ describe("RecordingPlayback", () => {
     expect(window.location.search).toBe(frame);
   });
 
+  it("raises the bottom bar on a narrow screen so wrapped controls stay visible", async () => {
+    const originalMatchMedia = window.matchMedia;
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      writable: true,
+      value: (query: string) => ({
+        matches: query.includes("640px"),
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+      }),
+    });
+    try {
+      renderPlayback();
+      await vi.waitFor(() => {
+        expect(screen.getByTestId("loading-screen").style.opacity).toBe("0");
+      });
+      expect(document.documentElement.style.getPropertyValue("--pb-bottom-height")).toBe("148px");
+    } finally {
+      Object.defineProperty(window, "matchMedia", {
+        configurable: true,
+        writable: true,
+        value: originalMatchMedia,
+      });
+    }
+  });
+
+  it("raises the bottom bar further while editing focus on a narrow screen", async () => {
+    const originalMatchMedia = window.matchMedia;
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      writable: true,
+      value: (query: string) => ({
+        matches: query.includes("640px"),
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+      }),
+    });
+    setAuthToken("test-token");
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      if (typeof url === "string" && url.includes("/api/v1/auth/me")) {
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: () => Promise.resolve({ authenticated: true, steamId: "12345", steamName: "Admin" }),
+        });
+      }
+      if (typeof url === "string" && url.includes("/api/v1/operations/")) {
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: () => Promise.resolve({
+            id: 42, world_name: "Altis", mission_name: "Op Alpha",
+            mission_duration: 3600, filename: "test-42", date: "2024-01-15", storageFormat: "json",
+          }),
+        });
+      }
+      if (typeof url === "string" && url.includes("/marker-blacklist")) {
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve([]) });
+      }
+      if (typeof url === "string" && url.includes("/api/v1/customize")) {
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+      }
+      return Promise.resolve({ ok: false, status: 404, statusText: "Not Found" });
+    });
+    try {
+      renderPlayback();
+      await vi.waitFor(() => expect(screen.getByText("Focus")).toBeTruthy());
+      fireEvent.click(screen.getByText("Focus").closest("button")!);
+      await vi.waitFor(() => {
+        expect(document.documentElement.style.getPropertyValue("--pb-bottom-height")).toBe("184px");
+      });
+    } finally {
+      Object.defineProperty(window, "matchMedia", {
+        configurable: true,
+        writable: true,
+        value: originalMatchMedia,
+      });
+    }
+  });
+
   it("loadRecording callback sets intermediate worldConfig", async () => {
     const intermediateConfig = {
       worldName: "Stratis",

@@ -81,9 +81,11 @@ export function RecordingRow(props: {
       </Show>
 
       {/* Tag */}
-      <Show when={props.rec.tag} fallback={<span />}>
-        <TagBadge tag={props.rec.tag!} />
-      </Show>
+      <div class={styles.rowTag}>
+        <Show when={props.rec.tag} fallback={<span />}>
+          <TagBadge tag={props.rec.tag!} />
+        </Show>
+      </div>
 
       {/* Status */}
       <div class={styles.rowStatus}>

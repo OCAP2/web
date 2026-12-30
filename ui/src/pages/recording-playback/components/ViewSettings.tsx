@@ -147,7 +147,7 @@ export function ViewSettings(props: ViewSettingsProps): JSX.Element {
       ref={(el) => {
         panelRef = el;
       }}
-      style={{ position: "relative" }}
+      class={styles.host}
     >
       <button
         class={styles.settingsBtn}

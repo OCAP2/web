@@ -158,3 +158,18 @@
   padding: 0;
   line-height: 1;
 }
+
+@media (max-width: 40rem) {
+  .signInButton {
+    padding: 8px 10px;
+  }
+
+  .adminName,
+  .adminLabel {
+    display: none;
+  }
+
+  .passwordInput {
+    width: 96px;
+  }
+}

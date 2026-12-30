@@ -172,6 +172,19 @@ describe("CSS style files", () => {
       expect(css).toMatch(/\.sidebarContent\s*\{[^}]*min-height:\s*0/);
       expect(css).toMatch(/\.sidebarContent\s*\{[^}]*overflow-y:\s*auto/);
     });
+
+    it("overlays the detail sidebar and hides secondary columns on a narrow screen", () => {
+      expect(css).toMatch(/@media \(max-width: 768px\)[\s\S]*\.sidebar\s*\{[^}]*width:\s*100%/);
+      expect(css).toMatch(/@media \(max-width: 768px\)[\s\S]*\.rowDate/);
+    });
+  });
+
+  describe("ViewSettings.module.css", () => {
+    it("pins the settings panel to the top bar on a narrow screen", () => {
+      const css = readFileSync(resolve(componentsDir, "ViewSettings.module.css"), "utf-8");
+      expect(css).toMatch(/@media \(max-width: 64rem\)[\s\S]*\.host\s*\{[^}]*position:\s*static/);
+      expect(css).toMatch(/@media \(max-width: 64rem\)[\s\S]*width:\s*min\(300px/);
+    });
   });
 
   describe("entities.css", () => {

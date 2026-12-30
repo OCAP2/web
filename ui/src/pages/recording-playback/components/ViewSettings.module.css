@@ -1,5 +1,9 @@
 /* ─── ViewSettings ─── */
 
+.host {
+  position: relative;
+}
+
 .settingsBtn {
   width: var(--pb-action-size, 36px);
   height: 36px;
@@ -222,4 +226,21 @@
   color: var(--accent-primary);
   border-color: color-mix(in srgb, var(--accent-primary) 40%, transparent);
   background: color-mix(in srgb, var(--accent-primary) 15%, transparent);
+}
+
+/* The settings button sits left of download/share/info/auth, so a right-aligned
+   260px dropdown hangs off the left edge of a phone. Pin it to the top bar. */
+@media (max-width: 64rem) {
+  .host {
+    position: static;
+  }
+
+  .panel {
+    top: 100%;
+    right: 8px;
+    left: auto;
+    min-width: 0;
+    width: min(300px, calc(100% - 16px));
+    max-height: calc(100dvh - var(--pb-top-height) - var(--pb-bottom-height) - 16px);
+  }
 }
