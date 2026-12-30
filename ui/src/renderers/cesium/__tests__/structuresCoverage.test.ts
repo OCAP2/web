@@ -68,9 +68,12 @@ function makeFakeCesium(overrides?: {
       destroy: vi.fn(),
     }));
 
-  const MaterialCtor = vi.fn(function (opts: unknown) {
-    return { opts, isDestroyed: () => false, destroy: vi.fn() };
-  });
+  const MaterialCtor = Object.assign(
+    vi.fn(function (opts: unknown) {
+      return { opts, uniforms: {} as Record<string, unknown>, isDestroyed: () => false, destroy: vi.fn() };
+    }),
+    { DefaultImageId: Cesium.Material.DefaultImageId },
+  );
   const MaterialAppearanceCtor = vi.fn(function (opts: unknown) {
     return { kind: "material", ...(opts as object) };
   }) as unknown as typeof Cesium.MaterialAppearance & {

@@ -33,9 +33,12 @@ function makeFakeCesium() {
         geometryInstances: opts.geometryInstances,
       };
     }),
-    Material: vi.fn(function (opts: Record<string, unknown>) {
-      return { ...opts };
-    }),
+    Material: Object.assign(
+      vi.fn(function (opts: Record<string, unknown>) {
+        return { ...opts, uniforms: {} as Record<string, unknown> };
+      }),
+      { DefaultImageId: Cesium.Material.DefaultImageId },
+    ),
   } as unknown as typeof Cesium;
 }
 

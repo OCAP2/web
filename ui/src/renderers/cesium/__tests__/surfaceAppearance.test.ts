@@ -20,19 +20,23 @@ function createFakeCanvasContext(): CanvasRenderingContext2D {
 }
 
 function makeFakeCesium(materialFactory?: (opts: { fabric: { type: string } }) => unknown): CesiumModule {
-  const MaterialCtor = vi.fn(function (opts: { fabric: { type: string } }) {
-    if (materialFactory) return materialFactory(opts);
-    return {
-      type: opts.fabric.type,
-      destroyed: false,
-      isDestroyed(this: { destroyed: boolean }) {
-        return this.destroyed;
-      },
-      destroy: vi.fn(function (this: { destroyed: boolean }) {
-        this.destroyed = true;
-      }),
-    };
-  });
+  const MaterialCtor = Object.assign(
+    vi.fn(function (opts: { fabric: { type: string } }) {
+      if (materialFactory) return materialFactory(opts);
+      return {
+        type: opts.fabric.type,
+        uniforms: {} as Record<string, unknown>,
+        destroyed: false,
+        isDestroyed(this: { destroyed: boolean }) {
+          return this.destroyed;
+        },
+        destroy: vi.fn(function (this: { destroyed: boolean }) {
+          this.destroyed = true;
+        }),
+      };
+    }),
+    { DefaultImageId: Cesium.Material.DefaultImageId },
+  );
 
   const MaterialAppearanceCtor = vi.fn(function (opts: unknown) {
     return { kind: "material", ...(opts as object) };
@@ -157,10 +161,10 @@ describe("surfaceAppearance", () => {
     });
 
     const materials: Record<string, unknown> = {
-      OcapBuildingTriplanar: { isDestroyed: () => false, destroy: destroyNormal },
-      OcapRockTriplanar: { destroy: destroyNoIsDestroyed },
-      OcapFoliageTriplanar: { isDestroyed: () => true, destroy: destroyAlreadyDead },
-      OcapUnitTriplanar: { isDestroyed: () => false, destroy: destroyThrows },
+      OcapBuildingTriplanar: { uniforms: {}, isDestroyed: () => false, destroy: destroyNormal },
+      OcapRockTriplanar: { uniforms: {}, destroy: destroyNoIsDestroyed },
+      OcapFoliageTriplanar: { uniforms: {}, isDestroyed: () => true, destroy: destroyAlreadyDead },
+      OcapUnitTriplanar: { uniforms: {}, isDestroyed: () => false, destroy: destroyThrows },
     };
 
     const fakeCesium = makeFakeCesium((opts) => materials[opts.fabric.type]);
@@ -181,16 +185,16 @@ describe("surfaceAppearance", () => {
     expect(fakeCesium.Material).toHaveBeenCalledTimes(8);
   });
 
-  it("ignores falsy or non-destroyable material entries during teardown", async () => {
+  it("ignores non-destroyable material entries during teardown", async () => {
     mockCanvasElement();
     const mod = await import("../surfaceAppearance");
     const scene = {} as Cesium.Scene;
 
     const materials: Record<string, unknown> = {
-      OcapBuildingTriplanar: null,
-      OcapRockTriplanar: {},
-      OcapFoliageTriplanar: undefined,
-      OcapUnitTriplanar: { destroy: "not-a-function" },
+      OcapBuildingTriplanar: { uniforms: {} },
+      OcapRockTriplanar: { uniforms: {} },
+      OcapFoliageTriplanar: { uniforms: {} },
+      OcapUnitTriplanar: { uniforms: {}, destroy: "not-a-function" },
     };
 
     const fakeCesium = makeFakeCesium((opts) => materials[opts.fabric.type]);

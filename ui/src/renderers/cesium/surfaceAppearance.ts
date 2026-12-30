@@ -312,10 +312,9 @@ function createTriplanarMaterial(
   // `TypeError: Illegal constructor` when re-entering 3D or switching
   // recordings. Use DefaultImageId placeholders in the template and bind the
   // live canvas elements on `material.uniforms` afterward.
-  const defaultImage = Cesium.Material.DefaultImageId ?? "czm_defaultImage";
   const fabricUniforms: Record<string, string> = {};
   for (const key of Object.keys(textures)) {
-    fabricUniforms[key] = defaultImage;
+    fabricUniforms[key] = Cesium.Material.DefaultImageId;
   }
   const material = new Cesium.Material({
     translucent: false,
@@ -325,11 +324,8 @@ function createTriplanarMaterial(
       source,
     },
   });
-  const uniforms = (material as { uniforms?: Record<string, unknown> }).uniforms;
-  if (uniforms) {
-    for (const [key, canvas] of Object.entries(textures)) {
-      uniforms[key] = canvas;
-    }
+  for (const [key, canvas] of Object.entries(textures)) {
+    material.uniforms[key] = canvas;
   }
   return material;
 }
