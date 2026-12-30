@@ -188,6 +188,25 @@ describe("resolveSoldierKit", () => {
       hasLauncher: false,
       hasRtoBackpack: false,
     });
+
+    // Weapon entry with undefined slot exercises the nullish-coalescing slot fallback.
+    const invUndefinedSlot = {
+      unitId: 1,
+      load: 0,
+      uniform: { class: "U_B_CombatUniform", items: [] },
+      vest: { class: "V_PlateCarrier1", items: [] },
+      backpack: { class: "", items: [] },
+      headgear: { class: "" },
+      goggles: { class: "" },
+      weapons: [{ class: "launch_NLAW_F", name: "PCML", slot: undefined, attachments: [] }],
+      assignedItems: [],
+      magazines: [],
+    } as unknown as InventorySnapshot;
+    expect(resolveSoldierKit(invUndefinedSlot, null)).toEqual({
+      weapon: "rifle",
+      hasLauncher: true,
+      hasRtoBackpack: false,
+    });
   });
 
   it("derives kit from observed weapons with bracket stripping and vehicle-weapon filtering", () => {

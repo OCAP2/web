@@ -1,4 +1,4 @@
-import { gzipSync, gunzipSync } from "node:zlib";
+import { gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as Cesium from "cesium";
 import { LocalWorldFrame } from "../coordinates";
@@ -132,6 +132,7 @@ function makeGlbBuffer(options?: {
   zeroNormal?: boolean;
   bvByteOffset?: number;
   accByteOffset?: number;
+  omitByteOffsets?: boolean;
   magic?: number;
   jsonChunkType?: number;
   binChunkType?: number;
@@ -194,13 +195,17 @@ function makeGlbBuffer(options?: {
         },
       ],
       accessors: [
-        { bufferView: 0, byteOffset: accOff, componentType: 5126, count: vCount },
+        options?.omitByteOffsets
+          ? { bufferView: 0, componentType: 5126, count: vCount }
+          : { bufferView: 0, byteOffset: accOff, componentType: 5126, count: vCount },
         { bufferView: 1, byteOffset: 0, componentType: 5126, count: vCount },
         { bufferView: 2, byteOffset: 0, componentType: 5121, count: vCount },
         { bufferView: 3, byteOffset: 0, componentType: useU32 ? 5125 : 5123, count: iCount },
       ],
       bufferViews: [
-        { byteOffset: bvOff, byteLength: posBytes + accOff },
+        options?.omitByteOffsets
+          ? { byteLength: posBytes + accOff }
+          : { byteOffset: bvOff, byteLength: posBytes + accOff },
         { byteOffset: basePad + posBytes, byteLength: normBytes },
         { byteOffset: basePad + posBytes + normBytes, byteLength: colBytes },
         { byteOffset: basePad + posBytes + normBytes + colBytes, byteLength: idxBytesRaw },
@@ -237,6 +242,13 @@ function gzipBytes(text: string): Uint8Array {
 async function flushAsync(rounds = 20): Promise<void> {
   for (let i = 0; i < rounds; i++) {
     await Promise.resolve();
+  }
+}
+
+async function waitFor(cond: () => boolean, maxTicks = 200): Promise<void> {
+  for (let i = 0; i < maxTicks; i++) {
+    if (cond()) return;
+    await new Promise<void>((r) => setImmediate(r));
   }
 }
 
@@ -299,13 +311,39 @@ function rectRing(cx: number, cy: number, w: number, h: number): Array<[number, 
   ];
 }
 
+function installBlobStreamPolyfill(): () => void {
+  const origDescriptor = Object.getOwnPropertyDescriptor(Blob.prototype, "stream");
+  if (typeof (Blob.prototype as { stream?: unknown }).stream === "function") {
+    return () => {};
+  }
+  Object.defineProperty(Blob.prototype, "stream", {
+    configurable: true,
+    value(this: Blob) {
+      const blob = this;
+      return new ReadableStream<Uint8Array>({
+        async start(controller) {
+          const buf = await blob.arrayBuffer();
+          controller.enqueue(new Uint8Array(buf));
+          controller.close();
+        },
+      });
+    },
+  });
+  return () => {
+    if (origDescriptor) {
+      Object.defineProperty(Blob.prototype, "stream", origDescriptor);
+    } else {
+      delete (Blob.prototype as { stream?: unknown }).stream;
+    }
+  };
+}
+
 describe("CesiumBuildingManager comprehensive coverage", () => {
   let rafQueue: Array<{ id: number; cb: FrameRequestCallback }> = [];
   let nextRafId = 1;
   let origCreateObjUrl: typeof URL.createObjectURL;
   let origRevokeObjUrl: typeof URL.revokeObjectURL;
-  let origBlobStream: PropertyDescriptor | undefined;
-  let origDecompressionStream: unknown;
+  let restoreBlobStream: (() => void) | null = null;
 
   beforeEach(() => {
     rafQueue = [];
@@ -324,44 +362,8 @@ describe("CesiumBuildingManager comprehensive coverage", () => {
     URL.createObjectURL = vi.fn(() => `blob:synthetic-${Math.random()}`);
     URL.revokeObjectURL = vi.fn();
 
-    // Polyfill Blob.prototype.stream + DecompressionStream in jsdom using node:zlib.
-    origBlobStream = Object.getOwnPropertyDescriptor(Blob.prototype, "stream");
-    origDecompressionStream = (globalThis as { DecompressionStream?: unknown }).DecompressionStream;
-    Object.defineProperty(Blob.prototype, "stream", {
-      configurable: true,
-      writable: true,
-      value: function (this: Blob) {
-        return {
-          pipeThrough: () => this,
-        };
-      },
-    });
-    vi.stubGlobal(
-      "DecompressionStream",
-      class FakeDecompressionStream {
-        constructor(format: string) {
-          void format;
-        }
-      },
-    );
-    const OrigResponse = globalThis.Response;
-    vi.stubGlobal(
-      "Response",
-      class extends OrigResponse {
-        constructor(body?: BodyInit | null, init?: ResponseInit) {
-          if (body instanceof Blob) {
-            super(null, init);
-            this.arrayBuffer = async () => {
-              const raw = new Uint8Array(await body.arrayBuffer());
-              const out = gunzipSync(Buffer.from(raw));
-              return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
-            };
-            return;
-          }
-          super(body, init);
-        }
-      },
-    );
+    // Only polyfill Blob.prototype.stream when missing (jsdom); keep native Response and DecompressionStream intact.
+    restoreBlobStream = installBlobStreamPolyfill();
   });
 
   afterEach(() => {
@@ -370,14 +372,8 @@ describe("CesiumBuildingManager comprehensive coverage", () => {
     vi.useRealTimers();
     URL.createObjectURL = origCreateObjUrl;
     URL.revokeObjectURL = origRevokeObjUrl;
-    if (origBlobStream) {
-      Object.defineProperty(Blob.prototype, "stream", origBlobStream);
-    } else {
-      delete (Blob.prototype as { stream?: unknown }).stream;
-    }
-    if (origDecompressionStream !== undefined) {
-      (globalThis as { DecompressionStream?: unknown }).DecompressionStream = origDecompressionStream;
-    }
+    restoreBlobStream?.();
+    restoreBlobStream = null;
     setAuthToken(null);
   });
 
@@ -767,8 +763,8 @@ describe("CesiumBuildingManager comprehensive coverage", () => {
     });
     await mgr.loadForWorld({ tileBaseUrl: "/images/maps/nogz" } as WorldConfig);
 
-    // Invalid JSON shape ({}) yields empty array.
-    fetchSpy.mockResolvedValue(new Response(JSON.stringify({}), { status: 200 }));
+    // Invalid JSON shape ({}) yields empty array and exercises missing catalog.models branch.
+    fetchSpy.mockImplementation(async () => new Response(JSON.stringify({}), { status: 200 }));
     await mgr.loadForWorld({ tileBaseUrl: "/images/maps/emptyobj" } as WorldConfig);
 
     // 404 responses are ignored safely.
@@ -923,8 +919,10 @@ describe("CesiumBuildingManager comprehensive coverage", () => {
 
     // Move camera close to cell 0_0 looking North (cell 0_-2 is behind cam and >450m away -> culled).
     mgr.updateCamera(256, 256, true, 256, 256, 0, 1, 400);
-    await flushAsync(40);
-    flushRaf();
+    await waitFor(() => {
+      flushRaf();
+      return mgr.getActiveCatalogCount() > 0;
+    });
 
     // All 5 tiers for cell 0_0 should be built and active.
     expect(mgr.getActiveCatalogCount()).toBeGreaterThan(0);
@@ -945,8 +943,10 @@ describe("CesiumBuildingManager comprehensive coverage", () => {
     // Force exag change -> existing catalog cell primitive gets rebuilt.
     terrain.setExaggeration(2.0);
     mgr.updateCamera(256, 256, true, 256, 256, 0, 1, 400);
-    await flushAsync(30);
-    flushRaf();
+    await waitFor(() => {
+      flushRaf();
+      return mgr.getActiveCatalogCount() > 0;
+    });
     expect(mgr.getActiveCatalogCount()).toBeGreaterThan(0);
 
     // Test LRU eviction when catalogCells > 28 (skipping active & loading cells).
@@ -1335,7 +1335,7 @@ describe("CesiumBuildingManager comprehensive coverage", () => {
     mgr.setMode("none");
     expect(priv.missionCatalogModels.get(1)?.model?.show).toBe(false);
 
-    // Test Uint32 proxy mesh branch (>65535 verts -> >2731 boxes * 24? wait 5 quads * 4? 5*6=30 verts/box -> 2200 boxes = 66000 verts).
+    // 5 quads * 2 tris * 3 verts = 30 verts/box; 2200 boxes = 66000 verts > 65535, hitting the Uint32 index branch.
     mgr.setMode("extrusion");
     const manyBoxes = Array.from({ length: 2200 }, (_, i) =>
       makeMissionStruct(100 + i, { positionASL: [i, 0, 0] }),
@@ -1746,5 +1746,405 @@ describe("CesiumBuildingManager comprehensive coverage", () => {
 
     expect(priv.trenchPrimitive).toBeNull();
     expect(priv.coverageSyncTimerId).toBeNull();
+  });
+
+  it("covers GLB omitted byteOffsets, window-less origin fallbacks, texturesEnabled=false trench sig, and catch/dispose-mid-body paths", async () => {
+    const frame = new LocalWorldFrame(Cesium, 8192);
+    const scene = makeFakeScene();
+    const terrain = makeFakeTerrain();
+    const onDirty = vi.fn();
+    const mgr = new CesiumBuildingManager(makeFakeCesium(), scene, frame, terrain, onDirty);
+    mgr.setMode("roofed");
+
+    // 1) Decode GLB with omitted bufferView.byteOffset and accessor.byteOffset (hits ?? 0 fallbacks).
+    const glbOmittedOffsets = makeGlbBuffer({ vertexCount: 3, useUint32: false, omitByteOffsets: true });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(glbOmittedOffsets, { status: 200 }));
+    mgr.setTexturesEnabled(false);
+    mgr.syncTrenches([makeBriefingMarker(1, "trench_small", [20, 20])]);
+    await waitFor(() => {
+      mgr.syncTrenches([makeBriefingMarker(1, "trench_small", [20, 20])]);
+      return scene.primitives.items.length > 0;
+    });
+    expect(scene.primitives.items.length).toBeGreaterThan(0);
+
+    // 2) Window-undefined origin fallback in ensureTrenchMesh, resolveCatalogAssetUrl, and loadCatalogAndPlacementIndex.
+    const seenUrls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      seenUrls.push(String(input));
+      return new Response("", { status: 404 });
+    });
+    const priv = mgr as unknown as {
+      getCachedGlbUrl: (h: string) => Promise<string | null>;
+      getDecodedCatalogMesh: (h: string, p?: number) => Promise<unknown>;
+      loadCatalogAndPlacementIndex: (base: string) => Promise<void>;
+      missionCatalogModels: Map<number, { model: FakePrimitive | null; loading: boolean; failed: boolean; exagBuilt: number; glbHash: string }>;
+      catalogModels: Map<string, { key: string; glbHash: string; sizeM?: [number, number, number]; pivot: string }>;
+    };
+    const origWindow = globalThis.window;
+    vi.stubGlobal("window", undefined);
+    try {
+      mgr.syncTrenches([makeBriefingMarker(2, "trench_big", [30, 30])]);
+      await priv.getCachedGlbUrl("nowin_hash");
+      await priv.loadCatalogAndPlacementIndex("/images/maps/nowin");
+    } finally {
+      vi.stubGlobal("window", origWindow);
+    }
+    expect(seenUrls.some((u) => u.startsWith("http://localhost/") && u.includes("/models/trenches/trench_big.glb"))).toBe(true);
+    expect(seenUrls.some((u) => u.startsWith("http://localhost/") && u.includes("/api/v1/buildings/assets/nowin_hash.glb"))).toBe(true);
+    expect(seenUrls.some((u) => u.startsWith("http://localhost/") && u.includes("/api/v1/buildings/catalog"))).toBe(true);
+
+    // 3) getCachedGlbUrl fetch rejection hits .catch(() => null).
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("network down"));
+    expect(await priv.getCachedGlbUrl("reject_hash")).toBeNull();
+
+    // 4) Unchanged exagBuilt with forceMatrixRefresh=false reuses existing mission catalog model matrix.
+    const fakeModel: FakePrimitive = {
+      show: true,
+      appearance: null,
+      modelMatrix: Cesium.Matrix4.clone(Cesium.Matrix4.IDENTITY),
+      destroy: vi.fn(),
+    };
+    priv.catalogModels.set("a3/keep.p3d", { key: "a3/keep.p3d", glbHash: "h_keep", sizeM: [4, 4, 4], pivot: "base" });
+    priv.missionCatalogModels.set(10, {
+      model: fakeModel,
+      loading: false,
+      failed: false,
+      exagBuilt: terrain.getExaggeration(),
+      glbHash: "h_keep",
+    });
+    const origMatrix = fakeModel.modelMatrix;
+    mgr.setMissionStructures([
+      makeMissionStruct(10, { model: "a3/keep.p3d" }),
+      makeMissionStruct(11, { model: "a3/not_catalog.p3d" }),
+    ]);
+    expect(fakeModel.show).toBe(true);
+    expect(fakeModel.modelMatrix).toBe(origMatrix);
+
+    // 5) Dispose mid-body during ensureTrenchMesh.arrayBuffer, getCachedGlbUrl.blob, and getDecodedCatalogMesh.arrayBuffer.
+    let resolveTrenchBuf!: (b: ArrayBuffer) => void;
+    let resolveBlob!: (b: Blob) => void;
+    let resolveMeshBuf!: (b: ArrayBuffer) => void;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("trench_long.glb")) {
+        return {
+          ok: true,
+          arrayBuffer: () =>
+            new Promise<ArrayBuffer>((res) => {
+              resolveTrenchBuf = res;
+            }),
+        } as unknown as Response;
+      }
+      if (url.includes("mid_blob.glb")) {
+        return {
+          ok: true,
+          blob: () =>
+            new Promise<Blob>((res) => {
+              resolveBlob = res;
+            }),
+        } as unknown as Response;
+      }
+      return {
+        ok: true,
+        arrayBuffer: () =>
+          new Promise<ArrayBuffer>((res) => {
+            resolveMeshBuf = res;
+          }),
+      } as unknown as Response;
+    });
+
+    mgr.syncTrenches([makeBriefingMarker(3, "trench_long", [40, 40])]);
+    const midBlobP = priv.getCachedGlbUrl("mid_blob");
+    const midMeshP = priv.getDecodedCatalogMesh("mid_mesh");
+    await flushAsync(5);
+    mgr.dispose();
+    const dirtyAfterDispose = onDirty.mock.calls.length;
+    resolveTrenchBuf(new ArrayBuffer(0));
+    resolveBlob(new Blob(["glb"]));
+    resolveMeshBuf(new ArrayBuffer(0));
+    expect(await midBlobP).toBeNull();
+    expect(await midMeshP).toBeNull();
+    await flushAsync(10);
+    expect(onDirty.mock.calls.length).toBe(dirtyAfterDispose);
+  });
+
+  it("covers GLB priority queue non-smaller comparison, invalid <3-point rings, eye-on-center culling, tier distance filtering, missing sizeM, stale tier build, null prim, and coverage bucket miss", async () => {
+    const frame = new LocalWorldFrame(Cesium, 8192);
+    const scene = makeFakeScene();
+    const terrain = makeFakeTerrain({ exag: 1.0, rawHeight: () => 5, renderedHeight: () => 5 });
+    const onDirty = vi.fn();
+    const mgr = new CesiumBuildingManager(makeFakeCesium(), scene, frame, terrain, onDirty);
+    mgr.setMode("roofed");
+
+    const priv = mgr as unknown as {
+      enqueueGlbFetch: <T>(priority: number, fn: () => Promise<T>) => Promise<T>;
+      glbFetchInflight: number;
+      catalogCells: Map<string, Record<string, unknown>>;
+      validPlacementCells: Set<string>;
+      loadedCells: Map<string, unknown[]>;
+      catalogModels: Map<string, { key: string; glbHash: string; sizeM?: [number, number, number]; pivot: string }>;
+      tileBaseUrl: string;
+      mode: string;
+    };
+
+    // 1) Enqueue items with non-decreasing priorities while inflight is saturated so priority < bestPri hits false branch.
+    priv.glbFetchInflight = 8;
+    const pLow = priv.enqueueGlbFetch(100, async () => "low");
+    const pHigh = priv.enqueueGlbFetch(200, async () => "high");
+    const pMid = priv.enqueueGlbFetch(150, async () => "mid");
+    priv.glbFetchInflight = 0;
+    // Kick queue pump by enqueueing one more high-priority item.
+    const pUrgent = priv.enqueueGlbFetch(10, async () => "urgent");
+    expect(await Promise.all([pLow, pHigh, pMid, pUrgent])).toEqual(["low", "high", "mid", "urgent"]);
+
+    // 2) Load footprints including a polygon whose outer ring has 4 entries but <3 valid points after filtering,
+    // plus a valid house in the same 64m bucket (4_4) as a catalog building but outside its radius.
+    const housesPayload = JSON.stringify({
+      features: [
+        {
+          geometry: {
+            type: "Polygon",
+            coordinates: [
+              [
+                [10, 10],
+                [20, 10],
+                [99], // malformed vertex leaves 2 valid points after closing duplicate is skipped
+                [10, 10],
+              ],
+            ],
+          },
+          properties: { height: 6 },
+        },
+        {
+          geometry: {
+            type: "Polygon",
+            coordinates: [rectRing(286, 260, 4, 4)],
+          },
+          properties: { height: 5 },
+        },
+      ],
+    });
+    const indexPayload = JSON.stringify({
+      schemaVersion: 1,
+      worldId: "synth",
+      worldSize: 8192,
+      cellSizeM: 512,
+      models: 1,
+      placements: 1,
+      cells: ["0_0"],
+    });
+    const catalogPayload = JSON.stringify({
+      schemaVersion: 1,
+      models: {
+        // Omit sizeM intentionally to hit `model.sizeM ?? [2, 2, 2]`.
+        "a3/nosize.p3d": { key: "a3/nosize.p3d", glbHash: "h_nosize", pivot: "base" },
+        "a3/bld/smallhouse.p3d": { key: "a3/bld/smallhouse.p3d", glbHash: "h_smallhouse", sizeM: [8, 5, 6], pivot: "base" },
+        "a3/land/nullmesh.p3d": { key: "a3/land/nullmesh.p3d", glbHash: "h_null", sizeM: [12, 12, 12], pivot: "base" },
+      },
+    });
+    const cell00Payload = JSON.stringify([
+      { id: "ns1", key: "a3/nosize.p3d", positionASL: [256, 256, 0], rotationXYZW: [0, 0, 0, 1], scale: [1, 1, 1] },
+      { id: "sh1", key: "a3/bld/smallhouse.p3d", positionASL: [256, 256, 0], rotationXYZW: [0, 0, 0, 1], scale: [1, 1, 1] },
+      { id: "nm1", key: "a3/land/nullmesh.p3d", positionASL: [260, 260, 0], rotationXYZW: [0, 0, 0, 1], scale: [1, 1, 1] },
+    ]);
+
+    let resolveDeferredGlb!: (r: Response) => void;
+    let resolveDeferredCell!: (r: Response) => void;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/buildings/catalog")) {
+        return new Response(catalogPayload, { status: 200 });
+      }
+      if (url.endsWith("/buildings/index.json")) {
+        return new Response(indexPayload, { status: 200 });
+      }
+      if (url.endsWith("/tiles/houses.geojson.gz")) {
+        return new Response(housesPayload, { status: 200 });
+      }
+      if (url.includes("/buildings/0_0.json.gz")) {
+        return new Promise<Response>((res) => {
+          resolveDeferredCell = res;
+        });
+      }
+      if (url.includes("/h_null.glb") || url.includes("/h_nosize.glb")) {
+        return new Promise<Response>((res) => {
+          resolveDeferredGlb = res;
+        });
+      }
+      return new Response("", { status: 404 });
+    });
+
+    await mgr.loadForWorld({ tileBaseUrl: "/images/maps/edge" } as WorldConfig);
+    flushRaf();
+    expect(mgr.getCount()).toBe(1);
+
+    // 3) Mode switched away from "roofed" before placement cell finishes fetching -> hits false branch on mode === "roofed".
+    mgr.updateCamera(256, 256, true, 256, 256, 0, 1, 400);
+    mgr.setMode("extrusion");
+    const dirtyBeforeResolve = onDirty.mock.calls.length;
+    resolveDeferredCell(new Response(gzipBytes(cell00Payload) as BodyInit, { status: 200 }));
+    await waitFor(() => priv.loadedCells.has("0_0"));
+    expect(priv.loadedCells.has("0_0")).toBe(true);
+    expect(onDirty.mock.calls.length).toBe(dirtyBeforeResolve);
+
+    // 4) Switch back to "roofed" at camDist = 3300 (> CAM_DIST_ROCK_HUGE_EXIT_M = 3220, <= CAM_DIST_LANDMARK_EXIT_M = 3450)
+    // so wantLandmark is true while wantBuilding and wantHugeRock are false for loaded cell 0_0.
+    mgr.setMode("roofed");
+    mgr.updateCamera(256, 256, true, 256, 256, 0, 1, 3300);
+    await flushAsync(5);
+    expect(priv.catalogCells.has("0_0")).toBe(true);
+
+    // 5) Invalidate terrain while GLB fetch is still in flight -> bumps catalogCellGen so .then returns early (stale).
+    const primsBefore = scene.primitives.items.length;
+    mgr.invalidateTerrain();
+    resolveDeferredGlb(new Response(new ArrayBuffer(8), { status: 200 }));
+    await flushAsync(15);
+    flushRaf();
+    expect(scene.primitives.items.length).toBe(primsBefore);
+
+    // 6) Trigger a fresh catalog build where landmark GLB decodes to null (startCatalogTierBuild `if (prim)` false)
+    // while building GLB (a3/bld/smallhouse.p3d) succeeds in bucket 4_4 so the procedural house
+    // at (286, 260) in the same 64m bucket stays rendered (isCoveredByCatalog loop returns false).
+    const validGlb = makeGlbBuffer({ vertexCount: 3, useUint32: false });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/h_smallhouse.glb")) {
+        return new Response(validGlb, { status: 200 });
+      }
+      return new Response(new ArrayBuffer(8), { status: 200 });
+    });
+    const privCov = mgr as unknown as {
+      decodedCatalogMeshes: Map<string, Promise<unknown>>;
+      enqueueCellBuild: (task: () => void) => void;
+      cellBuildRafId: number | null;
+      rebuildSingleCell: (ck: string) => void;
+    };
+    privCov.decodedCatalogMeshes.clear();
+    priv.catalogCells.delete("0_0");
+    mgr.updateCamera(256, 256, true, 256, 256, 0, 1, 400);
+    await waitFor(() => {
+      flushRaf();
+      const rec = priv.catalogCells.get("0_0");
+      return rec?.landmarkState === "ready" && rec?.buildingState === "ready";
+    });
+    expect(priv.catalogCells.get("0_0")?.landmarkPrim).toBeNull();
+    expect(priv.catalogCells.get("0_0")?.buildingPrim).not.toBeNull();
+    privCov.rebuildSingleCell("0_0");
+    expect(mgr.getCount()).toBe(1);
+
+    // 7) enqueueCellBuild time-slicing re-schedules rAF when a batch exceeds the 4.5ms budget.
+    let nowMs = 100;
+    vi.spyOn(performance, "now").mockImplementation(() => nowMs);
+    const ranOrder: number[] = [];
+    privCov.enqueueCellBuild(() => {
+      ranOrder.push(1);
+      nowMs += 10;
+    });
+    privCov.enqueueCellBuild(() => {
+      ranOrder.push(2);
+    });
+    // Step exactly one rAF batch: task 1 runs, exceeds 4.5ms, so task 2 is re-queued.
+    const firstBatch = rafQueue.splice(0, rafQueue.length);
+    for (const item of firstBatch) item.cb(nowMs);
+    expect(ranOrder).toEqual([1]);
+    expect(privCov.cellBuildRafId).not.toBeNull();
+    flushRaf();
+    expect(ranOrder).toEqual([1, 2]);
+
+    mgr.dispose();
+  });
+
+  it("covers dispose during inflateGzipText in loadFootprints and pumpCellFetchQueue", async () => {
+    const origStreamDesc = Object.getOwnPropertyDescriptor(Blob.prototype, "stream");
+    let releaseHouseStream!: () => void;
+    let houseStreamStarted = false;
+    let releaseCellStream!: () => void;
+    let cellStreamStarted = false;
+    let callIdx = 0;
+
+    // Defer Blob.prototype.stream enqueue so dispose() fires strictly after res.arrayBuffer() and before inflateGzipText resolves.
+    Object.defineProperty(Blob.prototype, "stream", {
+      configurable: true,
+      value(this: Blob) {
+        const blob = this;
+        const isFirst = callIdx++ === 0;
+        return new ReadableStream<Uint8Array>({
+          async start(controller) {
+            const buf = await blob.arrayBuffer();
+            if (isFirst) {
+              houseStreamStarted = true;
+              await new Promise<void>((res) => {
+                releaseHouseStream = res;
+              });
+            } else {
+              cellStreamStarted = true;
+              await new Promise<void>((res) => {
+                releaseCellStream = res;
+              });
+            }
+            controller.enqueue(new Uint8Array(buf));
+            controller.close();
+          },
+        });
+      },
+    });
+
+    try {
+      const gzHouses = gzipBytes(
+        JSON.stringify({
+          features: [
+            {
+              geometry: { type: "Polygon", coordinates: [rectRing(50, 50, 8, 8)] },
+              properties: { height: 5 },
+            },
+          ],
+        }),
+      );
+      const gzCell = gzipBytes(
+        JSON.stringify([{ id: "x1", key: "a3/x.p3d", positionASL: [10, 10, 0], rotationXYZW: [0, 0, 0, 1], scale: [1, 1, 1] }]),
+      );
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.endsWith("/tiles/houses.geojson.gz")) {
+          return new Response(gzHouses as BodyInit, { status: 200 });
+        }
+        if (url.includes("/buildings/0_0.json.gz")) {
+          return new Response(gzCell as BodyInit, { status: 200 });
+        }
+        return new Response("", { status: 404 });
+      });
+
+      const frame = new LocalWorldFrame(Cesium, 8192);
+      const mgr1 = new CesiumBuildingManager(makeFakeCesium(), makeFakeScene(), frame, makeFakeTerrain(), vi.fn());
+      mgr1.setMode("roofed");
+      const loadP = mgr1.loadForWorld({ tileBaseUrl: "/images/maps/gzdispose" } as WorldConfig);
+      await waitFor(() => houseStreamStarted);
+      mgr1.dispose();
+      releaseHouseStream();
+      await loadP;
+      expect(mgr1.getCount()).toBe(0);
+
+      const mgr2 = new CesiumBuildingManager(makeFakeCesium(), makeFakeScene(), frame, makeFakeTerrain(), vi.fn());
+      mgr2.setMode("roofed");
+      const priv2 = mgr2 as unknown as {
+        tileBaseUrl: string;
+        fetchPlacementCell: (ck: string) => void;
+        loadedCells: Map<string, unknown[]>;
+      };
+      priv2.tileBaseUrl = "/images/maps/gzdispose2";
+      priv2.fetchPlacementCell("0_0");
+      await waitFor(() => cellStreamStarted);
+      mgr2.dispose();
+      releaseCellStream();
+      await flushAsync(20);
+      expect(priv2.loadedCells.has("0_0")).toBe(false);
+    } finally {
+      if (origStreamDesc) {
+        Object.defineProperty(Blob.prototype, "stream", origStreamDesc);
+      } else {
+        delete (Blob.prototype as { stream?: unknown }).stream;
+      }
+    }
   });
 });

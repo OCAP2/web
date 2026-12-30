@@ -609,6 +609,9 @@ describe("Cesium3DController", () => {
     ctrl.adjustPitch(5);
     ctrl.syncLayerVisibility();
     ctrl.invalidateBriefing();
+    // Pre-init style/sky calls hit applySkyBackground and setStyleUrl null-imagery guards cleanly.
+    ctrl.setStyleUrl("/styles/topo-dark.json");
+    ctrl.setOptions({ sky: false });
     state.resizeCallback?.();
 
     // Finish async init: pendingCamera and missionStructures apply.
@@ -688,6 +691,48 @@ describe("Cesium3DController", () => {
     expect(errSpy).toHaveBeenCalled();
     failCtrl.dispose();
 
+    // Non-Error string rejection during init converts via String(err).
+    state.loadCesiumImpl = async () => {
+      throw "string boom";
+    };
+    const strFailCb = makeCallbacks();
+    const strFailCtrl = new Cesium3DController(
+      parent,
+      baseWorld,
+      {} as CanvasIconCache,
+      "/styles/satellite.json",
+      [100, 100],
+      12,
+      baseOptions,
+      strFailCb,
+    );
+    await flushPromises();
+    expect(strFailCb.onInitFailure).toHaveBeenCalledWith("CesiumJS init failed: string boom");
+    expect(strFailCtrl.getDiagnostics().fallbackReason).toBe("CesiumJS init failed: string boom");
+    strFailCtrl.dispose();
+
+    // Init failure after dispose is ignored without invoking onInitFailure.
+    let rejectLate!: (err: Error) => void;
+    state.loadCesiumImpl = () =>
+      new Promise((_res, rej) => {
+        rejectLate = rej;
+      });
+    const lateFailCb = makeCallbacks();
+    const lateFailCtrl = new Cesium3DController(
+      parent,
+      baseWorld,
+      {} as CanvasIconCache,
+      "/styles/satellite.json",
+      [100, 100],
+      12,
+      baseOptions,
+      lateFailCb,
+    );
+    lateFailCtrl.dispose();
+    rejectLate(new Error("late boom"));
+    await flushPromises();
+    expect(lateFailCb.onInitFailure).not.toHaveBeenCalled();
+
     // Dispose while loadCesium is pending skips widget creation.
     state.widget = null;
     let resolveLate!: (mod: unknown) => void;
@@ -749,11 +794,33 @@ describe("Cesium3DController", () => {
     state.postRenderListeners[0]();
     expect(ctrl.getDiagnostics().fps).toBeGreaterThan(0);
 
-    // webglcontextlost prevents default and calls onInitFailure.
+    // webglcontextlost prevents default and calls onInitFailure while active, ignored after dispose.
     const lossEv = new Event("webglcontextlost", { cancelable: true });
     state.canvas.dispatchEvent(lossEv);
     expect(lossEv.defaultPrevented).toBe(true);
     expect(callbacks.onInitFailure).toHaveBeenCalledWith("WebGL context lost in CesiumJS");
+
+    // Small-world modelYard startup jumps relative to worldSize*0.45 / 0.5 once DEM load finishes.
+    const smallCtrl = new Cesium3DController(
+      parent,
+      { ...baseWorld, worldSize: 2048 },
+      {} as CanvasIconCache,
+      "/styles/satellite.json",
+      [500, 500],
+      12,
+      { ...baseOptions, modelYard: true },
+      makeCallbacks(),
+    );
+    await flushPromises();
+    expect(state.orbitCamera.restoreCamera).toHaveBeenLastCalledWith({
+      x: 2048 * 0.45,
+      y: 2048 * 0.5,
+      zoom: 17.5,
+      bearing: 85,
+      pitch: 56,
+      style: 0,
+    });
+    smallCtrl.dispose();
 
     // Dispose during DEM load skips terrain.setTerrainData.
     let resolveDem!: (val: { grid: object; info: { profile: "high"; demResolutionM: number } }) => void;
@@ -779,6 +846,9 @@ describe("Cesium3DController", () => {
     expect(state.terrain.setTerrainData.mock.calls.length).toBe(prevCalls);
 
     ctrl.dispose();
+    const failCountAfterDispose = (callbacks.onInitFailure as MockFn).mock.calls.length;
+    state.canvas.dispatchEvent(new Event("webglcontextlost", { cancelable: true }));
+    expect((callbacks.onInitFailure as MockFn).mock.calls.length).toBe(failCountAfterDispose);
   });
 
   it("handles picking (ray hit, scene pick, terrain only, measuring), context menu, and orbit callbacks", async () => {
@@ -811,11 +881,26 @@ describe("Cesium3DController", () => {
     state.orbitCallbacks?.onZoom();
     expect(callbacks.onZoom).toHaveBeenCalledTimes(1);
 
-    // Camera moved schedules rAF and debounce timer.
+    // Camera moved coalesces rapid moves into one rAF sync and resets the 120ms debounce timer.
+    // Pause just before 100ms idle syncWatcher tick interferes with the debounce boundary assertions.
+    const syncBeforeCam = state.units.sync.mock.calls.length;
+    const diagBeforeCam = (callbacks.onDiagnosticsChange as MockFn).mock.calls.length;
     state.orbitCallbacks?.onChanged();
+    state.orbitCallbacks?.onChanged();
+    expect(state.rafQueue.size).toBe(1);
+    flushRafs();
+    expect(state.units.sync.mock.calls.length).toBe(syncBeforeCam + 1);
+    vi.advanceTimersByTime(80);
+    expect((callbacks.onDiagnosticsChange as MockFn).mock.calls.length).toBe(diagBeforeCam);
+    // Moving again resets the 120ms debounce timer (diagnostics must NOT fire at +80ms, only at +120ms).
     state.orbitCallbacks?.onChanged();
     flushRafs();
-    vi.advanceTimersByTime(150);
+    const syncBeforeDebounce = state.units.sync.mock.calls.length;
+    vi.advanceTimersByTime(80);
+    expect((callbacks.onDiagnosticsChange as MockFn).mock.calls.length).toBe(diagBeforeCam);
+    vi.advanceTimersByTime(40);
+    expect((callbacks.onDiagnosticsChange as MockFn).mock.calls.length).toBe(diagBeforeCam + 1);
+    expect(state.units.sync.mock.calls.length).toBeGreaterThanOrEqual(syncBeforeDebounce + 1);
 
     // Ray hit entity.
     state.units.pickAtRay.mockReturnValue(7);
@@ -858,6 +943,10 @@ describe("Cesium3DController", () => {
     const ctxCalls = (callbacks.onContextMenu as MockFn).mock.calls.length;
     state.orbitCallbacks?.onContextMenu(50, 60);
     expect((callbacks.onContextMenu as MockFn).mock.calls.length).toBe(ctxCalls);
+    const clickCalls = (callbacks.onClick as MockFn).mock.calls.length;
+    state.pickEntityAtPixel.mockReturnValue(null);
+    state.orbitCallbacks?.onClick(50, 60, 1);
+    expect((callbacks.onClick as MockFn).mock.calls.length).toBe(clickCalls);
 
     ctrl.dispose();
   });
@@ -937,16 +1026,28 @@ describe("Cesium3DController", () => {
     expect(callbacks.onClick).toHaveBeenCalledWith([111, 222]);
 
     // Terrain reload with terrain: true exercises exaggeration passthrough.
-    ctrl.setOptions({ terrain: true, terrainExaggeration: 1.5 });
+    ctrl.setOptions({ terrain: true, terrainQuality: "low", terrainExaggeration: 1.5 });
     await flushPromises();
+    expect(state.terrain.setTerrainData).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.anything(),
+      1.5,
+      "low",
+    );
 
-    // Non-matching diagnostics throttle check and init error as string.
+    // Exaggeration change while terrain is enabled calls setExaggeration(2) directly.
     state.orbitCallbacks?.onChanged();
     ctrl.setOptions({ sky: false, terrainWireframe: true, terrainExaggeration: 2, modelYard: true });
     expect(state.terrain.setWireframe).toHaveBeenCalledWith(true);
     expect(state.terrain.setExaggeration).toHaveBeenCalledWith(2);
     expect(state.buildings.invalidateTerrain).toHaveBeenCalled();
     expect(state.vegetation.invalidateTerrain).toHaveBeenCalled();
+
+    // Exaggeration change while terrain is disabled passes 1 (flat).
+    ctrl.setOptions({ terrain: false, terrainExaggeration: 2.5 });
+    await flushPromises();
+    ctrl.setOptions({ terrainExaggeration: 3.0 });
+    expect(state.terrain.setExaggeration).toHaveBeenLastCalledWith(1);
 
     // setOptions: terrain quality change with stale generation race (first promise discarded).
     let resolveFirst!: (val: { grid: object; info: { profile: "low"; demResolutionM: number } }) => void;
@@ -956,8 +1057,8 @@ describe("Cesium3DController", () => {
       .mockImplementationOnce(() => new Promise((r) => { resolveFirst = r; }))
       .mockImplementationOnce(() => new Promise((r) => { resolveSecond = r; }));
 
-    ctrl.setOptions({ terrainQuality: "low" });
-    ctrl.setOptions({ terrainQuality: "high", terrain: false });
+    ctrl.setOptions({ terrainQuality: "high", terrain: true });
+    ctrl.setOptions({ terrainQuality: "low", terrain: false });
     const tdBefore = state.terrain.setTerrainData.mock.calls.length;
     resolveSecond({ grid: { v: 2 }, info: { profile: "high", demResolutionM: 8 } });
     await flushPromises();
@@ -968,7 +1069,7 @@ describe("Cesium3DController", () => {
       { v: 2 },
       { profile: "high", demResolutionM: 8 },
       1,
-      "high",
+      "low",
     );
 
     // Public methods.
@@ -996,6 +1097,9 @@ describe("Cesium3DController", () => {
     state.orbitCallbacks?.onChanged();
     state.terrain.onAssetLoaded?.();
     state.units.onSceneMutated?.();
+    let resolveLateStyle!: (val: boolean) => void;
+    state.imagerySetConfig.mockImplementationOnce(() => new Promise<boolean>((r) => { resolveLateStyle = r; }));
+    ctrl.setStyleUrl("/styles/satellite.json");
     state.destroySurfaceMaterials.mockImplementation(() => {
       throw new Error("materials boom");
     });
@@ -1006,9 +1110,13 @@ describe("Cesium3DController", () => {
       throw new Error("destroy boom");
     };
     expect(() => ctrl.dispose()).not.toThrow();
+    const invBeforeLateStyle = state.terrain.invalidateImagery.mock.calls.length;
+    resolveLateStyle(true);
+    await flushPromises();
+    expect(state.terrain.invalidateImagery.mock.calls.length).toBe(invBeforeLateStyle);
   });
 
-  it("covers small-world modelYard jump, zero-fps diagnostics, and webgl fallback context", async () => {
+  it("covers small-world modelYard jump and webgl fallback context with missing lose-context extension", async () => {
     const parent = document.createElement("div");
     document.body.appendChild(parent);
     const callbacks = makeCallbacks({ onDiagnosticsChange: undefined });
@@ -1043,5 +1151,22 @@ describe("Cesium3DController", () => {
 
     ctrl.dispose();
     expect(loseContext).toHaveBeenCalledTimes(1);
+
+    // WebGL2 context returning null from getExtension("WEBGL_lose_context") disposes cleanly.
+    state.getExtensionImpl = () => null;
+    state.getContextImpl = (type: string) =>
+      type === "webgl2" ? { getExtension: () => null } : null;
+    const ctrlNoExt = new Cesium3DController(
+      parent,
+      smallWorld,
+      {} as CanvasIconCache,
+      "/styles/satellite.json",
+      [500, 500],
+      12,
+      baseOptions,
+      callbacks,
+    );
+    await flushPromises();
+    expect(() => ctrlNoExt.dispose()).not.toThrow();
   });
 });

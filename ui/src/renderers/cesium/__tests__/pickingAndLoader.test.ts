@@ -72,11 +72,15 @@ describe("cesiumLoader", () => {
         },
       ),
     }));
-    const loader = await import("../cesiumLoader");
-    loader.resetCesiumLoaderForTests();
-    const mod = await loader.loadCesium();
-    expect(mod.Ion.defaultAccessToken).toBe("locked");
-    vi.doUnmock("cesium");
+    try {
+      const loader = await import("../cesiumLoader");
+      loader.resetCesiumLoaderForTests();
+      const mod = await loader.loadCesium();
+      expect(mod.Ion.defaultAccessToken).toBe("locked");
+    } finally {
+      vi.doUnmock("cesium");
+      vi.resetModules();
+    }
   });
 });
 

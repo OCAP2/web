@@ -302,7 +302,41 @@ async function flushAsync(rounds = 8): Promise<void> {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
+
+function mockGlbResponse(buf: ArrayBuffer): Response {
+  return {
+    ok: true,
+    status: 200,
+    arrayBuffer: async () => buf.slice(0),
+  } as unknown as Response;
+}
+
+function mockNotFoundResponse(): Response {
+  return {
+    ok: false,
+    status: 404,
+    arrayBuffer: async () => new ArrayBuffer(0),
+  } as unknown as Response;
+}
+
+/** Deterministically await every in-flight GLB fetch plus manager loading set cleanup. */
+async function waitForAssetLoads(
+  mgr: CesiumUnitManager,
+  pending: Set<Promise<unknown>>,
+  maxRounds = 16,
+): Promise<void> {
+  const priv = mgr as unknown as { meshLoading: Set<string> };
+  for (let i = 0; i < maxRounds; i++) {
+    if (pending.size > 0) {
+      const batch = Array.from(pending);
+      await Promise.allSettled(batch);
+    }
+    await flushAsync(2);
+    if (pending.size === 0 && priv.meshLoading.size === 0) return;
+  }
+}
 
 describe("units helpers", () => {
   it("resolves soldier stances, asset URLs, and builds model yard entities for small and large worlds", () => {
@@ -310,6 +344,10 @@ describe("units helpers", () => {
     expect(resolveUnitModelType("man", 1, "PRONE")).toBe("manProne");
     expect(resolveUnitModelType("man", 1, "STAND")).toBe("man");
     expect(resolveUnitModelUrl("tank")).toMatch(/\/models\/units\/tank\.glb$/);
+
+    vi.stubGlobal("window", undefined);
+    expect(resolveUnitModelUrl("tank")).toBe("http://localhost/models/units/tank.glb");
+    vi.unstubAllGlobals();
 
     const largeYard = buildModelYardEntities(8192);
     const smallYard = buildModelYardEntities(2048);
@@ -322,28 +360,44 @@ describe("units helpers", () => {
 });
 
 describe("CesiumUnitManager GLB loading, modular kits, picking, and batching", () => {
-  it("decodes valid GLBs (u16/u32/u8 indices, missing normals, stride) and builds static/moving batches", async () => {
+  it("decodes valid GLBs (u16/u32/u8 indices, missing normals, stride) and builds static/moving batches with socketed kit vertices", async () => {
     const glbU16 = buildSyntheticGlb({ indexComponentType: 5123, includeNormals: true });
     const glbU32NoNorm = buildSyntheticGlb({ indexComponentType: 5125, includeNormals: false });
     const glbU8Stride = buildSyntheticGlb({ indexComponentType: 5121, includeNormals: true, byteStride: 16 });
     const glbEmpty = buildSyntheticGlb({ emptyMesh: true });
+    // Build a socketed accessory mesh extending below socket Z so minZ updates inside the socket branch.
+    const glbLowKit = glbU16.slice(0);
+    {
+      const v = new DataView(glbLowKit);
+      const jsonLen = v.getUint32(12, true);
+      const binStart = 20 + jsonLen + 8;
+      v.setFloat32(binStart + 4, -5.0, true);
+    }
 
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const requestedUrls: string[] = [];
+    const pendingFetches = new Set<Promise<unknown>>();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
       const url = String(input);
-      if (url.endsWith("/manStand.glb")) return new Response(glbU16, { status: 200 });
-      if (url.endsWith("/manCrouch.glb")) return new Response(glbU32NoNorm, { status: 200 });
-      if (url.endsWith("/manProne.glb")) return new Response(glbU8Stride, { status: 200 });
-      if (url.endsWith("/manDead.glb")) return new Response(glbU16, { status: 200 });
-      if (url.endsWith("/car.glb")) return new Response(glbU16, { status: 200 });
-      if (url.endsWith("/weaponMarksman.glb")) return new Response(glbU16, { status: 200 });
-      if (url.endsWith("/weaponMg.glb")) return new Response(glbU16, { status: 200 });
-      if (url.endsWith("/weaponRifle.glb")) return new Response(glbU16, { status: 200 });
-      if (url.endsWith("/kitRtoBackpack.glb")) return new Response(glbU16, { status: 200 });
-      if (url.endsWith("/kitLauncher.glb")) return new Response(glbU16, { status: 200 });
-      if (url.endsWith("/ship.glb")) return new Response(glbEmpty, { status: 200 });
-      if (url.endsWith("/tank.glb")) return new Response("", { status: 404 });
-      if (url.endsWith("/apc.glb")) throw new Error("network fail");
-      return new Response(glbU16, { status: 200 });
+      requestedUrls.push(url);
+      const p = (async () => {
+        if (url.endsWith("/manStand.glb")) return mockGlbResponse(glbU16);
+        if (url.endsWith("/manCrouch.glb")) return mockGlbResponse(glbU32NoNorm);
+        if (url.endsWith("/manProne.glb")) return mockGlbResponse(glbU8Stride);
+        if (url.endsWith("/manDead.glb")) return mockGlbResponse(glbU16);
+        if (url.endsWith("/car.glb")) return mockGlbResponse(glbU16);
+        if (url.endsWith("/weaponMarksman.glb")) return mockGlbResponse(glbU16);
+        if (url.endsWith("/weaponMg.glb")) return mockGlbResponse(glbU16);
+        if (url.endsWith("/weaponRifle.glb")) return mockGlbResponse(glbU16);
+        if (url.endsWith("/kitRtoBackpack.glb")) return mockGlbResponse(glbU16);
+        if (url.endsWith("/kitLauncher.glb")) return mockGlbResponse(glbLowKit);
+        if (url.endsWith("/ship.glb")) return mockGlbResponse(glbEmpty);
+        if (url.endsWith("/tank.glb")) return mockNotFoundResponse();
+        if (url.endsWith("/apc.glb")) throw new Error("network fail");
+        return mockGlbResponse(glbU16);
+      })();
+      pendingFetches.add(p);
+      p.finally(() => pendingFetches.delete(p)).catch(() => {});
+      return p;
     });
 
     const { mgr, scene, onDirty } = makeFakeHarness({ groundHeight: 10, visibleMeshHeight: null });
@@ -357,7 +411,7 @@ describe("CesiumUnitManager GLB loading, modular kits, picking, and batching", (
     const entities: Entity3DSnapshot[] = [
       makeEntity({ id: 1, x: 500, y: 500, stance: "STAND", weaponKind: "mg", hasRtoBackpack: true, hasLauncher: true }),
       makeEntity({ id: 2, x: 503, y: 500, stance: "CROUCH", weaponKind: "marksman", hasRtoBackpack: true, hasLauncher: true }),
-      makeEntity({ id: 3, x: 506, y: 500, stance: "PRONE", hasRtoBackpack: true, hasLauncher: true }),
+      makeEntity({ id: 3, x: 506, y: 500, stance: "PRONE", hasRtoBackpack: false, hasLauncher: false }),
       makeEntity({ id: 4, x: 509, y: 500, alive: 0, side: "EAST" }), // static batch
       makeEntity({ id: 5, x: 512, y: 500, iconType: "car", direction: 90 }),
       makeEntity({ id: 6, x: 515, y: 500, iconType: "tank" }), // 404 fallback
@@ -367,19 +421,46 @@ describe("CesiumUnitManager GLB loading, modular kits, picking, and batching", (
       makeEntity({ id: 10, x: 524, y: 500, opacity: 0 }), // skipped
     ];
 
-    // First sync kicks off async body fetches; immediate repeat hits meshLoading dedup guard.
+    // Dead-only sync first while movingUnitPrimitive is still null hits the no-moving-primitive branch.
+    mgr.sync([entities[3]], baseSyncOpts);
+    await waitForAssetLoads(mgr, pendingFetches);
+    mgr.sync([entities[3]], baseSyncOpts);
+
+    // Full sync kicks off async body fetches; immediate repeat hits meshLoading dedup guard.
     mgr.sync(entities, baseSyncOpts);
     mgr.sync(entities, baseSyncOpts);
     expect(mgr.getCounts().fallbacks).toBeGreaterThan(0);
 
-    // Wait for body GLBs, sync to trigger modular weapon/RTO/launcher fetches, wait again, then sync final batch.
-    await flushAsync();
+    // Controllable clock ensures MOVING_UNIT_REBUILD_MIN_MS (45ms) throttle is deterministically
+    // satisfied across all OS/CPU/Node versions when accessory GLBs finish loading.
+    let fakeNow = 1000;
+    vi.spyOn(performance, "now").mockImplementation(() => fakeNow);
+
+    // Wait deterministically for body GLBs, sync to trigger modular weapon/RTO/launcher fetches, wait again, then sync final batch.
+    await waitForAssetLoads(mgr, pendingFetches);
     mgr.sync(entities, { ...baseSyncOpts, cameraFwd: [0, 1] });
-    await flushAsync();
+    await waitForAssetLoads(mgr, pendingFetches);
+    expect(requestedUrls.some((u) => u.endsWith("/weaponMg.glb"))).toBe(true);
+    expect(requestedUrls.some((u) => u.endsWith("/kitRtoBackpack.glb"))).toBe(true);
+    expect(requestedUrls.some((u) => u.endsWith("/kitLauncher.glb"))).toBe(true);
+    fakeNow += 100;
     mgr.sync(entities, { ...baseSyncOpts, cameraFwd: [0, 1] });
     expect(onDirty).toHaveBeenCalled();
     expect(mgr.getCounts().models).toBeGreaterThanOrEqual(5);
     expect(scene.primitives.add).toHaveBeenCalled();
+
+    // Verify socketed weapon/RTO/launcher vertices were actually emitted into movingUnitPrimitive geometry.
+    // Body-only for 3 soldiers + 1 car = 4 * 3 = 12 verts (36 floats).
+    // With kit: id1 (body+mg+rto+launcher = 12v), id2 (body+marksman+rto+launcher = 12v),
+    // id3 (body+rifle = 6v), id5 (car = 3v) => 33 verts (99 floats).
+    const privUnits = mgr as unknown as {
+      movingUnitPrimitive: { geometryInstances: { geometry: { attributes: { position: { values: Float64Array } } } } } | null;
+      staticUnitPrimitive: { geometryInstances: { geometry: { attributes: { position: { values: Float64Array } } } } } | null;
+    };
+    const movingPosLen = privUnits.movingUnitPrimitive?.geometryInstances.geometry.attributes.position.values.length ?? 0;
+    expect(movingPosLen).toBe(99);
+    expect(movingPosLen).toBeGreaterThan(36);
+    expect(privUnits.staticUnitPrimitive?.geometryInstances.geometry.attributes.position.values.length).toBe(9);
 
     // Rotate dead unit 4 so staticUnitPrimitive is replaced in place.
     mgr.sync(
@@ -388,17 +469,24 @@ describe("CesiumUnitManager GLB loading, modular kits, picking, and batching", (
     );
 
     // Also render a non-modular entity with a different texture flag and verify dead-only / live-only transitions.
-    // Ray-sphere picking hits unit 1, misses away/perpendicular rays.
+    // Ray-sphere picking hits closer unit 1 when units overlap along the ray, and misses away/perpendicular rays.
     expect(mgr.pickAtRay([500, 490, 11], [0, 1, 0])).toBe(1);
     expect(mgr.pickAtRay([500, 490, 11], [0, -1, 0])).toBeNull();
     expect(mgr.pickAtRay([700, 490, 11], [0, 1, 0])).toBeNull();
+    const privPick = mgr as unknown as { pickableUnits: Array<{ id: number; x: number; y: number; z: number; r: number }> };
+    privPick.pickableUnits = [
+      { id: 10, x: 500, y: 510, z: 11, r: 2 },
+      { id: 20, x: 500, y: 505, z: 11, r: 2 },
+      { id: 30, x: 500, y: 520, z: 11, r: 2 },
+    ];
+    expect(mgr.pickAtRay([500, 490, 11], [0, 1, 0])).toBe(20);
 
     // Toggle textures now that both static and moving primitives exist.
     const dirtyBefore = onDirty.mock.calls.length;
     mgr.setTexturesEnabled(false);
     expect(onDirty.mock.calls.length).toBe(dirtyBefore + 1);
 
-    // Move camera so unit 4 (dead) is removed -> clears static batch while moving batch stays.
+    // Remove dead unit 4 -> clears static batch while moving batch stays.
     mgr.sync(entities.filter((e) => e.id !== 4), { ...baseSyncOpts, cameraFwd: [0, 0] });
     // Only dead unit -> clears moving batch while static batch is rebuilt.
     mgr.sync([entities[3]], baseSyncOpts);
@@ -406,7 +494,7 @@ describe("CesiumUnitManager GLB loading, modular kits, picking, and batching", (
     mgr.sync(entities, { ...baseSyncOpts, visible: false });
     expect(mgr.getCounts()).toEqual({ models: 0, billboards: 0, fallbacks: 0 });
 
-    // Test ship-only with empty GLB returns null primitive cleanly.
+    // Empty-mesh ship-only returns null primitive cleanly.
     mgr.sync([entities[7]], baseSyncOpts);
 
     // Dispose cleans up.
@@ -457,6 +545,30 @@ describe("CesiumUnitManager GLB loading, modular kits, picking, and batching", (
       v.setUint32(24 + jLen, 0x004e4942, true);
       return buf;
     };
+    // Valid JSON "{}" followed by missing BIN header, bad BIN magic, and truncated BIN chunk.
+    const makeBadBinChunkGlb = (mode: "missing" | "badMagic" | "truncated") => {
+      const jb = new TextEncoder().encode("{}  ");
+      const jLen = jb.byteLength;
+      const extra = mode === "missing" ? 4 : 8;
+      const buf = new ArrayBuffer(12 + 8 + jLen + extra);
+      const v = new DataView(buf);
+      const u = new Uint8Array(buf);
+      v.setUint32(0, 0x46546c67, true);
+      v.setUint32(12, jLen, true);
+      v.setUint32(16, 0x4e4f534a, true);
+      u.set(jb, 20);
+      if (mode === "badMagic") {
+        v.setUint32(20 + jLen, 0, true);
+        v.setUint32(24 + jLen, 0xbad00000, true);
+      } else if (mode === "truncated") {
+        v.setUint32(20 + jLen, 999, true);
+        v.setUint32(24 + jLen, 0x004e4942, true);
+      }
+      return buf;
+    };
+    const badBinHeaderShort = makeBadBinChunkGlb("missing");
+    const badBinMagicValid = makeBadBinChunkGlb("badMagic");
+    const badBinTruncValid = makeBadBinChunkGlb("truncated");
     const noAccessors = makeJsonOnlyGlb({ asset: { version: "2.0" }, meshes: [{ primitives: [{ attributes: {} }] }] });
     const badPosBv = makeJsonOnlyGlb({
       asset: { version: "2.0" },
@@ -464,15 +576,48 @@ describe("CesiumUnitManager GLB loading, modular kits, picking, and batching", (
       accessors: [{ componentType: 5126, count: 3, type: "VEC3" }, { componentType: 5123, count: 3, type: "SCALAR" }],
       meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1 }] }],
     });
-    const badIdxBv = makeJsonOnlyGlb({
-      asset: { version: "2.0" },
-      bufferViews: [{ byteOffset: 0, byteLength: 36 }],
-      accessors: [
-        { bufferView: 0, componentType: 5126, count: 3, type: "VEC3" },
-        { componentType: 5123, count: 3, type: "SCALAR" },
-      ],
-      meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1 }] }],
-    });
+    const makeJsonWithBinGlb = (jsonObj: unknown, binLen: number) => {
+      const jb = new TextEncoder().encode(JSON.stringify(jsonObj));
+      const pad = (4 - (jb.byteLength % 4)) % 4;
+      const jLen = jb.byteLength + pad;
+      const buf = new ArrayBuffer(12 + 8 + jLen + 8 + binLen);
+      const v = new DataView(buf);
+      const u = new Uint8Array(buf);
+      v.setUint32(0, 0x46546c67, true);
+      v.setUint32(12, jLen, true);
+      v.setUint32(16, 0x4e4f534a, true);
+      u.set(jb, 20);
+      for (let i = 0; i < pad; i++) u[20 + jb.byteLength + i] = 0x20;
+      v.setUint32(20 + jLen, binLen, true);
+      v.setUint32(24 + jLen, 0x004e4942, true);
+      return buf;
+    };
+    const badIdxBv = makeJsonWithBinGlb(
+      {
+        asset: { version: "2.0" },
+        bufferViews: [{ byteLength: 36 }],
+        accessors: [
+          { bufferView: 0, componentType: 5126, count: 3, type: "VEC3" },
+          { componentType: 5123, count: 3, type: "SCALAR" },
+          { bufferView: 0, componentType: 5126, count: 3, type: "VEC3" },
+        ],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0, NORMAL: 2 }, indices: 1 }] }],
+      },
+      36,
+    );
+    const badIdxBvNoBufferView = makeJsonWithBinGlb(
+      {
+        asset: { version: "2.0" },
+        bufferViews: [{ byteLength: 36 }],
+        accessors: [
+          { bufferView: 0, componentType: 5126, count: 3, type: "VEC3" },
+          { bufferView: 0, componentType: 5123, count: 3, type: "SCALAR" },
+          { componentType: 5126, count: 3, type: "VEC3" }, // NORMAL without bufferView
+        ],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0, NORMAL: 2 }, indices: 1 }] }],
+      },
+      36,
+    );
     const noPos = buildSyntheticGlb({ omitPosition: true });
     const noIdx = buildSyntheticGlb({ omitIndices: true });
     const badIdxType = buildSyntheticGlb({ indexComponentType: 5120 });
@@ -481,23 +626,26 @@ describe("CesiumUnitManager GLB loading, modular kits, picking, and batching", (
       car: shortBuf,
       truck: badMagic,
       apc: badJson.buffer,
-      tank: badBinLen.buffer,
-      heli: badBinMagic.buffer,
+      tank: badBinHeaderShort,
+      heli: badBinMagicValid,
       plane: noPos,
       ship: noIdx,
       parachute: badIdxType,
       staticWeapon: badJsonLen.buffer,
-      staticMortar: badBinTrunc.buffer,
+      staticMortar: badBinTruncValid,
       manStand: noAccessors,
       manCrouch: badPosBv,
       manProne: badIdxBv,
     };
 
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const pendingFetches = new Set<Promise<unknown>>();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
       const m = String(input).match(/\/([^/]+)\.glb$/);
       const buf = m ? buffers[m[1]] : undefined;
-      if (buf) return new Response(buf, { status: 200 });
-      return new Response("", { status: 404 });
+      const p = Promise.resolve(buf ? mockGlbResponse(buf) : mockNotFoundResponse());
+      pendingFetches.add(p);
+      p.finally(() => pendingFetches.delete(p)).catch(() => {});
+      return p;
     });
 
     const { mgr } = makeFakeHarness();
@@ -508,20 +656,59 @@ describe("CesiumUnitManager GLB loading, modular kits, picking, and batching", (
       return makeEntity({ id: i + 1, iconType, x: 500 + i * 2 });
     });
     mgr.sync(entities, baseSyncOpts);
-    await flushAsync();
+    await waitForAssetLoads(mgr, pendingFetches);
     mgr.sync(entities, baseSyncOpts);
     expect(mgr.getCounts().models).toBe(0);
     expect(mgr.getCounts().fallbacks).toBe(entities.length);
 
-    // Also cover disposing while a fetch is still in flight.
+    // GLB with missing NORMAL bufferView and omitted byteOffset decodes cleanly using zero defaults.
+    fetchSpy.mockImplementationOnce(() => Promise.resolve(mockGlbResponse(badIdxBvNoBufferView)));
+    const { mgr: mgrNorm } = makeFakeHarness();
+    mgrNorm.sync([makeEntity({ id: 50, iconType: "car" })], baseSyncOpts);
+    await waitForAssetLoads(mgrNorm, pendingFetches);
+    mgrNorm.sync([makeEntity({ id: 50, iconType: "car" })], baseSyncOpts);
+    expect(mgrNorm.getCounts().models).toBe(1);
+    mgrNorm.dispose();
+
+    // Dispose while fetch is pending, while arrayBuffer() is pending, and before a fetch rejects.
     let resolveSlow!: (r: Response) => void;
-    vi.spyOn(globalThis, "fetch").mockReturnValueOnce(new Promise<Response>((res) => { resolveSlow = res; }));
+    fetchSpy.mockImplementationOnce(() => new Promise<Response>((res) => { resolveSlow = res; }));
     const { mgr: mgr2, onDirty: onDirty2 } = makeFakeHarness();
     mgr2.sync([makeEntity({ id: 99, iconType: "staticMortar" })], baseSyncOpts);
     mgr2.dispose();
-    resolveSlow(new Response(buildSyntheticGlb(), { status: 200 }));
+    resolveSlow(mockGlbResponse(buildSyntheticGlb()));
     await flushAsync();
     expect(onDirty2).not.toHaveBeenCalled();
+
+    let resolveAb!: (ab: ArrayBuffer) => void;
+    fetchSpy.mockImplementationOnce(() =>
+      Promise.resolve({
+        ok: true,
+        status: 200,
+        arrayBuffer: () => new Promise<ArrayBuffer>((res) => { resolveAb = res; }),
+      } as unknown as Response),
+    );
+    const { mgr: mgr3, onDirty: onDirty3 } = makeFakeHarness();
+    mgr3.sync([makeEntity({ id: 100, iconType: "staticMortar" })], baseSyncOpts);
+    await flushAsync(2);
+    mgr3.dispose();
+    resolveAb(buildSyntheticGlb());
+    await flushAsync();
+    expect(onDirty3).not.toHaveBeenCalled();
+
+    let rejectSlow!: (err: Error) => void;
+    fetchSpy.mockImplementationOnce(() => new Promise<Response>((_res, rej) => { rejectSlow = rej; }));
+    const { mgr: mgr4, onDirty: onDirty4 } = makeFakeHarness();
+    mgr4.sync([makeEntity({ id: 101, iconType: "staticMortar" })], baseSyncOpts);
+    mgr4.dispose();
+    rejectSlow(new Error("late net err"));
+    await flushAsync();
+    expect(onDirty4).not.toHaveBeenCalled();
+
+    // Ensure unused legacy buffers stay suppressed.
+    void badBinLen;
+    void badBinMagic;
+    void badBinTrunc;
   });
 
   it("updates billboards, labels, drop-lines, depth testing, fallback dots, and respects MAX_ACTIVE_MODELS", async () => {
@@ -570,23 +757,52 @@ describe("CesiumUnitManager GLB loading, modular kits, picking, and batching", (
     expect(labels.some((l) => String(l.text).includes("[50m]"))).toBe(true);
 
     // Update existing billboards and labels across every diff branch (pos, rot, opacity, depth, image, size, text, fillHex).
+    // Include dot-canvas fallback unit (zeus) with changed opacity and AI unit with named crew under nameDisplayMode="players".
     mgr.sync(
       [
         { ...eHeli, x: 510, direction: 45, opacity: 0.5, hitActive: true, iconSize: [30, 30], name: "Hawk2", side: "WEST" },
-        { ...eGround, iconType: "car", opacity: 0.7, alive: 2 },
+        { ...eElevated, name: "CrewedAI" },
+        { ...eGround, opacity: 0.4, alive: 2 },
       ],
       { ...optsFar, occludeIcons: true, nameDisplayMode: "players" },
     );
     expect(labels.find((l) => String(l.text).includes("Hawk2"))).toBeDefined();
+    expect(labels.find((l) => String(l.text).includes("CrewedAI (Alice)"))).toBeDefined();
+    mgr.sync(
+      [
+        { ...eGround, iconType: "car", opacity: 0.7, alive: 2 },
+      ],
+      { ...optsFar, occludeIcons: true, nameDisplayMode: "players" },
+    );
 
     // nameDisplayMode === "none" hides all labels; re-show previously hidden billboard.
     mgr.sync([eDead], { ...optsFar, nameDisplayMode: "none", altitudeEnabled: false });
     expect(billboards[3].show).toBe(true);
 
-    // Exercise MAX_ACTIVE_MODELS = 260 cap with 262 close entities (including behind camera).
+    // Also cover dead empty-mesh static batch returning null primitive and Uint32Array index path (>65535 verts).
     const priv = mgr as unknown as {
-      meshCache: Map<string, { positions: Float32Array; normals: Float32Array; indices: Uint16Array }>;
+      meshCache: Map<string, { positions: Float32Array; normals: Float32Array; indices: Uint16Array | Uint32Array }>;
+      staticUnitPrimitive: unknown;
+      movingUnitPrimitive: { geometryInstances: { geometry: { indices: Uint16Array | Uint32Array } } } | null;
     };
+    priv.meshCache.set("manDead", {
+      positions: new Float32Array(0),
+      normals: new Float32Array(0),
+      indices: new Uint16Array(0),
+    });
+    mgr.sync([makeEntity({ id: 90, alive: 0, iconType: "man" })], baseSyncOpts);
+    expect(priv.staticUnitPrimitive).toBeNull();
+
+    // Verify Uint32Array index allocation when total batched vertices exceed 65535.
+    priv.meshCache.set("car", {
+      positions: new Float32Array(65538 * 3),
+      normals: new Float32Array(65538 * 3),
+      indices: new Uint32Array([0, 1, 2]),
+    });
+    mgr.sync([makeEntity({ id: 91, iconType: "car", x: 500, y: 500 })], baseSyncOpts);
+    expect(priv.movingUnitPrimitive?.geometryInstances.geometry.indices).toBeInstanceOf(Uint32Array);
+
+    // Exercise MAX_ACTIVE_MODELS = 260 cap with 262 close entities (including behind camera).
     priv.meshCache.set("car", {
       positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
       normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
@@ -610,11 +826,16 @@ describe("CesiumUnitManager GLB loading, modular kits, picking, and batching", (
     mgr.dispose();
   });
 
-  it("handles canvas context failure and tainted canvas exceptions in getIconImage", () => {
+  it("handles canvas context failure, zero-sized icons, and tainted canvas exceptions in getIconImage", () => {
     const h1 = makeFakeHarness({ canvasNullCtx: true });
     h1.mgr.sync([makeEntity({ id: 1, iconType: "car" })], { ...baseSyncOpts, unitModelsEnabled: false });
     expect(h1.billboards).toHaveLength(1);
     h1.mgr.dispose();
+
+    const hZero = makeFakeHarness({ iconFn: () => ({ width: 0, height: 0 }) });
+    hZero.mgr.sync([makeEntity({ id: 2, iconType: "car" })], { ...baseSyncOpts, unitModelsEnabled: false });
+    expect(hZero.billboards).toHaveLength(1);
+    hZero.mgr.dispose();
 
     const h2 = makeFakeHarness({ canvasThrow: true });
     // Avoid createDotCanvas calling throwing toDataURL by verifying getIconImage catches safely.

@@ -3,31 +3,29 @@ import L from "leaflet";
 import { EntityCanvasLayer, type EntityCanvasConfig } from "../entityCanvasLayer";
 import { CanvasLeafletRenderer } from "../canvasLeafletRenderer";
 import { LeafletRenderer } from "../leafletRenderer";
-import type { CanvasIconCache } from "../canvasIcons";
+import { CanvasIconCache, type CanvasIconCache as CanvasIconCacheType } from "../canvasIcons";
 import type { Map3DControllerCallbacks } from "../../map3d.types";
 import type { Map3DDiagnostics } from "../../renderer.types";
 
-if (typeof globalThis.OffscreenCanvas === "undefined") {
-  (globalThis as unknown as Record<string, unknown>).OffscreenCanvas = class {
-    width: number;
-    height: number;
-    constructor(w: number, h: number) {
-      this.width = w;
-      this.height = h;
-    }
-    getContext() {
-      return {
-        clearRect: vi.fn(),
-        drawImage: vi.fn(),
-        fillRect: vi.fn(),
-        save: vi.fn(),
-        restore: vi.fn(),
-        globalCompositeOperation: "source-over",
-        fillStyle: "",
-        globalAlpha: 1,
-      };
-    }
-  };
+class MockOffscreenCanvas {
+  width: number;
+  height: number;
+  constructor(w: number, h: number) {
+    this.width = w;
+    this.height = h;
+  }
+  getContext() {
+    return {
+      clearRect: vi.fn(),
+      drawImage: vi.fn(),
+      fillRect: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      globalCompositeOperation: "source-over",
+      fillStyle: "",
+      globalAlpha: 1,
+    };
+  }
 }
 
 const map3dInstances: MockMap3D[] = [];
@@ -102,6 +100,7 @@ vi.mock("../../cesium/cesiumLoader", () => ({
 describe("EntityCanvasLayer hiddenIn3D and renderLasers edge paths", () => {
   beforeEach(() => {
     vi.useFakeTimers();
+    vi.stubGlobal("OffscreenCanvas", MockOffscreenCanvas);
     vi.stubGlobal("requestAnimationFrame", vi.fn(() => 1));
     vi.stubGlobal("cancelAnimationFrame", vi.fn());
     vi.stubGlobal("ResizeObserver", class {
@@ -175,7 +174,7 @@ describe("EntityCanvasLayer hiddenIn3D and renderLasers edge paths", () => {
         getOrLoad: () => null,
         getSize: () => [24, 24] as [number, number],
         preloadAll: () => Promise.resolve(),
-      } as unknown as CanvasIconCache,
+      } as unknown as CanvasIconCacheType,
       getZoom: () => 14,
       isMapLibreMode: false,
       nameDisplayMode: () => "all",
@@ -262,8 +261,83 @@ describe("EntityCanvasLayer hiddenIn3D and renderLasers edge paths", () => {
     layer.setHiddenIn3D(false);
     expect(priv.dirty).toBe(true);
 
-    // Calling renderLasers with empty lasers array returns immediately
+    // Calling renderLasers with empty lasers array does not draw any lasers
+    layer.setLasers([
+      { id: 1, sourcePos: [0, 0, 0], targetPos: [50, 50, 0], label: "1688" },
+    ]);
     priv.renderLasers(1, 800, 600);
+    expect(ctx.stroke).toHaveBeenCalled();
+    expect(ctx.fillText).toHaveBeenCalledWith("1688", expect.any(Number), expect.any(Number));
+
+    vi.mocked(ctx.stroke).mockClear();
+    vi.mocked(ctx.arc).mockClear();
+    vi.mocked(ctx.fillText).mockClear();
+    layer.setLasers([]);
+    expect(layer.get3DLasers()).toEqual([]);
+    priv.renderLasers(1, 800, 600);
+    expect(ctx.stroke).not.toHaveBeenCalled();
+    expect(ctx.arc).not.toHaveBeenCalled();
+    expect(ctx.fillText).not.toHaveBeenCalled();
+
+    // Cover hitActive expired/active, fromZ/toZ defaults, animated fireline defaults, and laser frustum culling
+    // Advance fake clock past 0 so hitStartTime > 0 (performance.now() starts at 0 under fake timers)
+    vi.advanceTimersByTime(100);
+    layer.updateEntity(1, {
+      position: [105, 100],
+      direction: 0,
+      alive: 1,
+      side: "WEST",
+      name: "U1",
+      iconType: "man",
+      isPlayer: true,
+      isInVehicle: false,
+      hit: true,
+    });
+    expect(layer.get3DEntities()[0].hitActive).toBe(true);
+    vi.advanceTimersByTime(400);
+    expect(layer.get3DEntities()[0].hitActive).toBe(false);
+
+    layer.setFireLines([
+      {
+        fromX: 0, fromY: 0, toX: 100, toY: 0,
+        color: "#fff", weight: 1, opacity: 1,
+        cachedFromPx: 0, cachedFromPy: 0, cachedToPx: 0, cachedToPy: 0,
+        animated: true, captureDelaySec: 0, started: true,
+      },
+    ]);
+    const flSnap = layer.get3DFireLines()[0];
+    expect(flSnap.fromZ).toBe(0);
+    expect(flSnap.toZ).toBe(0);
+
+    // hiddenIn3D smoothing with interpDurationSec = 0 and missing elapsedSec
+    const layerPriv = priv as unknown as { interpDurationSec: number };
+    layerPriv.interpDurationSec = 0;
+    layer.setSmoothingEnabled(true);
+    layer.setHiddenIn3D(true);
+    priv.render(0.1);
+    expect(priv.fireLines[0].elapsedSec).toBeGreaterThan(0);
+
+    // Non-hidden render with missing elapsedSec and animated fireline in-flight (fade = 1)
+    layer.setHiddenIn3D(false);
+    priv.fireLines[0].elapsedSec = undefined;
+    priv.render(0.1);
+    expect(priv.fireLines[0].elapsedSec).toBeGreaterThan(0);
+
+    // Laser frustum culling off right, top, and bottom edges
+    const projPriv = priv as unknown as {
+      projAx: number; projBx: number; projCx: number;
+      projAy: number; projBy: number; projCy: number;
+    };
+    projPriv.projAx = 1; projPriv.projBx = 0; projPriv.projCx = 0;
+    projPriv.projAy = 0; projPriv.projBy = 1; projPriv.projCy = 0;
+    layer.setLasers([
+      { id: 10, sourcePos: [1000, 100, 0], targetPos: [1100, 100, 0], label: "R" },
+      { id: 11, sourcePos: [100, -200, 0], targetPos: [100, -300, 0], label: "T" },
+      { id: 12, sourcePos: [100, 900, 0], targetPos: [100, 1000, 0], label: "B" },
+    ]);
+    vi.mocked(ctx.stroke).mockClear();
+    priv.renderLasers(1, 800, 600);
+    expect(ctx.stroke).not.toHaveBeenCalled();
 
     layer.dispose();
   });
@@ -279,6 +353,7 @@ describe("CanvasLeafletRenderer remaining 3D branches", () => {
     Object.defineProperty(container, "clientHeight", { value: 600, configurable: true });
     document.body.appendChild(container);
     vi.useFakeTimers();
+    vi.stubGlobal("OffscreenCanvas", MockOffscreenCanvas);
     vi.stubGlobal("WebGLRenderingContext", function () {});
   });
 
@@ -410,7 +485,37 @@ describe("CanvasLeafletRenderer remaining 3D branches", () => {
       captureDelaySec: 1.0,
       initialElapsedSec: 0.2,
     });
+    const canvasLayerPriv = (renderer as unknown as {
+      canvasLayer: EntityCanvasLayer;
+      map3d: MockMap3D | null;
+      world: { tileBaseUrl?: string; worldSize: number };
+    });
+    expect(canvasLayerPriv.canvasLayer.get3DFireLines()).toHaveLength(1);
+    expect(canvasLayerPriv.canvasLayer.get3DFireLines()[0]).toMatchObject({
+      fromZ: 10,
+      toZ: 20,
+      color: "#ff0000",
+      speedMps: 900,
+      airFriction: -0.001,
+      elapsedSec: 0.2,
+    });
     renderer.removeLine(lineHandle);
+    expect(canvasLayerPriv.canvasLayer.get3DFireLines()).toHaveLength(0);
+
+    // Cover layerVisible/projectileLayerVisible defaults when layerVisibility omits keys
+    const origVisDesc = Object.getOwnPropertyDescriptor(renderer, "layerVisibility");
+    Object.defineProperty(renderer, "layerVisibility", {
+      configurable: true,
+      get: () => () => ({}),
+    });
+    const clCfg = (canvasLayerPriv.canvasLayer as unknown as { config: EntityCanvasConfig }).config;
+    expect(clCfg.layerVisible()).toBe(true);
+    expect(clCfg.projectileLayerVisible()).toBe(true);
+    if (origVisDesc) {
+      Object.defineProperty(renderer, "layerVisibility", origVisDesc);
+    } else {
+      delete (renderer as unknown as { layerVisibility?: unknown }).layerVisibility;
+    }
 
     // Enter 3D mode -> forwards missionStructures3D and exposes diagnostics
     renderer.set3DMode(true);
@@ -421,6 +526,31 @@ describe("CanvasLeafletRenderer remaining 3D branches", () => {
     // Verify getLasers, onDiagnosticsChange, and out-of-bounds grid contextmenu
     expect(m3d.callbacks.getLasers?.()).toHaveLength(1);
     m3d.callbacks.onContextMenu([-500, -500], 10, 10);
+    // Low pixelsPerMeter triggers minor ?? major fallback on contextmenu
+    m3d.getPixelsPerMeter.mockReturnValueOnce(0.001);
+    m3d.callbacks.onContextMenu([100, 100], 10, 10);
+    // Missing map3d triggers pixelsPerMeter ?? 1 fallback and safe set3DMode(false)
+    const savedM3d = canvasLayerPriv.map3d;
+    canvasLayerPriv.map3d = null;
+    m3d.callbacks.onContextMenu([100, 100], 10, 10);
+    // Missing canvasLayer triggers ?? [] fallbacks on 3D snapshot callbacks
+    const savedCl = canvasLayerPriv.canvasLayer;
+    (canvasLayerPriv as unknown as { canvasLayer: undefined }).canvasLayer = undefined;
+    expect(m3d.callbacks.getEntities?.()).toEqual([]);
+    expect(m3d.callbacks.getProjectiles?.()).toEqual([]);
+    expect(m3d.callbacks.getFireLines?.()).toEqual([]);
+    expect(m3d.callbacks.getLasers?.()).toEqual([]);
+    canvasLayerPriv.canvasLayer = savedCl;
+    renderer.set3DMode(false);
+    expect(renderer.is3DMode()).toBe(false);
+    canvasLayerPriv.map3d = savedM3d;
+    // Re-enter 3D with tileBaseUrl=undefined to cover rawBase ?? ""
+    const savedBase = canvasLayerPriv.world.tileBaseUrl;
+    canvasLayerPriv.world.tileBaseUrl = undefined;
+    renderer.set3DMode(true);
+    canvasLayerPriv.world.tileBaseUrl = savedBase;
+
+    const m3dActive = map3dInstances[map3dInstances.length - 1];
     const updatedDiag: Map3DDiagnostics = {
       engine: "cesium",
       preset: "cesium-models",
@@ -435,25 +565,87 @@ describe("CanvasLeafletRenderer remaining 3D branches", () => {
       frameTimeMs: 6,
       fps: 55,
     };
-    m3d.callbacks.onDiagnosticsChange?.(updatedDiag);
+    m3dActive.callbacks.onDiagnosticsChange?.(updatedDiag);
     expect(renderer.get3DDiagnostics()?.terrainPatches).toBe(4);
 
     // Calling setLasers / setMissionStructures3D while 3D is active forwards immediately
     renderer.setLasers([]);
-    expect(m3d.invalidateBriefing).toHaveBeenCalled();
+    expect(m3dActive.invalidateBriefing).toHaveBeenCalled();
     renderer.setMissionStructures3D([]);
-    expect(m3d.setMissionStructures).toHaveBeenLastCalledWith([]);
+    expect(m3dActive.setMissionStructures).toHaveBeenLastCalledWith([]);
 
     // mount3DController with restoreCam calls restoreCamera
     const cam = { x: 1, y: 2, zoom: 12, bearing: 10, pitch: 45, style: 0 };
     priv.mount3DController("http://tiles.test/map/styles/topo.json", [0, 0], 14, cam);
-    expect(map3dInstances[1].restoreCamera).toHaveBeenCalledWith(cam);
+    const m3dRestored = map3dInstances[map3dInstances.length - 1];
+    expect(m3dRestored.restoreCamera).toHaveBeenCalledWith(cam);
 
     // Restore camera on same style skips setMapStyle
     renderer.restoreGridCamera(cam);
-    expect(map3dInstances[1].restoreCamera).toHaveBeenCalledTimes(2);
+    expect(m3dRestored.restoreCamera).toHaveBeenCalledTimes(2);
 
-    // Dispose triggers cleanup with active map3d
+    // Dispose triggers cleanup with active map3d and resets renderer state
+    const superDisposeSpy = vi.mocked(LeafletRenderer.prototype.dispose);
     renderer.dispose();
+    expect(m3dRestored.dispose).toHaveBeenCalledTimes(1);
+    expect(renderer.is3DMode()).toBe(false);
+    expect(renderer.get3DDiagnostics()).toBeNull();
+    expect(m3dRestored.callbacks.getBriefingMarkers?.()).toEqual([]);
+    expect(m3dRestored.callbacks.getLasers?.()).toEqual([]);
+    expect(superDisposeSpy).toHaveBeenCalled();
+  });
+});
+
+describe("CanvasIconCache remaining rasterizeIcon branches", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("handles undefined document, undefined window, zero devicePixelRatio, and oversized PNG height", async () => {
+    const imgs: Array<{
+      onload: (() => void) | null;
+      onerror: (() => void) | null;
+      src: string;
+      naturalWidth: number;
+      naturalHeight: number;
+    }> = [];
+    vi.stubGlobal("Image", class {
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      src = "";
+      naturalWidth = 100;
+      naturalHeight = 16;
+      constructor() {
+        imgs.push(this);
+      }
+    });
+
+    const cache = new CanvasIconCache();
+    // Request a PNG with naturalWidth > size[0]*3 (hits rasterize branch with dpr=0 -> || 1)
+    vi.stubGlobal("window", { devicePixelRatio: 0 });
+    expect(cache.getOrLoad("/wide.png", [16, 16])).toBeNull();
+    imgs[0].naturalWidth = 100;
+    imgs[0].naturalHeight = 16;
+    imgs[0].onload?.();
+    await Promise.resolve();
+
+    // Request a PNG with naturalHeight > size[1]*3 while window is undefined (hits : 2 fallback)
+    vi.stubGlobal("window", undefined);
+    expect(cache.getOrLoad("/tall.png", [16, 16])).toBeNull();
+    imgs[1].naturalWidth = 16;
+    imgs[1].naturalHeight = 100;
+    imgs[1].onload?.();
+    await Promise.resolve();
+
+    // Request an SVG while document is undefined (hits typeof document === "undefined" guard)
+    const savedDoc = globalThis.document;
+    vi.stubGlobal("document", undefined);
+    expect(cache.getOrLoad("/icon.svg", [16, 16])).toBeNull();
+    imgs[2].onload?.();
+    await Promise.resolve();
+    vi.stubGlobal("document", savedDoc);
+
+    expect(cache.version).toBeGreaterThanOrEqual(3);
   });
 });

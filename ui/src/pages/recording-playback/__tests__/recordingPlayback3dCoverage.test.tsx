@@ -13,6 +13,9 @@ import {
   setLasersVisible,
   setModelYard3DEnabled,
   modelYard3DEnabled,
+  setTrajectoryMode,
+  setTransmissionsVisible,
+  setExplosionsVisible,
 } from "../viewOptions";
 import { setLeftPanelVisible } from "../shortcuts";
 import { setAuthToken } from "../../../data/apiClient";
@@ -85,6 +88,9 @@ describe("useRenderBridge 3D, structures, lasers, and fired-only observedWeapons
   afterEach(() => {
     setLasersVisible(true);
     setLeftPanelVisible(true);
+    setTrajectoryMode("simple");
+    setTransmissionsVisible(false);
+    setExplosionsVisible(false);
     vi.restoreAllMocks();
   });
 
@@ -188,14 +194,24 @@ describe("useRenderBridge 3D, structures, lasers, and fired-only observedWeapons
       );
       const u1 = engine.entityManager.getEntity(1) as unknown as {
         getObservedFiredWeapons: () => string[];
+        roleAtFrame: (frame: number) => string;
+        role: string;
       };
-      vi.spyOn(u1, "getObservedFiredWeapons").mockReturnValue(["arifle_MX_F"]);
+      u1.role = "Rifleman";
+      vi.spyOn(u1, "roleAtFrame").mockReturnValue("");
+      const firedSpy = vi.spyOn(u1, "getObservedFiredWeapons").mockReturnValue(["LMG_Mk200_F"]);
+      const updateMarkerSpy = vi.spyOn(renderer, "updateEntityMarker");
 
       engine.seekTo(2);
       await flush();
 
       expect(hasSnapSpy).toHaveBeenCalledWith(1);
       expect(ensureSnapSpy).toHaveBeenCalledWith(1);
+      expect(firedSpy).toHaveBeenCalled();
+      expect(updateMarkerSpy).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ name: "JTAC", weaponKind: "mg" }),
+      );
 
       expect(structuresSpy).toHaveBeenCalled();
       expect(renderer.setMissionStructures3D).toHaveBeenLastCalledWith([
@@ -221,6 +237,112 @@ describe("useRenderBridge 3D, structures, lasers, and fired-only observedWeapons
       setLasersVisible(true);
       await flush();
       expect(renderer.setLasers).toHaveBeenLastCalledWith([]);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("covers explosion without outer ring, transmission without speaker radio snapshot, and advanced firedMeta magazine-only fallback", async () => {
+    const renderer = make3DMockRenderer();
+    (renderer as unknown as { supportsAnimatedLines: boolean }).supportsAnimatedLines = true;
+    const engine = new PlaybackEngine(renderer);
+    const markerManager = new MarkerManager(renderer);
+
+    vi.spyOn(engine, "getMunitionsCatalog").mockReturnValue({
+      version: 1,
+      features: { ballistics: true, explosions: false, weapons: false },
+      weapons: {},
+      magazines: {
+        "30Rnd_65x39_caseless_mag": { speedMps: 820, airFriction: -0.001 },
+      },
+      resolveBallistic: () => undefined,
+      resolveWeapon: () => undefined,
+    } as unknown as ReturnType<typeof engine.getMunitionsCatalog>);
+    vi.spyOn(engine.eventManager, "getActiveExplosions").mockReturnValue([
+      { id: 77, frameNum: 1, position: [100, 100], radius: 10, outerRadius: 10, label: "Grenade" },
+    ] as unknown as ReturnType<typeof engine.eventManager.getActiveExplosions>);
+    vi.spyOn(engine.eventManager, "getRadioTransmissions").mockReturnValue([
+      { frameNum: 1, payload: { type: "start", unitId: 1, frequency: 50, channel: 1 } },
+      { frameNum: 3, payload: { type: "stop", unitId: 1, frequency: 50, channel: 1 } },
+    ] as unknown as ReturnType<typeof engine.eventManager.getRadioTransmissions>);
+    vi.spyOn(engine.eventManager, "getPlayerSnapshotUnitIds").mockReturnValue([2]);
+    vi.spyOn(engine.eventManager, "getLatestPlayerSnapshot").mockImplementation((unitId, kind) => {
+      if (unitId === 1 && kind === "inventorySnapshot") {
+        return {
+          frameNum: 1,
+          payload: {
+            primary: { weapon: "arifle_MX_F", magazine: "30Rnd_65x39_caseless_mag" },
+          },
+        } as never;
+      }
+      if (unitId === 2 && kind === "radioSnapshot") {
+        return {
+          frameNum: 1,
+          payload: {
+            radios: [{ mod: "TFAR", class: "TFAR_anprc152", active: true, frequency: 50, channel: 1, rangeMeters: 5000 }],
+          },
+        } as never;
+      }
+      return undefined;
+    });
+
+    const addLineSpy = vi.spyOn(renderer, "addLine");
+    const createBriefingSpy = vi.spyOn(renderer, "createBriefingMarker");
+    setExplosionsVisible(true);
+    setTransmissionsVisible(true);
+    setTrajectoryMode("advanced");
+
+    const dispose = createRoot((d) => {
+      useRenderBridge(engine, renderer, markerManager);
+      return d;
+    });
+
+    try {
+      engine.loadRecording(
+        makeManifest(
+          [
+            unitDef({
+              id: 1,
+              name: "Speaker",
+              isPlayer: true,
+              framesFired: [
+                [1, [200, 100, 0]],
+                [1, [220, 100, 0]],
+              ],
+              positions: [
+                { position: [100, 100, 0], direction: 0, alive: 1 },
+                { position: [100, 100, 0], direction: 0, alive: 1 },
+              ],
+            }),
+            unitDef({
+              id: 2,
+              name: "Listener",
+              isPlayer: true,
+              positions: [
+                { position: [150, 100, 0], direction: 0, alive: 1 },
+                { position: [150, 100, 0], direction: 0, alive: 1 },
+              ],
+            }),
+          ],
+          [],
+          5,
+        ),
+      );
+      const speaker = engine.entityManager.getEntity(1) as unknown as {
+        firedMetaOnFrame: (f: number) => Array<{ weapon?: string; magazine?: string }> | undefined;
+      };
+      vi.spyOn(speaker, "firedMetaOnFrame").mockReturnValue([
+        { magazine: "30Rnd_65x39_caseless_mag" },
+        {},
+      ]);
+
+      engine.seekTo(1);
+      await flush();
+
+      // Explosion created only inner circle (no outerCircle since outerRadius === radius)
+      expect(createBriefingSpy).toHaveBeenCalledTimes(1);
+      // Fired lines emitted for both shots (magazine-only metadata + inventory magazineClass fallback)
+      expect(addLineSpy).toHaveBeenCalled();
     } finally {
       dispose();
     }
@@ -355,5 +477,17 @@ describe("RecordingPlayback 3D URL params and Dev3DPanel shared link callback", 
     });
     expect(setGridSpy).toHaveBeenLastCalledWith({ x: 1000, y: 2000, size: 1000 }, false);
     expect(mockRendererInstance.restoreGridCamera).toHaveBeenCalledWith(cam);
+  });
+
+  it("restores a deep-linked grid cell with no frame and no range", async () => {
+    const setLayerSpy = vi.spyOn(MockRenderer.prototype, "setLayerVisible");
+    const setGridSpy = vi.spyOn(MockRenderer.prototype, "setSelectedGrid");
+    renderAt("/recording/42/test-42?grid=1000,2000,1000");
+
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("loading-screen").style.opacity).toBe("0");
+    });
+    expect(setLayerSpy).toHaveBeenCalledWith("grid", true);
+    expect(setGridSpy).toHaveBeenCalledWith({ x: 1000, y: 2000, size: 1000 }, true);
   });
 });

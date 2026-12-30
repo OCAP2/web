@@ -164,6 +164,25 @@ describe("Dev3DPanel", () => {
     const blockedStorage = mountPanel({ supports3D: true });
     expect(screen.queryByTestId("dev-3d-panel")).toBeNull();
     blockedStorage.unmount();
+
+    // Hide cleanly when window becomes undefined during reactive re-evaluation.
+    const { engine, renderer } = createTestEngine();
+    const [supports3D, setSupports3D] = createSignal(false);
+    Object.assign(renderer, { supports3D });
+    const winLess = render(() => (
+      <TestProviders engine={engine} renderer={renderer}>
+        <Dev3DPanel
+          worldConfig={() => undefined}
+          recordingFilename={() => null}
+          onApplySharedLink={vi.fn()}
+        />
+      </TestProviders>
+    ));
+    vi.stubGlobal("window", undefined);
+    setSupports3D(true);
+    expect(screen.queryByTestId("dev-3d-panel")).toBeNull();
+    vi.unstubAllGlobals();
+    winLess.unmount();
   });
 
   it("shows when enabled via ?yard or localStorage and toggles open/closed", () => {

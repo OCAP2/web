@@ -167,8 +167,10 @@ describe("CesiumVegetationManager", () => {
     const onDirty = vi.fn();
     const mgr = new CesiumVegetationManager(makeFakeCesium(), scene, frame, terrain, onDirty);
 
-    // Mixed species in 0_0: conifer(0), broadleaf(1), palm(2), small bush(3, r<=0.9), large bush(3, r>0.9).
+    // Put a single palm FIRST in 0_0 so frond tips set maxZ via VegMeshBuilder.addTri.
+    // Mixed species in 0_0: palm(2) first, then conifer(0), broadleaf(1), small bush(3, r<=0.9), large bush(3, r>0.9).
     const cell00: Array<[number, number, number, number, number]> = [
+      [50, 50, 14.0, 22.0, 2],
       [100, 100, 4.0, 12.0, 0],
       [120, 140, 4.5, 11.0, 1],
       [160, 120, 3.5, 10.0, 2],
@@ -177,8 +179,6 @@ describe("CesiumVegetationManager", () => {
       [220, 220, 4.2, 13.0, 0],
       [240, 240, 3.8, 9.5, 1],
       [260, 260, 3.2, 8.5, 2],
-      // Wide low palm so frond triangles expand mesh bounds (minX/minY/minZ/maxZ).
-      [50, 50, 14.0, 4.0, 2],
     ];
     // 1_0 uses plain JSON bytes (non-gzip fallback).
     const cell10: Array<[number, number, number, number, number]> = [
@@ -378,6 +378,26 @@ describe("CesiumVegetationManager", () => {
       lastUsed: 1,
     });
 
+    // Seed cell 1_0 with stale exagBuilt and null primitives to cover null-skip branch on rebuild.
+    priv.cellRecords.set("1_0", {
+      treePrimitive: null,
+      bushPrimitive: null,
+      exagBuilt: 99,
+      treeCount: 0,
+      bushCount: 0,
+      lastUsed: 1,
+    });
+
+    // Seed one cold cell record with null primitives so eviction hits the null-skip branches.
+    priv.cellRecords.set("28_0", {
+      treePrimitive: null,
+      bushPrimitive: null,
+      exagBuilt: 1,
+      treeCount: -1,
+      bushCount: -1,
+      lastUsed: 0,
+    });
+
     // Simulate tight frame budget so drainCellBuilds defers remaining work across RAF ticks.
     let nowVal = 0;
     vi.spyOn(performance, "now").mockImplementation(() => {
@@ -454,12 +474,17 @@ describe("CesiumVegetationManager", () => {
     await flushAsync();
     expect(onDirty.mock.calls.length).toBe(dirtyBefore + 1); // only from setEnabled(false)
 
-    // InvalidateTerrain with no index is a safe no-op.
-    const mgr3 = new CesiumVegetationManager(makeFakeCesium(), scene, frame, terrain, vi.fn());
+    // InvalidateTerrain and updateCamera with no index are safe no-ops that leave scene untouched.
+    const addBefore3 = scene.primitives.add.mock.calls.length;
+    const removeBefore3 = scene.primitives.remove.mock.calls.length;
+    const dirty3 = vi.fn();
+    const mgr3 = new CesiumVegetationManager(makeFakeCesium(), scene, frame, terrain, dirty3);
     mgr3.invalidateTerrain();
-
-    // UpdateCamera while enabled=true but no index loaded hides all cells cleanly.
     mgr3.updateCamera(100, 100, 100, 100, 400, true);
+    expect(mgr3.hasData()).toBe(false);
+    expect(scene.primitives.add).toHaveBeenCalledTimes(addBefore3);
+    expect(scene.primitives.remove).toHaveBeenCalledTimes(removeBefore3);
+    expect(dirty3).not.toHaveBeenCalled();
 
     // Dispose while a cell fetch is in flight, and exercise missing-list guard in syncCellPrimitives.
     let resolveCell!: (r: Response) => void;
@@ -469,21 +494,57 @@ describe("CesiumVegetationManager", () => {
       }
       return new Promise<Response>((res) => { resolveCell = res; });
     });
-    const mgr4 = new CesiumVegetationManager(makeFakeCesium(), scene, frame, terrain, vi.fn());
+    const scene4 = makeFakeScene();
+    const dirty4 = vi.fn();
+    const mgr4 = new CesiumVegetationManager(makeFakeCesium(), scene4, frame, terrain, dirty4);
     await mgr4.loadForWorld({ tileBaseUrl: "/images/maps/inflight" } as WorldConfig);
     mgr4.updateCamera(256, 256, 256, 256, 400, true);
     const priv4 = mgr4 as unknown as {
       activeTreeCells: Set<string>;
       loadedCells: Map<string, unknown>;
+      cellRecords: Map<string, unknown>;
+      pendingCellBuilds: Set<string>;
       syncCellPrimitives: () => void;
     };
     priv4.activeTreeCells.add("0_0");
     priv4.loadedCells.delete("0_0");
     priv4.syncCellPrimitives();
+    expect(priv4.pendingCellBuilds.size).toBe(0);
     mgr4.dispose();
     priv4.syncCellPrimitives();
     resolveCell(new Response(JSON.stringify([[256, 256, 3, 10, 0]]), { status: 200 }));
     await flushAsync();
+    expect(scene4.primitives.add).not.toHaveBeenCalled();
+    expect(scene4.primitives.items).toHaveLength(0);
+    expect(priv4.cellRecords.size).toBe(0);
+    expect(dirty4).not.toHaveBeenCalled();
+
+    // Dispose during inflateGzipText (after arrayBuffer() resolves) leaves manager empty.
+    const scene5 = makeFakeScene();
+    const dirty5 = vi.fn();
+    const mgr5 = new CesiumVegetationManager(makeFakeCesium(), scene5, frame, terrain, dirty5);
+    let resolveAb!: (ab: ArrayBuffer) => void;
+    fetchSpy.mockImplementation(async (input) => {
+      if (String(input).endsWith("/vegetation/index.json")) {
+        return new Response(JSON.stringify(makeIndex(["0_0"])), { status: 200 });
+      }
+      return {
+        ok: true,
+        status: 200,
+        arrayBuffer: () => new Promise<ArrayBuffer>((res) => { resolveAb = res; }),
+      } as unknown as Response;
+    });
+    await mgr5.loadForWorld({ tileBaseUrl: "/images/maps/midinflate" } as WorldConfig);
+    mgr5.updateCamera(256, 256, 256, 256, 400, true);
+    await flushAsync(2);
+    const rawBytes = new TextEncoder().encode(JSON.stringify([[256, 256, 3, 10, 0]]));
+    resolveAb(rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength));
+    // Yield one microtask so inflateGzipText starts, then dispose before it finishes parsing.
+    await Promise.resolve();
+    mgr5.dispose();
+    await flushAsync(4);
+    expect(scene5.primitives.add).not.toHaveBeenCalled();
+    expect(dirty5).not.toHaveBeenCalled();
 
     fetchSpy.mockRestore();
     mgr.dispose();

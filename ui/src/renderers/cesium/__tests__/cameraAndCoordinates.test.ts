@@ -186,21 +186,39 @@ describe("LocalOrbitCamera uncovered paths", () => {
     window.dispatchEvent(makePointerEvent("pointerup", { pointerId: 3, pointerType: "mouse", clientX: 400, clientY: 400 }));
     expect(callbacks.onClick).toHaveBeenLastCalledWith(400, 400, 1);
 
-    // Middle-button orbit and ctrl+left-button orbit.
+    // Middle-button orbit changes bearing and notifies callback.
+    const bearingBeforeMid = cam.getBearing();
     el.dispatchEvent(makePointerEvent("pointerdown", { pointerId: 4, pointerType: "mouse", button: 1, clientX: 200, clientY: 200 }));
     window.dispatchEvent(makePointerEvent("pointermove", { pointerId: 4, pointerType: "mouse", clientX: 240, clientY: 180 }));
-    window.dispatchEvent(makePointerEvent("pointerup", { pointerId: 4, pointerType: "mouse", clientX: 240, clientY: 180 }));
+    // Second move during the same drag does not emit onDragStart again.
+    const dragsBeforeSecond = callbacks.onDragStart.mock.calls.length;
+    window.dispatchEvent(makePointerEvent("pointermove", { pointerId: 4, pointerType: "mouse", clientX: 250, clientY: 175 }));
+    expect(callbacks.onDragStart.mock.calls.length).toBe(dragsBeforeSecond);
+    window.dispatchEvent(makePointerEvent("pointerup", { pointerId: 4, pointerType: "mouse", clientX: 250, clientY: 175 }));
+    expect(cam.getBearing()).not.toBe(bearingBeforeMid);
     expect(callbacks.onBearingChange).toHaveBeenCalled();
 
+    // Ctrl+left-button orbit adjusts both bearing and pitch.
+    const bearingBeforeCtrl = cam.getBearing();
+    const pitchBeforeCtrl = cam.getPitch();
     el.dispatchEvent(makePointerEvent("pointerdown", { pointerId: 5, pointerType: "mouse", button: 0, ctrlKey: true, clientX: 200, clientY: 200 }));
     window.dispatchEvent(makePointerEvent("pointermove", { pointerId: 5, pointerType: "mouse", clientX: 250, clientY: 190 }));
     window.dispatchEvent(makePointerEvent("pointerup", { pointerId: 5, pointerType: "mouse", clientX: 250, clientY: 190 }));
+    expect(cam.getBearing()).not.toBe(bearingBeforeCtrl);
+    expect(cam.getPitch()).not.toBe(pitchBeforeCtrl);
 
-    // Pointercancel with non-matching pointerId keeps drag active; matching cancels.
+    // Pointercancel with non-matching pointerId keeps drag active; lostpointercapture clears it so later moves are ignored.
     el.dispatchEvent(makePointerEvent("pointerdown", { pointerId: 6, pointerType: "mouse", button: 0, clientX: 50, clientY: 50 }));
     window.dispatchEvent(makePointerEvent("pointercancel", { pointerId: 999, pointerType: "mouse" }));
+    const centerBeforeDrag = cam.getCenter();
     window.dispatchEvent(makePointerEvent("pointermove", { pointerId: 6, pointerType: "mouse", clientX: 80, clientY: 80 }));
+    const centerAfterDrag = cam.getCenter();
+    expect(centerAfterDrag).not.toEqual(centerBeforeDrag);
     el.dispatchEvent(makePointerEvent("lostpointercapture", { pointerId: 6, pointerType: "mouse" }));
+    const changedAfterLost = callbacks.onChanged.mock.calls.length;
+    window.dispatchEvent(makePointerEvent("pointermove", { pointerId: 6, pointerType: "mouse", clientX: 160, clientY: 160 }));
+    expect(cam.getCenter()).toEqual(centerAfterDrag);
+    expect(callbacks.onChanged.mock.calls.length).toBe(changedAfterLost);
 
     cam.dispose();
   });
@@ -232,14 +250,27 @@ describe("LocalOrbitCamera uncovered paths", () => {
     window.dispatchEvent(makePointerEvent("pointermove", { pointerId: 21, pointerType: "touch", clientX: 106, clientY: 100 }));
     expect(callbacks.onZoom).not.toHaveBeenCalled();
 
+    // 3rd and 4th fingers leave camera center/distance unchanged and cancel cleanly.
+    const centerBefore3 = cam.getCenter();
+    const distBefore3 = cam.getDistance();
+    const changedBefore3 = callbacks.onChanged.mock.calls.length;
     el.dispatchEvent(makePointerEvent("pointerdown", { pointerId: 22, pointerType: "touch", clientX: 300, clientY: 300 }));
     window.dispatchEvent(makePointerEvent("pointermove", { pointerId: 22, pointerType: "touch", clientX: 350, clientY: 350 }));
-    // Cancel one of 3 touch pointers (still >= 2 remaining), and lift one of 3 touch pointers.
+    expect(cam.getCenter()).toEqual(centerBefore3);
+    expect(cam.getDistance()).toBe(distBefore3);
+    expect(callbacks.onChanged.mock.calls.length).toBe(changedBefore3);
+    // Cancel one of 4 touch pointers (still >= 2 remaining), lift one, then cancel remaining pointers.
     el.dispatchEvent(makePointerEvent("pointerdown", { pointerId: 23, pointerType: "touch", clientX: 400, clientY: 400 }));
     window.dispatchEvent(makePointerEvent("pointerup", { pointerId: 23, pointerType: "touch", clientX: 400, clientY: 400 }));
     window.dispatchEvent(makePointerEvent("pointercancel", { pointerId: 22, pointerType: "touch" }));
     window.dispatchEvent(makePointerEvent("pointercancel", { pointerId: 21, pointerType: "touch" }));
     window.dispatchEvent(makePointerEvent("pointercancel", { pointerId: 20, pointerType: "touch" }));
+    // After all pointers are cancelled, stray moves have no effect and no click fires.
+    window.dispatchEvent(makePointerEvent("pointermove", { pointerId: 20, pointerType: "touch", clientX: 500, clientY: 500 }));
+    expect(cam.getCenter()).toEqual(centerBefore3);
+    expect(cam.getDistance()).toBe(distBefore3);
+    expect(callbacks.onChanged.mock.calls.length).toBe(changedBefore3);
+    expect(callbacks.onClick).not.toHaveBeenCalled();
 
     // Touch cancel when touchTap matches clears tap.
     el.dispatchEvent(makePointerEvent("pointerdown", { pointerId: 30, pointerType: "touch", clientX: 50, clientY: 50 }));

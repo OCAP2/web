@@ -7,6 +7,7 @@ import {
   styleBackgroundColor,
   type MapStyleMode,
 } from "../mvtCanvas";
+import * as mvtCanvas from "../mvtCanvas";
 import { PMTilesImagerySource, resolveImageryConfig, type ImageryConfig } from "../imagery";
 
 function installBlobStreamPolyfill(): () => void {
@@ -462,6 +463,8 @@ describe("PMTilesImagerySource", () => {
       getZxy: async () => null,
     });
     expect(await src.setConfig(badCfg)).toBe(false);
+    // Second call with identical bad key still returns false (no valid archives)
+    expect(await src.setConfig(badCfg)).toBe(false);
     expect(src.getActiveMode()).toBe("topo-dark");
     expect(await src.renderPatchTexture(0, 0, 1000, 1000, 256)).toBeNull();
 
@@ -618,9 +621,42 @@ describe("PMTilesImagerySource", () => {
     });
     const topoRes = await src.renderPatchTexture(0, 0, 10000, 10000, 512);
     expect(topoRes).not.toBeNull();
-    // Medium span (<= 4000) with high outSize forces z=14 (> 2x2 tiles), exercising the fan-out shrink loop
-    const topoMid = await src.renderPatchTexture(0, 0, 3900, 3900, 4096);
-    expect(topoMid).not.toBeNull();
+    // 4000 < span <= 8000 hits the z <= 11 cap branch
+    const topoMidCap = await src.renderPatchTexture(0, 0, 5000, 5000, 512);
+    expect(topoMidCap).not.toBeNull();
+    // High maxZoom with large outSize forces > 4 tiles so the fan-out shrink loop executes
+    const shrinkSrc = new PMTilesImagerySource();
+    const shrinkUrl = "https://test/shrink.pmtiles";
+    mockArchives.set(shrinkUrl, {
+      getHeader: async () => ({ minZoom: 10, maxZoom: 16 }),
+      getZxy: async () => null,
+    });
+    await shrinkSrc.setConfig({
+      mode: "topo-dark",
+      rasterUrl: null,
+      hillshadeUrl: null,
+      featuresUrl: shrinkUrl,
+      rasterTilePx: 256,
+    });
+    expect(await shrinkSrc.renderPatchTexture(0, 0, 3000, 3000, 16384)).not.toBeNull();
+    shrinkSrc.dispose();
+
+    // High minZoom prevents shrinking below minZoom (hits z > state.minZoom false branch)
+    const minZoomSrc = new PMTilesImagerySource();
+    const minZoomUrl = "https://test/minzoom.pmtiles";
+    mockArchives.set(minZoomUrl, {
+      getHeader: async () => ({ minZoom: 12, maxZoom: 16 }),
+      getZxy: async () => null,
+    });
+    await minZoomSrc.setConfig({
+      mode: "topo-dark",
+      rasterUrl: null,
+      hillshadeUrl: null,
+      featuresUrl: minZoomUrl,
+      rasterTilePx: 256,
+    });
+    expect(await minZoomSrc.renderPatchTexture(0, 0, 20000, 20000, 512)).not.toBeNull();
+    minZoomSrc.dispose();
 
     // Satellite with throwing raster + span > 2600 skips vectors and returns null
     const errSat = "https://test/errsat.pmtiles";
@@ -700,6 +736,34 @@ describe("PMTilesImagerySource", () => {
     await Promise.resolve();
     src.dispose();
     resolveMvt({ data: makeSimpleRoadTile().slice().buffer });
+    expect(await p).toBeNull();
+  });
+
+  it("cancels fetchMvtTile cleanly if disposed while decoding MVT bytes", async () => {
+    const src = new PMTilesImagerySource();
+    const featUrl = "https://test/disposing-mvt-decode.pmtiles";
+    let resolveDecode!: (v: Awaited<ReturnType<typeof mvtCanvas.decodeMvtTile>>) => void;
+    vi.spyOn(mvtCanvas, "decodeMvtTile").mockImplementationOnce(
+      () => new Promise((r) => { resolveDecode = r; }),
+    );
+    mockArchives.set(featUrl, {
+      getHeader: async () => ({ minZoom: 0, maxZoom: 12 }),
+      getZxy: async () => ({ data: makeSimpleRoadTile().slice().buffer }),
+    });
+    await src.setConfig({
+      mode: "topo-dark",
+      rasterUrl: null,
+      hillshadeUrl: null,
+      featuresUrl: featUrl,
+      rasterTilePx: 256,
+    });
+
+    const p = src.renderPatchTexture(0, 0, 1000, 1000, 256);
+    await vi.waitFor(() => {
+      expect(resolveDecode).toBeDefined();
+    });
+    src.dispose();
+    resolveDecode(new Map());
     expect(await p).toBeNull();
   });
 });
