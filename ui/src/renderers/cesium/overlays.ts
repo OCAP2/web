@@ -72,24 +72,39 @@ export class CesiumOverlayManager {
     this.staticLabels = scene.primitives.add(new Cesium.LabelCollection({ scene }));
   }
 
-  private drapePolyline(points: readonly ArmaCoord[], liftMeters = 1.2): Cartesian3[] {
+  private sampleSurfaceHeight(x: number, y: number): number {
+    const fine = this.terrain.sampleRenderedHeight(x, y);
+    const vis = typeof this.terrain.sampleVisibleMeshHeight === "function"
+      ? this.terrain.sampleVisibleMeshHeight(x, y)
+      : fine;
+    return Math.max(0, fine, vis);
+  }
+
+  /** Force static overlay geometry (polylines, polygon fills, briefing icons) to rebuild on next sync. */
+  invalidateStatic(): void {
+    this.lastStaticSignature = "";
+    this.lastFillSignature = "";
+  }
+
+  private drapePolyline(points: readonly ArmaCoord[], liftMeters = 1.6): Cartesian3[] {
     if (points.length < 2) return [];
     const out: Cartesian3[] = [];
     for (let i = 0; i < points.length - 1; i++) {
       const a = points[i];
       const b = points[i + 1];
       const dist = Math.hypot(b[0] - a[0], b[1] - a[1]);
-      const steps = Math.max(1, Math.min(40, Math.ceil(dist / 25)));
+      // Subdivide long tactical lines finely enough to clear sloped ridges and coarse LOD mesh seams.
+      const steps = Math.max(1, Math.min(160, Math.ceil(dist / 20)));
       for (let s = 0; s < steps; s++) {
         const t = s / steps;
         const x = a[0] + (b[0] - a[0]) * t;
         const y = a[1] + (b[1] - a[1]) * t;
-        const z = Math.max(0, this.terrain.sampleRenderedHeight(x, y)) + liftMeters;
+        const z = this.sampleSurfaceHeight(x, y) + liftMeters;
         out.push(this.frame.armaToFixed(x, y, z));
       }
     }
     const last = points[points.length - 1];
-    const lastZ = Math.max(0, this.terrain.sampleRenderedHeight(last[0], last[1])) + liftMeters;
+    const lastZ = this.sampleSurfaceHeight(last[0], last[1]) + liftMeters;
     out.push(this.frame.armaToFixed(last[0], last[1], lastZ));
     return out;
   }
@@ -396,12 +411,20 @@ export class CesiumOverlayManager {
     }
 
     // Static overlays (briefing markers, selected grid, draped ruler): skip rebuild when unchanged!
-    // Bearing changes rotate existing static billboards in-place without re-draping polylines.
-    let briefHash = `${params.briefingMarkers.length}|${params.markerDisplayMode}|${params.layerVisibility.systemMarkers !== false ? 1 : 0}|${params.labelsEnabled ? 1 : 0}|${params.occludeIcons ? 1 : 0}|${exag.toFixed(2)}`;
+    // Include visible terrain LOD revision so overlays re-drape whenever coarse/fine terrain patches swap.
+    const terrainRev = typeof this.terrain.getVisibleRevision === "function"
+      ? this.terrain.getVisibleRevision()
+      : 0;
+    let briefHash = `${terrainRev}|${params.briefingMarkers.length}|${params.markerDisplayMode}|${params.layerVisibility.systemMarkers !== false ? 1 : 0}|${params.labelsEnabled ? 1 : 0}|${params.occludeIcons ? 1 : 0}|${exag.toFixed(2)}`;
     for (let i = 0; i < params.briefingMarkers.length; i++) {
-      const st = params.briefingMarkers[i].state;
+      const rec = params.briefingMarkers[i];
+      const st = rec.state;
       if (st && st.alpha > 0) {
-        briefHash += `;${i}:${Math.round(st.position[0])},${Math.round(st.position[1])},${st.alpha.toFixed(1)}`;
+        const ptsLen = st.points?.length ?? 0;
+        const ptsEnd = ptsLen > 0
+          ? `${Math.round(st.points![ptsLen - 1][0])},${Math.round(st.points![ptsLen - 1][1])}`
+          : "";
+        briefHash += `;${i}:${Math.round(st.position[0])},${Math.round(st.position[1])},${st.alpha.toFixed(1)},${ptsLen}:${ptsEnd}`;
       }
     }
     const gridHash = params.selectedGrid
@@ -418,7 +441,7 @@ export class CesiumOverlayManager {
       }
       return;
     }
-    this.lastStaticSignature = staticSig;
+    let missingStaticIcon = false;
 
     this.staticLines.removeAll();
     this.staticBillboards.removeAll();
@@ -440,7 +463,7 @@ export class CesiumOverlayManager {
 
       if (rec.def.shape === "POLYLINE" && st.points && st.points.length >= 2) {
         this.staticLines.add({
-          positions: this.drapePolyline(st.points, 1.4),
+          positions: this.drapePolyline(st.points, 1.8),
           width: 2.5,
           material: C.Material.fromType(C.Material.ColorType, { color: col }),
         });
@@ -452,7 +475,7 @@ export class CesiumOverlayManager {
         const ring = this.buildBriefingRing(rec);
         if (ring && ring.length >= 4) {
           this.staticLines.add({
-            positions: this.drapePolyline(ring, 1.4),
+            positions: this.drapePolyline(ring, 1.8),
             width: 2.2,
             material: C.Material.fromType(C.Material.ColorType, { color: col }),
           });
@@ -466,7 +489,7 @@ export class CesiumOverlayManager {
           }
         }
       } else if (rec.def.shape === "ICON") {
-        const gZ = Math.max(0, this.terrain.sampleRenderedHeight(st.position[0], st.position[1]));
+        const gZ = this.sampleSurfaceHeight(st.position[0], st.position[1]);
         const pos = this.frame.armaToFixed(st.position[0], st.position[1], gZ + 2.0);
         const isEmpty = rec.def.type.includes("Empty");
         if (!isEmpty) {
@@ -483,6 +506,8 @@ export class CesiumOverlayManager {
               disableDepthTestDistance: depthDist,
             });
             this.staticBillboardRotations.push({ bb, dirDeg: st.direction });
+          } else {
+            missingStaticIcon = true;
           }
         }
         if (params.labelsEnabled && rec.def.text && params.markerDisplayMode !== "noLabels") {
@@ -522,11 +547,15 @@ export class CesiumOverlayManager {
       });
     }
 
-    this.syncPolygonFills(fillPolys);
+    this.syncPolygonFills(fillPolys, terrainRev);
+
+    // Commit cache signature only when all static icons have loaded, so late-arriving
+    // briefing icons retry cleanly on the next sync without requiring marker data changes.
+    this.lastStaticSignature = missingStaticIcon ? "" : staticSig;
 
     // 6. Terrain-draped measurement ruler (preserves exact horizontal metres)
     if (params.measurementPoints.length >= 2) {
-      const draped = this.drapePolyline(params.measurementPoints, 2.0);
+      const draped = this.drapePolyline(params.measurementPoints, 2.2);
       this.staticLines.add({
         positions: draped,
         width: 5,
@@ -547,7 +576,7 @@ export class CesiumOverlayManager {
         const b = params.measurementPoints[i];
         const midX = (a[0] + b[0]) * 0.5;
         const midY = (a[1] + b[1]) * 0.5;
-        const midZ = Math.max(0, this.terrain.sampleRenderedHeight(midX, midY)) + 4.5;
+        const midZ = this.sampleSurfaceHeight(midX, midY) + 4.5;
         this.staticLabels.add({
           position: this.frame.armaToFixed(midX, midY, midZ),
           text: formatMeasurementDistance(distance2D(a, b)),
@@ -564,9 +593,13 @@ export class CesiumOverlayManager {
 
   private syncPolygonFills(
     polys: Array<{ ring: ArmaCoord[]; cssColor: string; fillAlpha: number }>,
+    terrainRev: number,
   ): void {
-    const sig = polys
-      .map((p) => `${p.cssColor}:${p.fillAlpha.toFixed(2)}:${p.ring.length}:${Math.round(p.ring[0][0])},${Math.round(p.ring[0][1])}`)
+    const sig = `${terrainRev}#` + polys
+      .map((p) => {
+        const verts = p.ring.map((pt) => `${Math.round(pt[0])},${Math.round(pt[1])}`).join(";");
+        return `${p.cssColor}:${p.fillAlpha.toFixed(2)}:${verts}`;
+      })
       .join("|");
     if (sig === this.lastFillSignature) return;
     this.lastFillSignature = sig;
@@ -583,18 +616,38 @@ export class CesiumOverlayManager {
     const indices: number[] = [];
 
     for (const poly of polys) {
-      // Fan triangulate around centroid at terrain elevation + 1.1m.
       const n = poly.ring.length - 1;
       if (n < 3) continue;
+      // Subdivide perimeter edges so large rectangles/polygons conform to sloped hills.
+      const perimeter: ArmaCoord[] = [];
+      for (let i = 0; i < n; i++) {
+        const a = poly.ring[i];
+        const b = poly.ring[i + 1];
+        const edgeDist = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        const segs = Math.max(1, Math.min(16, Math.ceil(edgeDist / 35)));
+        for (let s = 0; s < segs; s++) {
+          const t = s / segs;
+          perimeter.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+        }
+      }
+      const m = perimeter.length;
+      if (m < 3) continue;
+
       let cx = 0;
       let cy = 0;
-      for (let i = 0; i < n; i++) {
-        cx += poly.ring[i][0];
-        cy += poly.ring[i][1];
+      for (let i = 0; i < m; i++) {
+        cx += perimeter[i][0];
+        cy += perimeter[i][1];
       }
-      cx /= n;
-      cy /= n;
-      const cz = Math.max(0, this.terrain.sampleRenderedHeight(cx, cy)) + 1.1;
+      cx /= m;
+      cy /= m;
+      let maxRadius = 0;
+      for (let i = 0; i < m; i++) {
+        const r = Math.hypot(perimeter[i][0] - cx, perimeter[i][1] - cy);
+        if (r > maxRadius) maxRadius = r;
+      }
+      const rings = Math.max(1, Math.min(6, Math.ceil(maxRadius / 45)));
+
       const col = C.Color.fromCssColorString(poly.cssColor);
       const rgba: [number, number, number, number] = [
         Math.round(col.red * 255),
@@ -603,18 +656,37 @@ export class CesiumOverlayManager {
         Math.round(poly.fillAlpha * 255),
       ];
       const base = positions.length / 3;
+      const cz = this.sampleSurfaceHeight(cx, cy) + 1.5;
       const [lcx, lcy, lcz] = this.frame.armaToLocal(cx, cy, cz);
       positions.push(lcx, lcy, lcz);
       colors.push(...rgba);
-      for (let i = 0; i < n; i++) {
-        const [px, py] = poly.ring[i];
-        const pz = Math.max(0, this.terrain.sampleRenderedHeight(px, py)) + 1.1;
-        const [lx, ly, lz] = this.frame.armaToLocal(px, py, pz);
-        positions.push(lx, ly, lz);
-        colors.push(...rgba);
+
+      for (let r = 1; r <= rings; r++) {
+        const frac = r / rings;
+        for (let i = 0; i < m; i++) {
+          const px = cx + (perimeter[i][0] - cx) * frac;
+          const py = cy + (perimeter[i][1] - cy) * frac;
+          const pz = this.sampleSurfaceHeight(px, py) + 1.5;
+          const [lx, ly, lz] = this.frame.armaToLocal(px, py, pz);
+          positions.push(lx, ly, lz);
+          colors.push(...rgba);
+        }
       }
-      for (let i = 0; i < n; i++) {
-        indices.push(base, base + 1 + i, base + 1 + ((i + 1) % n));
+
+      // Inner fan (center -> ring 1)
+      const ring1Start = base + 1;
+      for (let i = 0; i < m; i++) {
+        indices.push(base, ring1Start + i, ring1Start + ((i + 1) % m));
+      }
+      // Concentric quad strips (ring r -> ring r+1)
+      for (let r = 1; r < rings; r++) {
+        const inner = base + 1 + (r - 1) * m;
+        const outer = base + 1 + r * m;
+        for (let i = 0; i < m; i++) {
+          const next = (i + 1) % m;
+          indices.push(inner + i, outer + i, outer + next);
+          indices.push(inner + i, outer + next, inner + next);
+        }
       }
     }
 
