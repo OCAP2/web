@@ -1,4 +1,4 @@
-import { gzipSync, gunzipSync } from "node:zlib";
+import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as Cesium from "cesium";
 import { LocalWorldFrame } from "../coordinates";
@@ -67,6 +67,41 @@ async function flushAsync(rounds = 12): Promise<void> {
   for (let i = 0; i < rounds; i++) {
     await new Promise((r) => setTimeout(r, 0));
   }
+}
+
+async function waitFor(cond: () => boolean, timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (cond()) return;
+    await new Promise((r) => setTimeout(r, 2));
+  }
+}
+
+function installBlobStreamPolyfill(): () => void {
+  const origDescriptor = Object.getOwnPropertyDescriptor(Blob.prototype, "stream");
+  if (typeof (Blob.prototype as { stream?: unknown }).stream === "function") {
+    return () => {};
+  }
+  Object.defineProperty(Blob.prototype, "stream", {
+    configurable: true,
+    value(this: Blob) {
+      const blob = this;
+      return new ReadableStream<Uint8Array>({
+        async start(controller) {
+          const buf = await blob.arrayBuffer();
+          controller.enqueue(new Uint8Array(buf));
+          controller.close();
+        },
+      });
+    },
+  });
+  return () => {
+    if (origDescriptor) {
+      Object.defineProperty(Blob.prototype, "stream", origDescriptor);
+    } else {
+      delete (Blob.prototype as { stream?: unknown }).stream;
+    }
+  };
 }
 
 function gzipEncode(text: string): Uint8Array {
@@ -205,38 +240,8 @@ describe("CesiumVegetationManager", () => {
       return new Response("", { status: 404 });
     });
 
-    // jsdom Blob may lack .stream(); temporarily bridge it so real inflateGzipText executes.
-    const origBlobStream = Blob.prototype.stream;
-    const origDS = (globalThis as { DecompressionStream?: unknown }).DecompressionStream;
-    let patchedStream = false;
-    if (typeof origBlobStream !== "function") {
-      patchedStream = true;
-      Object.defineProperty(Blob.prototype, "stream", {
-        configurable: true,
-        value: function (this: Blob) {
-          const blob = this;
-          return {
-            pipeThrough: () => blob,
-          };
-        },
-      });
-      (globalThis as { DecompressionStream?: unknown }).DecompressionStream = class {
-        constructor(public format: string) {}
-      };
-      const origResp = globalThis.Response;
-      vi.spyOn(globalThis, "Response").mockImplementation(function (body?: BodyInit | null, init?: ResponseInit) {
-        if (body instanceof Blob) {
-          return {
-            arrayBuffer: async () => {
-              const ab = await body.arrayBuffer();
-              const out = gunzipSync(Buffer.from(ab));
-              return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
-            },
-          } as unknown as Response;
-        }
-        return new origResp(body, init);
-      } as unknown as typeof Response);
-    }
+    // Only polyfill Blob.prototype.stream when missing (jsdom); keep native Response and DecompressionStream intact.
+    const restoreBlobStream = installBlobStreamPolyfill();
 
     try {
       await mgr.loadForWorld({ tileBaseUrl: "/images/maps/test" } as WorldConfig);
@@ -245,13 +250,12 @@ describe("CesiumVegetationManager", () => {
       // Move camera close enough for BOTH trees and bushes (< 520m) so all 6 valid cells enter fetch queue
       // (exceeding VEG_MAX_CONCURRENT_FETCHES=3 to exercise queue pumping).
       mgr.updateCamera(512, 256, 512, 256, 400, true);
-      await flushAsync();
-      raf.flush();
+      await waitFor(() => {
+        raf.flush();
+        return scene.primitives.items.length >= 4;
+      });
     } finally {
-      if (patchedStream) {
-        Reflect.deleteProperty(Blob.prototype, "stream");
-        (globalThis as { DecompressionStream?: unknown }).DecompressionStream = origDS;
-      }
+      restoreBlobStream();
     }
 
     // Expect primitives created for trees and bushes on 0_0, trees on 1_0, bushes on 0_1.

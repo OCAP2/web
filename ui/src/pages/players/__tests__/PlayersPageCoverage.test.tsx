@@ -288,7 +288,8 @@ describe("PlayersPage coverage", () => {
     const main = document.querySelector("main")!;
     main.scrollTop = 120;
 
-    // Single-year timeline omits year suffix on month labels.
+    // Single-year timeline omits year suffix on month labels, and populated sides render "Sides played".
+    expect(screen.getByLabelText("Sides played")).toBeTruthy();
     const monthList = screen.getByRole("list", { name: "Recorded missions by month" });
     expect(within(monthList).getByText("Jan")).toBeTruthy();
     expect(within(monthList).getByText("Dec")).toBeTruthy();
@@ -406,7 +407,7 @@ describe("PlayersPage coverage", () => {
 
     renderPage("/players?uid=76561190000000101");
     await screen.findByTestId("player-profile");
-    expect(screen.queryByLabelText("Sides")).toBeNull();
+    expect(screen.queryByLabelText("Sides played")).toBeNull();
 
     const row = screen.getByTestId("player-recording-1");
     const cells = row.querySelectorAll("td");
