@@ -50,4 +50,41 @@ describe("formatPopupContent", () => {
     });
     expect(result).toBe("<u>Heli</u> <i>(4)</i><br>Player1<br>Player2");
   });
+
+  it("renders icons and position types when crew members have roles", () => {
+    const result = formatPopupContent("M1A1", {
+      count: 5,
+      names: ["Alice", "Bob", "Carol", "Dave", "Eve", "Frank"],
+      members: [
+        { name: "Alice", role: "driver" },
+        { name: "Bob", role: "commander" },
+        { name: "Carol", role: "gunner" },
+        { name: "Dave", role: "loader" },
+        { name: "Eve", role: "passenger" },
+        { name: "<Frank>" },
+      ],
+    });
+    expect(result).toContain("<u>M1A1</u> <i>(5)</i><br>");
+    expect(result).toContain('data-role="driver"');
+    expect(result).toContain("Alice");
+    expect(result).toContain("(Driver)");
+    expect(result).toContain('data-role="commander"');
+    expect(result).toContain("(Commander)");
+    expect(result).toContain('data-role="gunner"');
+    expect(result).toContain("(Gunner)");
+    expect(result).toContain('data-role="loader"');
+    expect(result).toContain("(Loader)");
+    expect(result).toContain('data-role="passenger"');
+    expect(result).toContain("(Passenger)");
+    expect(result).toContain('<span class="ocap-crew-member">&lt;Frank&gt;</span>');
+  });
+
+  it("falls back to plain names when members array has no roles", () => {
+    const result = formatPopupContent("Truck", {
+      count: 1,
+      names: ["Alice"],
+      members: [{ name: "Alice" }],
+    });
+    expect(result).toBe("<u>Truck</u> <i>(1)</i><br>Alice");
+  });
 });

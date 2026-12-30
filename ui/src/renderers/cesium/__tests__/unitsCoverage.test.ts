@@ -846,4 +846,29 @@ describe("CesiumUnitManager GLB loading, modular kits, picking, and batching", (
     expect(priv.getIconImage("car", "blufor")).toBeUndefined();
     h2.mgr.dispose();
   });
+
+  it("formats 3D vehicle labels with crew position roles when present", () => {
+    const { mgr, labels } = makeFakeHarness();
+    mgr.sync(
+      [
+        makeEntity({
+          id: 70,
+          iconType: "car",
+          name: "M1151",
+          crew: {
+            count: 3,
+            names: ["Alice", "Bob", "Carol"],
+            members: [
+              { name: "Alice", role: "driver" },
+              { name: "Bob", role: "gunner" },
+              { name: "Carol" },
+            ],
+          },
+        }),
+      ],
+      { ...baseSyncOpts, unitModelsEnabled: false },
+    );
+    expect(labels[0].text).toBe("M1151 (Alice - Driver, Bob - Gunner, Carol)");
+    mgr.dispose();
+  });
 });

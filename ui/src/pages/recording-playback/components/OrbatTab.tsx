@@ -18,6 +18,14 @@ import {
   selectVehicleOccupancy,
   type VehicleOccupancy,
 } from "../orbat";
+import { VehicleCrewRoleIcon } from "../../../components/Icons";
+import { Unit } from "../../../playback/entities/unit";
+import {
+  resolveVehicleCrewRole,
+  sortCrewMembers,
+  VEHICLE_CREW_ROLE_I18N_KEYS,
+  type VehicleCrewRole,
+} from "../../../renderers/vehicleCrewRole";
 import { activeSide, setActiveSide } from "../shortcuts";
 import styles from "./OrbatTab.module.css";
 import panel from "./SidePanel.module.css";
@@ -142,6 +150,26 @@ export function OrbatTab(): JSX.Element {
       .map((id) => engine.entityManager.getEntity(id)?.name ?? `#${id}`)
       .join(", ");
 
+  const currentCrewMembers = (
+    crewIds: number[],
+  ): { hasRoles: boolean; members: Array<{ id: number; name: string; role?: VehicleCrewRole }> } => {
+    const frame = engine.currentFrame();
+    let hasRoles = false;
+    const members = crewIds.map((id) => {
+      const entity = engine.entityManager.getEntity(id);
+      const name = entity?.name ?? `#${id}`;
+      const state = engine.getStateAt(id, frame);
+      const entityRole = entity instanceof Unit ? entity.role : undefined;
+      const role = resolveVehicleCrewRole(state?.vehicleRole, state?.role, entityRole);
+      if (role) hasRoles = true;
+      return role ? { id, name, role } : { id, name };
+    });
+    return {
+      hasRoles,
+      members: hasRoles ? sortCrewMembers(members) : members,
+    };
+  };
+
   /** Crew aboard at the sample nearest the playhead. */
   const currentCrew = (vehicleId: number): number[] => {
     engine.entitySnapshots();
@@ -241,7 +269,16 @@ export function OrbatTab(): JSX.Element {
                     </Show>
                     <span class={styles.memberMeta}>
                       <Show when={member.mounted}>
-                        <span class={styles.mounted}>{t("orbat_mounted")}</span>
+                        <span class={styles.mounted}>
+                          <Show when={member.vehicleRole} fallback={t("orbat_mounted")}>
+                            {(role) => (
+                              <>
+                                <VehicleCrewRoleIcon role={role()} size={11} />
+                                <span>{t(VEHICLE_CREW_ROLE_I18N_KEYS[role()])}</span>
+                              </>
+                            )}
+                          </Show>
+                        </span>
                       </Show>
                       <span class={styles.memberRole}>{member.role}</span>
                     </span>
@@ -310,7 +347,35 @@ export function OrbatTab(): JSX.Element {
                   </div>
 
                   <Show when={crew().length > 0}>
-                    <div class={styles.crewList}>{crewNames(crew())}</div>
+                    {(() => {
+                      const info = createMemo(() => currentCrewMembers(crew()));
+                      return (
+                        <Show
+                          when={info().hasRoles}
+                          fallback={<div class={styles.crewList}>{crewNames(crew())}</div>}
+                        >
+                          <div class={`${styles.crewList} ${styles.crewMembers}`}>
+                            <For each={info().members}>
+                              {(m) => (
+                                <span class={styles.crewMember}>
+                                  <Show when={m.role}>
+                                    {(role) => <VehicleCrewRoleIcon role={role()} size={11} />}
+                                  </Show>
+                                  <span>{m.name}</span>
+                                  <Show when={m.role}>
+                                    {(role) => (
+                                      <span class={styles.crewRole}>
+                                        {t(VEHICLE_CREW_ROLE_I18N_KEYS[role()])}
+                                      </span>
+                                    )}
+                                  </Show>
+                                </span>
+                              )}
+                            </For>
+                          </div>
+                        </Show>
+                      );
+                    })()}
                   </Show>
                 </div>
               );

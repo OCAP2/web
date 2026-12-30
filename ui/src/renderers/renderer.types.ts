@@ -1,5 +1,6 @@
 import type { ArmaCoord } from "../utils/coordinates";
 import type { Side, AliveState } from "../data/types";
+import type { VehicleCrewRole } from "./vehicleCrewRole";
 
 // --------------- Opaque handle types ---------------
 
@@ -23,12 +24,20 @@ export type LineHandle = { readonly _brand: typeof lineBrand; _internal: unknown
 
 // --------------- Entity markers ---------------
 
+/** Individual player crew member inside a vehicle. */
+export interface CrewMemberInfo {
+  name: string;
+  role?: VehicleCrewRole;
+}
+
 /** Crew info for vehicles — renderer decides how to display. */
 export interface CrewInfo {
   /** Total crew count (players + AI). */
   count: number;
   /** Player crew member names only. */
   names: string[];
+  /** Structured player crew members with optional seat roles (v2 recordings). */
+  members?: CrewMemberInfo[];
 }
 
 export interface EntityMarkerOpts {

@@ -2,6 +2,7 @@ import type { PlaybackEngine } from "../../playback/engine";
 import { Unit } from "../../playback/entities/unit";
 import { Vehicle } from "../../playback/entities/vehicle";
 import type { EntityState, Side } from "../../data/types";
+import { resolveVehicleCrewRole, type VehicleCrewRole } from "../../renderers/vehicleCrewRole";
 
 /**
  * Force structure read at a frame.
@@ -20,6 +21,8 @@ export interface OrbatMember {
   alive: boolean;
   /** In a vehicle this frame, so the map icon is the vehicle, not them. */
   mounted: boolean;
+  /** Vehicle seat position when mounted in a v2 recording. */
+  vehicleRole?: VehicleCrewRole;
   /** Current group differs from the one they started the mission in. */
   regrouped: boolean;
 }
@@ -96,14 +99,17 @@ export function buildOrbat(
 
     const groupName = state.groupName || entity.groupName || "";
     const name = state.name || entity.name;
+    const mounted = state.isInVehicle === true;
+    const memberRole = state.role ?? entity.role;
     const member: OrbatMember = {
       unitId: entity.id,
       name,
       // Protobuf chunks omit roles; the manifest retains the recorded role.
-      role: state.role ?? entity.role,
+      role: memberRole,
       isPlayer,
       alive: !!state.alive,
-      mounted: state.isInVehicle === true,
+      mounted,
+      vehicleRole: mounted ? resolveVehicleCrewRole(state.vehicleRole, state.role, entity.role) : undefined,
       regrouped: !!entity.groupName && !!groupName && groupName !== entity.groupName,
     };
 

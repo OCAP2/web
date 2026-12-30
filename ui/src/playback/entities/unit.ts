@@ -180,6 +180,8 @@ export class Unit extends Entity {
       isPlayer: this.isPlayer,
       isInVehicle: state.isInVehicle ?? false,
       stance: state.stance,
+      role: state.role,
+      vehicleRole: state.vehicleRole,
     };
   }
 }

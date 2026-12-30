@@ -17,6 +17,7 @@ import {
 } from "../../playback/ballistics";
 import { CanvasIconCache, resolveVariant } from "./canvasIcons";
 import { getGridLevelsForScale, computeGridLines } from "./gridUtils";
+import { drawCrewRoleIcon, VEHICLE_CREW_ROLE_LABELS } from "../vehicleCrewRole";
 
 /** Map Side enum to bright hex color for canvas drawing. */
 const SIDE_COLORS: Record<Side, string> = {
@@ -40,6 +41,13 @@ function sameCrew(a: CrewInfo | undefined, b: CrewInfo | undefined): boolean {
   if (a.count !== b.count || a.names.length !== b.names.length) return false;
   for (let i = 0; i < a.names.length; i++) {
     if (a.names[i] !== b.names[i]) return false;
+  }
+  const am = a.members;
+  const bm = b.members;
+  if (am === bm) return true;
+  if (!am || !bm || am.length !== bm.length) return false;
+  for (let i = 0; i < am.length; i++) {
+    if (am[i].name !== bm[i].name || am[i].role !== bm[i].role) return false;
   }
   return true;
 }
@@ -1352,15 +1360,23 @@ export class EntityCanvasLayer {
       }
 
       if (crewLabels.length > 0) {
-        ctx.textAlign = "left";
         const padX = 4 * cs;
         const padY = 2 * cs;
         const r = 3 * cs;
+        const fontRole =
+          `${Math.max(8, Math.round(labelFontSize * 0.85))}px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif`;
+        const iconSize = Math.round(labelFontSize * 0.92);
+        const iconGap = Math.round(4 * cs);
+        const roleGap = Math.round(8 * cs);
+
         for (let i = 0; i < crewLabels.length; i++) {
           const { e, px, baseY } = crewLabels[i];
           const crew = e.crew!;
           const titleLine = `${e.name} (${crew.count})`;
-          const lines = [titleLine, ...crew.names];
+          const crewMembers = crew.members;
+          const hasRoles = Boolean(crewMembers && crewMembers.some((m) => m.role !== undefined));
+          const rowCount = hasRoles ? crewMembers!.length : crew.names.length;
+          const totalLines = 1 + rowCount;
           const sideColor = (e.side && SIDE_COLORS[e.side]) || "#ffffff";
 
           ctx.globalAlpha = e.opacity;
@@ -1368,11 +1384,25 @@ export class EntityCanvasLayer {
           if (e.cachedLabelFontSize === labelFontSize) {
             maxW = e.cachedLabelMaxW;
           } else {
-            maxW = 0;
-            for (let j = 0; j < lines.length; j++) {
-              ctx.font = j === 0 ? fontBold : fontNormal;
-              const mw = ctx.measureText(lines[j]).width;
-              if (mw > maxW) maxW = mw;
+            ctx.font = fontBold;
+            maxW = ctx.measureText(titleLine).width;
+            if (hasRoles) {
+              for (let j = 0; j < crewMembers!.length; j++) {
+                const member = crewMembers![j];
+                ctx.font = fontNormal;
+                let rowW = iconSize + iconGap + ctx.measureText(member.name).width;
+                if (member.role) {
+                  ctx.font = fontRole;
+                  rowW += roleGap + ctx.measureText(VEHICLE_CREW_ROLE_LABELS[member.role]).width;
+                }
+                if (rowW > maxW) maxW = rowW;
+              }
+            } else {
+              ctx.font = fontNormal;
+              for (let j = 0; j < crew.names.length; j++) {
+                const mw = ctx.measureText(crew.names[j]).width;
+                if (mw > maxW) maxW = mw;
+              }
             }
             e.cachedLabelMaxW = maxW;
             e.cachedLabelFontSize = labelFontSize;
@@ -1380,7 +1410,7 @@ export class EntityCanvasLayer {
 
           // Background pill
           const bgW = maxW + padX * 2;
-          const bgH = lines.length * labelLineHeight + padY * 2;
+          const bgH = totalLines * labelLineHeight + padY * 2;
           const bgX = px - bgW / 2;
           const bgY = baseY - bgH + padY;
           ctx.fillStyle = "rgba(0,0,0,0.55)";
@@ -1388,13 +1418,47 @@ export class EntityCanvasLayer {
           ctx.roundRect(bgX, bgY, bgW, bgH, r);
           ctx.fill();
 
-          // Text lines
+          // Title line
           const leftX = px - maxW / 2;
-          for (let j = lines.length - 1; j >= 0; j--) {
-            ctx.font = j === 0 ? fontBold : fontNormal;
-            ctx.fillStyle = j === 0 ? "#ffffff" : sideColor;
-            const y = baseY - (lines.length - 1 - j) * labelLineHeight;
-            ctx.fillText(lines[j], leftX, y);
+          ctx.textAlign = "left";
+          ctx.font = fontBold;
+          ctx.fillStyle = "#ffffff";
+          ctx.fillText(titleLine, leftX, baseY - (totalLines - 1) * labelLineHeight);
+
+          // Crew lines
+          if (hasRoles) {
+            for (let j = 0; j < crewMembers!.length; j++) {
+              const member = crewMembers![j];
+              const y = baseY - (rowCount - 1 - j) * labelLineHeight;
+              if (member.role) {
+                drawCrewRoleIcon(
+                  ctx,
+                  member.role,
+                  leftX,
+                  y - labelFontSize * 0.95,
+                  iconSize,
+                  "rgba(255,255,255,0.88)",
+                );
+              }
+              ctx.textAlign = "left";
+              ctx.font = fontNormal;
+              ctx.fillStyle = sideColor;
+              ctx.fillText(member.name, leftX + iconSize + iconGap, y);
+              if (member.role) {
+                ctx.textAlign = "right";
+                ctx.font = fontRole;
+                ctx.fillStyle = "rgba(255,255,255,0.72)";
+                ctx.fillText(VEHICLE_CREW_ROLE_LABELS[member.role], leftX + maxW, y);
+              }
+            }
+          } else {
+            ctx.textAlign = "left";
+            ctx.font = fontNormal;
+            ctx.fillStyle = sideColor;
+            for (let j = 0; j < crew.names.length; j++) {
+              const y = baseY - (rowCount - 1 - j) * labelLineHeight;
+              ctx.fillText(crew.names[j], leftX, y);
+            }
           }
         }
       }

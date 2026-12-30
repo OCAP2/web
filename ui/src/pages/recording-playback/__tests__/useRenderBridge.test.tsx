@@ -8,7 +8,8 @@ import { setLeftPanelVisible } from "../shortcuts";
 import { setTransmissionsVisible } from "../viewOptions";
 import { unitDef, vehicleDef, makeManifest, hitEvent } from "./testHelpers";
 import type { RendererEvent } from "../../../renderers/renderer.types";
-import type { EventDef, WorldConfig } from "../../../data/types";
+import type { ChunkData, EventDef, WorldConfig } from "../../../data/types";
+import type { ChunkManager } from "../../../data/chunkManager";
 import * as dem from "../../../playback/radioRange/demGrid";
 
 /**
@@ -882,6 +883,144 @@ describe("useRenderBridge", () => {
     // Raw names passed through — renderer handles escaping
     expect(state.name).toBe("Tank & <APC>");
     expect(state.crew.names).toEqual(["<script>alert(1)</script>"]);
+
+    dispose();
+  });
+
+  it("populates sorted crew members with resolved vehicle roles for v2 recordings", async () => {
+    const { engine, renderer, markerManager } = createTestSetup();
+    const updateSpy = vi.spyOn(renderer, "updateEntityMarker");
+
+    let dispose!: () => void;
+    createRoot((d) => {
+      dispose = d;
+      useRenderBridge(engine, renderer, markerManager);
+      engine.loadRecording(
+        makeManifest([
+          unitDef({
+            id: 1,
+            name: "Pax",
+            positions: [{ position: [300, 400], direction: 0, alive: 1, isInVehicle: true, vehicleRole: "cargo" }],
+          }),
+          unitDef({
+            id: 2,
+            name: "Loader",
+            role: "Tank Loader",
+            positions: [{ position: [300, 400], direction: 0, alive: 1, isInVehicle: true, vehicleRole: "Turret" }],
+          }),
+          unitDef({
+            id: 3,
+            name: "Gunner",
+            positions: [{ position: [300, 400], direction: 0, alive: 1, isInVehicle: true, vehicleRole: "gunner" }],
+          }),
+          unitDef({
+            id: 4,
+            name: "Cmd",
+            positions: [{ position: [300, 400], direction: 0, alive: 1, isInVehicle: true, vehicleRole: "commander" }],
+          }),
+          unitDef({
+            id: 5,
+            name: "Driver",
+            positions: [{ position: [300, 400], direction: 0, alive: 1, isInVehicle: true, vehicleRole: "driver" }],
+          }),
+          unitDef({
+            id: 6,
+            name: "NoRole",
+            positions: [{ position: [300, 400], direction: 0, alive: 1, isInVehicle: true }],
+          }),
+          vehicleDef({
+            id: 50,
+            name: "M1A2",
+            positions: [
+              { position: [300, 400], direction: 90, alive: 1, crewIds: [1, 2, 3, 4, 5, 6] },
+            ],
+          }),
+        ]),
+      );
+    });
+
+    await flush();
+
+    const vehicleCalls = updateSpy.mock.calls.filter(
+      (call) => (call[1] as any).name === "M1A2",
+    );
+    const lastState = vehicleCalls[vehicleCalls.length - 1]![1] as any;
+    expect(lastState.crew).toEqual({
+      count: 6,
+      names: ["Driver", "Cmd", "Gunner", "Loader", "Pax", "NoRole"],
+      members: [
+        { name: "Driver", role: "driver" },
+        { name: "Cmd", role: "commander" },
+        { name: "Gunner", role: "gunner" },
+        { name: "Loader", role: "loader" },
+        { name: "Pax", role: "passenger" },
+        { name: "NoRole" },
+      ],
+    });
+
+    dispose();
+  });
+
+  it("resolves Turret seats consistently in chunked v2 playback when entity.role and chunk state.role differ", async () => {
+    const { engine, renderer, markerManager } = createTestSetup();
+    const updateSpy = vi.spyOn(renderer, "updateEntityMarker");
+
+    const chunk: ChunkData = {
+      entities: new Map([
+        // Manifest role is specific ("Tank Loader"), chunk per-frame role is generic ("Man")
+        [1, [{ position: [300, 400], direction: 0, alive: 1, isInVehicle: true, role: "Man", vehicleRole: "Turret" }]],
+        // Manifest role is generic ("Crewman"), chunk per-frame role is specific ("Tank Loader")
+        [2, [{ position: [300, 400], direction: 0, alive: 1, isInVehicle: true, role: "Tank Loader", vehicleRole: "Turret" }]],
+        // Both roles are generic -> defaults to gunner
+        [3, [{ position: [300, 400], direction: 0, alive: 1, isInVehicle: true, role: "Man", vehicleRole: "Turret" }]],
+        [50, [{ position: [300, 400], direction: 90, alive: 1, crewIds: [1, 2, 3] }]],
+      ]),
+    };
+    const chunkManager = {
+      loadManifest: vi.fn(),
+      loadChunk: vi.fn().mockResolvedValue(chunk),
+      ensureLoaded: vi.fn().mockResolvedValue(undefined),
+      getChunkForFrame: vi.fn().mockReturnValue(chunk),
+      cachedChunks: () => [[0, chunk]],
+      clear: vi.fn(),
+      getManifest: vi.fn().mockReturnValue(null),
+      setCallbacks: vi.fn(),
+      loadPlayerSnapshots: vi.fn().mockResolvedValue([]),
+    } as unknown as ChunkManager;
+
+    let dispose!: () => void;
+    createRoot((d) => {
+      dispose = d;
+      useRenderBridge(engine, renderer, markerManager);
+      engine.loadRecording(
+        {
+          ...makeManifest([
+            unitDef({ id: 1, name: "LoaderFromManifest", role: "Tank Loader", positions: undefined }),
+            unitDef({ id: 2, name: "LoaderFromChunk", role: "Crewman", positions: undefined }),
+            unitDef({ id: 3, name: "TurretGunner", role: "Rifleman", positions: undefined }),
+            vehicleDef({ id: 50, name: "Abrams", positions: undefined }),
+          ]),
+          version: 2,
+        },
+        chunkManager,
+      );
+    });
+
+    await flush();
+
+    const vehicleCalls = updateSpy.mock.calls.filter(
+      (call) => (call[1] as any).name === "Abrams",
+    );
+    const lastState = vehicleCalls[vehicleCalls.length - 1]![1] as any;
+    expect(lastState.crew).toEqual({
+      count: 3,
+      names: ["TurretGunner", "LoaderFromManifest", "LoaderFromChunk"],
+      members: [
+        { name: "TurretGunner", role: "gunner" },
+        { name: "LoaderFromManifest", role: "loader" },
+        { name: "LoaderFromChunk", role: "loader" },
+      ],
+    });
 
     dispose();
   });
