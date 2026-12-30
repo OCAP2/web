@@ -286,9 +286,10 @@ void main()
 {
     vec3 positionToEyeEC = -v_positionEC;
     vec3 normalEC = normalize(v_normalEC);
-#ifdef FACE_FORWARD
+    // Open/double-sided building and foliage meshes can contain single-plane walls
+    // or inverted faces; always orient the lighting normal toward the viewer so
+    // coplanar triangles on flat walls never render dark-inverted.
     normalEC = faceforward(normalEC, vec3(0.0, 0.0, 1.0), -normalEC);
-#endif
 
     czm_materialInput materialInput;
     materialInput.normalEC = normalEC;

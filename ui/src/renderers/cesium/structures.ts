@@ -86,7 +86,7 @@ const CATALOG_WALL_EDGE_M = 340;
 const ROCK_HUGE_EDGE_M = 1350;
 const ROCK_DETAIL_EDGE_M = 420;
 const ROCK_MAX_PER_CELL = 400;
-const CATALOG_MAX_CACHED_CELLS = 14;
+const CATALOG_MAX_CACHED_CELLS = 28;
 const MAX_CONCURRENT_GLB_FETCHES = 8;
 const MAX_CONCURRENT_CELL_FETCHES = 6;
 const CAM_DIST_WALL_MAX_M = 750;
@@ -844,7 +844,7 @@ export class CesiumBuildingManager {
     try {
       const [catRes, idxRes] = await Promise.all([
         fetch(catalogUrl, buildingApiFetchInit("no-cache")),
-        fetch(indexUrl, { cache: "force-cache" }),
+        fetch(indexUrl, { cache: "no-cache" }),
       ]);
       if (this.disposed) return;
       if (catRes.ok) {

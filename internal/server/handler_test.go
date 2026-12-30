@@ -491,6 +491,27 @@ func TestGetMapTile(t *testing.T) {
 		assert.Equal(t, http.StatusOK, rec.Code)
 	})
 
+	t.Run("mutable map index bypasses long-lived cache and missing index is no-store", func(t *testing.T) {
+		require.NoError(t, os.MkdirAll(filepath.Join(mapsDir, "altis", "buildings"), 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(mapsDir, "altis", "buildings", "index.json"), []byte(`{"schemaVersion":1}`), 0644))
+
+		wrapped := hdlr.cacheControl(CacheDuration)(http.HandlerFunc(hdlr.GetMapTile))
+
+		reqIdx := httptest.NewRequest(http.MethodGet, "/images/maps/altis/buildings/index.json", nil)
+		reqIdx.SetPathValue("path", "altis/buildings/index.json")
+		recIdx := httptest.NewRecorder()
+		wrapped.ServeHTTP(recIdx, reqIdx)
+		assert.Equal(t, http.StatusOK, recIdx.Code)
+		assert.Equal(t, "no-cache", recIdx.Header().Get("Cache-Control"))
+
+		reqMissing := httptest.NewRequest(http.MethodGet, "/images/maps/altis/vegetation/index.json", nil)
+		reqMissing.SetPathValue("path", "altis/vegetation/index.json")
+		recMissing := httptest.NewRecorder()
+		wrapped.ServeHTTP(recMissing, reqMissing)
+		assert.Equal(t, http.StatusNotFound, recMissing.Code)
+		assert.Equal(t, "no-store", recMissing.Header().Get("Cache-Control"))
+	})
+
 	t.Run("path traversal blocked", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/images/maps/../../../etc/passwd", nil)
 		req.SetPathValue("path", "../../../etc/passwd")
@@ -720,6 +741,61 @@ func TestCacheControl(t *testing.T) {
 		mw(inner).ServeHTTP(rec, req)
 		assert.Equal(t, "no-cache", rec.Header().Get("Cache-Control"))
 	})
+
+	t.Run("error responses are never cached", func(t *testing.T) {
+		mw := hdlr.cacheControl(CacheDuration)
+
+		req := httptest.NewRequest(http.MethodGet, "/missing", nil)
+		rec := httptest.NewRecorder()
+
+		inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.NotFound(w, r)
+		})
+		mw(inner).ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusNotFound, rec.Code)
+		assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+	})
+
+	t.Run("implicit 200 Write and handler-set Cache-Control are preserved", func(t *testing.T) {
+		mw := hdlr.cacheControl(CacheDuration)
+
+		recWrite := httptest.NewRecorder()
+		mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("ok"))
+		})).ServeHTTP(recWrite, httptest.NewRequest(http.MethodGet, "/", nil))
+		assert.Equal(t, "max-age=604800", recWrite.Header().Get("Cache-Control"))
+
+		recOverride := httptest.NewRecorder()
+		mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-cache")
+			w.WriteHeader(http.StatusOK)
+		})).ServeHTTP(recOverride, httptest.NewRequest(http.MethodGet, "/", nil))
+		assert.Equal(t, "no-cache", recOverride.Header().Get("Cache-Control"))
+	})
+
+	t.Run("unwrap returns underlying ResponseWriter", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		cw := &cacheControlResponseWriter{ResponseWriter: rec, header: "no-cache"}
+		assert.Equal(t, rec, cw.Unwrap())
+	})
+
+	t.Run("preserves handler private no-store on error", func(t *testing.T) {
+		mw := hdlr.cacheControl(CacheDuration)
+		rec := httptest.NewRecorder()
+		mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "private, no-store")
+			w.WriteHeader(http.StatusNotFound)
+		})).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		assert.Equal(t, "private, no-store", rec.Header().Get("Cache-Control"))
+	})
+}
+
+func TestIsMutableMapIndexPath(t *testing.T) {
+	assert.True(t, isMutableMapIndexPath("stratis/map.json"))
+	assert.True(t, isMutableMapIndexPath("altis/buildings/index.json"))
+	assert.True(t, isMutableMapIndexPath("altis/vegetation/index.json"))
+	assert.False(t, isMutableMapIndexPath("altis/buildings/21_28.json.gz"))
+	assert.False(t, isMutableMapIndexPath("altis/tiles/satellite.pmtiles"))
 }
 
 func TestCORSMiddleware(t *testing.T) {

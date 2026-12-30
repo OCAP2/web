@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import * as Cesium from "cesium";
 import { LocalWorldFrame, orthonormalBasisFromDirUp } from "../coordinates";
 import { CesiumOverlayManager } from "../overlays";
+import { createSurfaceAppearance } from "../surfaceAppearance";
 import { LocalOrbitCamera } from "../camera";
 import { resolveUnitModelType } from "../units";
 import { resolveImageryConfig } from "../imagery";
@@ -616,6 +617,45 @@ describe("CesiumOverlayManager laser rendering", () => {
         "LASER 1688 - JTAC",
       );
       mgr.dispose();
+    } finally {
+      createSpy.mockRestore();
+    }
+  });
+});
+
+describe("createSurfaceAppearance fragment shader", () => {
+  it("applies faceforward unconditionally so double-sided walls never render dark-inverted", () => {
+    const fakeScene = {} as Cesium.Scene;
+    const origCreate = document.createElement.bind(document);
+    const createSpy = vi.spyOn(document, "createElement").mockImplementation(((tag: string) => {
+      if (tag === "canvas") {
+        const canvas = origCreate("canvas");
+        canvas.getContext = (() => ({
+          fillStyle: "",
+          strokeStyle: "",
+          lineWidth: 0,
+          fillRect: vi.fn(),
+          beginPath: vi.fn(),
+          arc: vi.fn(),
+          ellipse: vi.fn(),
+          moveTo: vi.fn(),
+          lineTo: vi.fn(),
+          fill: vi.fn(),
+          stroke: vi.fn(),
+        })) as unknown as HTMLCanvasElement["getContext"];
+        return canvas;
+      }
+      return origCreate(tag);
+    }) as typeof document.createElement);
+
+    try {
+      const app = createSurfaceAppearance(Cesium, fakeScene, "building", true) as unknown as {
+        fragmentShaderSource: string;
+      };
+      expect(app.fragmentShaderSource).toContain(
+        "normalEC = faceforward(normalEC, vec3(0.0, 0.0, 1.0), -normalEC);",
+      );
+      expect(app.fragmentShaderSource).not.toContain("#ifdef FACE_FORWARD");
     } finally {
       createSpy.mockRestore();
     }

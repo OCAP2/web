@@ -437,6 +437,37 @@ func newCORSMiddleware(allowedOrigins []string) func(http.Handler) http.Handler 
 	}
 }
 
+type cacheControlResponseWriter struct {
+	http.ResponseWriter
+	header      string
+	wroteHeader bool
+}
+
+func (w *cacheControlResponseWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		if code >= http.StatusBadRequest {
+			if !strings.Contains(w.Header().Get("Cache-Control"), "no-store") {
+				w.Header().Set("Cache-Control", "no-store")
+			}
+		} else if w.Header().Get("Cache-Control") == "" {
+			w.Header().Set("Cache-Control", w.header)
+		}
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *cacheControlResponseWriter) Write(b []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *cacheControlResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func (*Handler) cacheControl(duration time.Duration) func(http.Handler) http.Handler {
 	var header string
 	if duration < time.Second {
@@ -446,8 +477,11 @@ func (*Handler) cacheControl(duration time.Duration) func(http.Handler) http.Han
 	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Cache-Control", header)
-			next.ServeHTTP(w, r)
+			cw := &cacheControlResponseWriter{ResponseWriter: w, header: header}
+			next.ServeHTTP(cw, r)
+			if !cw.wroteHeader && cw.Header().Get("Cache-Control") == "" {
+				cw.Header().Set("Cache-Control", header)
+			}
 		})
 	}
 }
@@ -910,11 +944,22 @@ func (h *Handler) GetFont(w http.ResponseWriter, r *http.Request) {
 	h.databaseFiles.serve(w, r, absolutePath)
 }
 
+func isMutableMapIndexPath(relativePath string) bool {
+	clean := strings.TrimPrefix(path.Clean("/"+strings.ReplaceAll(relativePath, "\\", "/")), "/")
+	return strings.HasSuffix(clean, "/map.json") ||
+		strings.HasSuffix(clean, "/buildings/index.json") ||
+		strings.HasSuffix(clean, "/vegetation/index.json")
+}
+
 func (h *Handler) GetMapTile(w http.ResponseWriter, r *http.Request) {
 	relativePath, err := paramPathFromRequest(r, "path")
 	if err != nil {
 		http.NotFound(w, r)
 		return
+	}
+
+	if isMutableMapIndexPath(relativePath) {
+		w.Header().Set("Cache-Control", "no-cache")
 	}
 
 	absolutePath := filepath.Join(h.setting.Maps, relativePath)
