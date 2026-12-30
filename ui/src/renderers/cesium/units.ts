@@ -9,7 +9,7 @@ import type {
   Scene,
 } from "cesium";
 import { basePath } from "../../data/basePath";
-import { SIDE_COLORS_DARK } from "../../config/sideColors";
+import { SIDE_COLORS_BRIGHT, SIDE_COLORS_DARK } from "../../config/sideColors";
 import type { Side } from "../../data/types";
 import type { CanvasIconCache } from "../leaflet/canvasIcons";
 import { resolveVariant } from "../leaflet/canvasIcons";
@@ -162,14 +162,16 @@ const UNIT_PICK_SPHERE: Record<UnitModelType, [number, number]> = {
 
 /**
  * Arma 3 / 2D OCAP faction colors for alive 3D unit models (matches `SIDE_COLORS_DARK`
- * and `internal/server/marker.go` SVG markers so 2D icons and 3D models never disagree).
+ * for combat/civilian sides and `internal/server/marker.go` SVG markers so 2D icons and
+ * 3D models never disagree; `VIRTUAL` intentionally uses `SIDE_COLORS_BRIGHT.VIRTUAL`
+ * `#c9a227` to match `marker.go`'s `virtual`/`zeus`/`logic` color rather than `#8a7018`).
  */
 const ARMA_MODEL_SIDE_HEX: Record<Side, string> = {
   WEST: SIDE_COLORS_DARK.WEST,
   EAST: SIDE_COLORS_DARK.EAST,
   GUER: SIDE_COLORS_DARK.GUER,
   CIV: SIDE_COLORS_DARK.CIV,
-  VIRTUAL: "#c9a227",
+  VIRTUAL: SIDE_COLORS_BRIGHT.VIRTUAL,
 };
 
 /** Bright side colors kept for legible 3D text labels and airborne drop-lines over dark terrain. */
@@ -178,7 +180,7 @@ const SIDE_LABEL_HEX: Record<Side, string> = {
   EAST: "#ff3333",
   GUER: "#00cc44",
   CIV: "#c940ff",
-  VIRTUAL: "#c9a227",
+  VIRTUAL: SIDE_COLORS_BRIGHT.VIRTUAL,
 };
 
 const DEAD_UNIT_HEX = "#3a4046";
@@ -192,7 +194,8 @@ const HIT_FLASH_HEX = "#ffe066";
  *   never tinted by faction side so dead OPFOR bodies do not look alive/wounded).
  * - Hit flash (`hitActive && alive !== 0`) highlights active hits.
  * - Unconscious (`alive === 2`) uses OCAP/Arma amber (`#ffa81a`).
- * - Alive (`alive === 1`) uses Arma side colors (`SIDE_COLORS_DARK`), or neutral grey for uncrewed vehicles.
+ * - Alive (`alive === 1`) uses `ARMA_MODEL_SIDE_HEX` (`SIDE_COLORS_DARK` for WEST/EAST/GUER/CIV
+ *   and `SIDE_COLORS_BRIGHT.VIRTUAL` `#c9a227` matching `marker.go`), or neutral grey for uncrewed vehicles.
  */
 export function resolveUnitColorHex(
   side: Side | null,

@@ -4,8 +4,9 @@ import { LocalWorldFrame, orthonormalBasisFromDirUp } from "../coordinates";
 import { CesiumOverlayManager } from "../overlays";
 import { createSurfaceAppearance } from "../surfaceAppearance";
 import { LocalOrbitCamera } from "../camera";
-import { resolveUnitColorHex, resolveUnitModelType } from "../units";
-import { SIDE_COLORS_DARK } from "../../../config/sideColors";
+import { CesiumUnitManager, resolveUnitColorHex, resolveUnitModelType } from "../units";
+import { SIDE_COLORS_BRIGHT, SIDE_COLORS_DARK } from "../../../config/sideColors";
+import type { CanvasIconCache } from "../../leaflet/canvasIcons";
 import { resolveImageryConfig } from "../imagery";
 import { loadTerrainDemForProfile } from "../terrain";
 import { CesiumBuildingManager, buildingApiFetchInit } from "../structures";
@@ -237,13 +238,23 @@ describe("resolveUnitModelType", () => {
     expect(resolveUnitModelType("man", 0)).toBe("manDead");
   });
 
+  it("keeps zeus and unknown icon-only while resolving all vehicles", () => {
+    expect(resolveUnitModelType("zeus", 1)).toBeNull();
+    expect(resolveUnitModelType("unknown", 1)).toBeNull();
+    for (const t of ["car", "truck", "apc", "tank", "staticWeapon", "staticMortar", "heli", "plane", "ship", "parachute"]) {
+      expect(resolveUnitModelType(t, 1)).toBe(t);
+    }
+  });
+});
+
+describe("resolveUnitColorHex", () => {
   it("maps alive units to Arma side colors, unconscious to amber, and dead to neutral dark grey", () => {
-    // Alive units match Arma / 2D OCAP side colors (SIDE_COLORS_DARK).
+    // Alive units match Arma / 2D OCAP side colors (SIDE_COLORS_DARK + VIRTUAL #c9a227 matching marker.go).
     expect(resolveUnitColorHex("WEST", 1, false)).toBe(SIDE_COLORS_DARK.WEST);
     expect(resolveUnitColorHex("EAST", 1, false)).toBe(SIDE_COLORS_DARK.EAST);
     expect(resolveUnitColorHex("GUER", 1, false)).toBe(SIDE_COLORS_DARK.GUER);
     expect(resolveUnitColorHex("CIV", 1, false)).toBe(SIDE_COLORS_DARK.CIV);
-    expect(resolveUnitColorHex("VIRTUAL", 1, false)).toBe("#c9a227");
+    expect(resolveUnitColorHex("VIRTUAL", 1, false)).toBe(SIDE_COLORS_BRIGHT.VIRTUAL);
 
     // Dead units always render in the same neutral dark charcoal grey regardless of side or hitActive.
     const deadEast = resolveUnitColorHex("EAST", 0, false);
@@ -267,12 +278,131 @@ describe("resolveUnitModelType", () => {
     expect(emptyVeh).not.toBe(deadEast);
   });
 
-  it("keeps zeus and unknown icon-only while resolving all vehicles", () => {
-    expect(resolveUnitModelType("zeus", 1)).toBeNull();
-    expect(resolveUnitModelType("unknown", 1)).toBeNull();
-    for (const t of ["car", "truck", "apc", "tank", "staticWeapon", "staticMortar", "heli", "plane", "ship", "parachute"]) {
-      expect(resolveUnitModelType(t, 1)).toBe(t);
-    }
+  it("applies amber label color for unconscious units and bright side colors for labels and drop-lines", () => {
+    const frame = new LocalWorldFrame(Cesium, 8192);
+    const addedLabels: Array<{ text: string; fillColor: Cesium.Color }> = [];
+    const fakeScene = {
+      primitives: { add: vi.fn((p: unknown) => p), remove: vi.fn() },
+    } as unknown as Cesium.Scene;
+    const fakeCesium = {
+      ...Cesium,
+      BillboardCollection: vi.fn(function () {
+        return { add: vi.fn((o: Record<string, unknown>) => ({ ...o, show: true })), removeAll: vi.fn() };
+      }),
+      LabelCollection: vi.fn(function () {
+        return {
+          add: vi.fn((o: { text: string; fillColor: Cesium.Color }) => {
+            addedLabels.push(o);
+            return { ...o, show: true };
+          }),
+          removeAll: vi.fn(),
+        };
+      }),
+    } as unknown as typeof Cesium;
+    const fakeTerrain = {
+      getExaggeration: () => 1,
+      sampleRawHeight: () => 10,
+      sampleRenderedHeight: () => 10,
+      sampleVisibleMeshHeight: () => 10,
+    } as unknown as CesiumTerrainManager;
+    const fakeIconCache = {
+      get: vi.fn(() => null),
+      getOrLoad: vi.fn(() => null),
+    } as unknown as CanvasIconCache;
+
+    const mgr = new CesiumUnitManager(fakeCesium, fakeScene, frame, fakeTerrain, fakeIconCache, vi.fn());
+    const dropLines = mgr.sync(
+      [
+        {
+          id: 1,
+          name: "AliveHeli",
+          side: "WEST",
+          iconType: "heli",
+          iconVariant: "blufor",
+          iconSize: [28, 28],
+          x: 500,
+          y: 500,
+          z: 120,
+          direction: 0,
+          alive: 1,
+          isPlayer: true,
+          isInVehicle: false,
+          hitActive: false,
+          opacity: 1,
+        },
+        {
+          id: 2,
+          name: "UnconsciousMedic",
+          side: "WEST",
+          iconType: "man",
+          iconVariant: "unconscious",
+          iconSize: [16, 16],
+          x: 510,
+          y: 500,
+          z: 10,
+          direction: 0,
+          alive: 2,
+          isPlayer: true,
+          isInVehicle: false,
+          hitActive: false,
+          opacity: 1,
+        },
+        {
+          id: 3,
+          name: "DeadRifleman",
+          side: "EAST",
+          iconType: "man",
+          iconVariant: "dead",
+          iconSize: [16, 16],
+          x: 520,
+          y: 500,
+          z: 10,
+          direction: 0,
+          alive: 0,
+          isPlayer: true,
+          isInVehicle: false,
+          hitActive: false,
+          opacity: 0.4,
+        },
+        {
+          id: 4,
+          name: "NeutralChute",
+          side: null,
+          iconType: "parachute",
+          iconVariant: "dead",
+          iconSize: [20, 20],
+          x: 530,
+          y: 500,
+          z: 80,
+          direction: 0,
+          alive: 1,
+          isPlayer: true,
+          isInVehicle: false,
+          hitActive: false,
+          opacity: 1,
+        },
+      ],
+      {
+        visible: true,
+        unitModelsEnabled: false,
+        altitudeEnabled: true,
+        labelsEnabled: true,
+        occludeIcons: false,
+        nameDisplayMode: "all",
+        cameraEyeArma: [500, 500, 400],
+        cameraBearingDeg: 0,
+        viewportHeight: 900,
+        fovy: Math.PI / 3,
+      },
+    );
+
+    const byName = (prefix: string) => addedLabels.find((l) => l.text.startsWith(prefix));
+    expect(byName("AliveHeli")?.fillColor.equals(Cesium.Color.fromCssColorString("#00a8ff"))).toBe(true);
+    expect(byName("UnconsciousMedic")?.fillColor.equals(Cesium.Color.fromCssColorString("#ffa81a"))).toBe(true);
+    expect(byName("DeadRifleman")?.fillColor.equals(Cesium.Color.fromCssColorString("#8b949e"))).toBe(true);
+    expect(dropLines.map((d) => d.color)).toEqual(["#00a8ff", "#c9d1d9"]);
+
+    mgr.dispose();
   });
 });
 
