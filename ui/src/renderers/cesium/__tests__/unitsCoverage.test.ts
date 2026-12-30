@@ -195,9 +195,12 @@ function makeFakeHarness(opts?: {
     Primitive: vi.fn(function (pOpts: Record<string, unknown>) {
       return { ...pOpts, show: true };
     }),
-    Material: vi.fn(function (mOpts: Record<string, unknown>) {
-      return { ...mOpts };
-    }),
+    Material: Object.assign(
+      vi.fn(function (mOpts: Record<string, unknown>) {
+        return { ...mOpts, uniforms: {} as Record<string, unknown> };
+      }),
+      { DefaultImageId: Cesium.Material.DefaultImageId },
+    ),
   } as unknown as typeof Cesium;
 
   const ground = opts?.groundHeight ?? 10;
