@@ -201,6 +201,8 @@ export function extractMissionStructures(events: EventDef[]): {
     kept.push(ev);
   }
 
+  terrainHideZones.sort((a, b) => a.frameNum - b.frameNum);
+
   return {
     events: kept,
     missionStructures: Array.from(byId.values()),

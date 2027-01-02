@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -376,7 +377,7 @@ func TestImportOperationStructures_RefusesEmptyReplaceAndPreservesFiles(t *testi
 	srv.Mux.ServeHTTP(recDry, reqDry)
 	require.Equal(t, http.StatusOK, recDry.Code)
 
-	// Non-dryRun replace with 0 parsed structures is refused and leaves all files byte-for-byte untouched.
+	// Non-dryRun replace with 0 parsed structures and 0 hide zones is refused and leaves all files untouched.
 	reqEmpty := httptest.NewRequest(http.MethodPost, endpoint+"?mode=replace", strings.NewReader(testEmptySQM))
 	reqEmpty.Header.Set("Authorization", "Bearer "+adminToken)
 	recEmpty := httptest.NewRecorder()
@@ -391,7 +392,54 @@ func TestImportOperationStructures_RefusesEmptyReplaceAndPreservesFiles(t *testi
 	require.NoError(t, err)
 	assert.Equal(t, origJSON, gotJSON, "json file must remain byte-for-byte unchanged")
 
-	// With allowEmpty=true, replace explicitly clears existing structures while keeping other events.
+	// Hide-zone-only SQM (including catalogOnly=true with an unmatched object) in replace mode
+	// replaces only terrainHideZone events and preserves existing recorded structures.
+	zoneOnlySQM := `version=54;
+	class Mission {
+		class Entities {
+			items=2;
+			class Item0 {
+				dataType="Object";
+				class PositionInfo { position[]={1010.0, 42.0, 2010.0}; };
+				side="Empty";
+				type="Land_HBarrier_Big_F";
+			};
+			class Item1 {
+				dataType="Logic";
+				class PositionInfo { position[]={1000.5, 42.0, 2000.75}; };
+				areaSize[]={5, -1, 5};
+				type="ModuleHideTerrainObjects_F";
+			};
+		};
+	};`
+	reqZoneOnly := httptest.NewRequest(http.MethodPost, endpoint+"?mode=replace&catalogOnly=true", strings.NewReader(zoneOnlySQM))
+	reqZoneOnly.Header.Set("Authorization", "Bearer "+adminToken)
+	recZoneOnly := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(recZoneOnly, reqZoneOnly)
+	require.Equal(t, http.StatusOK, recZoneOnly.Code)
+	var zoneResp ImportStructuresResponse
+	require.NoError(t, json.Unmarshal(recZoneOnly.Body.Bytes(), &zoneResp))
+	assert.Equal(t, 0, zoneResp.StructuresAdded)
+	assert.Equal(t, 1, zoneResp.HideZonesAdded)
+
+	mPreserved, err := storage.NewProtobufEngine(dataDir).GetManifest(t.Context(), op.Filename)
+	require.NoError(t, err)
+	require.Len(t, mPreserved.Events, 3) // existing missionStructure + generalEvent + 1 terrainHideZone
+	assert.Equal(t, "missionStructure", mPreserved.Events[0].Type)
+	assert.Equal(t, "generalEvent", mPreserved.Events[1].Type)
+	assert.Equal(t, "terrainHideZone", mPreserved.Events[2].Type)
+
+	// Re-uploading the zone-only SQM replaces the old terrainHideZone without duplicating it or dropping structures.
+	reqZoneOnly2 := httptest.NewRequest(http.MethodPost, endpoint+"?mode=replace&catalogOnly=true", strings.NewReader(zoneOnlySQM))
+	reqZoneOnly2.Header.Set("Authorization", "Bearer "+adminToken)
+	recZoneOnly2 := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(recZoneOnly2, reqZoneOnly2)
+	require.Equal(t, http.StatusOK, recZoneOnly2.Code)
+	mPreserved2, err := storage.NewProtobufEngine(dataDir).GetManifest(t.Context(), op.Filename)
+	require.NoError(t, err)
+	require.Len(t, mPreserved2.Events, 3)
+
+	// With allowEmpty=true, replace explicitly clears existing structures and hide zones while keeping other events.
 	reqClear := httptest.NewRequest(http.MethodPost, endpoint+"?mode=replace&allowEmpty=true", strings.NewReader(testEmptySQM))
 	reqClear.Header.Set("Authorization", "Bearer "+adminToken)
 	recClear := httptest.NewRecorder()
@@ -402,6 +450,137 @@ func TestImportOperationStructures_RefusesEmptyReplaceAndPreservesFiles(t *testi
 	require.NoError(t, err)
 	assert.Len(t, m.Events, 1)
 	assert.Equal(t, "generalEvent", m.Events[0].Type)
+}
+
+func TestImportOperationStructures_CancellationSlotAndBaselineProtection(t *testing.T) {
+	srv, _, repo, dataDir, adminToken, _ := setupStructuresMux(t)
+
+	op := &Operation{
+		WorldName: "altis", MissionName: "Cancel Op", MissionDuration: 60,
+		Filename: "cancel_op", Date: "2026-06-08",
+		StorageFormat: "protobuf", ConversionStatus: ConversionStatusCompleted, SchemaVersion: 1,
+	}
+	require.NoError(t, repo.Store(t.Context(), op))
+
+	pbDir := filepath.Join(dataDir, op.Filename)
+	require.NoError(t, os.MkdirAll(pbDir, 0o755))
+	manifestPath := filepath.Join(pbDir, "manifest.pb")
+	origPB, err := proto.Marshal(&pbv1.Manifest{
+		Version: 1, WorldName: "altis", MissionName: "Cancel Op", EndFrame: 59,
+		ChunkSize: 300, CaptureDelayMs: 1000, ChunkCount: 1,
+		Events: []*pbv1.Event{{FrameNum: 1, Type: "generalEvent", Message: "keep"}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, storage.WriteArtifact(manifestPath, origPB))
+	jsonPath := filepath.Join(dataDir, op.Filename+".json")
+	origJSON := []byte(`{"worldName":"altis","events":[[1,"generalEvent","keep"]]}`)
+	require.NoError(t, os.WriteFile(jsonPath, origJSON, 0o644))
+
+	// Seed a matching player_index_artifacts baseline for manifest.pb.
+	origArt, err := storage.ManifestArtifact(origPB)
+	require.NoError(t, err)
+	_, err = repo.db.ExecContext(t.Context(),
+		`INSERT INTO player_index_artifacts(operation_id, path, disk_path, disk_length, disk_sha256, byte_length, sha256)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		op.ID, origArt.Path, origArt.DiskPath, origArt.DiskLength, origArt.DiskSHA256, origArt.ByteLength, origArt.SHA256)
+	require.NoError(t, err)
+
+	ep := fmt.Sprintf("/ocap/api/v1/operations/%d/structures", op.ID)
+
+	// 1. Cancelled context while waiting for structureImportSlots -> 408 and files untouched.
+	structureImportSlots <- struct{}{}
+	ctxSlot, cancelSlot := context.WithTimeout(t.Context(), 60*time.Millisecond)
+	defer cancelSlot()
+	reqSlot := httptest.NewRequest(http.MethodPost, ep, strings.NewReader(testSampleSQM)).WithContext(ctxSlot)
+	reqSlot.Header.Set("Authorization", "Bearer "+adminToken)
+	recSlot := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(recSlot, reqSlot)
+	<-structureImportSlots
+	assert.Equal(t, http.StatusRequestTimeout, recSlot.Code)
+	gotPB1, err := os.ReadFile(manifestPath)
+	require.NoError(t, err)
+	assert.Equal(t, origPB, gotPB1)
+
+	// 2. Cancelled context during staging -> aborts before replacing manifest.pb, files untouched.
+	ctxStage, cancelStage := context.WithCancel(t.Context())
+	origCreate := createStructureTemp
+	createStructureTemp = func(dir, pattern string) (structureTempFile, error) {
+		cancelStage()
+		return origCreate(dir, pattern)
+	}
+	reqStage := httptest.NewRequest(http.MethodPost, ep, strings.NewReader(testSampleSQM)).WithContext(ctxStage)
+	reqStage.Header.Set("Authorization", "Bearer "+adminToken)
+	recStage := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(recStage, reqStage)
+	createStructureTemp = origCreate
+	assert.Equal(t, http.StatusRequestTimeout, recStage.Code)
+	gotPB2, err := os.ReadFile(manifestPath)
+	require.NoError(t, err)
+	assert.Equal(t, origPB, gotPB2, "manifest.pb must remain untouched when cancelled during staging")
+	gotJSON2, err := os.ReadFile(jsonPath)
+	require.NoError(t, err)
+	assert.Equal(t, origJSON, gotJSON2)
+
+	// 3. Cancelled context right after manifest.pb is replaced -> baseline STILL updates via WithoutCancel.
+	ctxCommit, cancelCommit := context.WithCancel(t.Context())
+	origReplace := replaceStructureArtifact
+	replaceStructureArtifact = func(path string, data []byte) error {
+		if err := origReplace(path, data); err != nil {
+			return err
+		}
+		cancelCommit()
+		return nil
+	}
+	reqCommit := httptest.NewRequest(http.MethodPost, ep, strings.NewReader(testSampleSQM)).WithContext(ctxCommit)
+	reqCommit.Header.Set("Authorization", "Bearer "+adminToken)
+	recCommit := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(recCommit, reqCommit)
+	replaceStructureArtifact = origReplace
+	assert.Equal(t, http.StatusOK, recCommit.Code)
+
+	updatedPB, err := os.ReadFile(manifestPath)
+	require.NoError(t, err)
+	updatedArt, err := storage.ManifestArtifact(updatedPB)
+	require.NoError(t, err)
+	baseline, err := repo.PlayerIndexArtifacts(t.Context(), op.ID)
+	require.NoError(t, err)
+	require.Len(t, baseline.Artifacts, 1)
+	assert.Equal(t, updatedArt.SHA256, baseline.Artifacts[0].SHA256, "baseline must update even if request context is cancelled after manifest replacement")
+
+	// 4. Even if JSON rename fails after manifest.pb replacement, the manifest baseline is still updated.
+	origRename := renameStructureFile
+	renameStructureFile = func(string, string) error { return errors.New("rename failed") }
+	reqRen := httptest.NewRequest(http.MethodPost, ep+"?mode=merge", strings.NewReader(testSampleSQM))
+	reqRen.Header.Set("Authorization", "Bearer "+adminToken)
+	recRen := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(recRen, reqRen)
+	renameStructureFile = origRename
+	assert.Equal(t, http.StatusInternalServerError, recRen.Code)
+
+	mergedPB, err := os.ReadFile(manifestPath)
+	require.NoError(t, err)
+	mergedArt, err := storage.ManifestArtifact(mergedPB)
+	require.NoError(t, err)
+	baselineAfterRen, err := repo.PlayerIndexArtifacts(t.Context(), op.ID)
+	require.NoError(t, err)
+	require.Len(t, baselineAfterRen.Artifacts, 1)
+	assert.Equal(t, mergedArt.SHA256, baselineAfterRen.Artifacts[0].SHA256, "baseline must align with replaced manifest even when a later JSON rename fails")
+
+	// 5. Deliberately kept baseline (pre-import manifest does not match saved baseline) is NOT overwritten.
+	staleHash := bytes.Repeat([]byte{0x42}, 32)
+	_, err = repo.db.ExecContext(t.Context(),
+		`UPDATE player_index_artifacts SET byte_length = 999999, sha256 = ? WHERE operation_id = ? AND path = 'manifest.pb'`,
+		staleHash, op.ID)
+	require.NoError(t, err)
+	reqStale := httptest.NewRequest(http.MethodPost, ep+"?mode=merge", strings.NewReader(testSampleSQM))
+	reqStale.Header.Set("Authorization", "Bearer "+adminToken)
+	recStale := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(recStale, reqStale)
+	assert.Equal(t, http.StatusOK, recStale.Code)
+	baselineProtected, err := repo.PlayerIndexArtifacts(t.Context(), op.ID)
+	require.NoError(t, err)
+	require.Len(t, baselineProtected.Artifacts, 1)
+	assert.Equal(t, staleHash, baselineProtected.Artifacts[0].SHA256, "a mismatched saved baseline must not be overwritten")
 }
 
 func TestImportOperationStructures_PlainJSONUnderGzAndAtomicFailure(t *testing.T) {
@@ -737,7 +916,7 @@ func TestImportOperationStructures_LockRacesAndDBErrors(t *testing.T) {
 		// Direct RecordStructureImport error branches: dbBegin error & player_index_artifacts error.
 		origBegin := dbBegin
 		dbBegin = func(*sql.DB) (*sql.Tx, error) { return nil, errors.New("begin failed") }
-		assert.Error(t, repo.RecordStructureImport(t.Context(), op.ID, "v1", "c1", nil))
+		assert.Error(t, repo.RecordStructureImport(t.Context(), op.ID, "v1", "c1", nil, nil))
 		dbBegin = origBegin
 
 		_, err = repo.db.ExecContext(t.Context(), `DROP TRIGGER reject_server_version`)
@@ -745,7 +924,7 @@ func TestImportOperationStructures_LockRacesAndDBErrors(t *testing.T) {
 		_, err = repo.db.ExecContext(t.Context(), `DROP TABLE player_index_artifacts`)
 		require.NoError(t, err)
 		art := &storage.PlayerIndexArtifact{Path: "manifest.pb", DiskPath: "manifest.pb"}
-		assert.Error(t, repo.RecordStructureImport(t.Context(), op.ID, "v1", "c1", art))
+		assert.Error(t, repo.RecordStructureImport(t.Context(), op.ID, "v1", "c1", art, art))
 	})
 }
 
@@ -764,21 +943,21 @@ func TestStructuresHelpers(t *testing.T) {
 	assert.Equal(t, uint32(0), maxStructureIDFromJSON([]byte("{bad")))
 	assert.Equal(t, uint32(15), maxStructureIDFromJSON([]byte(`{"structures":[{"id":5},{"id":15}]}`)))
 
-	_, _, err := prepareProtobufManifestStructures(filepath.Join(t.TempDir(), "missing.pb"), nil, nil, "replace", "", "")
+	_, _, _, err := prepareProtobufManifestStructures(filepath.Join(t.TempDir(), "missing.pb"), nil, nil, structureReplacePolicy{replaceStructures: true}, "", "")
 	assert.Error(t, err)
-	_, err = stageJSONRecordingStructures(filepath.Join(t.TempDir(), "missing.json"), nil, nil, "replace", "", "")
+	_, err = stageJSONRecordingStructures(filepath.Join(t.TempDir(), "missing.json"), nil, nil, structureReplacePolicy{replaceStructures: true}, "", "")
 	assert.Error(t, err)
 
 	// Invalid gzip stream with gzip magic bytes returns error.
 	badGz := filepath.Join(t.TempDir(), "bad.json.gz")
 	require.NoError(t, os.WriteFile(badGz, []byte{0x1f, 0x8b, 0x08, 0xff}, 0o644))
-	_, err = stageJSONRecordingStructures(badGz, nil, nil, "replace", "", "")
+	_, err = stageJSONRecordingStructures(badGz, nil, nil, structureReplacePolicy{replaceStructures: true}, "", "")
 	assert.Error(t, err)
 
 	// Merge mode on JSON keeps existing events and appends new ones.
 	plain := filepath.Join(t.TempDir(), "merge.json")
 	require.NoError(t, os.WriteFile(plain, []byte(`{"events":[[0,"missionStructure",{"id":1}]]}`), 0o644))
-	tmpPath, err := stageJSONRecordingStructures(plain, []sqm.Structure{{ID: 2, Class: "Land_Wall_F"}}, nil, "merge", "v1", "c1")
+	tmpPath, err := stageJSONRecordingStructures(plain, []sqm.Structure{{ID: 2, Class: "Land_Wall_F"}}, nil, structureReplacePolicy{}, "v1", "c1")
 	require.NoError(t, err)
 	require.NoError(t, os.Rename(tmpPath, plain))
 	raw, err := os.ReadFile(plain)
@@ -789,12 +968,12 @@ func TestStructuresHelpers(t *testing.T) {
 	// Corrupt v1 and v2 protobuf payloads return unmarshal errors.
 	badPB1 := filepath.Join(t.TempDir(), "bad1.pb")
 	require.NoError(t, os.WriteFile(badPB1, []byte{0x08, 0x01, 0x12, 0x7f}, 0o644))
-	_, _, err = prepareProtobufManifestStructures(badPB1, nil, nil, "replace", "", "")
+	_, _, _, err = prepareProtobufManifestStructures(badPB1, nil, nil, structureReplacePolicy{replaceStructures: true}, "", "")
 	assert.Error(t, err)
 
 	badPB2 := filepath.Join(t.TempDir(), "bad2.pb")
 	require.NoError(t, os.WriteFile(badPB2, []byte{0x08, 0x02, 0x12, 0x7f}, 0o644))
-	_, _, err = prepareProtobufManifestStructures(badPB2, nil, nil, "replace", "", "")
+	_, _, _, err = prepareProtobufManifestStructures(badPB2, nil, nil, structureReplacePolicy{replaceStructures: true}, "", "")
 	assert.Error(t, err)
 
 	// Write temp fails when target directory does not exist.

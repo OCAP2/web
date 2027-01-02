@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"compress/gzip"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,10 @@ import (
 )
 
 var maxSQMUploadBytes int64 = 32 << 20 // 32 MiB
+
+// structureImportSlots bounds memory usage from whole-document JSON structure
+// rewrites to one concurrent import at a time.
+var structureImportSlots = make(chan struct{}, 1)
 
 // Replaceable in tests for deterministic I/O failure coverage.
 var (
@@ -66,6 +71,11 @@ type structureImportParams struct {
 	catalogOnly bool
 	allowEmpty  bool
 	classModels map[string]string
+}
+
+type structureReplacePolicy struct {
+	replaceStructures bool
+	replaceHideZones  bool
 }
 
 type stagedJSONFile struct {
@@ -161,8 +171,8 @@ func readStructureImportRequest(w http.ResponseWriter, r *http.Request) (*struct
 }
 
 // ImportOperationStructures parses an uploaded Arma 3 mission.sqm and injects
-// its editor-placed static structures into an existing recording's protobuf
-// manifest and/or v1 JSON copy.
+// its editor-placed static structures and Hide Terrain Objects zones into an
+// existing recording's protobuf manifest and/or v1 JSON copy.
 func (h *Handler) ImportOperationStructures(w http.ResponseWriter, r *http.Request) {
 	idStr := r.PathValue("id")
 	if _, err := strconv.ParseInt(idStr, 10, 64); err != nil {
@@ -256,7 +266,7 @@ func (h *Handler) ImportOperationStructures(w http.ResponseWriter, r *http.Reque
 	}
 
 	if !params.dryRun && params.mode == "replace" && len(parsed.Structures) == 0 && len(parsed.HideZones) == 0 && !params.allowEmpty {
-		writeJSONError(w, http.StatusBadRequest, "no structures parsed from mission.sqm; refusing to clear existing structures in replace mode (pass allowEmpty=true to clear)")
+		writeJSONError(w, http.StatusBadRequest, "no structures or terrain hide zones parsed from mission.sqm; refusing to clear existing data in replace mode (pass allowEmpty=true to clear)")
 		return
 	}
 
@@ -280,9 +290,25 @@ func (h *Handler) ImportOperationStructures(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	// Replace only the event types actually present in the upload unless
+	// allowEmpty=true explicitly requests clearing both.
+	policy := structureReplacePolicy{
+		replaceStructures: params.mode == "replace" && (len(parsed.Structures) > 0 || params.allowEmpty),
+		replaceHideZones:  params.mode == "replace" && (len(parsed.HideZones) > 0 || params.allowEmpty),
+	}
+
+	select {
+	case structureImportSlots <- struct{}{}:
+		defer func() { <-structureImportSlots }()
+	case <-ctx.Done():
+		writeJSONError(w, http.StatusRequestTimeout, "request cancelled while waiting to import structures")
+		return
+	}
+
 	// Phase 1: prepare and stage all target artifacts before mutating any live file.
 	var pbOut []byte
-	var pbArtifact *storage.PlayerIndexArtifact
+	var oldPBArtifact *storage.PlayerIndexArtifact
+	var newPBArtifact *storage.PlayerIndexArtifact
 	var staged []stagedJSONFile
 	cleanupStaged := func() {
 		for _, s := range staged {
@@ -291,16 +317,17 @@ func (h *Handler) ImportOperationStructures(w http.ResponseWriter, r *http.Reque
 	}
 
 	if hasPB {
-		var artifact storage.PlayerIndexArtifact
-		pbOut, artifact, err = prepareProtobufManifestStructures(manifestPath, parsed.Structures, parsed.HideZones, params.mode, BuildVersion, BuildCommit)
+		var oldArt, newArt storage.PlayerIndexArtifact
+		pbOut, oldArt, newArt, err = prepareProtobufManifestStructures(manifestPath, parsed.Structures, parsed.HideZones, policy, BuildVersion, BuildCommit)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "patch protobuf manifest: "+err.Error())
 			return
 		}
-		pbArtifact = &artifact
+		oldPBArtifact = &oldArt
+		newPBArtifact = &newArt
 	}
 	if hasJSONGz {
-		tmpPath, err := stageJSONRecordingStructures(jsonGzPath, parsed.Structures, parsed.HideZones, params.mode, BuildVersion, BuildCommit)
+		tmpPath, err := stageJSONRecordingStructures(jsonGzPath, parsed.Structures, parsed.HideZones, policy, BuildVersion, BuildCommit)
 		if err != nil {
 			cleanupStaged()
 			writeJSONError(w, http.StatusInternalServerError, "patch json.gz recording: "+err.Error())
@@ -309,7 +336,7 @@ func (h *Handler) ImportOperationStructures(w http.ResponseWriter, r *http.Reque
 		staged = append(staged, stagedJSONFile{tmpPath: tmpPath, targetPath: jsonGzPath, label: "json.gz"})
 	}
 	if hasJSONPlain {
-		tmpPath, err := stageJSONRecordingStructures(jsonPlainPath, parsed.Structures, parsed.HideZones, params.mode, BuildVersion, BuildCommit)
+		tmpPath, err := stageJSONRecordingStructures(jsonPlainPath, parsed.Structures, parsed.HideZones, policy, BuildVersion, BuildCommit)
 		if err != nil {
 			cleanupStaged()
 			writeJSONError(w, http.StatusInternalServerError, "patch json recording: "+err.Error())
@@ -318,8 +345,19 @@ func (h *Handler) ImportOperationStructures(w http.ResponseWriter, r *http.Reque
 		staged = append(staged, stagedJSONFile{tmpPath: tmpPath, targetPath: jsonPlainPath, label: "json"})
 	}
 
-	// Phase 2: atomically commit every prepared artifact.
+	// Abort cleanly with zero files modified if the caller disconnected during staging.
+	if ctx.Err() != nil {
+		cleanupStaged()
+		writeJSONError(w, http.StatusRequestTimeout, "request cancelled before committing structure import")
+		return
+	}
+
+	// Phase 2: atomically commit every prepared artifact. Once replacement starts,
+	// metadata and player-index baseline updates must finish even if the HTTP
+	// client disconnects.
+	commitCtx := context.WithoutCancel(ctx)
 	var updated []string
+	var metaErr error
 	if hasPB {
 		if err := replaceStructureArtifact(manifestPath, pbOut); err != nil {
 			cleanupStaged()
@@ -327,6 +365,9 @@ func (h *Handler) ImportOperationStructures(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		updated = append(updated, "manifest.pb")
+		// Immediately align the saved player-index manifest baseline so even a
+		// subsequent JSON rename failure cannot leave manifest.pb out of sync with SQLite.
+		metaErr = h.repoOperation.RecordStructureImport(commitCtx, current.ID, BuildVersion, BuildCommit, oldPBArtifact, newPBArtifact)
 	}
 	for i, s := range staged {
 		if err := renameStructureFile(s.tmpPath, s.targetPath); err != nil {
@@ -339,8 +380,11 @@ func (h *Handler) ImportOperationStructures(w http.ResponseWriter, r *http.Reque
 		updated = append(updated, s.label)
 	}
 
-	if err := h.repoOperation.RecordStructureImport(ctx, current.ID, BuildVersion, BuildCommit, pbArtifact); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "update recording metadata: "+err.Error())
+	if !hasPB {
+		metaErr = h.repoOperation.RecordStructureImport(commitCtx, current.ID, BuildVersion, BuildCommit, nil, nil)
+	}
+	if metaErr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "update recording metadata: "+metaErr.Error())
 		return
 	}
 
@@ -466,14 +510,20 @@ func maxStructureIDFromJSON(raw []byte) uint32 {
 	return maxID
 }
 
-func isStructureEventType(name string) bool {
-	return name == "missionStructure" || name == "missionStructures" || name == "missionStructureRemoved" || name == "terrainHideZone"
+func shouldStripEvent(name string, policy structureReplacePolicy) bool {
+	if policy.replaceStructures && (name == "missionStructure" || name == "missionStructures" || name == "missionStructureRemoved") {
+		return true
+	}
+	if policy.replaceHideZones && name == "terrainHideZone" {
+		return true
+	}
+	return false
 }
 
-func prepareProtobufManifestStructures(manifestPath string, structures []sqm.Structure, hideZones []sqm.TerrainHideZone, mode, serverVersion, serverCommit string) ([]byte, storage.PlayerIndexArtifact, error) {
+func prepareProtobufManifestStructures(manifestPath string, structures []sqm.Structure, hideZones []sqm.TerrainHideZone, policy structureReplacePolicy, serverVersion, serverCommit string) ([]byte, storage.PlayerIndexArtifact, storage.PlayerIndexArtifact, error) {
 	raw, err := os.ReadFile(manifestPath)
 	if err != nil {
-		return nil, storage.PlayerIndexArtifact{}, err
+		return nil, storage.PlayerIndexArtifact{}, storage.PlayerIndexArtifact{}, err
 	}
 
 	var out []byte
@@ -481,12 +531,12 @@ func prepareProtobufManifestStructures(manifestPath string, structures []sqm.Str
 	case 1:
 		var m pbv1.Manifest
 		if err := proto.Unmarshal(raw, &m); err != nil {
-			return nil, storage.PlayerIndexArtifact{}, err
+			return nil, storage.PlayerIndexArtifact{}, storage.PlayerIndexArtifact{}, err
 		}
-		if mode == "replace" {
+		if policy.replaceStructures || policy.replaceHideZones {
 			kept := make([]*pbv1.Event, 0, len(m.Events))
 			for _, ev := range m.Events {
-				if isStructureEventType(ev.Type) {
+				if shouldStripEvent(ev.Type, policy) {
 					continue
 				}
 				kept = append(kept, ev)
@@ -516,12 +566,12 @@ func prepareProtobufManifestStructures(manifestPath string, structures []sqm.Str
 	case 2:
 		var m pbv2.Manifest
 		if err := proto.Unmarshal(raw, &m); err != nil {
-			return nil, storage.PlayerIndexArtifact{}, err
+			return nil, storage.PlayerIndexArtifact{}, storage.PlayerIndexArtifact{}, err
 		}
-		if mode == "replace" {
+		if policy.replaceStructures || policy.replaceHideZones {
 			kept := make([]*pbv2.Event, 0, len(m.Events))
 			for _, ev := range m.Events {
-				if g := ev.GetGeneral(); g != nil && isStructureEventType(g.Name) {
+				if g := ev.GetGeneral(); g != nil && shouldStripEvent(g.Name, policy) {
 					continue
 				}
 				kept = append(kept, ev)
@@ -560,11 +610,12 @@ func prepareProtobufManifestStructures(manifestPath string, structures []sqm.Str
 		out, _ = proto.Marshal(&m)
 
 	default:
-		return nil, storage.PlayerIndexArtifact{}, fmt.Errorf("unsupported protobuf manifest version %d", storage.ManifestVersion(raw))
+		return nil, storage.PlayerIndexArtifact{}, storage.PlayerIndexArtifact{}, fmt.Errorf("unsupported protobuf manifest version %d", storage.ManifestVersion(raw))
 	}
 
-	artifact, _ := storage.ManifestArtifact(out)
-	return out, artifact, nil
+	oldArtifact, _ := storage.ManifestArtifact(raw)
+	newArtifact, _ := storage.ManifestArtifact(out)
+	return out, oldArtifact, newArtifact, nil
 }
 
 // openStructureJSON opens a v1 recording JSON file and detects gzip compression
@@ -587,7 +638,7 @@ func openStructureJSON(path string) (io.Reader, bool, func(), error) {
 	return buffered, false, func() { _ = f.Close() }, nil
 }
 
-func stageJSONRecordingStructures(path string, structures []sqm.Structure, hideZones []sqm.TerrainHideZone, mode, serverVersion, serverCommit string) (string, error) {
+func stageJSONRecordingStructures(path string, structures []sqm.Structure, hideZones []sqm.TerrainHideZone, policy structureReplacePolicy, serverVersion, serverCommit string) (string, error) {
 	reader, gzipped, closeSrc, err := openStructureJSON(path)
 	if err != nil {
 		return "", err
@@ -604,11 +655,11 @@ func stageJSONRecordingStructures(path string, structures []sqm.Structure, hideZ
 
 	var events []any
 	if existing, ok := doc["events"].([]any); ok {
-		if mode == "replace" {
+		if policy.replaceStructures || policy.replaceHideZones {
 			events = make([]any, 0, len(existing)+len(structures)+len(hideZones))
 			for _, rawEvt := range existing {
 				if arr, ok := rawEvt.([]any); ok && len(arr) >= 2 {
-					if et, _ := arr[1].(string); isStructureEventType(et) {
+					if et, _ := arr[1].(string); shouldStripEvent(et, policy) {
 						continue
 					}
 				}

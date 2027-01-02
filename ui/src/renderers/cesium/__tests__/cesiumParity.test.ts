@@ -740,6 +740,24 @@ describe("Mission/Zeus-placed structures (Milestone 6 + addon/extension contract
     // Outside rotated rect (15m north > a=10) and far outside bounding box.
     expect(isPointHiddenByZones(100, 215, TERRAIN_HIDE_BUILDING, zones)).toBe(false);
     expect(isPointHiddenByZones(500, 500, TERRAIN_HIDE_BUILDING, zones)).toBe(false);
+
+    // Merged frame-0 hide zones appended after a mid-mission Zeus Show are sorted
+    // chronologically so the later Zeus Show still takes precedence.
+    const mergedJson = JSON.stringify({
+      worldName: "altis",
+      missionName: "Merged Zone Order",
+      endFrame: 20,
+      captureDelay: 1,
+      entities: [],
+      Markers: [],
+      events: [
+        [10, "terrainHideZone", { pos: [100, 200], a: 10, b: 10, rect: false, filter: 1, hide: false }],
+        [0, "terrainHideZone", { pos: [100, 200], a: 10, b: 10, rect: false, filter: 1, hide: true }],
+      ],
+    });
+    const mergedManifest = new JsonDecoder().decodeManifest(new TextEncoder().encode(mergedJson).buffer);
+    expect(mergedManifest.terrainHideZones?.map((z) => z.frameNum)).toEqual([0, 10]);
+    expect(isPointHiddenByZones(100, 200, TERRAIN_HIDE_BUILDING, mergedManifest.terrainHideZones!)).toBe(false);
   });
 
   it("handles malformed mission structure payloads safely", () => {

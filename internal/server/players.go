@@ -188,9 +188,10 @@ func (r *RepoOperation) PlayerIndexArtifacts(ctx context.Context, id int64) (Pla
 
 // RecordStructureImport updates the recording's server build metadata after an
 // in-place structure import and, when manifest.pb was rewritten, aligns any
-// existing manifest.pb row in player_index_artifacts so subsequent repair
-// sweeps keep the player index ready instead of marking it incomplete.
-func (r *RepoOperation) RecordStructureImport(ctx context.Context, id int64, version, commit string, manifestArtifact *storage.PlayerIndexArtifact) error {
+// existing manifest.pb row in player_index_artifacts whose saved baseline
+// matched the pre-import manifest so routine repair sweeps keep a valid
+// player index ready without bypassing a deliberately kept baseline.
+func (r *RepoOperation) RecordStructureImport(ctx context.Context, id int64, version, commit string, oldManifestArtifact, newManifestArtifact *storage.PlayerIndexArtifact) error {
 	tx, err := dbBegin(r.db)
 	if err != nil {
 		return err
@@ -199,13 +200,14 @@ func (r *RepoOperation) RecordStructureImport(ctx context.Context, id int64, ver
 	if _, err := tx.ExecContext(ctx, `UPDATE operations SET server_version = ?, server_commit = ? WHERE id = ?`, version, commit, id); err != nil {
 		return err
 	}
-	if manifestArtifact != nil {
+	if oldManifestArtifact != nil && newManifestArtifact != nil {
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE player_index_artifacts
 			 SET disk_path = ?, disk_length = ?, disk_sha256 = ?, byte_length = ?, sha256 = ?
-			 WHERE operation_id = ? AND path = ?`,
-			manifestArtifact.DiskPath, manifestArtifact.DiskLength, manifestArtifact.DiskSHA256,
-			manifestArtifact.ByteLength, manifestArtifact.SHA256, id, manifestArtifact.Path,
+			 WHERE operation_id = ? AND path = ? AND byte_length = ? AND sha256 = ?`,
+			newManifestArtifact.DiskPath, newManifestArtifact.DiskLength, newManifestArtifact.DiskSHA256,
+			newManifestArtifact.ByteLength, newManifestArtifact.SHA256,
+			id, newManifestArtifact.Path, oldManifestArtifact.ByteLength, oldManifestArtifact.SHA256,
 		); err != nil {
 			return err
 		}

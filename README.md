@@ -340,6 +340,19 @@ Player participation time uses observed player-controlled frames when available 
 - Compare the archive's expected recording filenames and IDs with the paginated `GET /api/v1/operations` results. Check that `indexedRecordings` matches `recordings` in `GET /api/v1/statistics`. Verify representative old and new recordings before switching consumers, especially ones with sparse telemetry or reused player slots.
 - Point the archive page at `/statistics` and player comparisons at `/players`. Existing mission links to `/op/{id}`, `/op/{id}/events` and `/op/{id}/weapons` redirect under the configured prefix. They use the original numeric IDs, so preserve those IDs or map them by filename in the redirecting proxy. `/assorted-data` redirects to the archive summary.
 
+### Retrospective structure and hide-zone import
+
+`POST /api/v1/operations/{id}/structures` (admin authentication required) parses an unbinarized Arma 3 Eden `mission.sqm` and injects its editor-placed static structures (`missionStructure`) and Hide Terrain Objects / Edit Terrain Object hidden zones (`terrainHideZone`) into an existing recording's protobuf manifest and/or JSON copy without re-uploading the recording. Send the `mission.sqm` either as the raw request body or as `multipart/form-data` with a `file` field (up to 32 MiB).
+
+| Parameter (query or multipart field) | Default | Description |
+|---|---|---|
+| `mode` | `replace` | `replace` replaces existing events for the event types present in the upload (leaving existing recorded structures intact on a hide-zone-only upload unless `allowEmpty=true`); `merge` appends after existing IDs |
+| `dryRun` | `false` | Parse and report counts (`parsedObjects`, `structuresAdded`, `hideZonesAdded`, `catalogMatched`, `unmatchedClasses`) without modifying disk or database |
+| `includeAll` | `false` | Include all visible Empty-side objects (still skipping already-recorded vehicle classes) instead of only static/likely-structure classes |
+| `catalogOnly` | `false` | Only inject structures whose class resolves to a model path in the loaded 3D building catalog or `classModels` |
+| `allowEmpty` | `false` | Required with `mode=replace` to clear existing structures and hide zones when the `mission.sqm` yields none |
+| `classModels` | _(none)_ | Multipart JSON object mapping Arma class names (case-insensitive) to P3D model paths |
+
 ## Large Recording Support
 
 ### Overview
