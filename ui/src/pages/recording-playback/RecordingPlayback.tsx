@@ -102,6 +102,8 @@ export function RecordingPlayback(): JSX.Element {
   const [aboutOpen, setAboutOpen] = createSignal(false);
   const [extensionVersion, setExtensionVersion] = createSignal<string | undefined>(undefined);
   const [addonVersion, setAddonVersion] = createSignal<string | undefined>(undefined);
+  const [recordingServerVersion, setRecordingServerVersion] = createSignal<string | undefined>(undefined);
+  const [recordingServerCommit, setRecordingServerCommit] = createSignal<string | undefined>(undefined);
   const [loading, setLoading] = createSignal(true);
   const [blacklist, setBlacklist] = createSignal<Set<number>>(new Set());
   const [markerCounts, setMarkerCounts] = createSignal<Map<number, number>>(new Map());
@@ -230,6 +232,8 @@ export function RecordingPlayback(): JSX.Element {
         setRecordingFilename(result.recordingFilename);
         setExtensionVersion(result.extensionVersion);
         setAddonVersion(result.addonVersion);
+        setRecordingServerVersion(result.serverVersion);
+        setRecordingServerCommit(result.serverCommit);
 
         // Initialize focus range from recording metadata
         if (rec.focusStart != null && rec.focusEnd != null) {
@@ -498,6 +502,8 @@ export function RecordingPlayback(): JSX.Element {
           onClose={() => setAboutOpen(false)}
           extensionVersion={extensionVersion}
           addonVersion={addonVersion}
+          recordingServerVersion={recordingServerVersion}
+          recordingServerCommit={recordingServerCommit}
         />
         <FollowIndicator />
         <Show when={authenticated() && blacklist().size > 0}>

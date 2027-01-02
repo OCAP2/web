@@ -1573,6 +1573,8 @@ it("extracts missionStructure and missionStructureRemoved events and ignores mal
     chunkSize: 100,
     captureDelayMs: 1000,
     chunkCount: 2,
+    serverVersion: "v2.2.0",
+    serverCommit: "deadbeef",
     events: [
       {
         frameNum: 1,
@@ -1611,6 +1613,8 @@ it("extracts missionStructure and missionStructureRemoved events and ignores mal
     ],
   }));
 
+  expect(manifest.serverVersion).toBe("v2.2.0");
+  expect(manifest.serverCommit).toBe("deadbeef");
   expect(manifest.missionStructures).toHaveLength(2);
   expect(manifest.missionStructures![0]).toMatchObject({
     id: 10,

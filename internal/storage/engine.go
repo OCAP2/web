@@ -21,6 +21,8 @@ type Manifest struct {
 	ChunkSHA256      [][]byte    `json:"-"`
 	ExtensionVersion string      `json:"extensionVersion,omitempty"`
 	AddonVersion     string      `json:"addonVersion,omitempty"`
+	ServerVersion    string      `json:"serverVersion,omitempty"`
+	ServerCommit     string      `json:"serverCommit,omitempty"`
 	// ChatEvents are a native v2 recording's chat. Events leaves them out,
 	// as the player index and its repair evidence do not read chat.
 	ChatEvents []Event `json:"-"`

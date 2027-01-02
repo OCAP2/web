@@ -452,6 +452,8 @@ export class ProtobufDecoder implements DecoderStrategy {
       })),
       extensionVersion: pb.extensionVersion || undefined,
       addonVersion: pb.addonVersion || undefined,
+      serverVersion: pb.serverVersion || undefined,
+      serverCommit: pb.serverCommit || undefined,
       radioPropagation: radioExtracted.radioPropagation,
       acrePropagation: radioExtracted.acrePropagation,
       missionStructures:

@@ -150,8 +150,11 @@ type Manifest struct {
 	// Empty for recordings converted before those sidecars existed — their
 	// snapshots are still in `events` and are read from there.
 	SnapshotUnitIds []uint32 `protobuf:"varint,14,rep,packed,name=snapshot_unit_ids,json=snapshotUnitIds,proto3" json:"snapshot_unit_ids,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Web server release version and commit hash that wrote this manifest.
+	ServerVersion string `protobuf:"bytes,15,opt,name=server_version,json=serverVersion,proto3" json:"server_version,omitempty"`
+	ServerCommit  string `protobuf:"bytes,16,opt,name=server_commit,json=serverCommit,proto3" json:"server_commit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Manifest) Reset() {
@@ -280,6 +283,20 @@ func (x *Manifest) GetSnapshotUnitIds() []uint32 {
 		return x.SnapshotUnitIds
 	}
 	return nil
+}
+
+func (x *Manifest) GetServerVersion() string {
+	if x != nil {
+		return x.ServerVersion
+	}
+	return ""
+}
+
+func (x *Manifest) GetServerCommit() string {
+	if x != nil {
+		return x.ServerCommit
+	}
+	return ""
 }
 
 // PlayerSnapshotSeries - every inventory/medical/stamina/radio snapshot for one
@@ -1316,7 +1333,7 @@ var File_ocap_proto protoreflect.FileDescriptor
 const file_ocap_proto_rawDesc = "" +
 	"\n" +
 	"\n" +
-	"ocap.proto\x12\aocap.v1\"\x9c\x04\n" +
+	"ocap.proto\x12\aocap.v1\"\xe8\x04\n" +
 	"\bManifest\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\rR\aversion\x12\x1d\n" +
 	"\n" +
@@ -1335,7 +1352,9 @@ const file_ocap_proto_rawDesc = "" +
 	"\amarkers\x18\v \x03(\v2\x12.ocap.v1.MarkerDefR\amarkers\x12+\n" +
 	"\x11extension_version\x18\f \x01(\tR\x10extensionVersion\x12#\n" +
 	"\raddon_version\x18\r \x01(\tR\faddonVersion\x12*\n" +
-	"\x11snapshot_unit_ids\x18\x0e \x03(\rR\x0fsnapshotUnitIds\"W\n" +
+	"\x11snapshot_unit_ids\x18\x0e \x03(\rR\x0fsnapshotUnitIds\x12%\n" +
+	"\x0eserver_version\x18\x0f \x01(\tR\rserverVersion\x12#\n" +
+	"\rserver_commit\x18\x10 \x01(\tR\fserverCommit\"W\n" +
 	"\x14PlayerSnapshotSeries\x12\x17\n" +
 	"\aunit_id\x18\x01 \x01(\rR\x06unitId\x12&\n" +
 	"\x06events\x18\x02 \x03(\v2\x0e.ocap.v1.EventR\x06events\"\xbd\x03\n" +

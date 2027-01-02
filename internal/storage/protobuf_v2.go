@@ -54,6 +54,8 @@ func readV2Manifest(data []byte) (*Manifest, error) {
 		m.MissionAuthor = p.Mission.Author
 		m.ExtensionVersion = p.Mission.ExtensionVersion
 		m.AddonVersion = p.Mission.AddonVersion
+		m.ServerVersion = p.Mission.ServerVersion
+		m.ServerCommit = p.Mission.ServerCommit
 	}
 	for _, s := range p.Soldiers {
 		soldierIDs[s.Id] = struct{}{}

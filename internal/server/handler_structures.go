@@ -1,0 +1,564 @@
+package server
+
+import (
+	"compress/gzip"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/OCAP2/web/internal/sqm"
+	"github.com/OCAP2/web/internal/storage"
+	pbv1 "github.com/OCAP2/web/pkg/schemas/protobuf/v1"
+	pbv2 "github.com/OCAP2/web/pkg/schemas/protobuf/v2"
+	"google.golang.org/protobuf/proto"
+)
+
+var maxSQMUploadBytes int64 = 32 << 20 // 32 MiB
+
+// ImportStructuresResponse summarizes a mission.sqm structure import or dry run.
+type ImportStructuresResponse struct {
+	RecordingID      int64    `json:"recordingId"`
+	Filename         string   `json:"filename"`
+	Mode             string   `json:"mode"`
+	DryRun           bool     `json:"dryRun"`
+	ParsedObjects    int      `json:"parsedObjects"`
+	StructuresAdded  int      `json:"structuresAdded"`
+	CatalogMatched   int      `json:"catalogMatched"`
+	SkippedObjects   int      `json:"skippedObjects"`
+	UnmatchedClasses []string `json:"unmatchedClasses,omitempty"`
+	UpdatedArtifacts []string `json:"updatedArtifacts,omitempty"`
+	ServerVersion    string   `json:"serverVersion,omitempty"`
+	ServerCommit     string   `json:"serverCommit,omitempty"`
+}
+
+type structureImportParams struct {
+	rawSQM      []byte
+	mode        string
+	dryRun      bool
+	includeAll  bool
+	catalogOnly bool
+	classModels map[string]string
+}
+
+func parseBoolParam(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+func readStructureImportRequest(w http.ResponseWriter, r *http.Request) (*structureImportParams, int, string) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxSQMUploadBytes)
+	q := r.URL.Query()
+	params := &structureImportParams{
+		mode:        strings.ToLower(strings.TrimSpace(q.Get("mode"))),
+		dryRun:      parseBoolParam(q.Get("dryRun")),
+		includeAll:  parseBoolParam(q.Get("includeAll")),
+		catalogOnly: parseBoolParam(q.Get("catalogOnly")),
+	}
+
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(8 << 20); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				return nil, http.StatusRequestEntityTooLarge, "mission.sqm exceeds maximum allowed size"
+			}
+			return nil, http.StatusBadRequest, "invalid multipart form: " + err.Error()
+		}
+		if r.MultipartForm != nil {
+			defer r.MultipartForm.RemoveAll()
+		}
+		if v := strings.ToLower(strings.TrimSpace(r.FormValue("mode"))); v != "" {
+			params.mode = v
+		}
+		if r.FormValue("dryRun") != "" {
+			params.dryRun = parseBoolParam(r.FormValue("dryRun"))
+		}
+		if r.FormValue("includeAll") != "" {
+			params.includeAll = parseBoolParam(r.FormValue("includeAll"))
+		}
+		if r.FormValue("catalogOnly") != "" {
+			params.catalogOnly = parseBoolParam(r.FormValue("catalogOnly"))
+		}
+		if rawMap := strings.TrimSpace(r.FormValue("classModels")); rawMap != "" {
+			if err := json.Unmarshal([]byte(rawMap), &params.classModels); err != nil {
+				return nil, http.StatusBadRequest, "invalid classModels JSON: " + err.Error()
+			}
+		}
+		f, _, err := r.FormFile("file")
+		if err != nil {
+			return nil, http.StatusBadRequest, "missing mission.sqm file field"
+		}
+		defer f.Close()
+		data, err := io.ReadAll(f)
+		if err != nil {
+			return nil, http.StatusBadRequest, "read mission.sqm file: " + err.Error()
+		}
+		params.rawSQM = data
+	} else {
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				return nil, http.StatusRequestEntityTooLarge, "mission.sqm exceeds maximum allowed size"
+			}
+			return nil, http.StatusBadRequest, "read mission.sqm body: " + err.Error()
+		}
+		params.rawSQM = data
+	}
+
+	if len(params.rawSQM) == 0 {
+		return nil, http.StatusBadRequest, "empty mission.sqm payload"
+	}
+	if params.mode == "" {
+		params.mode = "replace"
+	}
+	if params.mode != "replace" && params.mode != "merge" {
+		return nil, http.StatusBadRequest, `mode must be "replace" or "merge"`
+	}
+	return params, 0, ""
+}
+
+// ImportOperationStructures parses an uploaded Arma 3 mission.sqm and injects
+// its editor-placed static structures into an existing recording's protobuf
+// manifest and/or v1 JSON copy.
+func (h *Handler) ImportOperationStructures(w http.ResponseWriter, r *http.Request) {
+	idStr := r.PathValue("id")
+	if _, err := strconv.ParseInt(idStr, 10, 64); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid recording id")
+		return
+	}
+
+	params, status, msg := readStructureImportRequest(w, r)
+	if status != 0 {
+		writeJSONError(w, status, msg)
+		return
+	}
+
+	ctx := r.Context()
+	op, err := h.repoOperation.GetByID(ctx, idStr)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeJSONError(w, http.StatusNotFound, "recording not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if isInvalidStorageName(op.Filename) || inUploadStaging(h.setting.Data, op.Filename) {
+		writeJSONError(w, http.StatusBadRequest, "invalid recording storage filename")
+		return
+	}
+
+	defer h.repoOperation.holdPublication(op.Filename)()
+	release := h.holdRecording(op.Filename)
+	defer release()
+
+	pending, err := h.repoOperation.uploadSwapPending(ctx, op.Filename)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if pending {
+		writeJSONError(w, http.StatusConflict, "recording upload recovery is pending")
+		return
+	}
+
+	current, err := h.repoOperation.GetByID(ctx, idStr)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeJSONError(w, http.StatusNotFound, "recording not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if current.Filename != op.Filename {
+		writeJSONError(w, http.StatusConflict, "recording changed while structures were being imported")
+		return
+	}
+	if current.ConversionStatus == ConversionStatusStreaming || current.ConversionStatus == ConversionStatusConverting {
+		writeJSONError(w, http.StatusConflict, "cannot import structures while recording is streaming or converting")
+		return
+	}
+
+	manifestPath := filepath.Join(h.setting.Data, current.Filename, "manifest.pb")
+	jsonGzPath := filepath.Join(h.setting.Data, current.Filename+".json.gz")
+	jsonPlainPath := filepath.Join(h.setting.Data, current.Filename+".json")
+
+	hasPB := isRegularFile(manifestPath)
+	hasJSONGz := isRegularFile(jsonGzPath)
+	hasJSONPlain := isRegularFile(jsonPlainPath)
+	if !hasPB && !hasJSONGz && !hasJSONPlain {
+		writeJSONError(w, http.StatusNotFound, "recording data files not found")
+		return
+	}
+
+	excludeClasses, maxExistingID := h.inspectExistingRecording(manifestPath, jsonGzPath, jsonPlainPath, hasPB, hasJSONGz, hasJSONPlain)
+	startID := uint32(1)
+	if params.mode == "merge" && maxExistingID > 0 {
+		startID = maxExistingID + 1
+	}
+
+	parsed, err := sqm.ParseStructures(params.rawSQM, sqm.ParseOptions{
+		Catalog:        h.buildingsCatalog,
+		ClassModels:    params.classModels,
+		ExcludeClasses: excludeClasses,
+		StartID:        startID,
+		IncludeAll:     params.includeAll,
+		CatalogOnly:    params.catalogOnly,
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	resp := ImportStructuresResponse{
+		RecordingID:      current.ID,
+		Filename:         current.Filename,
+		Mode:             params.mode,
+		DryRun:           params.dryRun,
+		ParsedObjects:    parsed.ParsedObjects,
+		StructuresAdded:  len(parsed.Structures),
+		CatalogMatched:   parsed.CatalogMatched,
+		SkippedObjects:   parsed.SkippedObjects,
+		UnmatchedClasses: parsed.UnmatchedClasses,
+		ServerVersion:    BuildVersion,
+		ServerCommit:     BuildCommit,
+	}
+
+	if params.dryRun {
+		writeJSONResponse(w, http.StatusOK, resp)
+		return
+	}
+
+	var updated []string
+	if hasPB {
+		if err := patchProtobufManifestStructures(manifestPath, parsed.Structures, params.mode, BuildVersion, BuildCommit); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "patch protobuf manifest: "+err.Error())
+			return
+		}
+		updated = append(updated, "manifest.pb")
+	}
+	if hasJSONGz {
+		if err := patchJSONRecordingStructures(jsonGzPath, true, parsed.Structures, params.mode, BuildVersion, BuildCommit); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "patch json.gz recording: "+err.Error())
+			return
+		}
+		updated = append(updated, "json.gz")
+	}
+	if hasJSONPlain {
+		if err := patchJSONRecordingStructures(jsonPlainPath, false, parsed.Structures, params.mode, BuildVersion, BuildCommit); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "patch json recording: "+err.Error())
+			return
+		}
+		updated = append(updated, "json")
+	}
+
+	if err := h.repoOperation.UpdateServerBuildInfo(ctx, current.ID, BuildVersion, BuildCommit); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "update recording metadata: "+err.Error())
+		return
+	}
+
+	resp.UpdatedArtifacts = updated
+	writeJSONResponse(w, http.StatusOK, resp)
+}
+
+func isRegularFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+func writeJSONError(w http.ResponseWriter, status int, detail string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"error":  http.StatusText(status),
+		"detail": detail,
+	})
+}
+
+func writeJSONResponse(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// inspectExistingRecording gathers vehicle class names (to avoid injecting
+// empty Eden vehicles as structures) and the highest existing missionStructure ID.
+func (h *Handler) inspectExistingRecording(manifestPath, jsonGzPath, jsonPlainPath string, hasPB, hasJSONGz, hasJSONPlain bool) (map[string]struct{}, uint32) {
+	vehicles := make(map[string]struct{})
+	var maxID uint32
+
+	if hasPB {
+		if raw, err := os.ReadFile(manifestPath); err == nil {
+			switch storage.ManifestVersion(raw) {
+			case 2:
+				var m pbv2.Manifest
+				if proto.Unmarshal(raw, &m) == nil {
+					for _, v := range m.Vehicles {
+						if v.ClassName != "" {
+							vehicles[strings.ToLower(v.ClassName)] = struct{}{}
+						}
+					}
+					for _, ev := range m.Events {
+						if g := ev.GetGeneral(); g != nil && (g.Name == "missionStructure" || g.Name == "missionStructures") {
+							if id := maxStructureIDFromJSON([]byte(g.Message)); id > maxID {
+								maxID = id
+							}
+						}
+					}
+				}
+			case 1:
+				var m pbv1.Manifest
+				if proto.Unmarshal(raw, &m) == nil {
+					for _, ev := range m.Events {
+						if ev.Type == "missionStructure" || ev.Type == "missionStructures" {
+							if id := maxStructureIDFromJSON([]byte(ev.Message)); id > maxID {
+								maxID = id
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if hasJSONGz || hasJSONPlain {
+		path := jsonGzPath
+		if !hasJSONGz {
+			path = jsonPlainPath
+		}
+		if reader, err := storage.OpenStreamingJSONReader(path); err == nil {
+			_, _ = reader.Process(storage.StreamingCallbacks{
+				OnEvent: func(evtArr []interface{}) error {
+					if len(evtArr) >= 3 {
+						et, _ := evtArr[1].(string)
+						if et == "missionStructure" || et == "missionStructures" {
+							if raw, err := json.Marshal(evtArr[2]); err == nil {
+								if id := maxStructureIDFromJSON(raw); id > maxID {
+									maxID = id
+								}
+							}
+						}
+					}
+					return nil
+				},
+			})
+			_ = reader.Close()
+		}
+	}
+
+	return vehicles, maxID
+}
+
+func maxStructureIDFromJSON(raw []byte) uint32 {
+	if len(raw) == 0 {
+		return 0
+	}
+	var single struct {
+		ID         uint32 `json:"id"`
+		Structures []struct {
+			ID uint32 `json:"id"`
+		} `json:"structures"`
+	}
+	if err := json.Unmarshal(raw, &single); err != nil {
+		return 0
+	}
+	maxID := single.ID
+	for _, s := range single.Structures {
+		if s.ID > maxID {
+			maxID = s.ID
+		}
+	}
+	return maxID
+}
+
+func isStructureEventType(name string) bool {
+	return name == "missionStructure" || name == "missionStructures" || name == "missionStructureRemoved"
+}
+
+func patchProtobufManifestStructures(manifestPath string, structures []sqm.Structure, mode, serverVersion, serverCommit string) error {
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return err
+	}
+
+	switch storage.ManifestVersion(raw) {
+	case 1:
+		var m pbv1.Manifest
+		if err := proto.Unmarshal(raw, &m); err != nil {
+			return err
+		}
+		if mode == "replace" {
+			kept := make([]*pbv1.Event, 0, len(m.Events))
+			for _, ev := range m.Events {
+				if isStructureEventType(ev.Type) {
+					continue
+				}
+				kept = append(kept, ev)
+			}
+			m.Events = kept
+		}
+		for _, s := range structures {
+			payload, _ := json.Marshal(s)
+			m.Events = append(m.Events, &pbv1.Event{
+				FrameNum: 0,
+				Type:     "missionStructure",
+				Message:  string(payload),
+			})
+		}
+		m.ServerVersion = serverVersion
+		m.ServerCommit = serverCommit
+		out, _ := proto.Marshal(&m)
+		return storage.ReplaceArtifact(manifestPath, out)
+
+	case 2:
+		var m pbv2.Manifest
+		if err := proto.Unmarshal(raw, &m); err != nil {
+			return err
+		}
+		if mode == "replace" {
+			kept := make([]*pbv2.Event, 0, len(m.Events))
+			for _, ev := range m.Events {
+				if g := ev.GetGeneral(); g != nil && isStructureEventType(g.Name) {
+					continue
+				}
+				kept = append(kept, ev)
+			}
+			m.Events = kept
+		}
+		for _, s := range structures {
+			payload, _ := json.Marshal(s)
+			m.Events = append(m.Events, &pbv2.Event{
+				FrameNum: 1,
+				Event: &pbv2.Event_General{
+					General: &pbv2.GeneralEvent{
+						Name:    "missionStructure",
+						Message: string(payload),
+					},
+				},
+			})
+		}
+		if m.Mission == nil {
+			m.Mission = &pbv2.MissionMeta{}
+		}
+		m.Mission.ServerVersion = serverVersion
+		m.Mission.ServerCommit = serverCommit
+		out, _ := proto.Marshal(&m)
+		return storage.ReplaceArtifact(manifestPath, out)
+
+	default:
+		return fmt.Errorf("unsupported protobuf manifest version %d", storage.ManifestVersion(raw))
+	}
+}
+
+func patchJSONRecordingStructures(path string, gzipped bool, structures []sqm.Structure, mode, serverVersion, serverCommit string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	var reader io.Reader = f
+	var gr *gzip.Reader
+	if gzipped {
+		gr, err = gzip.NewReader(f)
+		if err != nil {
+			_ = f.Close()
+			return err
+		}
+		reader = gr
+	}
+	var doc map[string]any
+	decodeErr := json.NewDecoder(reader).Decode(&doc)
+	if gr != nil {
+		_ = gr.Close()
+	}
+	_ = f.Close()
+	if decodeErr != nil {
+		return decodeErr
+	}
+
+	var events []any
+	if existing, ok := doc["events"].([]any); ok {
+		if mode == "replace" {
+			events = make([]any, 0, len(existing)+len(structures))
+			for _, rawEvt := range existing {
+				if arr, ok := rawEvt.([]any); ok && len(arr) >= 2 {
+					if et, _ := arr[1].(string); isStructureEventType(et) {
+						continue
+					}
+				}
+				events = append(events, rawEvt)
+			}
+		} else {
+			events = existing
+		}
+	} else {
+		events = make([]any, 0, len(structures))
+	}
+
+	for _, s := range structures {
+		events = append(events, []any{0, "missionStructure", s})
+	}
+	doc["events"] = events
+	if serverVersion != "" {
+		doc["serverVersion"] = serverVersion
+	}
+	if serverCommit != "" {
+		doc["serverCommit"] = serverCommit
+	}
+
+	return writeJSONRecordingAtomic(path, gzipped, doc)
+}
+
+func writeJSONRecordingAtomic(path string, gzipped bool, doc map[string]any) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".structures-patch-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	var encodeErr error
+	if gzipped {
+		gw := gzip.NewWriter(tmp)
+		encodeErr = json.NewEncoder(gw).Encode(doc)
+		if closeErr := gw.Close(); encodeErr == nil {
+			encodeErr = closeErr
+		}
+	} else {
+		encodeErr = json.NewEncoder(tmp).Encode(doc)
+	}
+	if closeErr := tmp.Close(); encodeErr == nil {
+		encodeErr = closeErr
+	}
+	if encodeErr != nil {
+		return encodeErr
+	}
+	if err := os.Chmod(tmpPath, 0644); err != nil && !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}

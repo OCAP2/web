@@ -103,6 +103,8 @@ func buildRecordingAnalysis(m *storage.Manifest, res *server.EventResolution) *s
 		MissionAuthor:       m.MissionAuthor,
 		AddonVersion:        m.AddonVersion,
 		ExtensionVersion:    m.ExtensionVersion,
+		ServerVersion:       m.ServerVersion,
+		ServerCommit:        m.ServerCommit,
 		CaptureDelaySeconds: delay,
 		EndFrame:            m.EndFrame,
 		DurationSeconds:     recordingDuration(m),

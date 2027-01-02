@@ -135,6 +135,8 @@ func buildManifest(session *Session, chunkCount uint32) *pbv2.Manifest {
 			AddonVersion:     m.AddonVersion,
 			ExtensionBuild:   m.ExtensionBuild,
 			Tag:              m.Tag,
+			ServerVersion:    session.serverVersion,
+			ServerCommit:     session.serverCommit,
 			PlayableSlots: &pbv2.PlayableSlots{
 				West:        uint32(m.PlayableSlots.West),
 				East:        uint32(m.PlayableSlots.East),
@@ -587,6 +589,12 @@ func manifestToJSON(m *pbv2.Manifest) map[string]any {
 			"addonVersion":     m.Mission.AddonVersion,
 			"extensionBuild":   m.Mission.ExtensionBuild,
 			"tag":              m.Mission.Tag,
+		}
+		if m.Mission.ServerVersion != "" {
+			mission["serverVersion"] = m.Mission.ServerVersion
+		}
+		if m.Mission.ServerCommit != "" {
+			mission["serverCommit"] = m.Mission.ServerCommit
 		}
 		if m.Mission.PlayableSlots != nil {
 			mission["playableSlots"] = m.Mission.PlayableSlots

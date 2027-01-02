@@ -226,6 +226,8 @@ interface RawRecording {
   side_composition?: Record<string, { players: number; units: number; dead: number; kills: number }>;
   focusStart?: number;
   focusEnd?: number;
+  serverVersion?: string;
+  serverCommit?: string;
 }
 
 function mapRecording(raw: RawRecording): Recording {
@@ -248,6 +250,8 @@ function mapRecording(raw: RawRecording): Recording {
     sideComposition: raw.side_composition,
     focusStart: raw.focusStart ?? undefined,
     focusEnd: raw.focusEnd ?? undefined,
+    serverVersion: raw.serverVersion || undefined,
+    serverCommit: raw.serverCommit || undefined,
   };
 }
 

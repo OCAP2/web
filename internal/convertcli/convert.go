@@ -174,8 +174,10 @@ func convertSingleFile(ctx context.Context, repo convertRepo, inputFile, dataDir
 		worker := conversion.NewWorker(
 			repo,
 			conversion.Config{
-				DataDir:   dataDir,
-				ChunkSize: chunkSize,
+				DataDir:       dataDir,
+				ChunkSize:     chunkSize,
+				ServerVersion: server.BuildVersion,
+				ServerCommit:  server.BuildCommit,
 			},
 		)
 		if err := worker.ConvertOne(ctx, op.ID, op.Filename); err != nil {
@@ -190,6 +192,7 @@ func convertSingleFile(ctx context.Context, repo convertRepo, inputFile, dataDir
 	log.Printf("Converting %s to %s (chunk size: %d)", inputFile, outputPath, chunkSize)
 
 	engine := storage.NewProtobufEngine(dataDir)
+	engine.SetServerBuildInfo(server.BuildVersion, server.BuildCommit)
 	if err := engine.Convert(ctx, inputFile, outputPath); err != nil {
 		return fmt.Errorf("conversion failed: %w", err)
 	}
@@ -214,8 +217,10 @@ func convertAll(ctx context.Context, repo convertRepo, setting server.Setting, c
 	worker := conversion.NewWorker(
 		repo,
 		conversion.Config{
-			DataDir:   setting.Data,
-			ChunkSize: chunkSize,
+			DataDir:       setting.Data,
+			ChunkSize:     chunkSize,
+			ServerVersion: server.BuildVersion,
+			ServerCommit:  server.BuildCommit,
 		},
 	)
 

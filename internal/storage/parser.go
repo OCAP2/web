@@ -29,6 +29,8 @@ type ParseResult struct {
 	CaptureDelayMs   uint32
 	ExtensionVersion string
 	AddonVersion     string
+	ServerVersion    string
+	ServerCommit     string
 
 	// Entity definitions (reuses EntityDef from engine.go)
 	Entities []EntityDef

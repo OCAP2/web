@@ -332,6 +332,8 @@ export class ProtobufDecoderV2 implements DecoderStrategy {
       })),
       extensionVersion: pb.mission?.extensionVersion || undefined,
       addonVersion: pb.mission?.addonVersion || undefined,
+      serverVersion: pb.mission?.serverVersion || undefined,
+      serverCommit: pb.mission?.serverCommit || undefined,
       snapshotUnitIds: pb.snapshotUnitIds,
     };
 

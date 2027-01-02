@@ -64,6 +64,9 @@ message MissionMeta {
   PlayableSlots playable_slots = 9;
   SideFriendly side_friendly = 10;
   repeated Addon addons = 11;
+  // Web server release version and commit hash that wrote this manifest.
+  string server_version = 12;
+  string server_commit = 13;
 }
 
 message PlayableSlots {

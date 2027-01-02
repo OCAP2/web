@@ -118,6 +118,9 @@ export interface MissionMeta {
   playableSlots: PlayableSlots | undefined;
   sideFriendly: SideFriendly | undefined;
   addons: Addon[];
+  /** Web server release version and commit hash that wrote this manifest. */
+  serverVersion: string;
+  serverCommit: string;
 }
 
 export interface PlayableSlots {
@@ -1164,6 +1167,8 @@ function createBaseMissionMeta(): MissionMeta {
     playableSlots: undefined,
     sideFriendly: undefined,
     addons: [],
+    serverVersion: "",
+    serverCommit: "",
   };
 }
 
@@ -1201,6 +1206,12 @@ export const MissionMeta: MessageFns<MissionMeta> = {
     }
     for (const v of message.addons) {
       Addon.encode(v!, writer.uint32(90).fork()).join();
+    }
+    if (message.serverVersion !== "") {
+      writer.uint32(98).string(message.serverVersion);
+    }
+    if (message.serverCommit !== "") {
+      writer.uint32(106).string(message.serverCommit);
     }
     return writer;
   },
@@ -1300,6 +1311,22 @@ export const MissionMeta: MessageFns<MissionMeta> = {
           message.addons.push(Addon.decode(reader, reader.uint32()));
           continue;
         }
+        case 12: {
+          if (tag !== 98) {
+            break;
+          }
+
+          message.serverVersion = reader.string();
+          continue;
+        }
+        case 13: {
+          if (tag !== 106) {
+            break;
+          }
+
+          message.serverCommit = reader.string();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1356,6 +1383,16 @@ export const MissionMeta: MessageFns<MissionMeta> = {
       addons: globalThis.Array.isArray(object?.addons)
         ? object.addons.map((e: any) => Addon.fromJSON(e))
         : [],
+      serverVersion: isSet(object.serverVersion)
+        ? globalThis.String(object.serverVersion)
+        : isSet(object.server_version)
+        ? globalThis.String(object.server_version)
+        : "",
+      serverCommit: isSet(object.serverCommit)
+        ? globalThis.String(object.serverCommit)
+        : isSet(object.server_commit)
+        ? globalThis.String(object.server_commit)
+        : "",
     };
   },
 
@@ -1394,6 +1431,12 @@ export const MissionMeta: MessageFns<MissionMeta> = {
     if (message.addons?.length) {
       obj.addons = message.addons.map((e) => Addon.toJSON(e));
     }
+    if (message.serverVersion !== "") {
+      obj.serverVersion = message.serverVersion;
+    }
+    if (message.serverCommit !== "") {
+      obj.serverCommit = message.serverCommit;
+    }
     return obj;
   },
 
@@ -1417,6 +1460,8 @@ export const MissionMeta: MessageFns<MissionMeta> = {
       ? SideFriendly.fromPartial(object.sideFriendly)
       : undefined;
     message.addons = object.addons?.map((e) => Addon.fromPartial(e)) || [];
+    message.serverVersion = object.serverVersion ?? "";
+    message.serverCommit = object.serverCommit ?? "";
     return message;
   },
 };

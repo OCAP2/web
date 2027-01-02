@@ -1507,3 +1507,17 @@ it("preserves className on vehicles without treating vehicle class category as c
   expect(manifest.entities[0].className).toBe("ACE_friesGantry");
   expect(manifest.entities[1].className).toBeUndefined();
 });
+
+it("decodes serverVersion and serverCommit metadata when present", () => {
+  const decoder = new JsonDecoder();
+  const manifest = decoder.decodeManifest(toBuffer({
+    worldName: "Altis",
+    missionName: "Meta Op",
+    endFrame: 10,
+    captureDelay: 1,
+    serverVersion: "v2.2.0",
+    serverCommit: "1234abcd",
+  }));
+  expect(manifest.serverVersion).toBe("v2.2.0");
+  expect(manifest.serverCommit).toBe("1234abcd");
+});

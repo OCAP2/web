@@ -15,6 +15,8 @@ export interface AboutModalProps {
   onClose: () => void;
   extensionVersion?: Accessor<string | undefined>;
   addonVersion?: Accessor<string | undefined>;
+  recordingServerVersion?: Accessor<string | undefined>;
+  recordingServerCommit?: Accessor<string | undefined>;
 }
 
 export function AboutModal(props: AboutModalProps): JSX.Element {
@@ -35,6 +37,16 @@ export function AboutModal(props: AboutModalProps): JSX.Element {
     const info = buildInfo();
     if (!info) return "unknown";
     return info.BuildVersion || info.BuildCommit || "unknown";
+  };
+
+  const recordingServerLabel = () => {
+    const ver = props.recordingServerVersion?.()?.trim() || "";
+    const commit = props.recordingServerCommit?.()?.trim() || "";
+    const shortCommit = commit && commit !== "unknown" ? commit.slice(0, 8) : "";
+    if (ver && shortCommit && !ver.includes(shortCommit)) {
+      return `${ver} (${shortCommit})`;
+    }
+    return ver || shortCommit || "";
   };
 
   return (
@@ -76,6 +88,12 @@ export function AboutModal(props: AboutModalProps): JSX.Element {
                 <div class={styles.row}>
                   <span class={styles.rowLabel}>{t("version-addon")}</span>
                   <span class={styles.rowValue}>{props.addonVersion!()}</span>
+                </div>
+              </Show>
+              <Show when={recordingServerLabel()}>
+                <div class={styles.row}>
+                  <span class={styles.rowLabel}>{t("version-recorded-server")}</span>
+                  <span class={styles.rowValue}>{recordingServerLabel()}</span>
                 </div>
               </Show>
             </div>

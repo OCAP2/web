@@ -94,6 +94,11 @@ type Session struct {
 
 	// skipManifestJSON leaves out manifest.json; see SetManifestJSON.
 	skipManifestJSON bool
+
+	// serverVersion and serverCommit record the web server build that wrote
+	// this recording's artifacts.
+	serverVersion string
+	serverCommit  string
 }
 
 // NewSession creates an empty ingestion session.
@@ -276,6 +281,13 @@ func positionFromExtra(extra map[string]any, key string) ([]any, bool) {
 func (s *Session) SetMission(mission *core.Mission, world *core.World) {
 	s.mission = mission
 	s.world = world
+}
+
+// SetServerBuildInfo records the web server release version and commit hash
+// imprinted into this session's v2 manifest and v1 JSON exports.
+func (s *Session) SetServerBuildInfo(version, commit string) {
+	s.serverVersion = version
+	s.serverCommit = commit
 }
 
 // SetChunkFlusher attaches a v2 chunk flusher to this session.
@@ -823,6 +835,12 @@ func (s *Session) ToV1JSON() map[string]any {
 		if s.mission.Tag != "" {
 			result["tags"] = s.mission.Tag
 		}
+	}
+	if s.serverVersion != "" {
+		result["serverVersion"] = s.serverVersion
+	}
+	if s.serverCommit != "" {
+		result["serverCommit"] = s.serverCommit
 	}
 	if ranges := s.FocusRanges(); len(ranges) > 0 {
 		result["focusRanges"] = ranges

@@ -416,8 +416,11 @@ type MissionMeta struct {
 	PlayableSlots    *PlayableSlots         `protobuf:"bytes,9,opt,name=playable_slots,json=playableSlots,proto3" json:"playable_slots,omitempty"`
 	SideFriendly     *SideFriendly          `protobuf:"bytes,10,opt,name=side_friendly,json=sideFriendly,proto3" json:"side_friendly,omitempty"`
 	Addons           []*Addon               `protobuf:"bytes,11,rep,name=addons,proto3" json:"addons,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Web server release version and commit hash that wrote this manifest.
+	ServerVersion string `protobuf:"bytes,12,opt,name=server_version,json=serverVersion,proto3" json:"server_version,omitempty"`
+	ServerCommit  string `protobuf:"bytes,13,opt,name=server_commit,json=serverCommit,proto3" json:"server_commit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *MissionMeta) Reset() {
@@ -525,6 +528,20 @@ func (x *MissionMeta) GetAddons() []*Addon {
 		return x.Addons
 	}
 	return nil
+}
+
+func (x *MissionMeta) GetServerVersion() string {
+	if x != nil {
+		return x.ServerVersion
+	}
+	return ""
+}
+
+func (x *MissionMeta) GetServerCommit() string {
+	if x != nil {
+		return x.ServerCommit
+	}
+	return ""
 }
 
 type PlayableSlots struct {
@@ -4041,7 +4058,7 @@ const file_ocap_v2_proto_rawDesc = "" +
 	"\blatitude\x18\x03 \x01(\x02R\blatitude\x12\x1c\n" +
 	"\tlongitude\x18\x04 \x01(\x02R\tlongitude\x12\x16\n" +
 	"\x06author\x18\x05 \x01(\tR\x06author\x12!\n" +
-	"\fdisplay_name\x18\x06 \x01(\tR\vdisplayName\"\xbe\x03\n" +
+	"\fdisplay_name\x18\x06 \x01(\tR\vdisplayName\"\x8a\x04\n" +
 	"\vMissionMeta\x12!\n" +
 	"\fmission_name\x18\x01 \x01(\tR\vmissionName\x12#\n" +
 	"\rbriefing_name\x18\x02 \x01(\tR\fbriefingName\x12\x16\n" +
@@ -4055,7 +4072,9 @@ const file_ocap_v2_proto_rawDesc = "" +
 	"\x0eplayable_slots\x18\t \x01(\v2\x16.ocap.v2.PlayableSlotsR\rplayableSlots\x12:\n" +
 	"\rside_friendly\x18\n" +
 	" \x01(\v2\x15.ocap.v2.SideFriendlyR\fsideFriendly\x12&\n" +
-	"\x06addons\x18\v \x03(\v2\x0e.ocap.v2.AddonR\x06addons\"u\n" +
+	"\x06addons\x18\v \x03(\v2\x0e.ocap.v2.AddonR\x06addons\x12%\n" +
+	"\x0eserver_version\x18\f \x01(\tR\rserverVersion\x12#\n" +
+	"\rserver_commit\x18\r \x01(\tR\fserverCommit\"u\n" +
 	"\rPlayableSlots\x12\x12\n" +
 	"\x04west\x18\x01 \x01(\rR\x04west\x12\x12\n" +
 	"\x04east\x18\x02 \x01(\rR\x04east\x12 \n" +

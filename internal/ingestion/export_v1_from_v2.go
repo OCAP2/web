@@ -127,6 +127,9 @@ func sessionFromV2Manifest(m *pbv2.Manifest) *Session {
 	if s.mission == nil && m.Mission != nil {
 		s.mission = &core.Mission{MissionName: m.Mission.MissionName, BriefingName: m.Mission.BriefingName, Author: m.Mission.Author, ServerName: m.Mission.ServerName, ExtensionVersion: m.Mission.ExtensionVersion, AddonVersion: m.Mission.AddonVersion, ExtensionBuild: m.Mission.ExtensionBuild, Tag: m.Mission.Tag, CaptureDelay: float32(m.CaptureDelayMs) / 1000}
 	}
+	if m.Mission != nil {
+		s.SetServerBuildInfo(m.Mission.ServerVersion, m.Mission.ServerCommit)
+	}
 	for _, d := range m.Soldiers {
 		deleted := core.Frame(d.EndFrame) < lastFrame(s.frameCount)
 		deleteFrame := core.Frame(0)

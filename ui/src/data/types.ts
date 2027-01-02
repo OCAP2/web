@@ -683,6 +683,8 @@ export interface Manifest {
   times: Array<{ frameNum: number; systemTimeUtc: string; date?: string; timeMultiplier?: number }>;
   extensionVersion?: string;
   addonVersion?: string;
+  serverVersion?: string;
+  serverCommit?: string;
   /** TFAR coverage settings stamped by the recorder, or omitted on older files. */
   radioPropagation?: TfarRadioPropagation;
   /** ACRE coverage settings stamped by the recorder, or omitted on older files. */
@@ -764,6 +766,8 @@ export interface Recording {
   sideComposition?: Record<string, { players: number; units: number; dead: number; kills: number }>;
   focusStart?: number;
   focusEnd?: number;
+  serverVersion?: string;
+  serverCommit?: string;
 }
 
 /** One page of the recording list and the number of matches across all pages. */

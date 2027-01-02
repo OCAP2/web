@@ -77,6 +77,8 @@ interface RawJsonOperation {
   captureDelay: number;
   extensionVersion?: string;
   addonVersion?: string;
+  serverVersion?: string;
+  serverCommit?: string;
   entities?: RawJsonEntity[];
   events?: RawJsonEvent[];
   Markers?: RawJsonMarker[];
@@ -574,6 +576,8 @@ export class JsonDecoder implements DecoderStrategy {
       times,
       extensionVersion: data.extensionVersion,
       addonVersion: data.addonVersion,
+      serverVersion: data.serverVersion || undefined,
+      serverCommit: data.serverCommit || undefined,
       radioPropagation: radioExtracted.radioPropagation,
       acrePropagation: radioExtracted.acrePropagation,
       missionStructures:
