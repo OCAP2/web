@@ -124,6 +124,19 @@ export function parseTerrainHideZonePayload(
 }
 
 /**
+ * Build a stable change-detection signature for a terrain hide-zone list,
+ * covering every field that affects zone geometry, filtering, or hide/show state.
+ */
+export function terrainHideZonesSignature(zones: readonly TerrainHideZoneDef[]): string {
+  return zones
+    .map(
+      (z) =>
+        `${z.frameNum}:${z.pos[0]},${z.pos[1]}:${z.a}x${z.b}:${z.angle}:${z.rect ? 1 : 0}:${z.filter}:${z.hide ? 1 : 0}`,
+    )
+    .join("|");
+}
+
+/**
  * Evaluate whether a baked terrain object at Arma world position (x, y)
  * belonging to `categoryMask` is hidden by active terrainHideZone entries.
  * Zones are applied in order so a later Zeus "Show" (`hide: false`) overrides

@@ -8,6 +8,7 @@ import {
   TERRAIN_HIDE_BUILDING,
   TERRAIN_HIDE_MISC,
   TERRAIN_HIDE_WALL,
+  terrainHideZonesSignature,
 } from "../../data/missionStructures";
 import type { Briefing3DRecord } from "../map3d.types";
 import { orthonormalBasisFromDirUp, type LocalWorldFrame } from "./coordinates";
@@ -1027,9 +1028,7 @@ export class CesiumBuildingManager {
   }
 
   setTerrainHideZones(zones: readonly TerrainHideZoneDef[]): void {
-    const sig = zones
-      .map((z) => `${z.frameNum}:${z.pos[0]},${z.pos[1]}:${z.a}x${z.b}:${z.filter}:${z.hide ? 1 : 0}`)
-      .join("|");
+    const sig = terrainHideZonesSignature(zones);
     if (sig === this.terrainHideZonesSig) return;
     this.terrainHideZonesSig = sig;
     this.terrainHideZones = zones;

@@ -608,6 +608,22 @@ describe("CesiumVegetationManager", () => {
     await waitFor(() => scene.primitives.items.length >= 2);
     expect(scene.primitives.items.length).toBeGreaterThan(0);
 
+    // Changing only rect or angle triggers a rebuild and updates vegetation visibility:
+    // vegetation at (100, 100) is outside ellipse at (108, 108) r=10, inside axis-aligned rect,
+    // and outside once rotated 45 degrees.
+    const cornerZone = { frameNum: 0, pos: [108, 108] as [number, number], a: 10, b: 10, angle: 0, rect: false, filter: 4, hide: true };
+    mgr.setTerrainHideZones([cornerZone]);
+    await waitFor(() => scene.primitives.items.length >= 2 && priv.pendingCellBuilds.size === 0 && priv.buildRafId === null);
+    mgr.setTerrainHideZones([{ ...cornerZone, rect: true }]);
+    await waitFor(() => {
+      const rec = priv.cellRecords.get("0_0");
+      return rec !== undefined && rec.treeCount > 0 && rec.bushCount > 0 && priv.pendingCellBuilds.size === 0 && priv.buildRafId === null;
+    });
+    expect(scene.primitives.items).toHaveLength(0);
+    mgr.setTerrainHideZones([{ ...cornerZone, rect: true, angle: 45 }]);
+    await waitFor(() => scene.primitives.items.length >= 2);
+    expect(scene.primitives.items.length).toBeGreaterThan(0);
+
     // Safe no-op after dispose.
     mgr.dispose();
     mgr.setTerrainHideZones([]);

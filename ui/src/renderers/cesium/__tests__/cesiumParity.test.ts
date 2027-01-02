@@ -30,6 +30,7 @@ import {
   TERRAIN_HIDE_MISC,
   TERRAIN_HIDE_VEGETATION,
   TERRAIN_HIDE_WALL,
+  terrainHideZonesSignature,
 } from "../../../data/missionStructures";
 import { FRAME_FOREVER } from "../../../data/types";
 
@@ -758,6 +759,15 @@ describe("Mission/Zeus-placed structures (Milestone 6 + addon/extension contract
     const mergedManifest = new JsonDecoder().decodeManifest(new TextEncoder().encode(mergedJson).buffer);
     expect(mergedManifest.terrainHideZones?.map((z) => z.frameNum)).toEqual([0, 10]);
     expect(isPointHiddenByZones(100, 200, TERRAIN_HIDE_BUILDING, mergedManifest.terrainHideZones!)).toBe(false);
+
+    // Signature detects changes that differ only in angle or rect shape.
+    const baseZone = { frameNum: 0, pos: [100, 200] as [number, number], a: 10, b: 10, angle: 0, rect: false, filter: 15, hide: true };
+    expect(terrainHideZonesSignature([baseZone])).not.toBe(
+      terrainHideZonesSignature([{ ...baseZone, rect: true }]),
+    );
+    expect(terrainHideZonesSignature([{ ...baseZone, rect: true }])).not.toBe(
+      terrainHideZonesSignature([{ ...baseZone, rect: true, angle: 45 }]),
+    );
   });
 
   it("handles malformed mission structure payloads safely", () => {

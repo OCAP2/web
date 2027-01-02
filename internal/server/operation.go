@@ -785,13 +785,6 @@ func (r *RepoOperation) SetStreamMission(ctx context.Context, id int64, missionI
 	return err
 }
 
-// UpdateServerBuildInfo records the web server release version and commit hash
-// that last processed or patched the operation.
-func (r *RepoOperation) UpdateServerBuildInfo(ctx context.Context, id int64, version, commit string) error {
-	_, err := r.db.ExecContext(ctx, `UPDATE operations SET server_version = ?, server_commit = ? WHERE id = ?`, version, commit, id)
-	return err
-}
-
 // MarkStreamEnded records that a streamed operation was saved through end_mission.
 func (r *RepoOperation) MarkStreamEnded(ctx context.Context, id int64) error {
 	_, err := r.db.ExecContext(ctx, `UPDATE operations SET stream_ended = 1 WHERE id = ?`, id)

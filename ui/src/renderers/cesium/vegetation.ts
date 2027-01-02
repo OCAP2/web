@@ -1,7 +1,11 @@
 import type { CesiumModule } from "./cesiumLoader";
 import type { Primitive, Scene } from "cesium";
 import type { TerrainHideZoneDef, WorldConfig } from "../../data/types";
-import { isPointHiddenByZones, TERRAIN_HIDE_VEGETATION } from "../../data/missionStructures";
+import {
+  isPointHiddenByZones,
+  TERRAIN_HIDE_VEGETATION,
+  terrainHideZonesSignature,
+} from "../../data/missionStructures";
 import type { LocalWorldFrame } from "./coordinates";
 import type { CesiumTerrainManager } from "./terrain";
 import { createSurfaceAppearance } from "./surfaceAppearance";
@@ -620,9 +624,7 @@ export class CesiumVegetationManager {
   }
 
   setTerrainHideZones(zones: readonly TerrainHideZoneDef[]): void {
-    const sig = zones
-      .map((z) => `${z.frameNum}:${z.pos[0]},${z.pos[1]}:${z.a}x${z.b}:${z.filter}:${z.hide ? 1 : 0}`)
-      .join("|");
+    const sig = terrainHideZonesSignature(zones);
     if (sig === this.terrainHideZonesSig) return;
     this.terrainHideZonesSig = sig;
     this.terrainHideZones = zones;

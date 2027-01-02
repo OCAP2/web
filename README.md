@@ -346,11 +346,11 @@ Player participation time uses observed player-controlled frames when available 
 
 | Parameter (query or multipart field) | Default | Description |
 |---|---|---|
-| `mode` | `replace` | `replace` replaces existing events for the event types present in the upload (leaving existing recorded structures intact on a hide-zone-only upload unless `allowEmpty=true`); `merge` appends after existing IDs |
+| `mode` | `replace` | `replace` replaces existing events for the event types present in the upload (leaving absent event types intact unless `allowEmpty=true`); `merge` appends after existing IDs |
 | `dryRun` | `false` | Parse and report counts (`parsedObjects`, `structuresAdded`, `hideZonesAdded`, `catalogMatched`, `unmatchedClasses`) without modifying disk or database |
 | `includeAll` | `false` | Include all visible Empty-side objects (still skipping already-recorded vehicle classes) instead of only static/likely-structure classes |
 | `catalogOnly` | `false` | Only inject structures whose class resolves to a model path in the loaded 3D building catalog or `classModels` |
-| `allowEmpty` | `false` | Required with `mode=replace` to clear existing structures and hide zones when the `mission.sqm` yields none |
+| `allowEmpty` | `false` | With `mode=replace`, clears recorded events for each type missing from the upload. A structures-only upload clears hide zones, a hide-zone-only upload clears structures, and an empty upload clears both. |
 | `classModels` | _(none)_ | Multipart JSON object mapping Arma class names (case-insensitive) to P3D model paths |
 
 ## Large Recording Support

@@ -2141,6 +2141,7 @@ describe("CesiumBuildingManager comprehensive coverage", () => {
       const priv2 = mgr2 as unknown as {
         tileBaseUrl: string;
         fetchPlacementCell: (ck: string) => void;
+        cellFetchInflight: number;
         loadedCells: Map<string, unknown[]>;
       };
       priv2.tileBaseUrl = "/images/maps/gzdispose2";
@@ -2148,7 +2149,7 @@ describe("CesiumBuildingManager comprehensive coverage", () => {
       await waitFor(() => cellStreamStarted);
       mgr2.dispose();
       releaseCellStream();
-      await flushAsync(20);
+      await waitFor(() => priv2.cellFetchInflight === 0);
       expect(priv2.loadedCells.has("0_0")).toBe(false);
     } finally {
       if (origStreamDesc) {
@@ -2225,8 +2226,24 @@ describe("CesiumBuildingManager comprehensive coverage", () => {
     ]);
     expect(priv.catalogCells.get("0_0")?.buildings).toHaveLength(1);
 
-    // Calling after dispose is a safe no-op.
-    mgr.dispose();
+    // Changing only rect or angle triggers a rebuild and updates visibility:
+    // building at (105, 105) is outside ellipse at (113, 113) r=10, inside axis-aligned rect,
+    // and outside once rotated 45 degrees.
+    const cornerZone = { frameNum: 0, pos: [113, 113] as [number, number], a: 10, b: 10, angle: 0, rect: false, filter: 15, hide: true };
+    mgr.setTerrainHideZones([cornerZone]);
+    expect(priv.catalogCells.get("0_0")?.buildings).toHaveLength(1);
+    mgr.setTerrainHideZones([{ ...cornerZone, rect: true }]);
+    expect(priv.catalogCells.get("0_0")?.buildings).toHaveLength(0);
+    mgr.setTerrainHideZones([{ ...cornerZone, rect: true, angle: 45 }]);
+    expect(priv.catalogCells.get("0_0")?.buildings).toHaveLength(1);
+
+    mgr.setMode("none");
+    const disabledAdds = scene.primitives.add.mock.calls.length;
     mgr.setTerrainHideZones([]);
+    expect(scene.primitives.add).toHaveBeenCalledTimes(disabledAdds);
+
+    mgr.dispose();
+    mgr.setTerrainHideZones(zones);
+    expect(scene.primitives.add).toHaveBeenCalledTimes(disabledAdds);
   });
 });
