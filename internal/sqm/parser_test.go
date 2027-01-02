@@ -447,6 +447,17 @@ func TestParseStructures_HideTerrainModules(t *testing.T) {
 					};
 				};
 			};
+			class Item5b {
+				dataType="Logic";
+				class PositionInfo { position[]={3050.0, 12.0, 4050.0}; };
+				type="ModuleEditTerrainObject_F";
+				class CustomAttributes {
+					class Attribute0 {
+						property="#state";
+						class Value { class data { value=5; }; };
+					};
+				};
+			};
 			class Item6 {
 				dataType="Logic";
 				class PositionInfo { position[]={3100.0, 12.0, 4100.0}; };
@@ -499,7 +510,7 @@ func TestParseStructures_HideTerrainModules(t *testing.T) {
 
 	res, err := ParseStructures([]byte(src), ParseOptions{})
 	require.NoError(t, err)
-	require.Len(t, res.HideZones, 3)
+	require.Len(t, res.HideZones, 4)
 
 	// Item0: rotated rectangle with custom #filter=5 (buildings + vegetation).
 	assert.Equal(t, TerrainHideZone{
@@ -515,4 +526,9 @@ func TestParseStructures_HideTerrainModules(t *testing.T) {
 	assert.Equal(t, TerrainHideZone{
 		Pos: [2]float64{3000.5, 4000.25}, A: 4, B: 4, Angle: 0, Rect: false, Filter: 1, Hide: true,
 	}, res.HideZones[2])
+
+	// Item5b: ModuleEditTerrainObject_F defaults to #filter=7 per modules_f config.cpp.
+	assert.Equal(t, TerrainHideZone{
+		Pos: [2]float64{3050, 4050}, A: 4, B: 4, Angle: 0, Rect: false, Filter: 7, Hide: true,
+	}, res.HideZones[3])
 }

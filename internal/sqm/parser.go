@@ -793,7 +793,8 @@ func parseHideTerrainLogic(logic sqmClass) (TerrainHideZone, bool) {
 		if !ok || int(math.Round(state)) != 5 {
 			return TerrainHideZone{}, false
 		}
-		filter := 15
+		// defaultValue = "7" (buildings + walls + vegetation) in modules_f config.cpp.
+		filter := 7
 		if f, ok := customAttributeNumber(logic, "#filter"); ok {
 			filter = int(math.Round(f))
 		}
