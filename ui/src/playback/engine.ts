@@ -6,6 +6,7 @@ import type {
   LaserTrack,
   Manifest,
   MissionStructureDef,
+  TerrainHideZoneDef,
   EventDef,
   CounterEventDef,
   Side,
@@ -113,6 +114,7 @@ function createGameEvent(
     case "acreSettings":
     case "missionStructure":
     case "missionStructureRemoved":
+    case "terrainHideZone":
     case "laserState":
     case "laserOff":
       return null;
@@ -288,6 +290,9 @@ export class PlaybackEngine {
   }
   getMissionStructures(): readonly MissionStructureDef[] {
     return this.manifest?.missionStructures ?? [];
+  }
+  getTerrainHideZones(): readonly TerrainHideZoneDef[] {
+    return this.manifest?.terrainHideZones ?? [];
   }
   getLasers(): readonly LaserTrack[] {
     return this.manifest?.lasers ?? [];

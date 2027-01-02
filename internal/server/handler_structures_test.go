@@ -67,6 +67,16 @@ class Mission
 			side="Empty";
 			type="B_MRAP_01_F";
 		};
+		class Item3
+		{
+			dataType="Logic";
+			class PositionInfo
+			{
+				position[]={1000.5, 42.0, 2000.75};
+			};
+			areaSize[]={5, -1, 5};
+			type="ModuleHideTerrainObjects_F";
+		};
 	};
 };
 `
@@ -229,16 +239,17 @@ func TestImportOperationStructures_AuthAndV1ProtobufAndJSONGz(t *testing.T) {
 	require.NoError(t, json.Unmarshal(recMerge.Body.Bytes(), &mergeResp))
 	assert.Equal(t, "merge", mergeResp.Mode)
 	assert.Equal(t, 2, mergeResp.StructuresAdded) // B_MRAP_01_F excluded via v1 JSON entities
+	assert.Equal(t, 1, mergeResp.HideZonesAdded)
 	assert.Equal(t, []string{"manifest.pb", "json.gz"}, mergeResp.UpdatedArtifacts)
 	assert.Equal(t, "v2.3.0", mergeResp.ServerVersion)
 	assert.Equal(t, "deadbeef1234", mergeResp.ServerCommit)
 
-	// Verify manifest.pb kept id=7 + added id=12,13 (past JSON maxID=11) and stamped server metadata.
+	// Verify manifest.pb kept id=7 + added id=12,13 (past JSON maxID=11) + 1 terrainHideZone and stamped server metadata.
 	m, err := storage.NewProtobufEngine(dataDir).GetManifest(t.Context(), op.Filename)
 	require.NoError(t, err)
 	assert.Equal(t, "v2.3.0", m.ServerVersion)
 	assert.Equal(t, "deadbeef1234", m.ServerCommit)
-	assert.Len(t, m.Events, 4) // old id=7 + generalEvent + 2 merged
+	assert.Len(t, m.Events, 5) // old id=7 + generalEvent + 2 merged + 1 hideZone
 	assert.Contains(t, m.Events[2].Message, `"id":12`)
 
 	// Verify DB row updated server build metadata.
@@ -247,7 +258,7 @@ func TestImportOperationStructures_AuthAndV1ProtobufAndJSONGz(t *testing.T) {
 	assert.Equal(t, "v2.3.0", dbOp.ServerVersion)
 	assert.Equal(t, "deadbeef1234", dbOp.ServerCommit)
 
-	// Verify mode=replace replaces old structure events while keeping generalEvent.
+	// Verify mode=replace replaces old structure/hideZone events while keeping generalEvent.
 	reqRep := httptest.NewRequest(http.MethodPost, endpoint+"?mode=replace", strings.NewReader(testSampleSQM))
 	reqRep.Header.Set("Authorization", "Bearer "+adminToken)
 	recRep := httptest.NewRecorder()
@@ -256,7 +267,7 @@ func TestImportOperationStructures_AuthAndV1ProtobufAndJSONGz(t *testing.T) {
 
 	m2, err := storage.NewProtobufEngine(dataDir).GetManifest(t.Context(), op.Filename)
 	require.NoError(t, err)
-	assert.Len(t, m2.Events, 3) // generalEvent + 2 replaced
+	assert.Len(t, m2.Events, 4) // generalEvent + 2 replaced + 1 hideZone
 
 	// Verify json.gz was updated too.
 	gzf, err := os.Open(jsonGzPath)
@@ -269,7 +280,7 @@ func TestImportOperationStructures_AuthAndV1ProtobufAndJSONGz(t *testing.T) {
 	_ = gzf.Close()
 	assert.Equal(t, "v2.3.0", doc["serverVersion"])
 	assert.Equal(t, "deadbeef1234", doc["serverCommit"])
-	assert.Len(t, doc["events"].([]any), 3)
+	assert.Len(t, doc["events"].([]any), 4)
 }
 
 func TestImportOperationStructures_V2ProtobufAndPlainJSON(t *testing.T) {
@@ -324,7 +335,7 @@ func TestImportOperationStructures_V2ProtobufAndPlainJSON(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "v2.4.0", m.ServerVersion)
 	assert.Equal(t, "cafebabe", m.ServerCommit)
-	assert.Len(t, m.Events, 3) // generalEvent + 2 replaced structures
+	assert.Len(t, m.Events, 4) // generalEvent + 2 replaced structures + 1 hideZone
 }
 
 func TestImportOperationStructures_RefusesEmptyReplaceAndPreservesFiles(t *testing.T) {
@@ -417,7 +428,7 @@ func TestImportOperationStructures_PlainJSONUnderGzAndAtomicFailure(t *testing.T
 	require.NoError(t, err)
 	var decoded map[string]any
 	require.NoError(t, json.Unmarshal(rawAfter, &decoded), "plain JSON under .json.gz must remain valid plain JSON")
-	assert.Len(t, decoded["events"].([]any), 2)
+	assert.Len(t, decoded["events"].([]any), 3) // 2 structures + 1 hideZone
 
 	// 2. Valid manifest.pb + corrupt .json.gz returns 500 and leaves manifest.pb byte-for-byte unchanged.
 	opPartial := &Operation{
@@ -753,21 +764,21 @@ func TestStructuresHelpers(t *testing.T) {
 	assert.Equal(t, uint32(0), maxStructureIDFromJSON([]byte("{bad")))
 	assert.Equal(t, uint32(15), maxStructureIDFromJSON([]byte(`{"structures":[{"id":5},{"id":15}]}`)))
 
-	_, _, err := prepareProtobufManifestStructures(filepath.Join(t.TempDir(), "missing.pb"), nil, "replace", "", "")
+	_, _, err := prepareProtobufManifestStructures(filepath.Join(t.TempDir(), "missing.pb"), nil, nil, "replace", "", "")
 	assert.Error(t, err)
-	_, err = stageJSONRecordingStructures(filepath.Join(t.TempDir(), "missing.json"), nil, "replace", "", "")
+	_, err = stageJSONRecordingStructures(filepath.Join(t.TempDir(), "missing.json"), nil, nil, "replace", "", "")
 	assert.Error(t, err)
 
 	// Invalid gzip stream with gzip magic bytes returns error.
 	badGz := filepath.Join(t.TempDir(), "bad.json.gz")
 	require.NoError(t, os.WriteFile(badGz, []byte{0x1f, 0x8b, 0x08, 0xff}, 0o644))
-	_, err = stageJSONRecordingStructures(badGz, nil, "replace", "", "")
+	_, err = stageJSONRecordingStructures(badGz, nil, nil, "replace", "", "")
 	assert.Error(t, err)
 
 	// Merge mode on JSON keeps existing events and appends new ones.
 	plain := filepath.Join(t.TempDir(), "merge.json")
 	require.NoError(t, os.WriteFile(plain, []byte(`{"events":[[0,"missionStructure",{"id":1}]]}`), 0o644))
-	tmpPath, err := stageJSONRecordingStructures(plain, []sqm.Structure{{ID: 2, Class: "Land_Wall_F"}}, "merge", "v1", "c1")
+	tmpPath, err := stageJSONRecordingStructures(plain, []sqm.Structure{{ID: 2, Class: "Land_Wall_F"}}, nil, "merge", "v1", "c1")
 	require.NoError(t, err)
 	require.NoError(t, os.Rename(tmpPath, plain))
 	raw, err := os.ReadFile(plain)
@@ -778,12 +789,12 @@ func TestStructuresHelpers(t *testing.T) {
 	// Corrupt v1 and v2 protobuf payloads return unmarshal errors.
 	badPB1 := filepath.Join(t.TempDir(), "bad1.pb")
 	require.NoError(t, os.WriteFile(badPB1, []byte{0x08, 0x01, 0x12, 0x7f}, 0o644))
-	_, _, err = prepareProtobufManifestStructures(badPB1, nil, "replace", "", "")
+	_, _, err = prepareProtobufManifestStructures(badPB1, nil, nil, "replace", "", "")
 	assert.Error(t, err)
 
 	badPB2 := filepath.Join(t.TempDir(), "bad2.pb")
 	require.NoError(t, os.WriteFile(badPB2, []byte{0x08, 0x02, 0x12, 0x7f}, 0o644))
-	_, _, err = prepareProtobufManifestStructures(badPB2, nil, "replace", "", "")
+	_, _, err = prepareProtobufManifestStructures(badPB2, nil, nil, "replace", "", "")
 	assert.Error(t, err)
 
 	// Write temp fails when target directory does not exist.

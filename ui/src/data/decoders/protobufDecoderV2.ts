@@ -346,6 +346,9 @@ export class ProtobufDecoderV2 implements DecoderStrategy {
     if (extractedStructures.missionStructures.length > 0) {
       manifest.missionStructures=extractedStructures.missionStructures;
     }
+    if (extractedStructures.terrainHideZones.length > 0) {
+      manifest.terrainHideZones=extractedStructures.terrainHideZones;
+    }
     if (extractedLasers.lasers.length > 0) {
       manifest.lasers=extractedLasers.lasers;
     }

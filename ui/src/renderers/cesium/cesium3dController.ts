@@ -1,7 +1,7 @@
 import L from "leaflet";
 import type { CesiumWidget, PerspectiveFrustum } from "cesium";
 import type { ArmaCoord } from "../../utils/coordinates";
-import type { MissionStructureDef, WorldConfig } from "../../data/types";
+import type { MissionStructureDef, TerrainHideZoneDef, WorldConfig } from "../../data/types";
 import type { GridCamera, Map3DDiagnostics, Map3DOptions } from "../renderer.types";
 import type {
   Map3DControllerCallbacks,
@@ -45,6 +45,7 @@ export class Cesium3DController implements Map3DControllerInterface {
   private selectedGrid: GridCell | null = null;
   private measurementPoints: readonly ArmaCoord[] = [];
   private missionStructures: readonly MissionStructureDef[] = [];
+  private terrainHideZones: readonly TerrainHideZoneDef[] = [];
   private pendingCamera?: GridCamera;
   private pendingFitBounds?: [ArmaCoord, ArmaCoord];
 
@@ -297,9 +298,15 @@ export class Cesium3DController implements Map3DControllerInterface {
       if (this.missionStructures.length > 0) {
         this.buildings.setMissionStructures(this.missionStructures);
       }
+      if (this.terrainHideZones.length > 0) {
+        this.buildings.setTerrainHideZones(this.terrainHideZones);
+      }
       void this.buildings.loadForWorld(this.world);
       this.vegetation.setTexturesEnabled(texturesOn);
       this.vegetation.setEnabled(this.options.vegetationModels !== false);
+      if (this.terrainHideZones.length > 0) {
+        this.vegetation.setTerrainHideZones(this.terrainHideZones);
+      }
       void this.vegetation.loadForWorld(this.world);
 
       if (this.pendingCamera) {
@@ -802,6 +809,12 @@ export class Cesium3DController implements Map3DControllerInterface {
   setMissionStructures(structures: readonly MissionStructureDef[]): void {
     this.missionStructures = structures;
     this.buildings?.setMissionStructures(structures);
+  }
+
+  setTerrainHideZones(zones: readonly TerrainHideZoneDef[]): void {
+    this.terrainHideZones = zones;
+    this.buildings?.setTerrainHideZones(zones);
+    this.vegetation?.setTerrainHideZones(zones);
   }
 
   gridCamera(style: number): GridCamera | undefined {

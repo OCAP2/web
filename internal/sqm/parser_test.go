@@ -374,3 +374,145 @@ func TestHelpers(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, resIdent.Structures)
 }
+
+func TestParseStructures_HideTerrainModules(t *testing.T) {
+	src := `
+	version=54;
+	class Mission {
+		class Entities {
+			class Item0 {
+				dataType="Logic";
+				class PositionInfo {
+					position[]={7683.3, 2.9, 18113.8};
+					angles[]={0, 1.5707963, 0};
+				};
+				areaSize[]={10, -1, 20};
+				areaIsRectangle=1;
+				flags=1;
+				type="ModuleHideTerrainObjects_F";
+				class CustomAttributes {
+					class Attribute0 {
+						property="#hideLocally";
+						class Value { class data { value=1; }; };
+					};
+					class Attribute1 {
+						property="#filter";
+						class Value { class data { value=5; }; };
+					};
+					nAttributes=2;
+				};
+			};
+			class Item1 {
+				dataType="Logic";
+				class PositionInfo {
+					position[]={1000.0, 10.0, 2000.0};
+					angles[]={0, -1.5707963, 0};
+				};
+				type="ModuleHideTerrainObjects_F";
+			};
+			class Item2 {
+				dataType="Logic";
+				class PositionInfo { position[]={500.0, 10.0, 600.0}; };
+				areaSize[]={5, 0, 5};
+				type="ModuleHideTerrainObjects_F";
+				class CustomAttributes {
+					class Attribute0 {
+						property="#filter";
+						class Value { class data { value=0; }; };
+					};
+				};
+			};
+			class Item3 {
+				dataType="Logic";
+				class PositionInfo { position[]={500.0, 10.0, 600.0}; };
+				areaSize[]={0, 0, 5};
+				type="ModuleHideTerrainObjects_F";
+			};
+			class Item4 {
+				dataType="Logic";
+				type="ModuleHideTerrainObjects_F";
+			};
+			class Item5 {
+				dataType="Logic";
+				class PositionInfo { position[]={3000.5, 12.0, 4000.25}; };
+				type="ModuleEditTerrainObject_F";
+				class CustomAttributes {
+					class Attribute0 {
+						property="#state";
+						class Value { class data { value=5; }; };
+					};
+					class Attribute1 {
+						property="#filter";
+						class Value { class data { value=1; }; };
+					};
+				};
+			};
+			class Item6 {
+				dataType="Logic";
+				class PositionInfo { position[]={3100.0, 12.0, 4100.0}; };
+				type="ModuleEditTerrainObject_F";
+				class CustomAttributes {
+					class Attribute0 {
+						property="#state";
+						class Value { class data { value=4; }; };
+					};
+					class Attribute1 {
+						property="#name";
+						class Value { class data { value="house1"; }; };
+					};
+				};
+			};
+			class Item6b {
+				dataType="Logic";
+				class PositionInfo { position[]={3150.0, 12.0, 4150.0}; };
+				type="ModuleEditTerrainObject_F";
+				class CustomAttributes {
+					class Attribute0 {
+						property="#name";
+						class Value { class data { value="no_state"; }; };
+					};
+					nAttributes=1;
+				};
+			};
+			class Item7 {
+				dataType="Logic";
+				class PositionInfo { position[]={3200.0, 12.0, 4200.0}; };
+				type="ModuleEditTerrainObject_F";
+				class CustomAttributes {
+					class Attribute0 {
+						property="#state";
+						class Value { class data { value=5; }; };
+					};
+					class Attribute1 {
+						property="#filter";
+						class Value { class data { value=0; }; };
+					};
+				};
+			};
+			class Item8 {
+				dataType="Logic";
+				class PositionInfo { position[]={3300.0, 12.0, 4300.0}; };
+				type="ModuleCurator_F";
+			};
+		};
+	};`
+
+	res, err := ParseStructures([]byte(src), ParseOptions{})
+	require.NoError(t, err)
+	require.Len(t, res.HideZones, 3)
+
+	// Item0: rotated rectangle with custom #filter=5 (buildings + vegetation).
+	assert.Equal(t, TerrainHideZone{
+		Pos: [2]float64{7683.3, 18113.8}, A: 10, B: 20, Angle: 90, Rect: true, Filter: 5, Hide: true,
+	}, res.HideZones[0])
+
+	// Item1: defaults (5x5 ellipse, #filter=15, negative yaw wrapped to 270 deg).
+	assert.Equal(t, TerrainHideZone{
+		Pos: [2]float64{1000, 2000}, A: 5, B: 5, Angle: 270, Rect: false, Filter: 15, Hide: true,
+	}, res.HideZones[1])
+
+	// Item5: ModuleEditTerrainObject_F with #state=5 (STATE_HIDDEN) -> 4m circle.
+	assert.Equal(t, TerrainHideZone{
+		Pos: [2]float64{3000.5, 4000.25}, A: 4, B: 4, Angle: 0, Rect: false, Filter: 1, Hide: true,
+	}, res.HideZones[2])
+}

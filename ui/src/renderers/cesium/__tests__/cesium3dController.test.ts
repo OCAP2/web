@@ -104,6 +104,7 @@ interface MockState {
     setTexturesEnabled: MockFn;
     setMode: MockFn;
     setMissionStructures: MockFn;
+    setTerrainHideZones: MockFn;
     loadForWorld: MockFn;
     updateCamera: MockFn;
     syncTrenches: MockFn;
@@ -117,6 +118,7 @@ interface MockState {
     onAssetLoaded?: () => void;
     setTexturesEnabled: MockFn;
     setEnabled: MockFn;
+    setTerrainHideZones: MockFn;
     loadForWorld: MockFn;
     updateCamera: MockFn;
     invalidateTerrain: MockFn;
@@ -238,6 +240,7 @@ function resetMockState(): void {
     setTexturesEnabled: vi.fn(),
     setMode: vi.fn(),
     setMissionStructures: vi.fn(),
+    setTerrainHideZones: vi.fn(),
     loadForWorld: vi.fn(async () => {}),
     updateCamera: vi.fn(),
     syncTrenches: vi.fn(),
@@ -251,6 +254,7 @@ function resetMockState(): void {
   state.vegetation = {
     setTexturesEnabled: vi.fn(),
     setEnabled: vi.fn(),
+    setTerrainHideZones: vi.fn(),
     loadForWorld: vi.fn(async () => {}),
     updateCamera: vi.fn(),
     invalidateTerrain: vi.fn(),
@@ -396,6 +400,7 @@ vi.mock("../structures", () => ({
     setTexturesEnabled = (...a: unknown[]) => state.buildings.setTexturesEnabled(...a);
     setMode = (...a: unknown[]) => state.buildings.setMode(...a);
     setMissionStructures = (...a: unknown[]) => state.buildings.setMissionStructures(...a);
+    setTerrainHideZones = (...a: unknown[]) => state.buildings.setTerrainHideZones(...a);
     loadForWorld = (...a: unknown[]) => state.buildings.loadForWorld(...a);
     updateCamera = (...a: unknown[]) => state.buildings.updateCamera(...a);
     syncTrenches = (...a: unknown[]) => state.buildings.syncTrenches(...a);
@@ -413,6 +418,7 @@ vi.mock("../vegetation", () => ({
     }
     setTexturesEnabled = (...a: unknown[]) => state.vegetation.setTexturesEnabled(...a);
     setEnabled = (...a: unknown[]) => state.vegetation.setEnabled(...a);
+    setTerrainHideZones = (...a: unknown[]) => state.vegetation.setTerrainHideZones(...a);
     loadForWorld = (...a: unknown[]) => state.vegetation.loadForWorld(...a);
     updateCamera = (...a: unknown[]) => state.vegetation.updateCamera(...a);
     invalidateTerrain = () => state.vegetation.invalidateTerrain();
@@ -607,6 +613,8 @@ describe("Cesium3DController", () => {
       endFrame: -1,
     };
     ctrl.setMissionStructures([structure]);
+    const hideZone = { frameNum: 0, pos: [100, 200] as [number, number], a: 5, b: 5, angle: 0, rect: false, filter: 15, hide: true };
+    ctrl.setTerrainHideZones([hideZone]);
     ctrl.setView([300, 400], 15);
     ctrl.resetCamera();
     ctrl.adjustPitch(5);
@@ -638,6 +646,11 @@ describe("Cesium3DController", () => {
     await flushPromises();
 
     expect(state.buildings.setMissionStructures).toHaveBeenCalledWith([structure]);
+    expect(state.buildings.setTerrainHideZones).toHaveBeenCalledWith([hideZone]);
+    expect(state.vegetation.setTerrainHideZones).toHaveBeenCalledWith([hideZone]);
+    ctrl.setTerrainHideZones([]);
+    expect(state.buildings.setTerrainHideZones).toHaveBeenLastCalledWith([]);
+    expect(state.vegetation.setTerrainHideZones).toHaveBeenLastCalledWith([]);
     expect(state.orbitCamera.restoreCamera).toHaveBeenCalledWith(pendingCam);
 
     // Resize triggers widget resize and camera re-apply.

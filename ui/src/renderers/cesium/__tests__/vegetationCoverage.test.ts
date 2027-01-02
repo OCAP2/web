@@ -558,4 +558,48 @@ describe("CesiumVegetationManager", () => {
     mgr2.dispose();
     mgr3.dispose();
   });
+
+  it("filters hidden trees and bushes via setTerrainHideZones", async () => {
+    const scene = makeFakeScene();
+    const frame = new LocalWorldFrame(Cesium, 8192);
+    const terrain = { getExaggeration: () => 1, sampleRenderedHeight: () => 10 } as unknown as CesiumTerrainManager;
+    const onDirty = vi.fn();
+    const mgr = new CesiumVegetationManager(makeFakeCesium(), scene, frame, terrain, onDirty);
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (String(input).endsWith("/vegetation/index.json")) {
+        return new Response(JSON.stringify(makeIndex(["0_0"])), { status: 200 });
+      }
+      return new Response(JSON.stringify([[100, 100, 3, 10, 0], [100, 100, 1, 1.5, 3]]), { status: 200 });
+    });
+
+    await mgr.loadForWorld({ tileBaseUrl: "/images/maps/hideveg" } as WorldConfig);
+    mgr.updateCamera(100, 100, 100, 100, 200, true);
+    await flushAsync();
+    expect(scene.primitives.items.length).toBeGreaterThan(0);
+
+    // Hide all vegetation at (100, 100) -> primitives removed, build returns null.
+    const zones = [{ frameNum: 0, pos: [100, 100] as [number, number], a: 10, b: 10, angle: 0, rect: false, filter: 4, hide: true }];
+    mgr.setTerrainHideZones(zones);
+    await flushAsync();
+    expect(scene.primitives.items).toHaveLength(0);
+
+    // Identical signature is a no-op.
+    const callsBefore = onDirty.mock.calls.length;
+    mgr.setTerrainHideZones(zones);
+    expect(onDirty.mock.calls.length).toBe(callsBefore);
+
+    // Zeus unhide restores vegetation primitives.
+    mgr.setTerrainHideZones([
+      ...zones,
+      { frameNum: 5, pos: [100, 100] as [number, number], a: 10, b: 10, angle: 0, rect: false, filter: 4, hide: false },
+    ]);
+    await flushAsync();
+    expect(scene.primitives.items.length).toBeGreaterThan(0);
+
+    // Safe no-op after dispose.
+    mgr.dispose();
+    mgr.setTerrainHideZones([]);
+    fetchSpy.mockRestore();
+  });
 });

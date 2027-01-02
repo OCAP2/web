@@ -49,6 +49,7 @@ type ImportStructuresResponse struct {
 	DryRun           bool     `json:"dryRun"`
 	ParsedObjects    int      `json:"parsedObjects"`
 	StructuresAdded  int      `json:"structuresAdded"`
+	HideZonesAdded   int      `json:"hideZonesAdded,omitempty"`
 	CatalogMatched   int      `json:"catalogMatched"`
 	SkippedObjects   int      `json:"skippedObjects"`
 	UnmatchedClasses []string `json:"unmatchedClasses,omitempty"`
@@ -254,7 +255,7 @@ func (h *Handler) ImportOperationStructures(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if !params.dryRun && params.mode == "replace" && len(parsed.Structures) == 0 && !params.allowEmpty {
+	if !params.dryRun && params.mode == "replace" && len(parsed.Structures) == 0 && len(parsed.HideZones) == 0 && !params.allowEmpty {
 		writeJSONError(w, http.StatusBadRequest, "no structures parsed from mission.sqm; refusing to clear existing structures in replace mode (pass allowEmpty=true to clear)")
 		return
 	}
@@ -266,6 +267,7 @@ func (h *Handler) ImportOperationStructures(w http.ResponseWriter, r *http.Reque
 		DryRun:           params.dryRun,
 		ParsedObjects:    parsed.ParsedObjects,
 		StructuresAdded:  len(parsed.Structures),
+		HideZonesAdded:   len(parsed.HideZones),
 		CatalogMatched:   parsed.CatalogMatched,
 		SkippedObjects:   parsed.SkippedObjects,
 		UnmatchedClasses: parsed.UnmatchedClasses,
@@ -290,7 +292,7 @@ func (h *Handler) ImportOperationStructures(w http.ResponseWriter, r *http.Reque
 
 	if hasPB {
 		var artifact storage.PlayerIndexArtifact
-		pbOut, artifact, err = prepareProtobufManifestStructures(manifestPath, parsed.Structures, params.mode, BuildVersion, BuildCommit)
+		pbOut, artifact, err = prepareProtobufManifestStructures(manifestPath, parsed.Structures, parsed.HideZones, params.mode, BuildVersion, BuildCommit)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "patch protobuf manifest: "+err.Error())
 			return
@@ -298,7 +300,7 @@ func (h *Handler) ImportOperationStructures(w http.ResponseWriter, r *http.Reque
 		pbArtifact = &artifact
 	}
 	if hasJSONGz {
-		tmpPath, err := stageJSONRecordingStructures(jsonGzPath, parsed.Structures, params.mode, BuildVersion, BuildCommit)
+		tmpPath, err := stageJSONRecordingStructures(jsonGzPath, parsed.Structures, parsed.HideZones, params.mode, BuildVersion, BuildCommit)
 		if err != nil {
 			cleanupStaged()
 			writeJSONError(w, http.StatusInternalServerError, "patch json.gz recording: "+err.Error())
@@ -307,7 +309,7 @@ func (h *Handler) ImportOperationStructures(w http.ResponseWriter, r *http.Reque
 		staged = append(staged, stagedJSONFile{tmpPath: tmpPath, targetPath: jsonGzPath, label: "json.gz"})
 	}
 	if hasJSONPlain {
-		tmpPath, err := stageJSONRecordingStructures(jsonPlainPath, parsed.Structures, params.mode, BuildVersion, BuildCommit)
+		tmpPath, err := stageJSONRecordingStructures(jsonPlainPath, parsed.Structures, parsed.HideZones, params.mode, BuildVersion, BuildCommit)
 		if err != nil {
 			cleanupStaged()
 			writeJSONError(w, http.StatusInternalServerError, "patch json recording: "+err.Error())
@@ -465,10 +467,10 @@ func maxStructureIDFromJSON(raw []byte) uint32 {
 }
 
 func isStructureEventType(name string) bool {
-	return name == "missionStructure" || name == "missionStructures" || name == "missionStructureRemoved"
+	return name == "missionStructure" || name == "missionStructures" || name == "missionStructureRemoved" || name == "terrainHideZone"
 }
 
-func prepareProtobufManifestStructures(manifestPath string, structures []sqm.Structure, mode, serverVersion, serverCommit string) ([]byte, storage.PlayerIndexArtifact, error) {
+func prepareProtobufManifestStructures(manifestPath string, structures []sqm.Structure, hideZones []sqm.TerrainHideZone, mode, serverVersion, serverCommit string) ([]byte, storage.PlayerIndexArtifact, error) {
 	raw, err := os.ReadFile(manifestPath)
 	if err != nil {
 		return nil, storage.PlayerIndexArtifact{}, err
@@ -499,6 +501,14 @@ func prepareProtobufManifestStructures(manifestPath string, structures []sqm.Str
 				Message:  string(payload),
 			})
 		}
+		for _, z := range hideZones {
+			payload, _ := json.Marshal(z)
+			m.Events = append(m.Events, &pbv1.Event{
+				FrameNum: 0,
+				Type:     "terrainHideZone",
+				Message:  string(payload),
+			})
+		}
 		m.ServerVersion = serverVersion
 		m.ServerCommit = serverCommit
 		out, _ = proto.Marshal(&m)
@@ -525,6 +535,18 @@ func prepareProtobufManifestStructures(manifestPath string, structures []sqm.Str
 				Event: &pbv2.Event_General{
 					General: &pbv2.GeneralEvent{
 						Name:    "missionStructure",
+						Message: string(payload),
+					},
+				},
+			})
+		}
+		for _, z := range hideZones {
+			payload, _ := json.Marshal(z)
+			m.Events = append(m.Events, &pbv2.Event{
+				FrameNum: 1,
+				Event: &pbv2.Event_General{
+					General: &pbv2.GeneralEvent{
+						Name:    "terrainHideZone",
 						Message: string(payload),
 					},
 				},
@@ -565,7 +587,7 @@ func openStructureJSON(path string) (io.Reader, bool, func(), error) {
 	return buffered, false, func() { _ = f.Close() }, nil
 }
 
-func stageJSONRecordingStructures(path string, structures []sqm.Structure, mode, serverVersion, serverCommit string) (string, error) {
+func stageJSONRecordingStructures(path string, structures []sqm.Structure, hideZones []sqm.TerrainHideZone, mode, serverVersion, serverCommit string) (string, error) {
 	reader, gzipped, closeSrc, err := openStructureJSON(path)
 	if err != nil {
 		return "", err
@@ -583,7 +605,7 @@ func stageJSONRecordingStructures(path string, structures []sqm.Structure, mode,
 	var events []any
 	if existing, ok := doc["events"].([]any); ok {
 		if mode == "replace" {
-			events = make([]any, 0, len(existing)+len(structures))
+			events = make([]any, 0, len(existing)+len(structures)+len(hideZones))
 			for _, rawEvt := range existing {
 				if arr, ok := rawEvt.([]any); ok && len(arr) >= 2 {
 					if et, _ := arr[1].(string); isStructureEventType(et) {
@@ -596,11 +618,14 @@ func stageJSONRecordingStructures(path string, structures []sqm.Structure, mode,
 			events = existing
 		}
 	} else {
-		events = make([]any, 0, len(structures))
+		events = make([]any, 0, len(structures)+len(hideZones))
 	}
 
 	for _, s := range structures {
 		events = append(events, []any{0, "missionStructure", s})
+	}
+	for _, z := range hideZones {
+		events = append(events, []any{0, "terrainHideZone", z})
 	}
 	doc["events"] = events
 	if serverVersion != "" {

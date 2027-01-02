@@ -2158,4 +2158,75 @@ describe("CesiumBuildingManager comprehensive coverage", () => {
       }
     }
   });
+
+  it("filters hidden baked buildings, walls, rocks, and GeoJSON footprints via setTerrainHideZones", () => {
+    const scene = makeFakeScene();
+    const frame = new LocalWorldFrame(Cesium, 8192);
+    const terrain = makeFakeTerrain({ renderedHeight: () => 10, rawHeight: () => 10 });
+    const onDirty = vi.fn();
+    const mgr = new CesiumBuildingManager(makeFakeCesium(), scene, frame, terrain, onDirty);
+    mgr.setMode("roofed");
+
+    const priv = mgr as unknown as {
+      features: Array<{ ring: Array<[number, number]>; height: number; color: [number, number, number] }>;
+      featuresByCell: Map<string, Array<{ feat: { ring: Array<[number, number]>; height: number; color: [number, number, number] }; idx: number; cx: number; cy: number }>>;
+      catalogModels: Map<string, { key: string; glbHash: string; sizeM: [number, number, number]; pivot: string }>;
+      placementIndex: { schemaVersion: number; worldId: string; worldSize: number; cellSizeM: number; totalInstances: number; uniqueModels: number; cells: string[] };
+      validPlacementCells: Set<string>;
+      loadedCells: Map<string, Array<{ id: string; key: string; positionASL: [number, number, number]; rotationXYZW: [number, number, number, number]; scale: [number, number, number]; kind?: "rock" | "building" }>>;
+      catalogCells: Map<string, { buildings: unknown[]; walls: unknown[]; detailRocks: unknown[] }>;
+    };
+
+    const houseFeat = {
+      ring: [[100, 100], [110, 100], [110, 110], [100, 110]] as Array<[number, number]>,
+      height: 6,
+      color: [0.6, 0.5, 0.4] as [number, number, number],
+    };
+    priv.features = [houseFeat];
+    priv.featuresByCell.set("0_0", [{ feat: houseFeat, idx: 0, cx: 105, cy: 105 }]);
+    priv.catalogModels.set("a3/house.p3d", { key: "a3/house.p3d", glbHash: "h1", sizeM: [8, 6, 8], pivot: "model-origin" });
+    priv.catalogModels.set("a3/wall.p3d", { key: "a3/wall.p3d", glbHash: "h2", sizeM: [3, 2, 0.5], pivot: "model-origin" });
+    priv.catalogModels.set("a3/rock.p3d", { key: "a3/rock.p3d", glbHash: "h3", sizeM: [4, 3, 4], pivot: "model-origin" });
+    priv.placementIndex = {
+      schemaVersion: 1, worldId: "test", worldSize: 8192, cellSizeM: 512,
+      totalInstances: 3, uniqueModels: 3, cells: ["0_0"],
+    };
+    priv.validPlacementCells.add("0_0");
+    priv.loadedCells.set("0_0", [
+      { id: "b1", key: "a3/house.p3d", positionASL: [105, 105, 10], rotationXYZW: [0, 0, 0, 1], scale: [1, 1, 1], kind: "building" },
+      { id: "w1", key: "a3/wall.p3d", positionASL: [106, 105, 10], rotationXYZW: [0, 0, 0, 1], scale: [1, 1, 1], kind: "building" },
+      { id: "r1", key: "a3/rock.p3d", positionASL: [107, 105, 10], rotationXYZW: [0, 0, 0, 1], scale: [1, 1, 1], kind: "rock" },
+    ]);
+
+    // First populate cell with no hide zones.
+    mgr.updateCamera(105, 105, true, 105, 105, 0, 1, 150);
+    const cellBefore = priv.catalogCells.get("0_0");
+    expect(cellBefore?.buildings).toHaveLength(1);
+    expect(cellBefore?.walls).toHaveLength(1);
+    expect(cellBefore?.detailRocks).toHaveLength(1);
+
+    // Apply hide zone covering buildings + walls + rocks -> all 3 filtered out.
+    const zones = [{ frameNum: 0, pos: [105, 105] as [number, number], a: 10, b: 10, angle: 0, rect: false, filter: 15, hide: true }];
+    mgr.setTerrainHideZones(zones);
+    const cellAfter = priv.catalogCells.get("0_0");
+    expect(cellAfter?.buildings).toHaveLength(0);
+    expect(cellAfter?.walls).toHaveLength(0);
+    expect(cellAfter?.detailRocks).toHaveLength(0);
+
+    // Calling again with identical signature is a no-op.
+    const dirtyCount = onDirty.mock.calls.length;
+    mgr.setTerrainHideZones(zones);
+    expect(onDirty.mock.calls.length).toBe(dirtyCount);
+
+    // Zeus unhide zone brings them back.
+    mgr.setTerrainHideZones([
+      ...zones,
+      { frameNum: 10, pos: [105, 105] as [number, number], a: 10, b: 10, angle: 0, rect: false, filter: 15, hide: false },
+    ]);
+    expect(priv.catalogCells.get("0_0")?.buildings).toHaveLength(1);
+
+    // Calling after dispose is a safe no-op.
+    mgr.dispose();
+    mgr.setTerrainHideZones([]);
+  });
 });

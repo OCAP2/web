@@ -61,6 +61,16 @@ func TestParseMissionStructureEvents(t *testing.T) {
 	assert.Equal(t, "missionStructureRemoved", removedEvent.Type)
 	assert.JSONEq(t, `{"id":1,"reason":"destroyed"}`, removedEvent.Message)
 	assert.Zero(t, removedEvent.SourceID)
+
+	hideZoneEvent := parseEventArray([]interface{}{
+		0.0,
+		"terrainHideZone",
+		map[string]interface{}{"pos": []interface{}{100.0, 200.0}, "a": 5.0, "b": 5.0, "angle": 0.0, "rect": false, "filter": 15.0, "hide": true},
+	})
+	require.NotNil(t, hideZoneEvent)
+	assert.Equal(t, uint32(0), hideZoneEvent.FrameNum)
+	assert.Equal(t, "terrainHideZone", hideZoneEvent.Type)
+	assert.JSONEq(t, `{"pos":[100,200],"a":5,"b":5,"angle":0,"rect":false,"filter":15,"hide":true}`, hideZoneEvent.Message)
 }
 
 func TestConvertKeepsMissionStructureEventsAndServerMetadata(t *testing.T) {

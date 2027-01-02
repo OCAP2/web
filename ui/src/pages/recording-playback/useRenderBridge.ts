@@ -1131,12 +1131,18 @@ export function useRenderBridge(
     const all = engine.getMissionStructures();
     if (all.length === 0) {
       renderer.setMissionStructures3D?.([]);
-      return;
+    } else {
+      const active = all.filter(
+        (s) => s.startFrame <= frame && (s.endFrame === FRAME_FOREVER || frame < s.endFrame),
+      );
+      renderer.setMissionStructures3D?.(active);
     }
-    const active = all.filter(
-      (s) => s.startFrame <= frame && (s.endFrame === FRAME_FOREVER || frame < s.endFrame),
-    );
-    renderer.setMissionStructures3D?.(active);
+    const allZones = engine.getTerrainHideZones();
+    if (allZones.length === 0) {
+      renderer.setTerrainHideZones3D?.([]);
+    } else {
+      renderer.setTerrainHideZones3D?.(allZones.filter((z) => z.frameNum <= frame));
+    }
   });
 
   // Frame → active laser designators (2D canvas + 3D CesiumJS).

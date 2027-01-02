@@ -15,11 +15,21 @@ import type { CesiumTerrainManager } from "../terrain";
 import type { WorldConfig } from "../../../data/types";
 import { parseLocalComparisonUrl } from "../../../pages/recording-playback/components/Dev3DPanel";
 import { JsonDecoder } from "../../../data/decoders/jsonDecoder";
+import { ProtobufDecoder } from "../../../data/decoders/protobufDecoder";
+import { ProtobufDecoderV2 } from "../../../data/decoders/protobufDecoderV2";
+import { Manifest as PbV1Manifest } from "../../../data/decoders/generated/ocap.pb";
+import { Manifest as PbV2Manifest } from "../../../data/decoders/generated/v2/ocap_v2";
 import { setAuthToken } from "../../../data/apiClient";
 import {
+  isPointHiddenByZones,
   parseMissionStructureItem,
   parseMissionStructurePayload,
   parseMissionStructureRemovedPayload,
+  parseTerrainHideZonePayload,
+  TERRAIN_HIDE_BUILDING,
+  TERRAIN_HIDE_MISC,
+  TERRAIN_HIDE_VEGETATION,
+  TERRAIN_HIDE_WALL,
 } from "../../../data/missionStructures";
 import { FRAME_FOREVER } from "../../../data/types";
 
@@ -606,6 +616,8 @@ describe("Mission/Zeus-placed structures (Milestone 6 + addon/extension contract
           },
         ],
         [120, "missionStructureRemoved", { id: 2, reason: "destroyed" }],
+        [0, "terrainHideZone", { pos: [7683.3, 18113.8], a: 5, b: 5, angle: 0, rect: false, filter: 15, hide: true }],
+        [20, "terrainHideZone", { pos: [0] }],
         [50, "generalEvent", "Mission started"],
       ],
     });
@@ -614,6 +626,15 @@ describe("Mission/Zeus-placed structures (Milestone 6 + addon/extension contract
       new TextEncoder().encode(sampleJson).buffer,
     );
     expect(manifest.missionStructures).toHaveLength(2);
+    expect(manifest.terrainHideZones).toHaveLength(1);
+    expect(manifest.terrainHideZones![0]).toMatchObject({
+      frameNum: 0,
+      pos: [7683.3, 18113.8],
+      a: 5,
+      b: 5,
+      filter: 15,
+      hide: true,
+    });
     expect(manifest.missionStructures![0].model).toBe(
       "a3/structures_f/mil/cargo/cargo_hq_v1_f.p3d",
     );
@@ -624,6 +645,101 @@ describe("Mission/Zeus-placed structures (Milestone 6 + addon/extension contract
     // Structure metadata events are stripped from the combat event list.
     expect(manifest.events).toHaveLength(1);
     expect(manifest.events[0].type).toBe("generalEvent");
+  });
+
+  it("decodes terrainHideZone in v1 and v2 protobuf manifests and evaluates zone geometry", () => {
+    const v1Bytes = PbV1Manifest.encode(
+      PbV1Manifest.create({
+        version: 1,
+        worldName: "altis",
+        missionName: "Hide Test",
+        endFrame: 20,
+        chunkSize: 300,
+        captureDelayMs: 1000,
+        chunkCount: 1,
+        events: [
+          {
+            frameNum: 0,
+            type: "terrainHideZone",
+            message: JSON.stringify({ pos: [100, 200], a: 10, b: 20, angle: 90, rect: true, filter: 5, hide: true }),
+          },
+          { frameNum: 1, type: "terrainHideZone", message: "{bad-json" },
+          { frameNum: 2, type: "terrainHideZone", message: JSON.stringify({ pos: [100, 200], a: 0, b: 5 }) },
+        ],
+      }),
+    ).finish();
+    const m1 = new ProtobufDecoder().decodeManifest(v1Bytes.slice().buffer);
+    expect(m1.terrainHideZones).toHaveLength(1);
+    expect(m1.terrainHideZones![0]).toEqual({
+      frameNum: 0,
+      pos: [100, 200],
+      a: 10,
+      b: 20,
+      angle: 90,
+      rect: true,
+      filter: 5,
+      hide: true,
+    });
+
+    const v2Bytes = PbV2Manifest.encode(
+      PbV2Manifest.create({
+        version: 2,
+        frameCount: 20,
+        chunkSize: 300,
+        captureDelayMs: 1000,
+        chunkCount: 1,
+        world: { worldName: "altis" },
+        mission: { missionName: "Hide V2" },
+        events: [
+          {
+            frameNum: 1,
+            general: {
+              name: "terrainHideZone",
+              message: JSON.stringify({ pos: [50, 60], a: 8, b: 8, rect: false }),
+            },
+          },
+        ],
+      }),
+    ).finish();
+    const m2 = new ProtobufDecoderV2().decodeManifest(v2Bytes.slice().buffer);
+    expect(m2.terrainHideZones).toHaveLength(1);
+    expect(m2.terrainHideZones![0]).toMatchObject({
+      frameNum: 1,
+      pos: [50, 60],
+      a: 8,
+      b: 8,
+      angle: 0,
+      rect: false,
+      filter: 15,
+      hide: true,
+    });
+
+    // Malformed payloads return null cleanly.
+    expect(parseTerrainHideZonePayload(null, 0)).toBeNull();
+    expect(parseTerrainHideZonePayload([], 0)).toBeNull();
+    expect(parseTerrainHideZonePayload({ pos: [1], a: 5, b: 5 }, 0)).toBeNull();
+    expect(parseTerrainHideZonePayload({ pos: [NaN, 0], a: 5, b: 5 }, 0)).toBeNull();
+    expect(parseTerrainHideZonePayload({ pos: [0, 0], a: 5, b: 5, filter: 0 }, 0)).toBeNull();
+    expect(parseTerrainHideZonePayload({ pos: [0, 0], a: 5, b: 5, angle: "bad", filter: "bad" }, 0)).toMatchObject({
+      angle: 0,
+      filter: 15,
+    });
+
+    // Rotated rectangle (90 deg: b=20 along East +X, a=10 along South -Y) + Zeus unhide override.
+    const zones = [
+      { frameNum: 0, pos: [100, 200] as [number, number], a: 10, b: 20, angle: 90, rect: true, filter: TERRAIN_HIDE_BUILDING | TERRAIN_HIDE_VEGETATION, hide: true },
+      { frameNum: 10, pos: [115, 200] as [number, number], a: 4, b: 4, angle: 0, rect: false, filter: TERRAIN_HIDE_BUILDING, hide: false },
+    ];
+    // Inside rotated rect along +X (15m east <= b=20), but unhidden by later Zeus zone at (115, 200).
+    expect(isPointHiddenByZones(115, 200, TERRAIN_HIDE_BUILDING, zones)).toBe(false);
+    // Inside rotated rect at (105, 200) -> hidden for buildings & vegetation, not walls/misc.
+    expect(isPointHiddenByZones(105, 200, TERRAIN_HIDE_BUILDING, zones)).toBe(true);
+    expect(isPointHiddenByZones(105, 200, TERRAIN_HIDE_VEGETATION, zones)).toBe(true);
+    expect(isPointHiddenByZones(105, 200, TERRAIN_HIDE_WALL, zones)).toBe(false);
+    expect(isPointHiddenByZones(105, 200, TERRAIN_HIDE_MISC, zones)).toBe(false);
+    // Outside rotated rect (15m north > a=10) and far outside bounding box.
+    expect(isPointHiddenByZones(100, 215, TERRAIN_HIDE_BUILDING, zones)).toBe(false);
+    expect(isPointHiddenByZones(500, 500, TERRAIN_HIDE_BUILDING, zones)).toBe(false);
   });
 
   it("handles malformed mission structure payloads safely", () => {

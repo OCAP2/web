@@ -96,6 +96,7 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
   private selectedGrid3D: GridCell | null = null;
   private measurementPoints3D: readonly ArmaCoord[] = [];
   private missionStructures3D: readonly import("../../data/types").MissionStructureDef[] = [];
+  private terrainHideZones3D: readonly import("../../data/types").TerrainHideZoneDef[] = [];
   private options3D: Map3DOptions = {
     terrain: true,
     terrainExaggeration: 1,
@@ -310,6 +311,9 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
     if (this.missionStructures3D.length > 0) {
       ctrl.setMissionStructures?.(this.missionStructures3D);
     }
+    if (this.terrainHideZones3D.length > 0) {
+      ctrl.setTerrainHideZones?.(this.terrainHideZones3D);
+    }
     this._setDiagnostics3D(ctrl.getDiagnostics?.() ?? null);
     return ctrl;
   }
@@ -428,6 +432,13 @@ export class CanvasLeafletRenderer extends LeafletRenderer {
   ): void {
     this.missionStructures3D = structures;
     this.map3d?.setMissionStructures?.(structures);
+  }
+
+  setTerrainHideZones3D(
+    zones: readonly import("../../data/types").TerrainHideZoneDef[],
+  ): void {
+    this.terrainHideZones3D = zones;
+    this.map3d?.setTerrainHideZones?.(zones);
   }
 
   setLasers(lasers: readonly LaserOverlay[]): void {

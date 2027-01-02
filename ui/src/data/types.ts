@@ -573,6 +573,22 @@ export interface MissionStructureRemovedEventDef {
   reason: "deleted" | "destroyed";
 }
 
+export interface TerrainHideZoneDef {
+  frameNum: number;
+  pos: [number, number];
+  a: number;
+  b: number;
+  angle: number;
+  rect: boolean;
+  filter: number;
+  hide: boolean;
+}
+
+export interface TerrainHideZoneEventDef {
+  type: "terrainHideZone";
+  zone: TerrainHideZoneDef;
+}
+
 export interface LaserKeyframe {
   frameNum: number;
   sourcePos: [number, number, number];
@@ -642,6 +658,7 @@ export type EventDef = { frameNum: number } & (
   | RadioTransmissionEventDef
   | MissionStructureEventDef
   | MissionStructureRemovedEventDef
+  | TerrainHideZoneEventDef
   | LaserStateEventDef
   | LaserOffEventDef
 );
@@ -691,6 +708,8 @@ export interface Manifest {
   acrePropagation?: AcreRadioPropagation;
   /** Eden/Zeus-placed static structures captured for 3D replay, if recorded. */
   missionStructures?: MissionStructureDef[];
+  /** Eden/Zeus Hide Terrain Objects zones active during the mission, if recorded. */
+  terrainHideZones?: TerrainHideZoneDef[];
   /** Laser designator tracks captured during the mission, if recorded. */
   lasers?: LaserTrack[];
   /**

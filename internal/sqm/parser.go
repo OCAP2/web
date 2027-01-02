@@ -33,6 +33,20 @@ type Structure struct {
 	BBoxMax *[3]float64 `json:"bboxMax,omitempty"`
 }
 
+// TerrainHideZone is one Eden Hide/Edit Terrain Objects zone in the same JSON
+// payload shape emitted as a "terrainHideZone" general event.
+// Filter matches Arma 3 ModuleHideTerrainObjects_F #filter bitmask:
+// 1=buildings, 2=walls/fences, 4=vegetation, 8=misc/rocks.
+type TerrainHideZone struct {
+	Pos    [2]float64 `json:"pos"`
+	A      float64    `json:"a"`
+	B      float64    `json:"b"`
+	Angle  float64    `json:"angle"`
+	Rect   bool       `json:"rect"`
+	Filter int        `json:"filter"`
+	Hide   bool       `json:"hide"`
+}
+
 // ParseOptions controls structure extraction and catalog model matching.
 type ParseOptions struct {
 	// Catalog is an optional loaded 3D building catalog used to resolve
@@ -60,6 +74,7 @@ type ParseResult struct {
 	CatalogMatched   int
 	UnmatchedClasses []string
 	Structures       []Structure
+	HideZones        []TerrainHideZone
 }
 
 // ParseStructures parses a plain-text Arma 3 mission.sqm document and extracts
@@ -100,7 +115,8 @@ func ParseStructures(data []byte, opts ParseOptions) (*ParseResult, error) {
 	}
 
 	var objects []sqmClass
-	collectObjects(entities, &objects)
+	var logics []sqmClass
+	collectEntities(entities, &objects, &logics)
 
 	res := &ParseResult{ParsedObjects: len(objects)}
 	unmatchedSet := make(map[string]struct{})
@@ -192,6 +208,12 @@ func ParseStructures(data []byte, opts ParseOptions) (*ParseResult, error) {
 
 		res.Structures = append(res.Structures, s)
 		nextID++
+	}
+
+	for _, logic := range logics {
+		if zone, ok := parseHideTerrainLogic(logic); ok {
+			res.HideZones = append(res.HideZones, zone)
+		}
 	}
 
 	if len(unmatchedSet) > 0 {
@@ -679,10 +701,13 @@ func (p *sqmParser) parseValue(depth int) (any, error) {
 	return nil, fmt.Errorf("unexpected value token %q in mission.sqm", tok.val)
 }
 
-// collectObjects traverses class Entities / Layer / ItemN trees in deterministic key order.
-func collectObjects(node sqmClass, out *[]sqmClass) {
-	if dt, _ := node["dataType"].(string); dt == "Object" {
-		*out = append(*out, node)
+// collectEntities traverses class Entities / Layer / ItemN trees in deterministic key order.
+func collectEntities(node sqmClass, objects *[]sqmClass, logics *[]sqmClass) {
+	switch dt, _ := node["dataType"].(string); dt {
+	case "Object":
+		*objects = append(*objects, node)
+	case "Logic":
+		*logics = append(*logics, node)
 	}
 	keys := make([]string, 0, len(node))
 	for k := range node {
@@ -693,9 +718,100 @@ func collectObjects(node sqmClass, out *[]sqmClass) {
 	})
 	for _, k := range keys {
 		if child, ok := node[k].(sqmClass); ok {
-			collectObjects(child, out)
+			collectEntities(child, objects, logics)
 		}
 	}
+}
+
+func customAttributeNumber(node sqmClass, prop string) (float64, bool) {
+	ca, ok := node["CustomAttributes"].(sqmClass)
+	if !ok {
+		return 0, false
+	}
+	for _, v := range ca {
+		attr, ok := v.(sqmClass)
+		if !ok {
+			continue
+		}
+		if name, _ := attr["property"].(string); name != prop {
+			continue
+		}
+		val, _ := attr["Value"].(sqmClass)
+		data, _ := val["data"].(sqmClass)
+		return asFloat(data["value"])
+	}
+	return 0, false
+}
+
+func parseHideTerrainLogic(logic sqmClass) (TerrainHideZone, bool) {
+	typeName, _ := logic["type"].(string)
+	typeName = strings.TrimSpace(typeName)
+
+	posInfo, _ := logic["PositionInfo"].(sqmClass)
+	rawPos, ok := floatSlice(posInfo["position"])
+	if !ok || len(rawPos) < 3 {
+		return TerrainHideZone{}, false
+	}
+
+	if strings.EqualFold(typeName, "ModuleHideTerrainObjects_F") {
+		filter := 15
+		if f, ok := customAttributeNumber(logic, "#filter"); ok {
+			filter = int(math.Round(f))
+		}
+		if filter <= 0 {
+			return TerrainHideZone{}, false
+		}
+		a, b := 5.0, 5.0
+		if sz, ok := floatSlice(logic["areaSize"]); ok && len(sz) >= 3 {
+			a, b = sz[0], sz[2]
+		}
+		if a <= 0 || b <= 0 {
+			return TerrainHideZone{}, false
+		}
+		angle := 0.0
+		if ang, ok := floatSlice(posInfo["angles"]); ok && len(ang) >= 2 {
+			deg := math.Mod(ang[1]*180.0/math.Pi, 360.0)
+			if deg < 0 {
+				deg += 360.0
+			}
+			angle = roundTo(deg, 2)
+		}
+		rect := isTruthy(logic["areaIsRectangle"]) || isTruthy(logic["isRectangle"])
+		return TerrainHideZone{
+			Pos:    [2]float64{roundTo(rawPos[0], 2), roundTo(rawPos[2], 2)},
+			A:      roundTo(a, 2),
+			B:      roundTo(b, 2),
+			Angle:  angle,
+			Rect:   rect,
+			Filter: filter,
+			Hide:   true,
+		}, true
+	}
+
+	if strings.EqualFold(typeName, "ModuleEditTerrainObject_F") {
+		state, ok := customAttributeNumber(logic, "#state")
+		if !ok || int(math.Round(state)) != 5 {
+			return TerrainHideZone{}, false
+		}
+		filter := 15
+		if f, ok := customAttributeNumber(logic, "#filter"); ok {
+			filter = int(math.Round(f))
+		}
+		if filter <= 0 {
+			return TerrainHideZone{}, false
+		}
+		return TerrainHideZone{
+			Pos:    [2]float64{roundTo(rawPos[0], 2), roundTo(rawPos[2], 2)},
+			A:      4,
+			B:      4,
+			Angle:  0,
+			Rect:   false,
+			Filter: filter,
+			Hide:   true,
+		}, true
+	}
+
+	return TerrainHideZone{}, false
 }
 
 func itemKeyLess(a, b string) bool {

@@ -103,6 +103,7 @@ export interface MapRenderer {
   adjust3DPitch?: (deltaDeg: number) => void;
   set3DOptions?: (opts: Partial<Map3DOptions>) => void;
   setMissionStructures3D?: (structures: readonly import("../data/types").MissionStructureDef[]) => void;
+  setTerrainHideZones3D?: (zones: readonly import("../data/types").TerrainHideZoneDef[]) => void;
   setLasers?: (lasers: readonly LaserOverlay[]) => void;
   get3DDiagnostics?: () => Map3DDiagnostics | null;
 }
