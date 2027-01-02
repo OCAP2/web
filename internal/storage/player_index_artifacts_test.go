@@ -135,3 +135,24 @@ func TestPlayerIndexArtifactsUsePreferredChunkCopy(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, append(data, '!'), 0o600))
 	assert.True(t, PlayerIndexArtifactsChanged(root, []PlayerIndexArtifact{observed}))
 }
+
+func TestManifestArtifact(t *testing.T) {
+	_, err := ManifestArtifact(nil)
+	assert.ErrorIs(t, err, ErrManifestUnversioned)
+
+	_, err = ManifestArtifact([]byte{0x08, 0x02, 0x12, 0x7f})
+	assert.Error(t, err)
+
+	// Valid v1 manifest bytes match RecordManifest output.
+	v1Raw := []byte{0x08, 0x01} // version = 1
+	art, err := ManifestArtifact(v1Raw)
+	require.NoError(t, err)
+	assert.Equal(t, manifestArtifact, art.Path)
+	assert.Equal(t, int64(len(v1Raw)), art.DiskLength)
+	assert.NotEmpty(t, art.DiskSHA256)
+	assert.NotEmpty(t, art.SHA256)
+
+	// Empty Manifest has no artifact signature.
+	_, ok := (&Manifest{}).manifestArtifact()
+	assert.False(t, ok)
+}

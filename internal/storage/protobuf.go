@@ -50,6 +50,10 @@ func (e *ProtobufEngine) GetManifest(ctx context.Context, filename string) (*Man
 	if err != nil {
 		return nil, fmt.Errorf("read manifest data: %w", err)
 	}
+	return parseManifestBytes(data)
+}
+
+func parseManifestBytes(data []byte) (*Manifest, error) {
 	if protobufVersion(data) == 2 {
 		return readV2Manifest(data)
 	}

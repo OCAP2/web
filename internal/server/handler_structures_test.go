@@ -3,8 +3,11 @@ package server
 import (
 	"bytes"
 	"compress/gzip"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/OCAP2/web/internal/buildings"
@@ -63,6 +67,16 @@ class Mission
 			side="Empty";
 			type="B_MRAP_01_F";
 		};
+	};
+};
+`
+
+const testEmptySQM = `version=54;
+class Mission
+{
+	class Entities
+	{
+		items=0;
 	};
 };
 `
@@ -142,14 +156,17 @@ func TestImportOperationStructures_AuthAndV1ProtobufAndJSONGz(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, storage.WriteArtifact(filepath.Join(pbDir, "manifest.pb"), rawPB))
 
-	// Also create a .json.gz copy.
+	// Also create a .json.gz copy with a higher existing structure ID (11) and a recorded vehicle.
 	jsonGzPath := filepath.Join(dataDir, op.Filename+".json.gz")
 	writeTestGzippedJSON(t, jsonGzPath, map[string]any{
 		"worldName":   "altis",
 		"missionName": "Test Op",
 		"endFrame":    59,
+		"entities": []any{
+			map[string]any{"id": 1, "type": "vehicle", "className": "B_MRAP_01_F"},
+		},
 		"events": []any{
-			[]any{0, "missionStructure", map[string]any{"id": 7, "class": "Old_Wall"}},
+			[]any{0, "missionStructure", map[string]any{"id": 11, "class": "Old_Wall"}},
 			[]any{5, "generalEvent", "keep me"},
 		},
 	})
@@ -186,13 +203,14 @@ func TestImportOperationStructures_AuthAndV1ProtobufAndJSONGz(t *testing.T) {
 	assert.Equal(t, 1, dryResp.CatalogMatched)
 	assert.Empty(t, dryResp.UpdatedArtifacts)
 
-	// Multipart upload with mode=merge and classModels override.
+	// Multipart upload with mode=merge, includeAll=true (B_MRAP_01_F excluded via v1 JSON entity), and classModels override.
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 	require.NoError(t, mw.WriteField("mode", "merge"))
 	require.NoError(t, mw.WriteField("dryRun", "false"))
-	require.NoError(t, mw.WriteField("includeAll", "false"))
+	require.NoError(t, mw.WriteField("includeAll", "true"))
 	require.NoError(t, mw.WriteField("catalogOnly", "false"))
+	require.NoError(t, mw.WriteField("allowEmpty", "false"))
 	require.NoError(t, mw.WriteField("classModels", `{"Land_HBarrier_Big_F":"a3/structures_f/walls/hbarrier_big_f.p3d"}`))
 	part, err := mw.CreateFormFile("file", "mission.sqm")
 	require.NoError(t, err)
@@ -210,17 +228,18 @@ func TestImportOperationStructures_AuthAndV1ProtobufAndJSONGz(t *testing.T) {
 	var mergeResp ImportStructuresResponse
 	require.NoError(t, json.Unmarshal(recMerge.Body.Bytes(), &mergeResp))
 	assert.Equal(t, "merge", mergeResp.Mode)
-	assert.Equal(t, 2, mergeResp.StructuresAdded)
+	assert.Equal(t, 2, mergeResp.StructuresAdded) // B_MRAP_01_F excluded via v1 JSON entities
 	assert.Equal(t, []string{"manifest.pb", "json.gz"}, mergeResp.UpdatedArtifacts)
 	assert.Equal(t, "v2.3.0", mergeResp.ServerVersion)
 	assert.Equal(t, "deadbeef1234", mergeResp.ServerCommit)
 
-	// Verify manifest.pb kept id=7 + added id=8,9 and stamped server metadata.
+	// Verify manifest.pb kept id=7 + added id=12,13 (past JSON maxID=11) and stamped server metadata.
 	m, err := storage.NewProtobufEngine(dataDir).GetManifest(t.Context(), op.Filename)
 	require.NoError(t, err)
 	assert.Equal(t, "v2.3.0", m.ServerVersion)
 	assert.Equal(t, "deadbeef1234", m.ServerCommit)
 	assert.Len(t, m.Events, 4) // old id=7 + generalEvent + 2 merged
+	assert.Contains(t, m.Events[2].Message, `"id":12`)
 
 	// Verify DB row updated server build metadata.
 	dbOp, err := repo.GetByID(t.Context(), strconv.FormatInt(op.ID, 10))
@@ -297,7 +316,7 @@ func TestImportOperationStructures_V2ProtobufAndPlainJSON(t *testing.T) {
 
 	var resp ImportStructuresResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	// B_MRAP_01_F was excluded automatically because it is in pbV2.Vehicles!
+	// B_MRAP_01_F was excluded automatically because it is in pbV2.Vehicles.
 	assert.Equal(t, 2, resp.StructuresAdded)
 	assert.Equal(t, []string{"manifest.pb", "json"}, resp.UpdatedArtifacts)
 
@@ -306,6 +325,150 @@ func TestImportOperationStructures_V2ProtobufAndPlainJSON(t *testing.T) {
 	assert.Equal(t, "v2.4.0", m.ServerVersion)
 	assert.Equal(t, "cafebabe", m.ServerCommit)
 	assert.Len(t, m.Events, 3) // generalEvent + 2 replaced structures
+}
+
+func TestImportOperationStructures_RefusesEmptyReplaceAndPreservesFiles(t *testing.T) {
+	srv, _, repo, dataDir, adminToken, _ := setupStructuresMux(t)
+
+	op := &Operation{
+		WorldName: "altis", MissionName: "Existing Structures Op", MissionDuration: 60,
+		Filename: "op_keep_existing", Date: "2026-06-05",
+		StorageFormat: "protobuf", ConversionStatus: ConversionStatusCompleted, SchemaVersion: 1,
+	}
+	require.NoError(t, repo.Store(t.Context(), op))
+
+	pbDir := filepath.Join(dataDir, op.Filename)
+	require.NoError(t, os.MkdirAll(pbDir, 0o755))
+	manifestPath := filepath.Join(pbDir, "manifest.pb")
+	pbManifest := &pbv1.Manifest{
+		Version: 1, WorldName: "altis", MissionName: "Existing Structures Op", EndFrame: 59,
+		ChunkSize: 300, CaptureDelayMs: 1000, ChunkCount: 1,
+		Events: []*pbv1.Event{
+			{FrameNum: 0, Type: "missionStructure", Message: `{"id":1,"class":"Land_BagBunker_Tower_F"}`},
+			{FrameNum: 5, Type: "generalEvent", Message: "keep"},
+		},
+	}
+	origPB, err := proto.Marshal(pbManifest)
+	require.NoError(t, err)
+	require.NoError(t, storage.WriteArtifact(manifestPath, origPB))
+
+	jsonPath := filepath.Join(dataDir, op.Filename+".json")
+	origJSON := []byte(`{"worldName":"altis","events":[[0,"missionStructure",{"id":1,"class":"Land_BagBunker_Tower_F"}],[5,"generalEvent","keep"]]}`)
+	require.NoError(t, os.WriteFile(jsonPath, origJSON, 0o644))
+
+	endpoint := fmt.Sprintf("/ocap/api/v1/operations/%d/structures", op.ID)
+
+	// Dry run with empty SQM is still allowed (returns 200 with 0 structures).
+	reqDry := httptest.NewRequest(http.MethodPost, endpoint+"?dryRun=true", strings.NewReader(testEmptySQM))
+	reqDry.Header.Set("Authorization", "Bearer "+adminToken)
+	recDry := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(recDry, reqDry)
+	require.Equal(t, http.StatusOK, recDry.Code)
+
+	// Non-dryRun replace with 0 parsed structures is refused and leaves all files byte-for-byte untouched.
+	reqEmpty := httptest.NewRequest(http.MethodPost, endpoint+"?mode=replace", strings.NewReader(testEmptySQM))
+	reqEmpty.Header.Set("Authorization", "Bearer "+adminToken)
+	recEmpty := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(recEmpty, reqEmpty)
+	require.Equal(t, http.StatusBadRequest, recEmpty.Code)
+	assert.Contains(t, recEmpty.Body.String(), "allowEmpty=true")
+
+	gotPB, err := os.ReadFile(manifestPath)
+	require.NoError(t, err)
+	assert.Equal(t, origPB, gotPB, "manifest.pb must remain byte-for-byte unchanged")
+	gotJSON, err := os.ReadFile(jsonPath)
+	require.NoError(t, err)
+	assert.Equal(t, origJSON, gotJSON, "json file must remain byte-for-byte unchanged")
+
+	// With allowEmpty=true, replace explicitly clears existing structures while keeping other events.
+	reqClear := httptest.NewRequest(http.MethodPost, endpoint+"?mode=replace&allowEmpty=true", strings.NewReader(testEmptySQM))
+	reqClear.Header.Set("Authorization", "Bearer "+adminToken)
+	recClear := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(recClear, reqClear)
+	require.Equal(t, http.StatusOK, recClear.Code)
+
+	m, err := storage.NewProtobufEngine(dataDir).GetManifest(t.Context(), op.Filename)
+	require.NoError(t, err)
+	assert.Len(t, m.Events, 1)
+	assert.Equal(t, "generalEvent", m.Events[0].Type)
+}
+
+func TestImportOperationStructures_PlainJSONUnderGzAndAtomicFailure(t *testing.T) {
+	srv, _, repo, dataDir, adminToken, _ := setupStructuresMux(t)
+
+	// 1. Legacy plain JSON stored under .json.gz succeeds and preserves plain JSON encoding.
+	opPlainGz := &Operation{
+		WorldName: "altis", MissionName: "Plain Under Gz", MissionDuration: 60,
+		Filename: "plain_under_gz", Date: "2026-06-06",
+		StorageFormat: "json", ConversionStatus: ConversionStatusCompleted,
+	}
+	require.NoError(t, repo.Store(t.Context(), opPlainGz))
+	plainGzPath := filepath.Join(dataDir, opPlainGz.Filename+".json.gz")
+	require.NoError(t, os.WriteFile(plainGzPath, []byte(`{"worldName":"altis","events":[]}`), 0o644))
+
+	ep1 := fmt.Sprintf("/ocap/api/v1/operations/%d/structures", opPlainGz.ID)
+	req1 := httptest.NewRequest(http.MethodPost, ep1, strings.NewReader(testSampleSQM))
+	req1.Header.Set("Authorization", "Bearer "+adminToken)
+	rec1 := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(rec1, req1)
+	require.Equal(t, http.StatusOK, rec1.Code)
+
+	rawAfter, err := os.ReadFile(plainGzPath)
+	require.NoError(t, err)
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(rawAfter, &decoded), "plain JSON under .json.gz must remain valid plain JSON")
+	assert.Len(t, decoded["events"].([]any), 2)
+
+	// 2. Valid manifest.pb + corrupt .json.gz returns 500 and leaves manifest.pb byte-for-byte unchanged.
+	opPartial := &Operation{
+		WorldName: "altis", MissionName: "Atomic Failure Op", MissionDuration: 60,
+		Filename: "atomic_fail", Date: "2026-06-06",
+		StorageFormat: "protobuf", ConversionStatus: ConversionStatusCompleted, SchemaVersion: 1,
+	}
+	require.NoError(t, repo.Store(t.Context(), opPartial))
+	pbDir := filepath.Join(dataDir, opPartial.Filename)
+	require.NoError(t, os.MkdirAll(pbDir, 0o755))
+	manifestPath := filepath.Join(pbDir, "manifest.pb")
+	origPB, err := proto.Marshal(&pbv1.Manifest{
+		Version: 1, WorldName: "altis", MissionName: "Atomic Failure Op", EndFrame: 59,
+		ChunkSize: 300, CaptureDelayMs: 1000, ChunkCount: 1,
+		Events: []*pbv1.Event{{FrameNum: 1, Type: "generalEvent", Message: "original"}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, storage.WriteArtifact(manifestPath, origPB))
+	// Corrupt .json.gz with gzip magic bytes followed by invalid payload.
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, opPartial.Filename+".json.gz"), []byte{0x1f, 0x8b, 0x00, 0xff}, 0o644))
+
+	ep2 := fmt.Sprintf("/ocap/api/v1/operations/%d/structures", opPartial.ID)
+	req2 := httptest.NewRequest(http.MethodPost, ep2, strings.NewReader(testSampleSQM))
+	req2.Header.Set("Authorization", "Bearer "+adminToken)
+	rec2 := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(rec2, req2)
+	require.Equal(t, http.StatusInternalServerError, rec2.Code)
+
+	gotPB, err := os.ReadFile(manifestPath)
+	require.NoError(t, err)
+	assert.Equal(t, origPB, gotPB, "manifest.pb must not be mutated when json.gz patching fails")
+
+	// Also verify valid .json.gz + corrupt .json cleans up staged .json.gz temp file and leaves .json.gz untouched.
+	validGz := filepath.Join(dataDir, opPartial.Filename+".json.gz")
+	writeTestGzippedJSON(t, validGz, map[string]any{"worldName": "altis", "events": []any{}})
+	origGzBytes, err := os.ReadFile(validGz)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, opPartial.Filename+".json"), []byte("null"), 0o644))
+
+	req3 := httptest.NewRequest(http.MethodPost, ep2, strings.NewReader(testSampleSQM))
+	req3.Header.Set("Authorization", "Bearer "+adminToken)
+	rec3 := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(rec3, req3)
+	require.Equal(t, http.StatusInternalServerError, rec3.Code)
+
+	gotPB3, err := os.ReadFile(manifestPath)
+	require.NoError(t, err)
+	assert.Equal(t, origPB, gotPB3)
+	gotGz3, err := os.ReadFile(validGz)
+	require.NoError(t, err)
+	assert.Equal(t, origGzBytes, gotGz3)
 }
 
 func TestImportOperationStructures_ErrorsAndConflicts(t *testing.T) {
@@ -322,7 +485,7 @@ func TestImportOperationStructures_ErrorsAndConflicts(t *testing.T) {
 		return rec
 	}
 
-	// Bad ID, missing ID, empty body, bad mode, binarized SQM.
+	// Bad ID, missing ID, empty body, bad mode, invalid multipart.
 	assert.Equal(t, http.StatusBadRequest, doReq("/ocap/api/v1/operations/notanint/structures", []byte(testSampleSQM), "").Code)
 	assert.Equal(t, http.StatusNotFound, doReq("/ocap/api/v1/operations/99999/structures", []byte(testSampleSQM), "").Code)
 
@@ -337,6 +500,26 @@ func TestImportOperationStructures_ErrorsAndConflicts(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, doReq(ep, nil, "").Code)
 	assert.Equal(t, http.StatusBadRequest, doReq(ep+"?mode=invalid", []byte(testSampleSQM), "").Code)
 	assert.Equal(t, http.StatusBadRequest, doReq(ep, []byte("bad"), "multipart/form-data; boundary=xyz").Code)
+
+	// Raw body read error -> 400.
+	reqErrBody := httptest.NewRequest(http.MethodPost, ep, iotest.ErrReader(errors.New("boom")))
+	reqErrBody.Header.Set("Authorization", "Bearer "+adminToken)
+	recErrBody := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(recErrBody, reqErrBody)
+	assert.Equal(t, http.StatusBadRequest, recErrBody.Code)
+
+	// Multipart file read error -> 400.
+	var validMP bytes.Buffer
+	mwErr := multipart.NewWriter(&validMP)
+	partErr, err := mwErr.CreateFormFile("file", "mission.sqm")
+	require.NoError(t, err)
+	_, err = partErr.Write([]byte(testSampleSQM))
+	require.NoError(t, err)
+	require.NoError(t, mwErr.Close())
+	origReadAll := readAllStructure
+	readAllStructure = func(io.Reader) ([]byte, error) { return nil, errors.New("read failed") }
+	assert.Equal(t, http.StatusBadRequest, doReq(ep, validMP.Bytes(), mwErr.FormDataContentType()).Code)
+	readAllStructure = origReadAll
 
 	// Missing file field in multipart.
 	var noFile bytes.Buffer
@@ -361,7 +544,7 @@ func TestImportOperationStructures_ErrorsAndConflicts(t *testing.T) {
 	require.NoError(t, repo.UpdateConversionStatus(t.Context(), op.ID, ConversionStatusCompleted))
 
 	// Pending upload swap -> 409 Conflict.
-	_, err := repo.db.ExecContext(t.Context(), `INSERT INTO upload_swaps (filename, stage) VALUES (?, ?)`, op.Filename, "stage-1")
+	_, err = repo.db.ExecContext(t.Context(), `INSERT INTO upload_swaps (filename, stage) VALUES (?, ?)`, op.Filename, "stage-1")
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusConflict, doReq(ep, []byte(testSampleSQM), "").Code)
 	_, err = repo.db.ExecContext(t.Context(), `DELETE FROM upload_swaps WHERE filename = ?`, op.Filename)
@@ -380,8 +563,25 @@ func TestImportOperationStructures_ErrorsAndConflicts(t *testing.T) {
 	// Corrupt protobuf manifest -> 500.
 	pbDir := filepath.Join(dataDir, op.Filename)
 	require.NoError(t, os.MkdirAll(pbDir, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(pbDir, "manifest.pb"), []byte{0x08, 0x09}, 0o644)) // unsupported version 9
+	manifestPath := filepath.Join(pbDir, "manifest.pb")
+	require.NoError(t, os.WriteFile(manifestPath, []byte{0x08, 0x09}, 0o644)) // unsupported version 9
 	assert.Equal(t, http.StatusInternalServerError, doReq(ep, []byte(testSampleSQM), "").Code)
+
+	// ReplaceArtifact and rename failure paths during commit phase -> 500 + cleanup.
+	validPB, err := proto.Marshal(&pbv1.Manifest{Version: 1, WorldName: "altis", EndFrame: 10})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(manifestPath, validPB, 0o644))
+	require.NoError(t, os.WriteFile(jsonPath, []byte(`{"worldName":"altis","events":[]}`), 0o644))
+
+	origReplace := replaceStructureArtifact
+	replaceStructureArtifact = func(string, []byte) error { return errors.New("replace failed") }
+	assert.Equal(t, http.StatusInternalServerError, doReq(ep, []byte(testSampleSQM), "").Code)
+	replaceStructureArtifact = origReplace
+
+	origRename := renameStructureFile
+	renameStructureFile = func(string, string) error { return errors.New("rename failed") }
+	assert.Equal(t, http.StatusInternalServerError, doReq(ep, []byte(testSampleSQM), "").Code)
+	renameStructureFile = origRename
 
 	// Invalid storage filename in DB -> 400.
 	opBad := &Operation{
@@ -393,22 +593,183 @@ func TestImportOperationStructures_ErrorsAndConflicts(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, doReq(fmt.Sprintf("/ocap/api/v1/operations/%d/structures", opBad.ID), []byte(testSampleSQM), "").Code)
 }
 
+func TestImportOperationStructures_LockRacesAndDBErrors(t *testing.T) {
+	// 1. Filename changed while waiting for publication lock -> 409 Conflict.
+	t.Run("filename changed while waiting", func(t *testing.T) {
+		srv, _, repo, _, adminToken, _ := setupStructuresMux(t)
+		op := &Operation{
+			WorldName: "altis", MissionName: "Race Rename", MissionDuration: 10,
+			Filename: "race_rename", Date: "2026-06-07",
+			StorageFormat: "json", ConversionStatus: ConversionStatusCompleted,
+		}
+		require.NoError(t, repo.Store(t.Context(), op))
+
+		release := repo.holdPublication(op.Filename)
+		done := make(chan int, 1)
+		go func() {
+			req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/ocap/api/v1/operations/%d/structures", op.ID), strings.NewReader(testSampleSQM))
+			req.Header.Set("Authorization", "Bearer "+adminToken)
+			rec := httptest.NewRecorder()
+			srv.Mux.ServeHTTP(rec, req)
+			done <- rec.Code
+		}()
+		time.Sleep(25 * time.Millisecond)
+		_, err := repo.db.ExecContext(t.Context(), `UPDATE operations SET filename = ? WHERE id = ?`, "other_name", op.ID)
+		require.NoError(t, err)
+		release()
+		assert.Equal(t, http.StatusConflict, <-done)
+	})
+
+	// 2. Operation deleted while waiting for publication lock -> 404 Not Found.
+	t.Run("deleted while waiting", func(t *testing.T) {
+		srv, _, repo, _, adminToken, _ := setupStructuresMux(t)
+		op := &Operation{
+			WorldName: "altis", MissionName: "Race Delete", MissionDuration: 10,
+			Filename: "race_delete", Date: "2026-06-07",
+			StorageFormat: "json", ConversionStatus: ConversionStatusCompleted,
+		}
+		require.NoError(t, repo.Store(t.Context(), op))
+
+		release := repo.holdPublication(op.Filename)
+		done := make(chan int, 1)
+		go func() {
+			req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/ocap/api/v1/operations/%d/structures", op.ID), strings.NewReader(testSampleSQM))
+			req.Header.Set("Authorization", "Bearer "+adminToken)
+			rec := httptest.NewRecorder()
+			srv.Mux.ServeHTTP(rec, req)
+			done <- rec.Code
+		}()
+		time.Sleep(25 * time.Millisecond)
+		_, err := repo.db.ExecContext(t.Context(), `DELETE FROM operations WHERE id = ?`, op.ID)
+		require.NoError(t, err)
+		release()
+		assert.Equal(t, http.StatusNotFound, <-done)
+	})
+
+	// 3. DB error on second GetByID after lock acquired -> 500.
+	t.Run("second GetByID DB error", func(t *testing.T) {
+		srv, _, repo, _, adminToken, _ := setupStructuresMux(t)
+		op := &Operation{
+			WorldName: "altis", MissionName: "Race DB Err", MissionDuration: 10,
+			Filename: "race_db_err", Date: "2026-06-07",
+			StorageFormat: "json", ConversionStatus: ConversionStatusCompleted,
+		}
+		require.NoError(t, repo.Store(t.Context(), op))
+
+		release := repo.holdPublication(op.Filename)
+		done := make(chan int, 1)
+		go func() {
+			req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/ocap/api/v1/operations/%d/structures", op.ID), strings.NewReader(testSampleSQM))
+			req.Header.Set("Authorization", "Bearer "+adminToken)
+			rec := httptest.NewRecorder()
+			srv.Mux.ServeHTTP(rec, req)
+			done <- rec.Code
+		}()
+		time.Sleep(25 * time.Millisecond)
+		_, err := repo.db.ExecContext(t.Context(), `DROP TABLE operations`)
+		require.NoError(t, err)
+		release()
+		assert.Equal(t, http.StatusInternalServerError, <-done)
+	})
+
+	// 4. uploadSwapPending DB error -> 500.
+	t.Run("uploadSwapPending DB error", func(t *testing.T) {
+		srv, _, repo, _, adminToken, _ := setupStructuresMux(t)
+		op := &Operation{
+			WorldName: "altis", MissionName: "Swap Err", MissionDuration: 10,
+			Filename: "swap_err", Date: "2026-06-07",
+			StorageFormat: "json", ConversionStatus: ConversionStatusCompleted,
+		}
+		require.NoError(t, repo.Store(t.Context(), op))
+		_, err := repo.db.ExecContext(t.Context(), `DROP TABLE upload_swaps`)
+		require.NoError(t, err)
+
+		req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/ocap/api/v1/operations/%d/structures", op.ID), strings.NewReader(testSampleSQM))
+		req.Header.Set("Authorization", "Bearer "+adminToken)
+		rec := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	})
+
+	// 5. Initial GetByID DB error -> 500.
+	t.Run("initial GetByID DB error", func(t *testing.T) {
+		srv, _, repo, _, adminToken, _ := setupStructuresMux(t)
+		_, err := repo.db.ExecContext(t.Context(), `DROP TABLE operations`)
+		require.NoError(t, err)
+
+		req := httptest.NewRequest(http.MethodPost, "/ocap/api/v1/operations/1/structures", strings.NewReader(testSampleSQM))
+		req.Header.Set("Authorization", "Bearer "+adminToken)
+		rec := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	})
+
+	// 6. RecordStructureImport error paths -> 500 + repo unit tests.
+	t.Run("RecordStructureImport errors", func(t *testing.T) {
+		srv, _, repo, dataDir, adminToken, _ := setupStructuresMux(t)
+		op := &Operation{
+			WorldName: "altis", MissionName: "Meta Err", MissionDuration: 10,
+			Filename: "meta_err", Date: "2026-06-07",
+			StorageFormat: "json", ConversionStatus: ConversionStatusCompleted,
+		}
+		require.NoError(t, repo.Store(t.Context(), op))
+		require.NoError(t, os.WriteFile(filepath.Join(dataDir, op.Filename+".json"), []byte(`{"worldName":"altis","events":[]}`), 0o644))
+		_, err := repo.db.ExecContext(t.Context(), `CREATE TRIGGER reject_server_version BEFORE UPDATE OF server_version ON operations BEGIN SELECT RAISE(ABORT, 'blocked'); END`)
+		require.NoError(t, err)
+
+		req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/ocap/api/v1/operations/%d/structures", op.ID), strings.NewReader(testSampleSQM))
+		req.Header.Set("Authorization", "Bearer "+adminToken)
+		rec := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+
+		// Direct RecordStructureImport error branches: dbBegin error & player_index_artifacts error.
+		origBegin := dbBegin
+		dbBegin = func(*sql.DB) (*sql.Tx, error) { return nil, errors.New("begin failed") }
+		assert.Error(t, repo.RecordStructureImport(t.Context(), op.ID, "v1", "c1", nil))
+		dbBegin = origBegin
+
+		_, err = repo.db.ExecContext(t.Context(), `DROP TRIGGER reject_server_version`)
+		require.NoError(t, err)
+		_, err = repo.db.ExecContext(t.Context(), `DROP TABLE player_index_artifacts`)
+		require.NoError(t, err)
+		art := &storage.PlayerIndexArtifact{Path: "manifest.pb", DiskPath: "manifest.pb"}
+		assert.Error(t, repo.RecordStructureImport(t.Context(), op.ID, "v1", "c1", art))
+	})
+}
+
+type failingTempFile struct {
+	name     string
+	writeErr error
+	closeErr error
+}
+
+func (f *failingTempFile) Write([]byte) (int, error) { return 0, f.writeErr }
+func (f *failingTempFile) Close() error              { return f.closeErr }
+func (f *failingTempFile) Name() string              { return f.name }
+
 func TestStructuresHelpers(t *testing.T) {
 	assert.Equal(t, uint32(0), maxStructureIDFromJSON(nil))
 	assert.Equal(t, uint32(0), maxStructureIDFromJSON([]byte("{bad")))
 	assert.Equal(t, uint32(15), maxStructureIDFromJSON([]byte(`{"structures":[{"id":5},{"id":15}]}`)))
 
-	assert.Error(t, patchProtobufManifestStructures(filepath.Join(t.TempDir(), "missing.pb"), nil, "replace", "", ""))
-	assert.Error(t, patchJSONRecordingStructures(filepath.Join(t.TempDir(), "missing.json"), false, nil, "replace", "", ""))
+	_, _, err := prepareProtobufManifestStructures(filepath.Join(t.TempDir(), "missing.pb"), nil, "replace", "", "")
+	assert.Error(t, err)
+	_, err = stageJSONRecordingStructures(filepath.Join(t.TempDir(), "missing.json"), nil, "replace", "", "")
+	assert.Error(t, err)
 
+	// Invalid gzip stream with gzip magic bytes returns error.
 	badGz := filepath.Join(t.TempDir(), "bad.json.gz")
-	require.NoError(t, os.WriteFile(badGz, []byte("not-gzip"), 0o644))
-	assert.Error(t, patchJSONRecordingStructures(badGz, true, nil, "replace", "", ""))
+	require.NoError(t, os.WriteFile(badGz, []byte{0x1f, 0x8b, 0x08, 0xff}, 0o644))
+	_, err = stageJSONRecordingStructures(badGz, nil, "replace", "", "")
+	assert.Error(t, err)
 
 	// Merge mode on JSON keeps existing events and appends new ones.
 	plain := filepath.Join(t.TempDir(), "merge.json")
 	require.NoError(t, os.WriteFile(plain, []byte(`{"events":[[0,"missionStructure",{"id":1}]]}`), 0o644))
-	require.NoError(t, patchJSONRecordingStructures(plain, false, []sqm.Structure{{ID: 2, Class: "Land_Wall_F"}}, "merge", "v1", "c1"))
+	tmpPath, err := stageJSONRecordingStructures(plain, []sqm.Structure{{ID: 2, Class: "Land_Wall_F"}}, "merge", "v1", "c1")
+	require.NoError(t, err)
+	require.NoError(t, os.Rename(tmpPath, plain))
 	raw, err := os.ReadFile(plain)
 	require.NoError(t, err)
 	assert.Contains(t, string(raw), `"Land_Wall_F"`)
@@ -417,14 +778,34 @@ func TestStructuresHelpers(t *testing.T) {
 	// Corrupt v1 and v2 protobuf payloads return unmarshal errors.
 	badPB1 := filepath.Join(t.TempDir(), "bad1.pb")
 	require.NoError(t, os.WriteFile(badPB1, []byte{0x08, 0x01, 0x12, 0x7f}, 0o644))
-	assert.Error(t, patchProtobufManifestStructures(badPB1, nil, "replace", "", ""))
+	_, _, err = prepareProtobufManifestStructures(badPB1, nil, "replace", "", "")
+	assert.Error(t, err)
 
 	badPB2 := filepath.Join(t.TempDir(), "bad2.pb")
 	require.NoError(t, os.WriteFile(badPB2, []byte{0x08, 0x02, 0x12, 0x7f}, 0o644))
-	assert.Error(t, patchProtobufManifestStructures(badPB2, nil, "replace", "", ""))
+	_, _, err = prepareProtobufManifestStructures(badPB2, nil, "replace", "", "")
+	assert.Error(t, err)
 
-	// Write atomic fails when target directory does not exist.
-	assert.Error(t, writeJSONRecordingAtomic(filepath.Join(t.TempDir(), "nonexistent", "out.json"), false, map[string]any{}))
+	// Write temp fails when target directory does not exist.
+	_, err = writeJSONRecordingTemp(filepath.Join(t.TempDir(), "nonexistent", "out.json"), false, map[string]any{})
+	assert.Error(t, err)
+
+	// Write temp fails cleanly on encode/close error and chmod error.
+	origCreate := createStructureTemp
+	createStructureTemp = func(dir, _ string) (structureTempFile, error) {
+		return &failingTempFile{name: filepath.Join(dir, "tmp-write-err"), writeErr: errors.New("disk full")}, nil
+	}
+	_, err = writeJSONRecordingTemp(filepath.Join(t.TempDir(), "out.json.gz"), true, map[string]any{"ok": true})
+	assert.Error(t, err)
+	_, err = writeJSONRecordingTemp(filepath.Join(t.TempDir(), "out.json"), false, map[string]any{"ok": true})
+	assert.Error(t, err)
+	createStructureTemp = origCreate
+
+	origChmod := chmodStructureFile
+	chmodStructureFile = func(string, os.FileMode) error { return errors.New("chmod failed") }
+	_, err = writeJSONRecordingTemp(filepath.Join(t.TempDir(), "out.json"), false, map[string]any{"ok": true})
+	assert.Error(t, err)
+	chmodStructureFile = origChmod
 
 	// Oversized raw and multipart uploads return 413 Request Entity Too Large.
 	srv, _, repo, dataDir, adminToken, _ := setupStructuresMux(t)
@@ -435,7 +816,7 @@ func TestStructuresHelpers(t *testing.T) {
 	}
 	require.NoError(t, repo.Store(t.Context(), op))
 	jsonGz := filepath.Join(dataDir, op.Filename+".json.gz")
-	require.NoError(t, os.WriteFile(jsonGz, []byte("not-gzip"), 0o644))
+	require.NoError(t, os.WriteFile(jsonGz, []byte("{corrupt"), 0o644))
 	ep := fmt.Sprintf("/ocap/api/v1/operations/%d/structures", op.ID)
 
 	// Corrupt json.gz -> 500.

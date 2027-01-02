@@ -149,7 +149,7 @@ describe("AboutModal", () => {
 
     // The addon version label should NOT appear
     expect(screen.queryByText(/Addon version/)).toBeNull();
-    expect(screen.queryByText(/Recorded by server/)).toBeNull();
+    expect(screen.queryByText(/Last processed by server/)).toBeNull();
   });
 
   it("shows recorded server version and short commit hash when provided", () => {

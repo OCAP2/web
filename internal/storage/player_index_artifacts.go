@@ -60,17 +60,35 @@ func indexArtifact(path, diskPath string, diskBytes, data []byte) PlayerIndexArt
 	}
 }
 
+func (m *Manifest) manifestArtifact() (PlayerIndexArtifact, bool) {
+	if len(m.indexManifestBytes) == 0 {
+		return PlayerIndexArtifact{}, false
+	}
+	digest := sha256.Sum256(m.indexManifestBytes)
+	return PlayerIndexArtifact{
+		Path:       manifestArtifact,
+		DiskPath:   manifestArtifact,
+		DiskLength: int64(m.manifestDiskLength),
+		DiskSHA256: m.manifestDiskSHA256,
+		ByteLength: int64(len(m.indexManifestBytes)),
+		SHA256:     digest[:],
+	}, true
+}
+
+// ManifestArtifact computes the player-index artifact signature for a
+// serialized v1 or v2 protobuf manifest, matching what RecordManifest records.
+func ManifestArtifact(data []byte) (PlayerIndexArtifact, error) {
+	manifest, err := parseManifestBytes(data)
+	if err != nil {
+		return PlayerIndexArtifact{}, err
+	}
+	artifact, _ := manifest.manifestArtifact()
+	return artifact, nil
+}
+
 func (t *PlayerIndexArtifacts) RecordManifest(manifest *Manifest) {
-	if data := manifest.indexManifestBytes; len(data) != 0 {
-		digest := sha256.Sum256(data)
-		t.record(PlayerIndexArtifact{
-			Path:       manifestArtifact,
-			DiskPath:   manifestArtifact,
-			DiskLength: int64(manifest.manifestDiskLength),
-			DiskSHA256: manifest.manifestDiskSHA256,
-			ByteLength: int64(len(data)),
-			SHA256:     digest[:],
-		}, data)
+	if artifact, ok := manifest.manifestArtifact(); ok {
+		t.record(artifact, manifest.indexManifestBytes)
 	}
 }
 
