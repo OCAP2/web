@@ -768,7 +768,7 @@ it("extracts missionStructure and missionStructureRemoved from v2 general events
   const manifest = decoder.decodeManifest(encodePb(PbManifest, {
     version: 2,
     world: { worldName: "Altis" },
-    mission: { missionName: "V2 Structure Op" },
+    mission: { missionName: "V2 Structure Op", serverVersion: "v2.2.0", serverCommit: "cafebabe" },
     frameCount: 200,
     chunkSize: 100,
     captureDelayMs: 1000,
@@ -805,6 +805,8 @@ it("extracts missionStructure and missionStructureRemoved from v2 general events
     ],
   }));
 
+  expect(manifest.serverVersion).toBe("v2.2.0");
+  expect(manifest.serverCommit).toBe("cafebabe");
   expect(manifest.missionStructures).toHaveLength(1);
   expect(manifest.missionStructures![0]).toMatchObject({
     id: 7,

@@ -21,12 +21,21 @@ var ErrManifestUnversioned = errors.New("unmarshal manifest: no schema version")
 
 // ProtobufEngine reads chunked protobuf recordings
 type ProtobufEngine struct {
-	dataDir string
+	dataDir       string
+	serverVersion string
+	serverCommit  string
 }
 
 // NewProtobufEngine creates a protobuf engine for the given data directory
 func NewProtobufEngine(dataDir string) *ProtobufEngine {
 	return &ProtobufEngine{dataDir: dataDir}
+}
+
+// SetServerBuildInfo configures the web server release version and commit hash
+// stamped onto manifests produced by Convert.
+func (e *ProtobufEngine) SetServerBuildInfo(version, commit string) {
+	e.serverVersion = version
+	e.serverCommit = commit
 }
 
 func (e *ProtobufEngine) GetManifest(ctx context.Context, filename string) (*Manifest, error) {
@@ -41,6 +50,10 @@ func (e *ProtobufEngine) GetManifest(ctx context.Context, filename string) (*Man
 	if err != nil {
 		return nil, fmt.Errorf("read manifest data: %w", err)
 	}
+	return parseManifestBytes(data)
+}
+
+func parseManifestBytes(data []byte) (*Manifest, error) {
 	if protobufVersion(data) == 2 {
 		return readV2Manifest(data)
 	}
@@ -59,14 +72,18 @@ func (e *ProtobufEngine) GetManifest(ctx context.Context, filename string) (*Man
 	canonical, _ := proto.MarshalOptions{Deterministic: true}.Marshal(&pbManifest) // the decoded message is already valid
 	diskSum := sha256.Sum256(data)
 	manifest := &Manifest{
-		Version:         pbManifest.Version,
-		WorldName:       pbManifest.WorldName,
-		MissionName:     pbManifest.MissionName,
-		EndFrame:        pbManifest.EndFrame,
-		ChunkSize:       pbManifest.ChunkSize,
-		CaptureDelayMs:  pbManifest.CaptureDelayMs,
-		ChunkCount:      pbManifest.ChunkCount,
-		SnapshotUnitIDs: pbManifest.SnapshotUnitIds,
+		Version:          pbManifest.Version,
+		WorldName:        pbManifest.WorldName,
+		MissionName:      pbManifest.MissionName,
+		EndFrame:         pbManifest.EndFrame,
+		ChunkSize:        pbManifest.ChunkSize,
+		CaptureDelayMs:   pbManifest.CaptureDelayMs,
+		ChunkCount:       pbManifest.ChunkCount,
+		SnapshotUnitIDs:  pbManifest.SnapshotUnitIds,
+		ExtensionVersion: pbManifest.ExtensionVersion,
+		AddonVersion:     pbManifest.AddonVersion,
+		ServerVersion:    pbManifest.ServerVersion,
+		ServerCommit:     pbManifest.ServerCommit,
 
 		indexManifestBytes: canonical,
 		manifestDiskLength: len(data),
@@ -158,5 +175,7 @@ func (e *ProtobufEngine) Convert(ctx context.Context, jsonPath, outputPath strin
 		return fmt.Errorf("cannot replace a native v2 recording with legacy conversion")
 	}
 	converter := NewConverter(DefaultChunkSize)
+	converter.ServerVersion = e.serverVersion
+	converter.ServerCommit = e.serverCommit
 	return converter.Convert(ctx, jsonPath, outputPath)
 }

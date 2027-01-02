@@ -21,6 +21,7 @@ import {
   extractMissionStructures,
   parseMissionStructurePayload,
   parseMissionStructureRemovedPayload,
+  parseTerrainHideZonePayload,
 } from "../missionStructures";
 import {
   extractLaserTracks,
@@ -222,6 +223,15 @@ export function convertEvent(pb: PbEvent): EventDef | null {
           structureId: removed.id,
           reason: removed.reason,
         };
+      } catch {
+        return null;
+      }
+    }
+    case "terrainHideZone": {
+      try {
+        const zone = parseTerrainHideZonePayload(JSON.parse(pb.message), frameNum);
+        if (!zone) return null;
+        return { frameNum, type: "terrainHideZone", zone };
       } catch {
         return null;
       }
@@ -452,11 +462,17 @@ export class ProtobufDecoder implements DecoderStrategy {
       })),
       extensionVersion: pb.extensionVersion || undefined,
       addonVersion: pb.addonVersion || undefined,
+      serverVersion: pb.serverVersion || undefined,
+      serverCommit: pb.serverCommit || undefined,
       radioPropagation: radioExtracted.radioPropagation,
       acrePropagation: radioExtracted.acrePropagation,
       missionStructures:
         extractedStructures.missionStructures.length > 0
           ? extractedStructures.missionStructures
+          : undefined,
+      terrainHideZones:
+        extractedStructures.terrainHideZones.length > 0
+          ? extractedStructures.terrainHideZones
           : undefined,
       lasers: extractedLasers.lasers.length > 0 ? extractedLasers.lasers : undefined,
       snapshotUnitIds: pb.snapshotUnitIds,

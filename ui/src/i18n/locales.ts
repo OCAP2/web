@@ -588,6 +588,16 @@ export const translations: Record<string, Record<Locale, string>> = {
     fi: "Lisäosaversio: ",
     uk: "Версія аддону: ",
   },
+  "version-recorded-server": {
+    ru: "Последний сервер обработки: ",
+    en: "Last processed by server: ",
+    de: "Zuletzt verarbeitet von Server: ",
+    cs: "Naposledy zpracováno serverem: ",
+    it: "Ultima elaborazione dal server: ",
+    fr: "Dernier traitement par le serveur : ",
+    fi: "Viimeksi käsitellyt palvelin: ",
+    uk: "Останній сервер обробки: ",
+  },
   basemap_topographic: {
     ru: "Топографическая",
     en: "Topographic",

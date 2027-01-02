@@ -558,4 +558,75 @@ describe("CesiumVegetationManager", () => {
     mgr2.dispose();
     mgr3.dispose();
   });
+
+  it("filters hidden trees and bushes via setTerrainHideZones", async () => {
+    const scene = makeFakeScene();
+    const frame = new LocalWorldFrame(Cesium, 8192);
+    const terrain = { getExaggeration: () => 1, sampleRenderedHeight: () => 10 } as unknown as CesiumTerrainManager;
+    const onDirty = vi.fn();
+    const mgr = new CesiumVegetationManager(makeFakeCesium(), scene, frame, terrain, onDirty);
+    const priv = mgr as unknown as {
+      pendingCellBuilds: Set<string>;
+      buildRafId: number | null;
+      cellRecords: Map<string, { treeCount: number; bushCount: number; treePrimitive: unknown; bushPrimitive: unknown }>;
+    };
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (String(input).endsWith("/vegetation/index.json")) {
+        return new Response(JSON.stringify(makeIndex(["0_0"])), { status: 200 });
+      }
+      return new Response(JSON.stringify([[100, 100, 3, 10, 0], [100, 100, 1, 1.5, 3]]), { status: 200 });
+    });
+
+    await mgr.loadForWorld({ tileBaseUrl: "/images/maps/hideveg" } as WorldConfig);
+    mgr.updateCamera(100, 100, 100, 100, 200, true);
+    await waitFor(() => scene.primitives.items.length >= 2);
+    expect(scene.primitives.items.length).toBeGreaterThan(0);
+
+    // Hide all vegetation at (100, 100) -> wait for the cell rebuild pass to complete
+    // (treeCount/bushCount populated) and confirm both primitives were filtered out.
+    const zones = [{ frameNum: 0, pos: [100, 100] as [number, number], a: 10, b: 10, angle: 0, rect: false, filter: 4, hide: true }];
+    mgr.setTerrainHideZones(zones);
+    await waitFor(() => {
+      const rec = priv.cellRecords.get("0_0");
+      return rec !== undefined && rec.treeCount > 0 && rec.bushCount > 0 && priv.pendingCellBuilds.size === 0 && priv.buildRafId === null;
+    });
+    expect(priv.cellRecords.get("0_0")?.treeCount).toBe(1);
+    expect(priv.cellRecords.get("0_0")?.bushCount).toBe(1);
+    expect(scene.primitives.items).toHaveLength(0);
+
+    // Identical signature is a no-op.
+    const callsBefore = onDirty.mock.calls.length;
+    mgr.setTerrainHideZones(zones);
+    expect(onDirty.mock.calls.length).toBe(callsBefore);
+
+    // Zeus unhide restores vegetation primitives.
+    mgr.setTerrainHideZones([
+      ...zones,
+      { frameNum: 5, pos: [100, 100] as [number, number], a: 10, b: 10, angle: 0, rect: false, filter: 4, hide: false },
+    ]);
+    await waitFor(() => scene.primitives.items.length >= 2);
+    expect(scene.primitives.items.length).toBeGreaterThan(0);
+
+    // Changing only rect or angle triggers a rebuild and updates vegetation visibility:
+    // vegetation at (100, 100) is outside ellipse at (108, 108) r=10, inside axis-aligned rect,
+    // and outside once rotated 45 degrees.
+    const cornerZone = { frameNum: 0, pos: [108, 108] as [number, number], a: 10, b: 10, angle: 0, rect: false, filter: 4, hide: true };
+    mgr.setTerrainHideZones([cornerZone]);
+    await waitFor(() => scene.primitives.items.length >= 2 && priv.pendingCellBuilds.size === 0 && priv.buildRafId === null);
+    mgr.setTerrainHideZones([{ ...cornerZone, rect: true }]);
+    await waitFor(() => {
+      const rec = priv.cellRecords.get("0_0");
+      return rec !== undefined && rec.treeCount > 0 && rec.bushCount > 0 && priv.pendingCellBuilds.size === 0 && priv.buildRafId === null;
+    });
+    expect(scene.primitives.items).toHaveLength(0);
+    mgr.setTerrainHideZones([{ ...cornerZone, rect: true, angle: 45 }]);
+    await waitFor(() => scene.primitives.items.length >= 2);
+    expect(scene.primitives.items.length).toBeGreaterThan(0);
+
+    // Safe no-op after dispose.
+    mgr.dispose();
+    mgr.setTerrainHideZones([]);
+    fetchSpy.mockRestore();
+  });
 });

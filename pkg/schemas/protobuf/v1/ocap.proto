@@ -22,6 +22,9 @@ message Manifest {
   // Empty for recordings converted before those sidecars existed — their
   // snapshots are still in `events` and are read from there.
   repeated uint32 snapshot_unit_ids = 14;
+  // Web server release version and commit hash that wrote this manifest.
+  string server_version = 15;
+  string server_commit = 16;
 }
 
 // PlayerSnapshotSeries - every inventory/medical/stamina/radio snapshot for one

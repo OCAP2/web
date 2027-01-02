@@ -57,11 +57,13 @@ type Worker struct {
 
 // Config holds worker configuration
 type Config struct {
-	DataDir     string
-	Interval    time.Duration
-	BatchSize   int
-	ChunkSize   uint32
-	RetryFailed bool
+	DataDir       string
+	Interval      time.Duration
+	BatchSize     int
+	ChunkSize     uint32
+	RetryFailed   bool
+	ServerVersion string
+	ServerCommit  string
 }
 
 // DefaultConfig returns default worker configuration
@@ -82,10 +84,13 @@ func NewWorker(repo OperationRepo, cfg Config) *Worker {
 		cfg.BatchSize = 1
 	}
 
+	engine := storage.NewProtobufEngine(cfg.DataDir)
+	engine.SetServerBuildInfo(cfg.ServerVersion, cfg.ServerCommit)
+
 	return &Worker{
 		repo:        repo,
 		dataDir:     cfg.DataDir,
-		engine:      storage.NewProtobufEngine(cfg.DataDir),
+		engine:      engine,
 		interval:    cfg.Interval,
 		batchSize:   cfg.BatchSize,
 		retryFailed: cfg.RetryFailed,

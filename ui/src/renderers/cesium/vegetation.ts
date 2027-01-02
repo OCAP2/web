@@ -1,6 +1,11 @@
 import type { CesiumModule } from "./cesiumLoader";
 import type { Primitive, Scene } from "cesium";
-import type { WorldConfig } from "../../data/types";
+import type { TerrainHideZoneDef, WorldConfig } from "../../data/types";
+import {
+  isPointHiddenByZones,
+  TERRAIN_HIDE_VEGETATION,
+  terrainHideZonesSignature,
+} from "../../data/missionStructures";
 import type { LocalWorldFrame } from "./coordinates";
 import type { CesiumTerrainManager } from "./terrain";
 import { createSurfaceAppearance } from "./surfaceAppearance";
@@ -540,6 +545,8 @@ export class CesiumVegetationManager {
   private lastCamDist = 400;
   private treesTierOn = false;
   private bushesTierOn = false;
+  private terrainHideZones: readonly TerrainHideZoneDef[] = [];
+  private terrainHideZonesSig = "";
   private disposed = false;
 
   constructor(
@@ -614,6 +621,15 @@ export class CesiumVegetationManager {
     } catch {
       // Optional vegetation layer absent — stay cleanly empty.
     }
+  }
+
+  setTerrainHideZones(zones: readonly TerrainHideZoneDef[]): void {
+    const sig = terrainHideZonesSignature(zones);
+    if (sig === this.terrainHideZonesSig) return;
+    this.terrainHideZonesSig = sig;
+    this.terrainHideZones = zones;
+    if (this.disposed) return;
+    this.invalidateTerrain();
   }
 
   invalidateTerrain(): void {
@@ -948,10 +964,16 @@ export class CesiumVegetationManager {
     items: RawVegTuple[],
     maxCount: number,
   ): Primitive | null {
-    let chosen = items;
-    if (items.length > maxCount) {
+    let chosen =
+      this.terrainHideZones.length > 0
+        ? items.filter(
+            (item) => !isPointHiddenByZones(item[0], item[1], TERRAIN_HIDE_VEGETATION, this.terrainHideZones),
+          )
+        : items;
+    if (chosen.length === 0) return null;
+    if (chosen.length > maxCount) {
       // Deterministic prominence score keeps tallest trees/bushes evenly distributed across the cell.
-      chosen = [...items]
+      chosen = [...chosen]
         .sort((a, b) => {
           const sa = a[3] * 1.4 + a[2] + posHash(a[0], a[1]) * 3.0;
           const sb = b[3] * 1.4 + b[2] + posHash(b[0], b[1]) * 3.0;

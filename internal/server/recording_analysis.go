@@ -178,6 +178,8 @@ type RecordingAnalysis struct {
 	MissionAuthor       string              `json:"missionAuthor,omitempty"`
 	AddonVersion        string              `json:"addonVersion,omitempty"`
 	ExtensionVersion    string              `json:"extensionVersion,omitempty"`
+	ServerVersion       string              `json:"serverVersion,omitempty"`
+	ServerCommit        string              `json:"serverCommit,omitempty"`
 	CaptureDelaySeconds float64             `json:"captureDelaySeconds"`
 	EndFrame            uint32              `json:"endFrame"`
 	DurationSeconds     float64             `json:"durationSeconds"`

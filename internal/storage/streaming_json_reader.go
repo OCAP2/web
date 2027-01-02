@@ -19,6 +19,8 @@ type StreamingMetadata struct {
 	CaptureDelayMs   uint32
 	ExtensionVersion string
 	AddonVersion     string
+	ServerVersion    string
+	ServerCommit     string
 }
 
 // StreamingCallbacks defines callbacks for each array element type.
@@ -168,6 +170,14 @@ func (sr *StreamingJSONReader) Process(callbacks StreamingCallbacks) (StreamingM
 			case "addonVersion":
 				if s, ok := val.(string); ok {
 					meta.AddonVersion = s
+				}
+			case "serverVersion":
+				if s, ok := val.(string); ok {
+					meta.ServerVersion = s
+				}
+			case "serverCommit":
+				if s, ok := val.(string); ok {
+					meta.ServerCommit = s
 				}
 			}
 		}

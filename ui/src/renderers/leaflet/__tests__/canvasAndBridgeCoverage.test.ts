@@ -56,6 +56,7 @@ class MockMap3D {
   setSelectedGrid = vi.fn();
   setMeasurementPath = vi.fn();
   setMissionStructures = vi.fn();
+  setTerrainHideZones = vi.fn();
   invalidateBriefing = vi.fn();
   syncLayerVisibility = vi.fn();
   getDiagnostics = vi.fn<() => Map3DDiagnostics>(() => ({
@@ -451,6 +452,9 @@ describe("CanvasLeafletRenderer remaining 3D branches", () => {
       },
     ];
     renderer.setMissionStructures3D(structures);
+    renderer.setTerrainHideZones3D([
+      { frameNum: 0, pos: [100, 200], a: 5, b: 5, angle: 0, rect: false, filter: 15, hide: true },
+    ]);
 
     // Calling private mount3DController before init returns null
     const priv = renderer as unknown as {
@@ -573,6 +577,8 @@ describe("CanvasLeafletRenderer remaining 3D branches", () => {
     expect(m3dActive.invalidateBriefing).toHaveBeenCalled();
     renderer.setMissionStructures3D([]);
     expect(m3dActive.setMissionStructures).toHaveBeenLastCalledWith([]);
+    renderer.setTerrainHideZones3D([]);
+    expect(m3dActive.setTerrainHideZones).toHaveBeenLastCalledWith([]);
 
     // mount3DController with restoreCam calls restoreCamera
     const cam = { x: 1, y: 2, zoom: 12, bearing: 10, pitch: 45, style: 0 };

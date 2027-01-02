@@ -53,7 +53,7 @@ const (
 
 // operationColumns is the canonical SELECT column list for the operations table.
 // Every query that feeds into scan() must use this exact list.
-const operationColumns = `id, world_name, mission_name, mission_duration, filename, date, tag, storage_format, conversion_status, schema_version, chunk_count, player_count, kill_count, side_composition, player_kill_count, focus_start, focus_end, mission_author, COALESCE(stats_revision, 0)`
+const operationColumns = `id, world_name, mission_name, mission_duration, filename, date, tag, storage_format, conversion_status, schema_version, chunk_count, player_count, kill_count, side_composition, player_kill_count, focus_start, focus_end, mission_author, COALESCE(stats_revision, 0), server_version, server_commit`
 
 // SideCounts holds per-side breakdown of units, players, casualties, and kills.
 type SideCounts struct {
@@ -90,6 +90,8 @@ type Operation struct {
 	FocusStart       *int64          `json:"focusStart"`
 	FocusEnd         *int64          `json:"focusEnd"`
 	MissionAuthor    string          `json:"mission_author,omitempty"`
+	ServerVersion    string          `json:"serverVersion,omitempty"`
+	ServerCommit     string          `json:"serverCommit,omitempty"`
 	StatsRevision    int             `json:"-"`
 }
 
@@ -749,6 +751,20 @@ func (r *RepoOperation) migration() (err error) {
 			return err
 		}
 	}
+	if version < 31 {
+		// Imprint the web server release version and commit hash that ingested,
+		// converted, or patched each recording.
+		var stmts []string
+		if !r.hasColumn("operations", "server_version") {
+			stmts = append(stmts, `ALTER TABLE operations ADD COLUMN server_version TEXT NOT NULL DEFAULT ''`)
+		}
+		if !r.hasColumn("operations", "server_commit") {
+			stmts = append(stmts, `ALTER TABLE operations ADD COLUMN server_commit TEXT NOT NULL DEFAULT ''`)
+		}
+		if err = r.runMigration(31, stmts...); err != nil {
+			return err
+		}
+	}
 
 	return nil
 }
@@ -1021,9 +1037,9 @@ func (r *RepoOperation) insertOperation(ctx context.Context, ex execer, operatio
 
 	query := `
 		INSERT INTO operations
-			(world_name, mission_name, mission_duration, filename, date, tag, storage_format, conversion_status, schema_version, chunk_count, player_count, kill_count, side_composition, player_kill_count, focus_start, focus_end, stats_revision)
+			(world_name, mission_name, mission_duration, filename, date, tag, storage_format, conversion_status, schema_version, chunk_count, player_count, kill_count, side_composition, player_kill_count, focus_start, focus_end, stats_revision, server_version, server_commit)
 		VALUES
-			($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+			($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
 	`
 	result, err := ex.ExecContext(
 		ctx,
@@ -1045,6 +1061,8 @@ func (r *RepoOperation) insertOperation(ctx context.Context, ex execer, operatio
 		operation.FocusStart,
 		operation.FocusEnd,
 		operation.StatsRevision,
+		operation.ServerVersion,
+		operation.ServerCommit,
 	)
 	if err != nil {
 		return err
@@ -1255,6 +1273,8 @@ func (*RepoOperation) scan(ctx context.Context, rows *sql.Rows) ([]Operation, er
 			&o.FocusEnd,
 			&o.MissionAuthor,
 			&o.StatsRevision,
+			&o.ServerVersion,
+			&o.ServerCommit,
 		)
 		if err != nil {
 			return nil, err
@@ -1283,7 +1303,8 @@ func scanOperationRow(row *sql.Row) (*Operation, error) {
 	var sideRaw string
 	err := row.Scan(&op.ID, &op.WorldName, &op.MissionName, &op.MissionDuration,
 		&op.Filename, &op.Date, &op.Tag, &op.StorageFormat, &op.ConversionStatus, &op.SchemaVersion, &op.ChunkCount,
-		&op.PlayerCount, &op.KillCount, &sideRaw, &op.PlayerKillCount, &op.FocusStart, &op.FocusEnd, &op.MissionAuthor, &op.StatsRevision)
+		&op.PlayerCount, &op.KillCount, &sideRaw, &op.PlayerKillCount, &op.FocusStart, &op.FocusEnd, &op.MissionAuthor, &op.StatsRevision,
+		&op.ServerVersion, &op.ServerCommit)
 	if err != nil {
 		return nil, err
 	}
@@ -1298,17 +1319,7 @@ func (r *RepoOperation) GetByFilename(ctx context.Context, filename string) (*Op
 		`SELECT `+operationColumns+`
 		 FROM operations WHERE filename = ?`, filename)
 
-	var op Operation
-	var sideRaw string
-	err := row.Scan(&op.ID, &op.WorldName, &op.MissionName, &op.MissionDuration,
-		&op.Filename, &op.Date, &op.Tag, &op.StorageFormat, &op.ConversionStatus, &op.SchemaVersion, &op.ChunkCount,
-		&op.PlayerCount, &op.KillCount, &sideRaw, &op.PlayerKillCount, &op.FocusStart, &op.FocusEnd, &op.MissionAuthor, &op.StatsRevision)
-	if err != nil {
-		return nil, err
-	}
-	op.MissionDuration = finiteDuration(op.MissionDuration)
-	op.SideComposition = unmarshalSideComposition(sideRaw)
-	return &op, nil
+	return scanOperationRow(row)
 }
 
 // SelectPending returns operations with pending conversion status

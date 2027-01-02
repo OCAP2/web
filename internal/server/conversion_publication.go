@@ -152,8 +152,14 @@ func (r *RepoOperation) commitConversion(ctx context.Context, id int64, filename
 	duration := (float64(manifest.EndFrame) + 1) * float64(manifest.CaptureDelayMs) / 1000
 	result, err := tx.ExecContext(ctx, `UPDATE operations
 		SET storage_format = 'protobuf', conversion_status = ?, schema_version = ?,
-		    mission_duration = ?, mission_duration_inferred = 0, chunk_count = ?, stats_revision = 0
-		WHERE id = ? AND filename = ?`, ConversionStatusCompleted, manifest.Version, duration, manifest.ChunkCount, id, filename)
+		    mission_duration = ?, mission_duration_inferred = 0, chunk_count = ?, stats_revision = 0,
+		    server_version = CASE WHEN ? != '' THEN ? ELSE server_version END,
+		    server_commit = CASE WHEN ? != '' THEN ? ELSE server_commit END
+		WHERE id = ? AND filename = ?`,
+		ConversionStatusCompleted, manifest.Version, duration, manifest.ChunkCount,
+		manifest.ServerVersion, manifest.ServerVersion,
+		manifest.ServerCommit, manifest.ServerCommit,
+		id, filename)
 	if err != nil {
 		return fmt.Errorf("commit conversion metadata: %w", err)
 	}

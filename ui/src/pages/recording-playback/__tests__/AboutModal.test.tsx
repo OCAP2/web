@@ -14,6 +14,8 @@ function renderAboutModal(
     open?: boolean;
     extensionVersion?: string;
     addonVersion?: string;
+    recordingServerVersion?: string;
+    recordingServerCommit?: string;
   } = {},
 ) {
   const [open, setOpen] = createSignal(overrides.open ?? true);
@@ -25,6 +27,12 @@ function renderAboutModal(
   const addonVersion = overrides.addonVersion
     ? () => overrides.addonVersion
     : undefined;
+  const recordingServerVersion = overrides.recordingServerVersion !== undefined
+    ? () => overrides.recordingServerVersion
+    : undefined;
+  const recordingServerCommit = overrides.recordingServerCommit !== undefined
+    ? () => overrides.recordingServerCommit
+    : undefined;
 
   const result = render(() => (
     <I18nProvider locale="en">
@@ -33,6 +41,8 @@ function renderAboutModal(
         onClose={onClose}
         extensionVersion={extensionVersion}
         addonVersion={addonVersion}
+        recordingServerVersion={recordingServerVersion}
+        recordingServerCommit={recordingServerCommit}
       />
     </I18nProvider>
   ));
@@ -139,6 +149,38 @@ describe("AboutModal", () => {
 
     // The addon version label should NOT appear
     expect(screen.queryByText(/Addon version/)).toBeNull();
+    expect(screen.queryByText(/Last processed by server/)).toBeNull();
+  });
+
+  it("shows recorded server version and short commit hash when provided", () => {
+    renderAboutModal({
+      recordingServerVersion: "v2.2.0",
+      recordingServerCommit: "abcdef1234567890",
+    });
+
+    expect(screen.getByText("v2.2.0 (abcdef12)")).toBeTruthy();
+  });
+
+  it("shows only commit hash or version when one is missing or unknown", () => {
+    renderAboutModal({
+      recordingServerVersion: "",
+      recordingServerCommit: "1234567890abcdef",
+    });
+    expect(screen.getByText("12345678")).toBeTruthy();
+    cleanup();
+
+    renderAboutModal({
+      recordingServerVersion: "v2.2.0-abcdef12",
+      recordingServerCommit: "abcdef123456",
+    });
+    expect(screen.getByText("v2.2.0-abcdef12")).toBeTruthy();
+    cleanup();
+
+    renderAboutModal({
+      recordingServerVersion: "v2.2.0",
+      recordingServerCommit: "unknown",
+    });
+    expect(screen.getByText("v2.2.0")).toBeTruthy();
   });
 
   it("shows unknown when both BuildVersion and BuildCommit are empty, closes on overlay click only, and switches locale", async () => {

@@ -40,7 +40,9 @@ var (
 // Converter transforms JSON recordings to chunked protobuf format
 // using streaming I/O to minimize memory usage.
 type Converter struct {
-	ChunkSize uint32
+	ChunkSize     uint32
+	ServerVersion string
+	ServerCommit  string
 }
 
 // NewConverter creates a converter with the given chunk size.
@@ -296,6 +298,15 @@ func (sc *Converter) Convert(ctx context.Context, jsonPath, outputPath string) e
 		return err
 	}
 
+	serverVersion := sc.ServerVersion
+	if serverVersion == "" {
+		serverVersion = meta.ServerVersion
+	}
+	serverCommit := sc.ServerCommit
+	if serverCommit == "" {
+		serverCommit = meta.ServerCommit
+	}
+
 	manifest := &pbv1.Manifest{
 		Version:          uint32(SchemaVersionV1),
 		WorldName:        meta.WorldName,
@@ -306,6 +317,8 @@ func (sc *Converter) Convert(ctx context.Context, jsonPath, outputPath string) e
 		ChunkCount:       chunkCount,
 		ExtensionVersion: meta.ExtensionVersion,
 		AddonVersion:     meta.AddonVersion,
+		ServerVersion:    serverVersion,
+		ServerCommit:     serverCommit,
 		Entities:         entities,
 		Events:           manifestEvents,
 		Markers:          markers,

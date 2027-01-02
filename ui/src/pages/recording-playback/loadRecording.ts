@@ -14,6 +14,8 @@ export interface LoadResult {
   recordingFilename: string;
   extensionVersion?: string;
   addonVersion?: string;
+  serverVersion?: string;
+  serverCommit?: string;
 }
 
 export async function loadRecording(
@@ -60,6 +62,8 @@ export async function loadRecording(
     recordingFilename: filename,
     extensionVersion: manifest.extensionVersion,
     addonVersion: manifest.addonVersion,
+    serverVersion: manifest.serverVersion ?? rec.serverVersion,
+    serverCommit: manifest.serverCommit ?? rec.serverCommit,
   };
 }
 

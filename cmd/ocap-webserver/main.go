@@ -198,11 +198,13 @@ func runApp(d appDeps) error {
 	worker := conversion.NewWorker(
 		operation,
 		conversion.Config{
-			DataDir:     setting.Data,
-			Interval:    interval,
-			BatchSize:   setting.Conversion.BatchSize,
-			ChunkSize:   setting.Conversion.ChunkSize,
-			RetryFailed: setting.Conversion.Enabled && setting.Conversion.RetryFailed,
+			DataDir:       setting.Data,
+			Interval:      interval,
+			BatchSize:     setting.Conversion.BatchSize,
+			ChunkSize:     setting.Conversion.ChunkSize,
+			RetryFailed:   setting.Conversion.Enabled && setting.Conversion.RetryFailed,
+			ServerVersion: server.BuildVersion,
+			ServerCommit:  server.BuildCommit,
 		},
 	)
 	// Uploads and the agent API can both start conversions as soon as the

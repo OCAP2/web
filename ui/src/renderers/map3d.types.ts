@@ -136,6 +136,7 @@ export interface Map3DControllerInterface {
   setSelectedGrid(cell: GridCell | null, fit?: boolean): void;
   setMeasurementPath(points: readonly ArmaCoord[]): void;
   setMissionStructures?(structures: readonly import("../data/types").MissionStructureDef[]): void;
+  setTerrainHideZones?(zones: readonly import("../data/types").TerrainHideZoneDef[]): void;
   gridCamera(style: number): GridCamera | undefined;
   restoreCamera(camera: GridCamera): void;
   getCenter(): ArmaCoord;

@@ -128,6 +128,9 @@ export interface Manifest {
    * snapshots are still in `events` and are read from there.
    */
   snapshotUnitIds: number[];
+  /** Web server release version and commit hash that wrote this manifest. */
+  serverVersion: string;
+  serverCommit: string;
 }
 
 /**
@@ -290,6 +293,8 @@ function createBaseManifest(): Manifest {
     extensionVersion: "",
     addonVersion: "",
     snapshotUnitIds: [],
+    serverVersion: "",
+    serverCommit: "",
   };
 }
 
@@ -339,6 +344,12 @@ export const Manifest: MessageFns<Manifest> = {
       writer.uint32(v);
     }
     writer.join();
+    if (message.serverVersion !== "") {
+      writer.uint32(122).string(message.serverVersion);
+    }
+    if (message.serverCommit !== "") {
+      writer.uint32(130).string(message.serverCommit);
+    }
     return writer;
   },
 
@@ -471,6 +482,22 @@ export const Manifest: MessageFns<Manifest> = {
 
           break;
         }
+        case 15: {
+          if (tag !== 122) {
+            break;
+          }
+
+          message.serverVersion = reader.string();
+          continue;
+        }
+        case 16: {
+          if (tag !== 130) {
+            break;
+          }
+
+          message.serverCommit = reader.string();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -540,6 +567,16 @@ export const Manifest: MessageFns<Manifest> = {
         : globalThis.Array.isArray(object?.snapshot_unit_ids)
         ? object.snapshot_unit_ids.map((e: any) => globalThis.Number(e))
         : [],
+      serverVersion: isSet(object.serverVersion)
+        ? globalThis.String(object.serverVersion)
+        : isSet(object.server_version)
+        ? globalThis.String(object.server_version)
+        : "",
+      serverCommit: isSet(object.serverCommit)
+        ? globalThis.String(object.serverCommit)
+        : isSet(object.server_commit)
+        ? globalThis.String(object.server_commit)
+        : "",
     };
   },
 
@@ -587,6 +624,12 @@ export const Manifest: MessageFns<Manifest> = {
     if (message.snapshotUnitIds?.length) {
       obj.snapshotUnitIds = message.snapshotUnitIds.map((e) => Math.round(e));
     }
+    if (message.serverVersion !== "") {
+      obj.serverVersion = message.serverVersion;
+    }
+    if (message.serverCommit !== "") {
+      obj.serverCommit = message.serverCommit;
+    }
     return obj;
   },
 
@@ -609,6 +652,8 @@ export const Manifest: MessageFns<Manifest> = {
     message.extensionVersion = object.extensionVersion ?? "";
     message.addonVersion = object.addonVersion ?? "";
     message.snapshotUnitIds = object.snapshotUnitIds?.map((e) => e) || [];
+    message.serverVersion = object.serverVersion ?? "";
+    message.serverCommit = object.serverCommit ?? "";
     return message;
   },
 };

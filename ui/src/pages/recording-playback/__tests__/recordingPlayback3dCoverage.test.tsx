@@ -36,6 +36,7 @@ let mockRendererInstance: MockRenderer & {
   set3DOptions: ReturnType<typeof vi.fn<(opts: Partial<Map3DOptions>) => void>>;
   setLasers: ReturnType<typeof vi.fn<(lasers: readonly LaserOverlay[]) => void>>;
   setMissionStructures3D: ReturnType<typeof vi.fn<(structures: readonly MissionStructureDef[]) => void>>;
+  setTerrainHideZones3D: ReturnType<typeof vi.fn<(zones: readonly import("../../../data/types").TerrainHideZoneDef[]) => void>>;
 };
 
 function make3DMockRenderer() {
@@ -47,6 +48,7 @@ function make3DMockRenderer() {
   r.set3DOptions = vi.fn<(opts: Partial<Map3DOptions>) => void>();
   r.setLasers = vi.fn<(lasers: readonly LaserOverlay[]) => void>();
   r.setMissionStructures3D = vi.fn<(structures: readonly MissionStructureDef[]) => void>();
+  r.setTerrainHideZones3D = vi.fn<(zones: readonly import("../../../data/types").TerrainHideZoneDef[]) => void>();
   return r;
 }
 
@@ -137,6 +139,10 @@ describe("useRenderBridge 3D, structures, lasers, and fired-only observedWeapons
         endFrame: 20,
       },
     ]);
+    const hideZonesSpy = vi.spyOn(engine, "getTerrainHideZones").mockReturnValue([
+      { frameNum: 0, pos: [100, 100], a: 5, b: 5, angle: 0, rect: false, filter: 15, hide: true },
+      { frameNum: 10, pos: [200, 200], a: 8, b: 8, angle: 0, rect: false, filter: 4, hide: false },
+    ]);
     const lasersSpy = vi.spyOn(engine, "getActiveLasersAt").mockReturnValue([
       {
         id: 1,
@@ -216,6 +222,10 @@ describe("useRenderBridge 3D, structures, lasers, and fired-only observedWeapons
       expect(structuresSpy).toHaveBeenCalled();
       expect(renderer.setMissionStructures3D).toHaveBeenLastCalledWith([
         expect.objectContaining({ id: 1 }),
+      ]);
+      expect(hideZonesSpy).toHaveBeenCalled();
+      expect(renderer.setTerrainHideZones3D).toHaveBeenLastCalledWith([
+        expect.objectContaining({ frameNum: 0, filter: 15 }),
       ]);
 
       expect(lasersSpy).toHaveBeenCalledWith(2);

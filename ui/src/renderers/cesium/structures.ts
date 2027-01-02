@@ -2,7 +2,14 @@ import type { CesiumModule } from "./cesiumLoader";
 import type { Model, Primitive, Scene } from "cesium";
 import { getAuthToken } from "../../data/apiClient";
 import { basePath } from "../../data/basePath";
-import type { MissionStructureDef, WorldConfig } from "../../data/types";
+import type { MissionStructureDef, TerrainHideZoneDef, WorldConfig } from "../../data/types";
+import {
+  isPointHiddenByZones,
+  TERRAIN_HIDE_BUILDING,
+  TERRAIN_HIDE_MISC,
+  TERRAIN_HIDE_WALL,
+  terrainHideZonesSignature,
+} from "../../data/missionStructures";
 import type { Briefing3DRecord } from "../map3d.types";
 import { orthonormalBasisFromDirUp, type LocalWorldFrame } from "./coordinates";
 import type { CesiumTerrainManager } from "./terrain";
@@ -454,6 +461,8 @@ export class CesiumBuildingManager {
   private loadingCells = new Set<string>();
   private missionStructures: readonly MissionStructureDef[] = [];
   private missionStructuresSig = "";
+  private terrainHideZones: readonly TerrainHideZoneDef[] = [];
+  private terrainHideZonesSig = "";
   private missionCatalogModels = new Map<
     number,
     { model: Model | null; loading: boolean; failed: boolean; exagBuilt: number; glbHash: string }
@@ -1018,6 +1027,30 @@ export class CesiumBuildingManager {
     this.rebuildMissionStructures(false);
   }
 
+  setTerrainHideZones(zones: readonly TerrainHideZoneDef[]): void {
+    const sig = terrainHideZonesSignature(zones);
+    if (sig === this.terrainHideZonesSig) return;
+    this.terrainHideZonesSig = sig;
+    this.terrainHideZones = zones;
+    if (this.disposed) return;
+    if (this.mode !== "none" && this.features.length > 0) {
+      this.rebuildPrimitives();
+    }
+    if (this.mode === "roofed" && this.hasCatalog()) {
+      this.clearCatalogCells();
+      this.updateCamera(
+        this.lastCameraTarget[0],
+        this.lastCameraTarget[1],
+        true,
+        this.lastCameraEye[0],
+        this.lastCameraEye[1],
+        this.lastCameraFwd[0],
+        this.lastCameraFwd[1],
+        this.lastCameraDist,
+      );
+    }
+  }
+
   private clearMissionProxyPrimitive(): void {
     if (this.missionProxyPrimitive) {
       this.scene.primitives.remove(this.missionProxyPrimitive);
@@ -1567,6 +1600,12 @@ export class CesiumBuildingManager {
           const [wx, hy, dz] = model.sizeM ?? [2, 2, 2];
 
           if (isRockPlacement(p)) {
+            if (
+              this.terrainHideZones.length > 0 &&
+              isPointHiddenByZones(p.positionASL[0], p.positionASL[1], TERRAIN_HIDE_MISC, this.terrainHideZones)
+            ) {
+              continue;
+            }
             const worldSpan = Math.max(wx * Math.abs(p.scale[0]), dz * Math.abs(p.scale[1]));
             const worldHeight = hy * Math.abs(p.scale[2]);
             const rank = worldSpan * worldHeight;
@@ -1581,6 +1620,19 @@ export class CesiumBuildingManager {
           if (isFlatGroundProp(normKey, hy)) continue;
           const footprintMax = Math.max(wx, dz);
           const footprintMin = Math.min(wx, dz);
+          const isBuildingTier =
+            footprintMax >= 16.0 || hy >= 12.0 || (footprintMax >= 4.0 && footprintMin >= 2.2 && hy >= 2.4);
+          if (
+            this.terrainHideZones.length > 0 &&
+            isPointHiddenByZones(
+              p.positionASL[0],
+              p.positionASL[1],
+              isBuildingTier ? TERRAIN_HIDE_BUILDING : TERRAIN_HIDE_WALL,
+              this.terrainHideZones,
+            )
+          ) {
+            continue;
+          }
 
           if (footprintMax >= 16.0 || hy >= 12.0) {
             landmarks.push({ p, glbHash: model.glbHash });
@@ -2195,6 +2247,12 @@ export class CesiumBuildingManager {
       }
 
       if (maxG < -1) continue;
+      if (
+        this.terrainHideZones.length > 0 &&
+        isPointHiddenByZones(cx, cy, TERRAIN_HIDE_BUILDING, this.terrainHideZones)
+      ) {
+        continue;
+      }
       if (roofed && this.isCoveredByCatalog(cx, cy)) continue;
 
       const baseZ = minG - 3.5;

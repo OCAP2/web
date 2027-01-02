@@ -30,6 +30,8 @@ func (p *ParserV1) Parse(data map[string]interface{}, chunkSize uint32) (*ParseR
 		CaptureDelayMs:   CaptureDelayMillis(getFloat64(data, "captureDelay")),
 		ExtensionVersion: getString(data, "extensionVersion"),
 		AddonVersion:     getString(data, "addonVersion"),
+		ServerVersion:    getString(data, "serverVersion"),
+		ServerCommit:     getString(data, "serverCommit"),
 	}
 
 	// Parse entities
@@ -207,6 +209,8 @@ func parseEventArray(evtArr []interface{}) *Event {
 		event.Type == "zeusPing" || event.Type == "zeusModule" || isStructuredExplosion ||
 		event.Type == "serviceEvent" || event.Type == "staticWeapon" ||
 		event.Type == "radioTransmission" ||
+		event.Type == "missionStructure" || event.Type == "missionStructures" ||
+		event.Type == "missionStructureRemoved" || event.Type == "terrainHideZone" ||
 		event.Type == "laserState" || event.Type == "laserOff" {
 		if len(evtArr) > 2 {
 			if encoded, err := json.Marshal(evtArr[2]); err == nil {

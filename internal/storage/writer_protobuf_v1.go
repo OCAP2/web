@@ -104,6 +104,8 @@ func (w *ProtobufWriterV1) toProtoManifest(result *ParseResult) *pbv1.Manifest {
 		ChunkCount:       chunkCount,
 		ExtensionVersion: result.ExtensionVersion,
 		AddonVersion:     result.AddonVersion,
+		ServerVersion:    result.ServerVersion,
+		ServerCommit:     result.ServerCommit,
 	}
 
 	// Convert entities

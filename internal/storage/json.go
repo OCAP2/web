@@ -28,14 +28,18 @@ func (e *JSONEngine) GetManifest(ctx context.Context, filename string) (*Manifes
 	}
 
 	manifest := &Manifest{
-		Version:        1,
-		WorldName:      getString(data, "worldName"),
-		MissionName:    ResolveMissionName(getString(data, "missionName"), getString(data, "briefingName"), getString(data, "onLoadName")),
-		MissionAuthor:  getString(data, "missionAuthor"),
-		EndFrame:       getUint32(data, "endFrame"),
-		ChunkSize:      300,
-		CaptureDelayMs: CaptureDelayMillis(getFloat64(data, "captureDelay")),
-		ChunkCount:     1, // JSON is single "chunk"
+		Version:          1,
+		WorldName:        getString(data, "worldName"),
+		MissionName:      ResolveMissionName(getString(data, "missionName"), getString(data, "briefingName"), getString(data, "onLoadName")),
+		MissionAuthor:    getString(data, "missionAuthor"),
+		EndFrame:         getUint32(data, "endFrame"),
+		ChunkSize:        300,
+		CaptureDelayMs:   CaptureDelayMillis(getFloat64(data, "captureDelay")),
+		ChunkCount:       1, // JSON is single "chunk"
+		ExtensionVersion: getString(data, "extensionVersion"),
+		AddonVersion:     getString(data, "addonVersion"),
+		ServerVersion:    getString(data, "serverVersion"),
+		ServerCommit:     getString(data, "serverCommit"),
 	}
 
 	// Parse entities
@@ -124,6 +128,10 @@ func streamManifestFile(path string) (*Manifest, error) {
 	manifest.MissionAuthor = meta.MissionAuthor
 	manifest.EndFrame = meta.EndFrame
 	manifest.CaptureDelayMs = meta.CaptureDelayMs
+	manifest.ExtensionVersion = meta.ExtensionVersion
+	manifest.AddonVersion = meta.AddonVersion
+	manifest.ServerVersion = meta.ServerVersion
+	manifest.ServerCommit = meta.ServerCommit
 	return manifest, nil
 }
 

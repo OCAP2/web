@@ -20,6 +20,7 @@ import {
   extractMissionStructures,
   parseMissionStructurePayload,
   parseMissionStructureRemovedPayload,
+  parseTerrainHideZonePayload,
 } from "../missionStructures";
 import {
   extractLaserTracks,
@@ -77,6 +78,8 @@ interface RawJsonOperation {
   captureDelay: number;
   extensionVersion?: string;
   addonVersion?: string;
+  serverVersion?: string;
+  serverCommit?: string;
   entities?: RawJsonEntity[];
   events?: RawJsonEvent[];
   Markers?: RawJsonMarker[];
@@ -414,6 +417,11 @@ function convertEvent(raw: RawJsonEvent): EventDef | null {
         reason: removed.reason,
       };
     }
+    case "terrainHideZone": {
+      const zone = parseTerrainHideZonePayload(raw[2], frameNum);
+      if (!zone) return null;
+      return { frameNum, type: "terrainHideZone", zone };
+    }
     case "laserState": {
       const parsed = parseLaserStatePayload(raw[2], frameNum);
       if (!parsed) return null;
@@ -574,11 +582,17 @@ export class JsonDecoder implements DecoderStrategy {
       times,
       extensionVersion: data.extensionVersion,
       addonVersion: data.addonVersion,
+      serverVersion: data.serverVersion || undefined,
+      serverCommit: data.serverCommit || undefined,
       radioPropagation: radioExtracted.radioPropagation,
       acrePropagation: radioExtracted.acrePropagation,
       missionStructures:
         extractedStructures.missionStructures.length > 0
           ? extractedStructures.missionStructures
+          : undefined,
+      terrainHideZones:
+        extractedStructures.terrainHideZones.length > 0
+          ? extractedStructures.terrainHideZones
           : undefined,
       lasers: extractedLasers.lasers.length > 0 ? extractedLasers.lasers : undefined,
     };

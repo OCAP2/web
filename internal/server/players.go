@@ -186,6 +186,35 @@ func (r *RepoOperation) PlayerIndexArtifacts(ctx context.Context, id int64) (Pla
 	return baseline, rows.Err()
 }
 
+// RecordStructureImport updates the recording's server build metadata after an
+// in-place structure import and, when manifest.pb was rewritten, aligns any
+// existing manifest.pb row in player_index_artifacts whose saved baseline
+// matched the pre-import manifest so routine repair sweeps keep a valid
+// player index ready without bypassing a deliberately kept baseline.
+func (r *RepoOperation) RecordStructureImport(ctx context.Context, id int64, version, commit string, oldManifestArtifact, newManifestArtifact *storage.PlayerIndexArtifact) error {
+	tx, err := dbBegin(r.db)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `UPDATE operations SET server_version = ?, server_commit = ? WHERE id = ?`, version, commit, id); err != nil {
+		return err
+	}
+	if oldManifestArtifact != nil && newManifestArtifact != nil {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE player_index_artifacts
+			 SET disk_path = ?, disk_length = ?, disk_sha256 = ?, byte_length = ?, sha256 = ?
+			 WHERE operation_id = ? AND path = ? AND byte_length = ? AND sha256 = ?`,
+			newManifestArtifact.DiskPath, newManifestArtifact.DiskLength, newManifestArtifact.DiskSHA256,
+			newManifestArtifact.ByteLength, newManifestArtifact.SHA256,
+			id, newManifestArtifact.Path, oldManifestArtifact.ByteLength, oldManifestArtifact.SHA256,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // PlayerKey is the identity a player is indexed and looked up under: the Steam
 // UID when there is one, otherwise the name as NameKey matches it. It is empty
 // when there is neither. The prefixes keep a name that happens to look like a

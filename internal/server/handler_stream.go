@@ -344,13 +344,14 @@ func (h *Handler) startStream(envelope streaming.Envelope, conn *streamConn) (*s
 	if err != nil {
 		return refuse("streaming storage unavailable")
 	}
-	op := Operation{WorldName: payload.World.WorldName, MissionName: displayName, Filename: filepath.Base(output), Date: time.Now().Format("2006-01-02"), Tag: payload.Mission.Tag, StorageFormat: "protobuf", ConversionStatus: ConversionStatusStreaming, SchemaVersion: uint32(storage.SchemaVersionV2)}
+	op := Operation{WorldName: payload.World.WorldName, MissionName: displayName, Filename: filepath.Base(output), Date: time.Now().Format("2006-01-02"), Tag: payload.Mission.Tag, StorageFormat: "protobuf", ConversionStatus: ConversionStatusStreaming, SchemaVersion: uint32(storage.SchemaVersionV2), ServerVersion: BuildVersion, ServerCommit: BuildCommit}
 	if err := h.repoOperation.Store(context.Background(), &op); err != nil {
 		return refuse("cannot register mission")
 	}
 	session := ingestion.NewSession()
 	session.SetFrameBase(framing.FrameBase)
 	session.SetMission(payload.Mission, payload.World)
+	session.SetServerBuildInfo(BuildVersion, BuildCommit)
 	cf.GuardWrites(func(write func() error) error {
 		// A same-name upload can retire this row while the socket stays open.
 		// Hold the reservation through rename so a stale flush cannot land later.

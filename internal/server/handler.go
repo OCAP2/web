@@ -351,6 +351,7 @@ func newHandler(
 	fuego.Patch(admin, "/api/v1/operations/{id}", hdlr.EditOperation, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
 	fuego.Delete(admin, "/api/v1/operations/{id}", hdlr.DeleteOperation, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
 	fuego.Post(admin, "/api/v1/operations/{id}/retry", hdlr.RetryConversion, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
+	fuego.PostStd(admin, "/api/v1/operations/{id}/structures", hdlr.ImportOperationStructures, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
 	fuego.Put(admin, "/api/v1/operations/{id}/marker-blacklist/{playerId}", hdlr.AddMarkerBlacklist, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
 	fuego.Delete(admin, "/api/v1/operations/{id}/marker-blacklist/{playerId}", hdlr.RemoveMarkerBlacklist, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
 	fuego.Get(admin, "/api/v1/auth/admin-config", hdlr.GetAdminAuthConfig, fuego.OptionTags("Admin"), fuego.OptionSecurity(bearerAuth))
@@ -662,10 +663,12 @@ func (h *Handler) StoreOperation(w http.ResponseWriter, r *http.Request) {
 	}
 
 	op := Operation{
-		WorldName:   r.FormValue("worldName"),
-		MissionName: storage.ResolveMissionName(r.FormValue("missionName"), r.FormValue("briefingName"), r.FormValue("onLoadName")),
-		Filename:    filename,
-		Date:        date,
+		WorldName:     r.FormValue("worldName"),
+		MissionName:   storage.ResolveMissionName(r.FormValue("missionName"), r.FormValue("briefingName"), r.FormValue("onLoadName")),
+		Filename:      filename,
+		Date:          date,
+		ServerVersion: BuildVersion,
+		ServerCommit:  BuildCommit,
 		// Support old extension version tag or type
 		Tag: r.FormValue("tag") + r.FormValue("type"),
 	}
